@@ -1,0 +1,360 @@
+"""BobClient against the fake ``bob``: argv, parsing, and teaching errors."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from bob_sase.bob_client import (
+    BOB_AGENTS_RELEASE,
+    CONTRACTS,
+    BobClient,
+    BobVersion,
+    check_schema_version,
+    parse_release,
+)
+from bob_sase.errors import (
+    BobAgentsUnavailableError,
+    BobCommandError,
+    BobContractError,
+    BobNotFoundError,
+    BobSchemaVersionError,
+)
+from fakes.fake_bob import FakeBob, fixture_json
+
+
+def _client() -> BobClient:
+    return BobClient("bob")
+
+
+# --------------------------------------------------------------------------- #
+# Discovery and version
+# --------------------------------------------------------------------------- #
+
+
+def test_version_parses_a_dev_build() -> None:
+    version = BobVersion.parse("bob 0.9.0+24.g2f5437d\n")
+    assert version.release == (0, 9, 0)
+    assert version.local == "24.g2f5437d"
+    assert version.text == "0.9.0+24.g2f5437d"
+    assert version.at_least(BOB_AGENTS_RELEASE) is False
+    assert version.at_least("0.9.0") is True
+
+
+def test_version_parses_a_release_and_garbage() -> None:
+    assert BobVersion.parse("bob 0.10.0").text == "0.10.0"
+    garbage = BobVersion.parse("bob, the builder")
+    assert garbage.release is None
+    assert garbage.text == "bob, the builder"
+    assert garbage.at_least("0.10.0") is None
+    assert BobVersion.parse("").raw == ""
+    assert parse_release("nope") is None
+    assert BobVersion.parse("bob 0.10.0").at_least("nope") is None
+
+
+def test_version_runs_bob(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    assert _client().version().release == (0, 10, 0)
+    assert fake_bob.argvs() == [["--version"]]
+
+
+def test_version_failure_is_a_command_error(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["--version"], stderr="boom\n", exit=1)
+    with pytest.raises(BobCommandError, match="boom"):
+        _client().version()
+
+
+def test_missing_bob_teaches(tmp_path: Path) -> None:
+    client = BobClient("bob", env={"PATH": str(tmp_path)})
+    with pytest.raises(BobNotFoundError) as excinfo:
+        client.executable()
+    assert "bob_sase.bob_bin" in (excinfo.value.hint or "")
+    assert "hint:" in str(excinfo.value)
+
+
+def test_explicit_bob_path(fake_bob: FakeBob, tmp_path: Path) -> None:
+    fake_bob.modern()
+    assert BobClient(str(fake_bob.path)).executable() == str(fake_bob.path)
+    with pytest.raises(BobNotFoundError):
+        BobClient(str(tmp_path / "nowhere" / "bob")).executable()
+
+
+def test_agents_available(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    assert _client().agents_available() is True
+    fake_bob.legacy()
+    assert _client().agents_available() is False
+
+
+def test_agents_probe_other_failure_raises(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "--help"], stderr="segfault\n", exit=139)
+    with pytest.raises(BobCommandError, match="segfault"):
+        _client().agents_available()
+
+
+# --------------------------------------------------------------------------- #
+# Read verbs
+# --------------------------------------------------------------------------- #
+
+
+def test_requests(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    report = _client().requests()
+    assert report.schema_version == 1
+    assert [r.locator for r in report.requests] == [
+        "bob.md#^gkeep-images",
+        "sase.md#^tui-crash",
+        "inbox.md@1a2b3c4d",
+    ]
+    assert fake_bob.argvs() == [["agents", "requests", "-f", "json"]]
+
+
+def test_request_for_task(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    request = _client().request_for_task("bob:gkeep-images")
+    assert request.block_id == "gkeep-images"
+    assert fake_bob.argvs() == [
+        ["agents", "requests", "--task", "bob:gkeep-images", "-f", "json"]
+    ]
+
+
+def test_request_for_task_accepts_a_single_object(fake_bob: FakeBob) -> None:
+    single = fixture_json("agents_requests_task.json")
+    single["request"] = single.pop("requests")[0]
+    fake_bob.respond(["agents", "requests"], stdout=json.dumps(single))
+    assert _client().request_for_task("x").locator == "bob.md#^gkeep-images"
+
+
+def test_request_for_task_must_be_one(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "requests"], fixture="agents_requests.json")
+    with pytest.raises(BobContractError, match="exactly one task, got 3"):
+        _client().request_for_task("x")
+
+
+def test_list_agents(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    agents = _client().list_agents()
+    assert [a.stem for a in agents.active] == ["bob-cli-k3", "beads-2-6"]
+    assert agents.count_by_state() == {"failed": 1, "review": 1, "running": 2}
+    assert fake_bob.argvs() == [["agents", "list", "-f", "json"]]
+
+
+def test_show_agent(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    note = _client().show_agent("bob-cli-k3")
+    assert note.state == "running"
+    assert note.task == "[[bob#^gkeep-images]]"
+    assert fake_bob.argvs() == [
+        ["agents", "show", "--agent", "bob-cli-k3", "-f", "json"]
+    ]
+
+
+# --------------------------------------------------------------------------- #
+# Write verbs
+# --------------------------------------------------------------------------- #
+
+
+def test_bind_sends_every_given_flag(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    result = _client().bind(
+        task="bob:gkeep-images",
+        agent="bob-cli-k3",
+        expect="5c1d9e0a7b3f4e21",
+        run="20261214183300",
+        host="athena",
+        model="claude/opus",
+        project="bob-cli",
+        mode="manual",
+    )
+    assert result.changed is True
+    assert result.lane_raised is True
+    assert result.agent.stem == "bob-cli-k3"
+    assert fake_bob.argvs() == [
+        [
+            "agents",
+            "bind",
+            "--task",
+            "bob:gkeep-images",
+            "--agent",
+            "bob-cli-k3",
+            "--expect",
+            "5c1d9e0a7b3f4e21",
+            "--run",
+            "20261214183300",
+            "--host",
+            "athena",
+            "--model",
+            "claude/opus",
+            "--project",
+            "bob-cli",
+            "--mode",
+            "manual",
+            "-f",
+            "json",
+        ]
+    ]
+
+
+def test_bind_omits_unset_flags(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    _client().bind(task="t", agent="a")
+    assert fake_bob.argvs() == [
+        ["agents", "bind", "--task", "t", "--agent", "a", "-f", "json"]
+    ]
+
+
+def test_bind_refusal_carries_bobs_error(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "bind"], fixture="error_task_closed.json", exit=2)
+    with pytest.raises(BobCommandError) as excinfo:
+        _client().bind(task="bob:done-thing", agent="a")
+    error = excinfo.value
+    assert error.returncode == 2
+    assert error.error_code == "task_closed"
+    assert "bind refuses closed tasks" in error.message
+
+
+def test_bind_stale_digest_exits_3(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "bind"], fixture="error_digest_mismatch.json", exit=3)
+    with pytest.raises(BobCommandError) as excinfo:
+        _client().bind(task="t", agent="a", expect="0000")
+    assert excinfo.value.returncode == 3
+    assert excinfo.value.error_code == "digest_mismatch"
+
+
+def test_update_without_evidence(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    result = _client().update(agent="bob-cli-k3", run="r1", state="review")
+    assert result.changed is True
+    assert result.agent.state == "review"
+    assert fake_bob.argvs() == [
+        [
+            "agents",
+            "update",
+            "--agent",
+            "bob-cli-k3",
+            "--run",
+            "r1",
+            "--state",
+            "review",
+            "-f",
+            "json",
+        ]
+    ]
+
+
+def test_update_passes_evidence_through_a_temp_file(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    evidence = ["abc1234", "https://github.com/bobs-org/bob-cli/pull/1"]
+    _client().update(
+        agent="bob-cli-k3",
+        run="r1",
+        outcome="done",
+        summary="s",
+        verify="v",
+        evidence=evidence,
+        event="returned",
+    )
+    (call,) = fake_bob.calls()
+    assert call["evidence"] == evidence
+    argv = call["argv"]
+    ref = argv[argv.index("--evidence-json") + 1]
+    assert ref.startswith("@")
+    assert not Path(ref[1:]).exists()
+    for flag in ("--outcome", "--summary", "--verify", "--event"):
+        assert flag in argv
+
+
+# --------------------------------------------------------------------------- #
+# Contract enforcement
+# --------------------------------------------------------------------------- #
+
+
+def test_newer_schema_version_teaches_to_update_bob_sase(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "requests"], fixture="agents_requests_v2.json")
+    with pytest.raises(BobSchemaVersionError) as excinfo:
+        _client().requests()
+    error = excinfo.value
+    assert (error.verb, error.got, error.supported) == ("agents requests", 2, (1,))
+    assert "understands only 1" in error.message
+    assert "update bob-sase" in (error.hint or "")
+
+
+def test_older_schema_version_teaches_to_update_bob() -> None:
+    with pytest.raises(BobSchemaVersionError) as excinfo:
+        check_schema_version(CONTRACTS["agents list"], {"schema_version": 0})
+    assert BOB_AGENTS_RELEASE in (excinfo.value.hint or "")
+
+
+@pytest.mark.parametrize("version", [None, "1", True])
+def test_schema_version_must_be_an_integer(version: object) -> None:
+    with pytest.raises(BobContractError, match="no integer schema_version"):
+        check_schema_version(CONTRACTS["agents list"], {"schema_version": version})
+
+
+def test_invalid_json(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "list"], stdout="{not json")
+    with pytest.raises(BobContractError, match="invalid JSON"):
+        _client().list_agents()
+
+
+def test_empty_output(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "list"], stdout="  \n")
+    with pytest.raises(BobContractError, match="printed no JSON object"):
+        _client().list_agents()
+
+
+def test_non_object_json(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "list"], stdout="[1, 2]")
+    with pytest.raises(BobContractError, match="expected a JSON object"):
+        _client().list_agents()
+
+
+def test_ok_false_on_exit_zero_is_a_command_error(fake_bob: FakeBob) -> None:
+    fake_bob.respond(
+        ["agents", "list"], stdout='{"ok": false, "error": "vault is locked"}'
+    )
+    with pytest.raises(BobCommandError, match="vault is locked"):
+        _client().list_agents()
+
+
+def test_failure_with_text_stdout_uses_stderr(fake_bob: FakeBob) -> None:
+    fake_bob.respond(
+        ["agents", "list"], stdout="not json", stderr="error: no vault\n", exit=1
+    )
+    with pytest.raises(BobCommandError, match="no vault") as excinfo:
+        _client().list_agents()
+    assert excinfo.value.error_code is None
+    assert excinfo.value.payload is None
+
+
+def test_failure_without_output(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "list"], exit=1)
+    with pytest.raises(BobCommandError, match="no error output"):
+        _client().list_agents()
+
+
+def test_legacy_bob_teaches_the_release_needed(fake_bob: FakeBob) -> None:
+    fake_bob.legacy()
+    with pytest.raises(BobAgentsUnavailableError) as excinfo:
+        _client().list_agents()
+    assert BOB_AGENTS_RELEASE in (excinfo.value.hint or "")
+
+
+def test_timeout(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "list"], fixture="agents_list.json", sleep=5)
+    client = BobClient("bob", timeout=0.2)
+    with pytest.raises(BobCommandError, match="timed out") as excinfo:
+        client.list_agents()
+    assert excinfo.value.returncode is None
+
+
+def test_bob_vanishing_between_lookup_and_run(
+    fake_bob: FakeBob, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_bob.modern()
+    client = _client()
+    monkeypatch.setattr(client, "executable", lambda: str(fake_bob.root / "gone"))
+    with pytest.raises(BobNotFoundError, match="could not run"):
+        client.version()

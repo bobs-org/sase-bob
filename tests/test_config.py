@@ -1,0 +1,140 @@
+"""The ``bob_sase:`` config block."""
+
+from __future__ import annotations
+
+import sys
+from importlib import resources
+
+import pytest
+import yaml
+
+from bob_sase import config as config_mod
+from bob_sase.config import (
+    KNOWN_KEYS,
+    load_config,
+    load_packaged_defaults,
+    parse_config,
+)
+
+
+def test_packaged_defaults_are_clean_and_fail_closed() -> None:
+    defaults = load_packaged_defaults()
+    assert defaults.issues == ()
+    assert defaults.bob_bin == "bob"
+    assert defaults.public_ok == ()  # no personal allowlist ships in the repo
+    assert dict(defaults.routes) == {}
+
+
+def test_default_config_declares_exactly_the_known_keys() -> None:
+    text = resources.files("bob_sase").joinpath("default_config.yml").read_text()
+    raw = yaml.safe_load(text)
+    assert list(raw) == ["bob_sase"]
+    assert tuple(raw["bob_sase"]) == KNOWN_KEYS
+
+
+def test_custom_values() -> None:
+    config = parse_config(
+        {
+            "bob_bin": " ~/bin/bob ",
+            "public_ok": ["sase", "bob-cli", "sase"],
+            "routes": {"gkeep": "bob-cli"},
+        },
+        source="test",
+    )
+    assert config.bob_bin == "~/bin/bob"
+    assert config.public_ok == ("sase", "bob-cli")
+    assert dict(config.routes) == {"gkeep": "bob-cli"}
+    assert config.issues == ()
+    assert config.summary() == {
+        "source": "test",
+        "bob_bin": "~/bin/bob",
+        "public_ok": ["sase", "bob-cli"],
+        "routes": {"gkeep": "bob-cli"},
+        "issues": [],
+    }
+
+
+def test_unknown_keys_suggest_a_fix() -> None:
+    config = parse_config({"public_okk": ["sase"], "zzz": 1}, source="test")
+    assert config.issues == (
+        "bob_sase.public_okk: unknown key (did you mean `public_ok`?); it is ignored",
+        "bob_sase.zzz: unknown key; it is ignored",
+    )
+
+
+@pytest.mark.parametrize(
+    ("block", "issue"),
+    [
+        ({"bob_bin": ""}, "bob_sase.bob_bin: expected a non-empty string"),
+        ({"public_ok": "sase"}, "bob_sase.public_ok: expected a list"),
+        ({"public_ok": ["sase", 3]}, "bob_sase.public_ok: expected a list"),
+        ({"routes": ["sase"]}, "bob_sase.routes: expected a mapping"),
+        ({"routes": {"a": ""}}, "bob_sase.routes: expected a mapping"),
+    ],
+)
+def test_bad_values_fall_back_with_an_issue(
+    block: dict[str, object], issue: str
+) -> None:
+    config = parse_config(block, source="test")
+    assert len(config.issues) == 1
+    assert config.issues[0].startswith(issue)
+    assert config.issues[0].endswith("using the default")
+    defaults = load_packaged_defaults()
+    assert (config.bob_bin, config.public_ok, dict(config.routes)) == (
+        defaults.bob_bin,
+        defaults.public_ok,
+        dict(defaults.routes),
+    )
+
+
+def test_null_values_mean_default() -> None:
+    config = parse_config({"bob_bin": None, "routes": None}, source="test")
+    assert config.issues == ()
+    assert config.bob_bin == "bob"
+
+
+def test_non_mapping_block() -> None:
+    config = parse_config(["bob"], source="test")
+    assert config.issues == ("bob_sase: expected a mapping, got list",)
+    assert parse_config(None, source="test").issues == ()
+
+
+def test_load_config_from_a_given_root() -> None:
+    config = load_config({"bob_sase": {"public_ok": ["sase"]}, "other": 1})
+    assert config.source == "sase config"
+    assert config.public_ok == ("sase",)
+
+
+def test_load_config_reads_the_merged_sase_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sase.config
+
+    monkeypatch.setattr(
+        sase.config,
+        "load_merged_config",
+        lambda: {"bob_sase": {"routes": {"inbox": "dev"}}},
+    )
+    config = load_config()
+    assert config.source == "sase config"
+    assert dict(config.routes) == {"inbox": "dev"}
+
+    monkeypatch.setattr(sase.config, "load_merged_config", lambda: ["not", "a", "map"])
+    assert load_config().issues == ()
+
+
+def test_load_config_without_sase_uses_packaged_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "sase.config", None)
+    config = load_config()
+    assert config.source == "packaged defaults"
+    assert config.bob_bin == "bob"
+    assert len(config.issues) == 1
+    assert "could not load the merged sase config" in config.issues[0]
+
+
+def test_module_attribute_is_the_loader_the_cli_calls() -> None:
+    # The CLI imports load_config at call time so tests (and future callers)
+    # can swap it; keep that seam.
+    assert config_mod.load_config is load_config

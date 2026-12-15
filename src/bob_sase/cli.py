@@ -1,0 +1,178 @@
+"""``sase bob``: the ``sase_commands`` entry point (``bob = "bob_sase.cli"``).
+
+This module imports only the standard library at module top level and never
+imports ``sase``: sase calls ``main(argv, prog="sase bob")`` to run the
+command and ``build_parser(prog="sase bob")`` for shell completion.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, TextIO
+
+if TYPE_CHECKING:
+    from bob_sase.health import Check, HealthReport
+
+SASE_COMMAND_API = 1
+SUMMARY = "Bridge SASE agents to the Bob tasks they work on"
+
+_GLYPHS = {"ok": "✓", "warn": "⚠", "error": "✗"}
+
+
+def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
+    """Build the full ``sase bob`` parser (side-effect free)."""
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description=(
+            "Bridge SASE agents to the Bob tasks they work on. bob-sase only "
+            "calls `bob` verbs; bob writes every vault byte."
+        ),
+    )
+    commands = parser.add_subparsers(dest="command", metavar="<command>")
+
+    status = commands.add_parser(
+        "status",
+        help="Show bob, its contract versions, the vault, config, and bound agents",
+        description=(
+            "Show the bob executable and version, the bob JSON contract versions "
+            "bob-sase reads, the vault path, the bob_sase config, and how many "
+            "bound agents have not yet returned. Read-only. Running `sase bob` "
+            "with no command runs this."
+        ),
+    )
+    _add_format(status)
+
+    doctor = commands.add_parser(
+        "doctor",
+        help="Check the bob <-> sase bridge and explain every problem (report-only)",
+        description=(
+            "Run every status check plus a `bob agents requests` probe, and list "
+            "each problem with a hint. Report-only: it never fixes anything. "
+            "Exits 1 when any check is an error."
+        ),
+    )
+    _add_format(doctor)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None, prog: str = "sase bob") -> int:
+    """Run ``sase bob`` on the argv after the command word."""
+    args = build_parser(prog).parse_args(list(sys.argv[1:] if argv is None else argv))
+    command = args.command or "status"
+    fmt = getattr(args, "format", "text")
+
+    from bob_sase.config import load_config
+    from bob_sase.health import collect
+
+    report = collect(load_config(), deep=command == "doctor")
+    out = sys.stdout
+    if fmt == "json":
+        json.dump(report.to_json(command), out, indent=2, sort_keys=True)
+        out.write("\n")
+    elif command == "doctor":
+        _print_doctor(report, out)
+    else:
+        _print_status(report, out)
+    if command == "doctor" and report.worst == "error":
+        return 1
+    return 0
+
+
+def _add_format(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "-f",
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="output format (default: text)",
+    )
+
+
+def _check(report: HealthReport, check_id: str) -> Check | None:
+    for check in report.checks:
+        if check.id == check_id:
+            return check
+    return None
+
+
+def _print_status(report: HealthReport, out: TextIO) -> None:
+    from bob_sase import __version__
+
+    rows: list[tuple[str, str]] = []
+    if report.bob_path:
+        version = report.bob_version or "version unknown"
+        rows.append(("bob", f"{_GLYPHS['ok']} {report.bob_path} · {version}"))
+    else:
+        rows.append(("bob", f"{_GLYPHS['error']} not found ({report.config.bob_bin})"))
+    agents_check = _check(report, "bob.agents")
+    if agents_check is not None:
+        rows.append(
+            ("agents", f"{_GLYPHS[agents_check.status]} {agents_check.summary}")
+        )
+
+    contracts = []
+    for facts in report.contracts:
+        supported = "/".join(f"v{v}" for v in facts.supported)
+        seen = f" (bob: v{facts.observed})" if facts.observed is not None else ""
+        contracts.append(f"{facts.verb} {supported}{seen}")
+    rows.append(("contracts", " · ".join(contracts)))
+
+    vault_glyph = _GLYPHS["ok"] if report.vault_exists else _GLYPHS["error"]
+    rows.append(("vault", f"{vault_glyph} {report.vault}"))
+
+    config = report.config
+    rows.append(
+        (
+            "config",
+            f"{config.source} · bob_bin={config.bob_bin} · "
+            f"public_ok: {_plural(len(config.public_ok), 'project')} · "
+            f"routes: {_plural(len(config.routes), 'override')}",
+        )
+    )
+
+    if report.agents is None:
+        rows.append(("bound", "unknown (bob agents unavailable)"))
+    else:
+        active = report.agents.active
+        states: dict[str, int] = {}
+        for note in active:
+            states[note.state] = states.get(note.state, 0) + 1
+        detail = ", ".join(
+            f"{state} {count}" for state, count in sorted(states.items())
+        )
+        line = f"{_plural(len(active), 'agent')} not yet returned"
+        if detail:
+            line += f" ({detail})"
+        line += f" · {_plural(len(report.agents.agents), 'agent note')}"
+        rows.append(("bound", line))
+
+    out.write(f"bob-sase {__version__}\n")
+    width = max(len(label) for label, _ in rows)
+    for label, value in rows:
+        out.write(f"  {label.ljust(width)}  {value}\n")
+    problems = report.count("error") + report.count("warn")
+    if problems:
+        out.write(f"\n{_plural(problems, 'problem')} found; run `sase bob doctor`.\n")
+
+
+def _print_doctor(report: HealthReport, out: TextIO) -> None:
+    width = max((len(check.id) for check in report.checks), default=0)
+    for check in report.checks:
+        out.write(f"{_GLYPHS[check.status]} {check.id.ljust(width)}  {check.summary}\n")
+        if check.hint and check.status != "ok":
+            out.write(f"  {' ' * width}  hint: {check.hint}\n")
+    errors, warnings = report.count("error"), report.count("warn")
+    out.write(
+        f"\n{_plural(errors, 'error')}, {_plural(warnings, 'warning')} "
+        "(report-only; nothing was changed)\n"
+    )
+
+
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+__all__ = ["SASE_COMMAND_API", "SUMMARY", "build_parser", "main"]

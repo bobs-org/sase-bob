@@ -1,0 +1,15 @@
+# bob-sase plugin defaults for sase, loaded through the `sase_config` entry
+# point and merged under your own sase config (~/.config/sase/sase.yml).
+#
+# This file ships no personal data. Allowlists and route overrides are
+# personal, so they live in your own sase.yml (chezmoi-managed on Bryan's
+# hosts). Lists in your sase.yml replace these defaults; they do not append.
+bob_sase:
+  # The `bob` executable bob-sase calls. A bare name is looked up on PATH.
+  bob_bin: bob
+  # SASE projects whose bead stores may receive Bob task text even when the
+  # store is public. Empty means every public store refuses (fail closed).
+  public_ok: []
+  # Route overrides for `sase bob scan`: Bob note stem -> SASE project name.
+  # An override beats note stems, project_name_aliases, and sase_project:.
+  routes: {}

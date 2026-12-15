@@ -1,0 +1,167 @@
+"""A fake ``bob`` executable that replays recorded JSON.
+
+:class:`FakeBob` writes a small Python script named ``bob`` into a temp
+``bin/`` directory and prepends that directory to ``PATH``. The script reads
+a scenario file of argv-prefix rules (the most specific rule wins), prints
+the matching rule's stdout and stderr, exits with its code, and appends every
+invocation to a JSONL log so tests can assert the exact argv bob-sase sent.
+
+No rule matches -> the script behaves like a bob without that noun: it prints
+clap's ``unrecognized subcommand`` error and exits 2.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "bob"
+
+MODERN_VERSION = "bob 0.10.0"
+LEGACY_VERSION = "bob 0.9.0+24.g2f5437d"
+
+_SCRIPT = r"""#!{python}
+import json
+import os
+import sys
+import time
+
+argv = sys.argv[1:]
+entry = {{"argv": argv, "bob_dir": os.environ.get("BOB_DIR")}}
+if "--evidence-json" in argv:
+    ref = argv[argv.index("--evidence-json") + 1]
+    if ref.startswith("@"):
+        with open(ref[1:], encoding="utf-8") as handle:
+            entry["evidence"] = json.load(handle)
+with open(os.environ["FAKE_BOB_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps(entry) + "\n")
+
+with open(os.environ["FAKE_BOB_SCENARIO"], encoding="utf-8") as handle:
+    rules = json.load(handle)["rules"]
+for rule in sorted(rules, key=lambda r: len(r["argv"]), reverse=True):
+    prefix = rule["argv"]
+    if argv[: len(prefix)] == prefix:
+        time.sleep(rule.get("sleep", 0))
+        sys.stdout.write(rule.get("stdout", ""))
+        sys.stderr.write(rule.get("stderr", ""))
+        sys.exit(rule.get("exit", 0))
+
+word = argv[0] if argv else ""
+sys.stderr.write(
+    "error: unrecognized subcommand '%s'\n\nUsage: bob <COMMAND>\n\n"
+    "For more information, try '--help'.\n" % word
+)
+sys.exit(2)
+"""
+
+
+def fixture_text(name: str) -> str:
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+def fixture_json(name: str) -> Any:
+    return json.loads(fixture_text(name))
+
+
+class FakeBob:
+    """A recorded-JSON ``bob`` on a private ``PATH`` entry."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.bin_dir = root / "bin"
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        self.path = self.bin_dir / "bob"
+        self.scenario_path = root / "scenario.json"
+        self.log_path = root / "calls.jsonl"
+        self._rules: list[dict[str, Any]] = []
+        self.path.write_text(_SCRIPT.format(python=sys.executable), encoding="utf-8")
+        self.path.chmod(self.path.stat().st_mode | stat.S_IXUSR)
+        self._save()
+
+    # ------------------------------------------------------------------ #
+    # Environment
+    # ------------------------------------------------------------------ #
+
+    def env(self, base: Mapping[str, str] | None = None) -> dict[str, str]:
+        """``base`` (default: ``os.environ``) with this fake first on PATH."""
+        env = dict(os.environ if base is None else base)
+        env["PATH"] = os.pathsep.join([str(self.bin_dir), env.get("PATH", "")])
+        env["FAKE_BOB_SCENARIO"] = str(self.scenario_path)
+        env["FAKE_BOB_LOG"] = str(self.log_path)
+        return env
+
+    # ------------------------------------------------------------------ #
+    # Scenario
+    # ------------------------------------------------------------------ #
+
+    def respond(
+        self,
+        argv: Sequence[str],
+        *,
+        fixture: str | None = None,
+        stdout: str = "",
+        stderr: str = "",
+        exit: int = 0,
+        sleep: float = 0,
+    ) -> FakeBob:
+        """Answer every call whose argv starts with ``argv``."""
+        if fixture is not None:
+            stdout = fixture_text(fixture)
+        self._rules = [rule for rule in self._rules if rule["argv"] != list(argv)]
+        self._rules.append(
+            {
+                "argv": list(argv),
+                "stdout": stdout,
+                "stderr": stderr,
+                "exit": exit,
+                "sleep": sleep,
+            }
+        )
+        self._save()
+        return self
+
+    def modern(self) -> FakeBob:
+        """A bob that ships every ``bob agents`` verb at schema_version 1."""
+        self.respond(["--version"], stdout=f"{MODERN_VERSION}\n")
+        self.respond(["agents", "--help"], stdout="Usage: bob agents <COMMAND>\n")
+        self.respond(["agents", "requests"], fixture="agents_requests.json")
+        self.respond(
+            ["agents", "requests", "--task"], fixture="agents_requests_task.json"
+        )
+        self.respond(["agents", "list"], fixture="agents_list.json")
+        self.respond(["agents", "show"], fixture="agents_show.json")
+        self.respond(["agents", "bind"], fixture="agents_bind.json")
+        self.respond(["agents", "update"], fixture="agents_update.json")
+        return self
+
+    def legacy(self) -> FakeBob:
+        """Today's bob: no ``bob agents`` noun at all."""
+        self._rules = []
+        self.respond(["--version"], stdout=f"{LEGACY_VERSION}\n")
+        return self
+
+    def _save(self) -> None:
+        self.scenario_path.write_text(
+            json.dumps({"rules": self._rules}, indent=2), encoding="utf-8"
+        )
+
+    # ------------------------------------------------------------------ #
+    # Assertions
+    # ------------------------------------------------------------------ #
+
+    def calls(self) -> list[dict[str, Any]]:
+        if not self.log_path.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in self.log_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def argvs(self) -> list[list[str]]:
+        return [call["argv"] for call in self.calls()]

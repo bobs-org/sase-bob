@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "schema_version": 1,
+  "error": {
+    "code": "digest_mismatch",
+    "message": "task bob.md#^gkeep-images changed since digest 5c1d9e0a7b3f4e21"
+  }
+}

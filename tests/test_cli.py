@@ -1,0 +1,306 @@
+"""``sase bob status`` and ``sase bob doctor`` against the fake ``bob``."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bob_sase import __version__
+from bob_sase.cli import main
+from fakes.fake_bob import FakeBob
+
+pytestmark = pytest.mark.usefixtures("use_config")
+
+WRITE_VERBS = (["agents", "bind"], ["agents", "update"])
+
+
+def _run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str]:
+    code = main(list(argv), prog="sase bob")
+    return code, capsys.readouterr().out
+
+
+def _json(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, Any]:
+    code, out = _run(capsys, *argv, "-f", "json")
+    return code, json.loads(out)
+
+
+def _assert_read_only(fake_bob: FakeBob) -> None:
+    for argv in fake_bob.argvs():
+        assert argv[:2] not in WRITE_VERBS, argv
+
+
+# --------------------------------------------------------------------------- #
+# status
+# --------------------------------------------------------------------------- #
+
+
+def test_status_with_a_modern_bob(
+    fake_bob: FakeBob, vault: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern()
+    code, out = _run(capsys, "status")
+    assert code == 0
+    assert out.splitlines()[0] == f"bob-sase {__version__}"
+    assert f"{fake_bob.path} · 0.10.0" in out
+    assert "`bob agents` is available" in out
+    assert "agents requests v1 · agents list v1 (bob: v1) · agents show v1" in out
+    assert f"✓ {vault}" in out
+    assert (
+        "test config · bob_bin=bob · public_ok: 0 projects · routes: 0 overrides" in out
+    )
+    assert "2 agents not yet returned (running 2) · 4 agent notes" in out
+    assert "problem" not in out
+    # status is cheap: it never runs the vault-wide requests scan.
+    assert fake_bob.argvs() == [
+        ["--version"],
+        ["agents", "--help"],
+        ["agents", "list", "-f", "json"],
+    ]
+
+
+def test_no_command_means_status(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern()
+    code, out = _run(capsys)
+    assert code == 0
+    assert "not yet returned" in out
+
+
+def test_status_json(
+    fake_bob: FakeBob, vault: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern()
+    code, data = _json(capsys, "status")
+    assert code == 0
+    assert data["schema_version"] == 1
+    assert data["command"] == "status"
+    assert data["ok"] is True
+    assert data["bob"] == {
+        "path": str(fake_bob.path),
+        "version": "0.10.0",
+        "agents_available": True,
+        "agents_release": "0.10.0",
+    }
+    assert data["vault"] == {"path": str(vault), "exists": True}
+    assert data["agents"] == {
+        "total": 4,
+        "active": 2,
+        "by_state": {"failed": 1, "review": 1, "running": 2},
+    }
+    assert data["requests"] is None
+    contracts = {c["verb"]: c for c in data["contracts"]}
+    assert contracts["agents list"] == {
+        "verb": "agents list",
+        "supported": [1],
+        "writes": False,
+        "observed": 1,
+    }
+    assert contracts["agents bind"]["writes"] is True
+    assert contracts["agents bind"]["observed"] is None
+
+
+def test_status_with_todays_bob(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.legacy()
+    code, out = _run(capsys, "status")
+    assert code == 0  # status informs; doctor is the gate
+    assert "0.9.0+24.g2f5437d" in out
+    assert "✗ this bob has no `bob agents` noun" in out
+    assert "unknown (bob agents unavailable)" in out
+    assert "2 problems found; run `sase bob doctor`." in out
+
+
+def test_status_without_bob(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    code, out = _run(capsys, "status")
+    assert code == 0
+    assert "✗ not found (bob)" in out
+
+
+def test_status_counts_no_active_agents(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern().respond(["agents", "list"], fixture="agents_list_empty.json")
+    _, out = _run(capsys, "status")
+    assert "0 agents not yet returned · 0 agent notes" in out
+
+
+def test_status_shows_configured_values(
+    fake_bob: FakeBob,
+    use_config: Callable[[Any], None],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_bob.modern()
+    use_config({"public_ok": ["sase"], "routes": {"gkeep": "bob-cli"}})
+    _, out = _run(capsys, "status")
+    assert "public_ok: 1 project · routes: 1 override" in out
+
+
+# --------------------------------------------------------------------------- #
+# doctor
+# --------------------------------------------------------------------------- #
+
+
+def test_doctor_all_clear(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern()
+    code, out = _run(capsys, "doctor")
+    assert code == 0
+    assert "✓ contract.agents-requests" in out
+    assert "(3 tagged, 2 eligible)" in out
+    assert "0 errors, 0 warnings (report-only; nothing was changed)" in out
+    assert ["agents", "requests", "-f", "json"] in fake_bob.argvs()
+    _assert_read_only(fake_bob)
+
+
+def test_doctor_json_reports_requests(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern()
+    code, data = _json(capsys, "doctor")
+    assert code == 0
+    assert data["command"] == "doctor"
+    assert data["requests"] == {"total": 3, "eligible": 2}
+    assert {c["status"] for c in data["checks"]} == {"ok"}
+
+
+def test_doctor_with_todays_bob_explains_the_fix(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.legacy()
+    code, out = _run(capsys, "doctor")
+    assert code == 1
+    assert "⚠ bob.version" in out
+    assert "older than 0.10.0" in out
+    assert "✗ bob.agents" in out
+    assert "hint: update bob-cli to 0.10.0 or newer" in out
+    assert "1 error, 1 warning" in out
+    _assert_read_only(fake_bob)
+
+
+def test_doctor_json_is_not_ok_with_todays_bob(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.legacy()
+    code, data = _json(capsys, "doctor")
+    assert code == 1
+    assert data["ok"] is False
+    assert data["agents"] is None
+
+
+def test_doctor_missing_vault(
+    fake_bob: FakeBob,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_bob.modern()
+    missing = tmp_path / "no-vault"
+    monkeypatch.setenv("BOB_DIR", str(missing))
+    code, out = _run(capsys, "doctor")
+    assert code == 1
+    assert "✗ vault" in out
+    assert f"no Bob vault at {missing}" in out
+    assert "hint: set BOB_DIR" in out
+
+
+def test_doctor_missing_bob(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    code, out = _run(capsys, "doctor")
+    assert code == 1
+    assert "✗ bob.executable" in out
+    assert "bob_sase.bob_bin" in out
+
+
+def test_doctor_reports_config_issues(
+    fake_bob: FakeBob,
+    use_config: Callable[[Any], None],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_bob.modern()
+    use_config({"publc_ok": ["sase"]})
+    code, out = _run(capsys, "doctor")
+    assert code == 0  # warnings only
+    assert "⚠ config" in out
+    assert "did you mean `public_ok`?" in out
+    assert "0 errors, 1 warning" in out
+
+
+def test_doctor_flags_unknown_agent_states(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern().respond(
+        ["agents", "list"], fixture="agents_list_unknown_state.json"
+    )
+    code, out = _run(capsys, "doctor")
+    assert code == 0
+    assert "⚠ agents.states" in out
+    assert "teleported" in out
+
+
+def test_doctor_teaches_on_a_newer_contract(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern().respond(["agents", "requests"], fixture="agents_requests_v2.json")
+    code, out = _run(capsys, "doctor")
+    assert code == 1
+    assert "✗ contract.agents-requests" in out
+    assert "answered schema_version 2" in out
+    assert "hint: update bob-sase" in out
+
+
+def test_doctor_reports_a_broken_list(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern().respond(
+        ["agents", "list"], stderr="error: vault locked\n", exit=1
+    )
+    code, out = _run(capsys, "doctor")
+    assert code == 1
+    assert "✗ contract.agents-list" in out
+    assert "vault locked" in out
+
+
+def test_doctor_survives_a_broken_version_and_probe(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.respond(["--version"], stdout="bob, the builder\n")
+    fake_bob.respond(["agents", "--help"], stderr="kaboom\n", exit=101)
+    code, out = _run(capsys, "doctor")
+    assert code == 1
+    assert "could not parse `bob --version` output" in out
+    assert "✗ bob.agents" in out
+    assert "kaboom" in out
+
+
+def test_doctor_reports_a_failing_version(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern().respond(["--version"], stderr="bad\n", exit=1)
+    code, out = _run(capsys, "doctor")
+    assert code == 0
+    assert "⚠ bob.version" in out
+
+
+def test_help_lists_both_commands(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(["--help"], prog="sase bob")
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    assert "usage: sase bob" in out
+    assert "status" in out and "doctor" in out

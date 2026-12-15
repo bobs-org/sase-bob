@@ -1,0 +1,26 @@
+{
+  "ok": true,
+  "schema_version": 1,
+  "agents": [
+    {
+      "stem": "future-1",
+      "path": "agents/2026/future-1.md",
+      "agent": "future-1",
+      "run": null,
+      "task": null,
+      "project": null,
+      "mode": "manual",
+      "origin": "bind",
+      "state": "teleported",
+      "state_since": "2026-12-14T18:33:00-05:00",
+      "model": "claude/opus",
+      "host": "athena",
+      "launched_at": "2026-12-14T18:33:00-05:00",
+      "ended_at": null,
+      "outcome": null,
+      "summary": null,
+      "verify": null,
+      "evidence": 0
+    }
+  ]
+}

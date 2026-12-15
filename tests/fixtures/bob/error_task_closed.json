@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "schema_version": 1,
+  "error": {
+    "code": "task_closed",
+    "message": "task bob.md#^done-thing is closed ([x]); bind refuses closed tasks"
+  }
+}

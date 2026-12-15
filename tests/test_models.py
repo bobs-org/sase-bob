@@ -1,0 +1,159 @@
+"""Typed models: strict on what bob-sase acts on, lenient on extras."""
+
+from __future__ import annotations
+
+import copy
+from typing import Any
+
+import pytest
+
+from bob_sase.errors import BobContractError
+from bob_sase.models import (
+    AgentList,
+    AgentNote,
+    AgentRequest,
+    BindResult,
+    RequestsReport,
+    TaskNote,
+    TaskReq,
+    UpdateResult,
+)
+from fakes.fake_bob import fixture_json
+
+
+def _request(index: int = 0) -> dict[str, Any]:
+    data: dict[str, Any] = fixture_json("agents_requests.json")["requests"][index]
+    return copy.deepcopy(data)
+
+
+def test_requests_report_parses_the_fixture() -> None:
+    report = RequestsReport.from_json(fixture_json("agents_requests.json"), 1)
+    gkeep, blocked, gmail = report.requests
+
+    assert gkeep.mode == "agent"
+    assert gkeep.eligible is True
+    assert gkeep.snapshot.title == "Fix images from Google Keep!"
+    assert gkeep.snapshot.reqs == (
+        TaskReq(1, "The image should be rendered (like `%c` does)"),
+        TaskReq(2, "`Z` should work on that line"),
+    )
+    assert gkeep.snapshot.notes == (
+        TaskNote("Seen on the Mac too #task [k:: v]", "2026-12-14 18:20"),
+    )
+    assert gkeep.snapshot.images == ("img/gkeep-20261214-1.png",)
+    assert [entry.stem for entry in gkeep.parent_chain] == ["bob", "dev"]
+    assert gkeep.parent_chain[0].sase_project == "bob-cli"
+    assert gkeep.parent_chain[0].project_name_aliases == ("bob-cli",)
+
+    assert blocked.eligible is False
+    assert blocked.blocked_reason == "waits on [[sase#^core-bump]]"
+    assert blocked.mode == "agent_plan"
+
+    assert gmail.block_id is None
+    assert gmail.flags.gmail is True
+    assert gmail.agent_links == ("agents/2026/sase-x7",)
+    assert gmail.snapshot.reqs == (TaskReq(1, "Attach the lease"),)
+    assert gmail.snapshot.notes == (TaskNote("Due Friday"),)
+
+
+def test_extra_fields_are_kept_raw() -> None:
+    data = _request()
+    data["future_field"] = {"x": 1}
+    request = AgentRequest.from_json(data)
+    assert request.raw["future_field"] == {"x": 1}
+
+
+def test_eligible_defaults_from_blocked_reason() -> None:
+    data = _request(1)
+    del data["eligible"]
+    assert AgentRequest.from_json(data).eligible is False
+    data = _request(0)
+    del data["eligible"]
+    assert AgentRequest.from_json(data).eligible is True
+
+
+def test_optional_collections_may_be_absent() -> None:
+    data = _request()
+    for key in ("parent_chain", "agent_links", "flags", "block_id", "mode"):
+        del data[key]
+    request = AgentRequest.from_json(data)
+    assert request.parent_chain == ()
+    assert request.agent_links == ()
+    assert request.flags.gmail is False
+    assert request.mode is None
+
+
+def test_agent_links_accept_objects() -> None:
+    data = _request()
+    data["agent_links"] = [{"target": "agents/2026/bob-cli-k3", "alias": "x"}]
+    assert AgentRequest.from_json(data).agent_links == ("agents/2026/bob-cli-k3",)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda d: d.pop("locator"), r"requests\[0\]\.locator"),
+        (lambda d: d.update(digest=""), "digest: expected a non-empty string"),
+        (lambda d: d.update(mode="agent_party"), "mode: expected one of"),
+        (lambda d: d.update(block_id=7), "block_id: expected a string or null"),
+        (lambda d: d.update(eligible="yes"), "eligible: expected true or false"),
+        (lambda d: d.update(parent_chain="bob"), "parent_chain: expected a list"),
+        (lambda d: d["snapshot"].update(images=[1]), "images: expected a list of"),
+        (lambda d: d["snapshot"].update(reqs=[3]), r"reqs\[0\]: expected a string"),
+        (lambda d: d.update(snapshot=None), "snapshot: expected a JSON object"),
+        (lambda d: d.update(flags=[]), "flags: expected a JSON object"),
+    ],
+)
+def test_contract_violations_name_the_field(mutate: Any, message: str) -> None:
+    data = _request()
+    mutate(data)
+    with pytest.raises(BobContractError, match=message):
+        RequestsReport.from_json({"requests": [data]}, 1)
+
+
+def test_requests_must_be_a_list() -> None:
+    with pytest.raises(BobContractError, match="requests: expected a list"):
+        RequestsReport.from_json({"requests": {}}, 1)
+
+
+def test_agent_list_and_states() -> None:
+    agents = AgentList.from_json(fixture_json("agents_list.json"), 1)
+    running, _, review, failed = agents.agents
+    assert running.is_active and running.is_known_state
+    assert not review.is_active
+    assert review.evidence == 3
+    assert failed.ended_at == "2026-12-12T12:40:00-05:00"
+    unknown = AgentList.from_json(fixture_json("agents_list_unknown_state.json"), 1)
+    assert not unknown.agents[0].is_known_state
+    assert not unknown.agents[0].is_active
+
+
+def test_agent_note_evidence_must_be_a_count() -> None:
+    data = fixture_json("agents_show.json")["agent"]
+    data["evidence"] = True
+    with pytest.raises(BobContractError, match="evidence: expected a whole number"):
+        AgentNote.from_json(data)
+    data["evidence"] = None
+    assert AgentNote.from_json(data).evidence is None
+
+
+def test_agent_note_empty_strings_read_as_null() -> None:
+    data = fixture_json("agents_show.json")["agent"]
+    data["summary"] = ""
+    assert AgentNote.from_json(data).summary is None
+
+
+def test_bind_and_update_results() -> None:
+    bind = BindResult.from_json(fixture_json("agents_bind.json"), 1)
+    assert (bind.task, bind.block_id, bind.lane) == (
+        "bob.md#^gkeep-images",
+        "gkeep-images",
+        "in_progress",
+    )
+    assert bind.replaced is None
+    update = UpdateResult.from_json(fixture_json("agents_update.json"), 1)
+    assert update.agent.outcome == "done"
+    with pytest.raises(BobContractError, match="task"):
+        BindResult.from_json({"agent": fixture_json("agents_show.json")["agent"]}, 1)
+    with pytest.raises(BobContractError, match="agent: expected a JSON object"):
+        UpdateResult.from_json({"changed": True}, 1)

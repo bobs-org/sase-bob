@@ -1,0 +1,24 @@
+{
+  "ok": true,
+  "schema_version": 1,
+  "agent": {
+    "stem": "bob-cli-k3",
+    "path": "agents/2026/bob-cli-k3.md",
+    "agent": "bob-cli-k3",
+    "run": "20261214183300",
+    "task": "[[bob#^gkeep-images]]",
+    "project": "bob-cli",
+    "mode": "manual",
+    "origin": "bind",
+    "state": "running",
+    "state_since": "2026-12-14T18:33:00-05:00",
+    "model": "claude/opus",
+    "host": "athena",
+    "launched_at": "2026-12-14T18:33:00-05:00",
+    "ended_at": null,
+    "outcome": null,
+    "summary": null,
+    "verify": null,
+    "evidence": 0
+  }
+}

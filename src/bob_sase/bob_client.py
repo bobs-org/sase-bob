@@ -1,0 +1,419 @@
+"""``BobClient``: the only way bob-sase talks to the Bob vault.
+
+bob owns every vault byte. This client runs ``bob agents … -f json`` as a
+subprocess, checks the ``schema_version`` of every answer against the
+versions this bob-sase understands, and parses it into the typed models in
+:mod:`bob_sase.models`. An unsupported version raises a teaching
+:class:`~bob_sase.errors.BobSchemaVersionError` that names the bob release
+needed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final
+
+from bob_sase import __version__
+from bob_sase.config import DEFAULT_BOB_BIN
+from bob_sase.errors import (
+    BobAgentsUnavailableError,
+    BobCommandError,
+    BobContractError,
+    BobNotFoundError,
+    BobSchemaVersionError,
+)
+from bob_sase.models import (
+    AgentList,
+    AgentNote,
+    AgentRequest,
+    BindResult,
+    RequestsReport,
+    UpdateResult,
+    require_mapping,
+)
+
+#: The first bob-cli release expected to ship the ``bob agents`` noun at
+#: ``schema_version: 1`` (bob-cli releases ride a daily train; ``feat``
+#: commits bump the minor version).
+BOB_AGENTS_RELEASE: Final = "0.10.0"
+
+DEFAULT_TIMEOUT_SECONDS: Final = 60.0
+
+_UNRECOGNIZED_AGENTS = re.compile(r"unrecognized subcommand '?agents'?")
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:[-+]([0-9A-Za-z.+-]+))?")
+
+
+@dataclass(frozen=True)
+class Contract:
+    """One ``bob agents`` JSON contract this bob-sase reads."""
+
+    verb: str
+    supported: tuple[int, ...]
+    writes: bool
+
+    @property
+    def args(self) -> tuple[str, ...]:
+        return tuple(self.verb.split())
+
+
+#: Every ``bob`` JSON contract bob-sase consumes, by verb.
+CONTRACTS: Final[Mapping[str, Contract]] = {
+    contract.verb: contract
+    for contract in (
+        Contract("agents requests", (1,), writes=False),
+        Contract("agents list", (1,), writes=False),
+        Contract("agents show", (1,), writes=False),
+        Contract("agents bind", (1,), writes=True),
+        Contract("agents update", (1,), writes=True),
+    )
+}
+
+
+@dataclass(frozen=True)
+class BobVersion:
+    """``bob --version``, parsed."""
+
+    raw: str
+    release: tuple[int, int, int] | None
+    local: str | None
+
+    @property
+    def text(self) -> str:
+        if self.release is None:
+            return self.raw
+        base = ".".join(str(part) for part in self.release)
+        return f"{base}+{self.local}" if self.local else base
+
+    def at_least(self, release: str) -> bool | None:
+        """Compare against ``X.Y.Z``; ``None`` when this version is unparsable."""
+        wanted = parse_release(release)
+        if self.release is None or wanted is None:
+            return None
+        return self.release >= wanted
+
+    @classmethod
+    def parse(cls, output: str) -> BobVersion:
+        raw = output.strip().splitlines()[0].strip() if output.strip() else ""
+        match = _VERSION_RE.search(raw)
+        if match is None:
+            return cls(raw=raw, release=None, local=None)
+        major, minor, patch, local = match.groups()
+        return cls(raw=raw, release=(int(major), int(minor), int(patch)), local=local)
+
+
+def parse_release(text: str) -> tuple[int, int, int] | None:
+    match = _VERSION_RE.search(text)
+    if match is None:
+        return None
+    major, minor, patch, _ = match.groups()
+    return (int(major), int(minor), int(patch))
+
+
+class BobClient:
+    """A typed wrapper around the ``bob`` CLI's ``agents`` verbs."""
+
+    def __init__(
+        self,
+        bob_bin: str = DEFAULT_BOB_BIN,
+        *,
+        env: Mapping[str, str] | None = None,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    ) -> None:
+        self.bob_bin = bob_bin
+        self.env = dict(os.environ if env is None else env)
+        self.timeout = timeout
+
+    # ------------------------------------------------------------------ #
+    # Discovery
+    # ------------------------------------------------------------------ #
+
+    def executable(self) -> str:
+        """Resolve the configured ``bob`` to an absolute path."""
+        if os.sep in self.bob_bin:
+            path = Path(self.bob_bin).expanduser()
+            if path.is_file() and os.access(path, os.X_OK):
+                return str(path)
+        else:
+            found = shutil.which(self.bob_bin, path=self.env.get("PATH"))
+            if found:
+                return found
+        raise BobNotFoundError(
+            f"`{self.bob_bin}` is not installed or not on PATH",
+            hint=(
+                "install bob-cli (github.com/bobs-org/bob-cli), or point "
+                "bob_sase.bob_bin at the bob executable in your sase.yml"
+            ),
+        )
+
+    def version(self) -> BobVersion:
+        """Run ``bob --version``."""
+        proc = self._run(("--version",))
+        if proc.returncode != 0:
+            raise self._command_error(("--version",), proc)
+        return BobVersion.parse(proc.stdout)
+
+    def agents_available(self) -> bool:
+        """True when this bob has the ``bob agents`` noun."""
+        proc = self._run(("agents", "--help"))
+        if proc.returncode == 0:
+            return True
+        if _UNRECOGNIZED_AGENTS.search(proc.stderr):
+            return False
+        raise self._command_error(("agents", "--help"), proc)
+
+    # ------------------------------------------------------------------ #
+    # Read verbs
+    # ------------------------------------------------------------------ #
+
+    def requests(self) -> RequestsReport:
+        """``bob agents requests``: every live task carrying a family tag."""
+        data, version = self._run_json("agents requests", ())
+        return RequestsReport.from_json(data, version)
+
+    def request_for_task(self, locator: str) -> AgentRequest:
+        """``bob agents requests --task <locator>``: one task, tagged or not."""
+        data, _ = self._run_json("agents requests", ("--task", locator))
+        if "request" in data:
+            return AgentRequest.from_json(data["request"], "request")
+        report = RequestsReport.from_json(data, 0)
+        if len(report.requests) != 1:
+            raise BobContractError(
+                "`bob agents requests --task` must answer exactly one task, got "
+                f"{len(report.requests)}"
+            )
+        return report.requests[0]
+
+    def list_agents(self) -> AgentList:
+        """``bob agents list``: every agent note in the vault."""
+        data, version = self._run_json("agents list", ())
+        return AgentList.from_json(data, version)
+
+    def show_agent(self, stem: str) -> AgentNote:
+        """``bob agents show --agent <stem>``."""
+        data, _ = self._run_json("agents show", ("--agent", stem))
+        return AgentNote.from_json(data.get("agent"), "agent")
+
+    # ------------------------------------------------------------------ #
+    # Write verbs (bob performs every vault write)
+    # ------------------------------------------------------------------ #
+
+    def bind(
+        self,
+        *,
+        task: str,
+        agent: str,
+        expect: str | None = None,
+        run: str | None = None,
+        host: str | None = None,
+        model: str | None = None,
+        project: str | None = None,
+        mode: str | None = None,
+    ) -> BindResult:
+        """``bob agents bind``: link an agent on its task's line, idempotently."""
+        args = ["--task", task, "--agent", agent]
+        args += _flags(
+            ("--expect", expect),
+            ("--run", run),
+            ("--host", host),
+            ("--model", model),
+            ("--project", project),
+            ("--mode", mode),
+        )
+        data, version = self._run_json("agents bind", args)
+        return BindResult.from_json(data, version)
+
+    def update(
+        self,
+        *,
+        agent: str,
+        run: str,
+        state: str | None = None,
+        outcome: str | None = None,
+        summary: str | None = None,
+        verify: str | None = None,
+        evidence: object | None = None,
+        event: str | None = None,
+    ) -> UpdateResult:
+        """``bob agents update``: rewrite one agent note (never the task line)."""
+        args = ["--agent", agent, "--run", run]
+        args += _flags(
+            ("--state", state),
+            ("--outcome", outcome),
+            ("--summary", summary),
+            ("--verify", verify),
+            ("--event", event),
+        )
+        if evidence is None:
+            data, version = self._run_json("agents update", args)
+            return UpdateResult.from_json(data, version)
+        with tempfile.TemporaryDirectory(prefix="bob-sase-") as tmp:
+            evidence_path = Path(tmp) / "evidence.json"
+            evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+            args += ["--evidence-json", f"@{evidence_path}"]
+            data, version = self._run_json("agents update", args)
+        return UpdateResult.from_json(data, version)
+
+    # ------------------------------------------------------------------ #
+    # Plumbing
+    # ------------------------------------------------------------------ #
+
+    def _run(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        argv = [self.executable(), *args]
+        try:
+            return subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+                env=self.env,
+                stdin=subprocess.DEVNULL,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise BobNotFoundError(
+                f"could not run `{argv[0]}`: {exc}",
+                hint="check bob_sase.bob_bin in your sase.yml",
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise BobCommandError(
+                f"`bob {' '.join(args)}` timed out after {self.timeout:g}s",
+                argv=argv,
+                returncode=None,
+                hint="rerun it by hand to see where bob stalls",
+            ) from exc
+
+    def _run_json(
+        self, verb: str, extra: Sequence[str]
+    ) -> tuple[Mapping[str, Any], int]:
+        contract = CONTRACTS[verb]
+        args = (*contract.args, *extra, "-f", "json")
+        proc = self._run(args)
+        if proc.returncode != 0:
+            raise self._command_error(args, proc, _try_json(proc.stdout))
+        if not proc.stdout.strip():
+            raise BobContractError(
+                f"`bob {verb} -f json` printed no JSON object",
+                hint="run it by hand; bob may be too old for this contract",
+            )
+        data = require_mapping(_parse_json(proc.stdout), f"`bob {verb} -f json`")
+        if data.get("ok") is False:
+            raise self._command_error(args, proc, data)
+        return data, check_schema_version(contract, data)
+
+    def _command_error(
+        self,
+        args: Sequence[str],
+        proc: subprocess.CompletedProcess[str],
+        payload: object | None = None,
+    ) -> BobCommandError:
+        mapping = payload if isinstance(payload, Mapping) else None
+        stderr = proc.stderr.strip()
+        if _UNRECOGNIZED_AGENTS.search(stderr):
+            return BobAgentsUnavailableError(
+                "this bob has no `bob agents` noun",
+                argv=args,
+                returncode=proc.returncode,
+                stderr=stderr,
+                hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
+            )
+        message = _error_message(mapping) or _last_line(stderr) or "no error output"
+        return BobCommandError(
+            f"`bob {' '.join(args)}` failed (exit {proc.returncode}): {message}",
+            argv=args,
+            returncode=proc.returncode,
+            stderr=stderr,
+            payload=mapping,
+        )
+
+
+def check_schema_version(contract: Contract, data: Mapping[str, Any]) -> int:
+    """Return the answer's ``schema_version`` or raise a teaching error."""
+    version = data.get("schema_version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise BobContractError(
+            f"`bob {contract.verb} -f json` has no integer schema_version "
+            f"(got {version!r})",
+            hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
+        )
+    if version in contract.supported:
+        return version
+    supported = ", ".join(str(v) for v in contract.supported)
+    if version > max(contract.supported):
+        hint = (
+            f"update bob-sase (this is {__version__}), or install a bob release "
+            f"that still emits schema_version {max(contract.supported)} for "
+            f"`bob {contract.verb}`"
+        )
+    else:
+        hint = f"update bob-cli to {BOB_AGENTS_RELEASE} or newer"
+    raise BobSchemaVersionError(
+        f"`bob {contract.verb}` answered schema_version {version}, but this "
+        f"bob-sase understands only {supported}",
+        verb=contract.verb,
+        got=version,
+        supported=contract.supported,
+        hint=hint,
+    )
+
+
+def _flags(*pairs: tuple[str, str | None]) -> list[str]:
+    args: list[str] = []
+    for flag, value in pairs:
+        if value is not None:
+            args += [flag, value]
+    return args
+
+
+def _parse_json(text: str) -> object:
+    try:
+        value: object = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise BobContractError(f"bob printed invalid JSON: {exc}") from exc
+    return value
+
+
+def _try_json(text: str) -> object | None:
+    if not text.strip():
+        return None
+    try:
+        value: object = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return value
+
+
+def _error_message(payload: Mapping[str, Any] | None) -> str | None:
+    if not payload:
+        return None
+    error = payload.get("error")
+    if isinstance(error, str):
+        return error
+    if isinstance(error, Mapping):
+        message = error.get("message")
+        if isinstance(message, str):
+            return message
+    return None
+
+
+def _last_line(text: str) -> str:
+    lines = [line for line in text.splitlines() if line.strip()]
+    return lines[-1].strip() if lines else ""
+
+
+__all__ = [
+    "BOB_AGENTS_RELEASE",
+    "CONTRACTS",
+    "BobClient",
+    "BobVersion",
+    "Contract",
+    "check_schema_version",
+    "parse_release",
+]

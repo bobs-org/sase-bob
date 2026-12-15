@@ -1,0 +1,111 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bob-sase"
+version = "0.1.0"
+description = "SASE plugin that names the agents working on Bob tasks, through bob verbs only"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Bryan Bugyi" }]
+maintainers = [{ name = "Bryan Bugyi" }]
+keywords = ["bob", "obsidian", "sase", "agents", "plugin"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX",
+    "Private :: Do Not Upload",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = ["sase>=0.18.0", "PyYAML>=6.0"]
+
+[project.optional-dependencies]
+dev = [
+    "ruff",
+    "mypy",
+    "types-PyYAML",
+    "pytest",
+    "pytest-cov",
+]
+
+[project.urls]
+Repository = "https://github.com/bobs-org/bob-sase"
+Issues = "https://github.com/bobs-org/bob-sase/issues"
+
+# `sase bob …`. The module is cheap to import and never imports sase at
+# module top level (sase calls main(argv, prog) and build_parser(prog)).
+[project.entry-points."sase_commands"]
+bob = "bob_sase.cli"
+
+# Macro workflows live in src/bob_sase/macros/ (the `#bob(...)` macro lands in
+# the bind-macro phase).
+[project.entry-points."sase_macros"]
+bob_sase = "bob_sase"
+
+# Plugin defaults (src/bob_sase/default_config.yml) merged under your sase.yml.
+[project.entry-points."sase_config"]
+bob_sase = "bob_sase"
+
+[project.entry-points."sase_plugin_manifest"]
+bob_sase = "bob_sase"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bob_sase"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/", "tests/", "docs/", "README.md", "LICENSE", "pyproject.toml"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "B", "C4", "UP", "I", "SIM", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["bob_sase", "fakes"]
+
+[tool.mypy]
+files = ["src"]
+mypy_path = ["src"]
+python_version = "3.12"
+strict = true
+show_error_codes = true
+
+[[tool.mypy.overrides]]
+module = ["sase.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+addopts = [
+    "--import-mode=importlib",
+    "--strict-markers",
+    "--strict-config",
+]
+markers = [
+    "contract: exercises the sase installed in this venv (plugin discovery and config merge)",
+]
+
+[tool.coverage.run]
+source = ["bob_sase"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "if __name__ == .__main__.:",
+]

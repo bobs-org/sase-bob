@@ -1,0 +1,296 @@
+"""The checks behind ``sase bob status`` and ``sase bob doctor``.
+
+Both commands are report-only: they run read-only ``bob`` verbs and never
+write anything. ``status`` probes ``bob agents list``; ``doctor`` (``deep``)
+also probes ``bob agents requests``. Write verbs are never probed.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from bob_sase import __version__
+from bob_sase.bob_client import BOB_AGENTS_RELEASE, CONTRACTS, BobClient
+from bob_sase.config import BobSaseConfig
+from bob_sase.errors import BobSaseError
+from bob_sase.models import AGENT_STATES, AgentList
+from bob_sase.paths import vault_dir
+
+CheckStatus = Literal["ok", "warn", "error"]
+REPORT_SCHEMA_VERSION = 1
+_SEVERITY: dict[CheckStatus, int] = {"ok": 0, "warn": 1, "error": 2}
+
+
+@dataclass(frozen=True)
+class Check:
+    """One line of the doctor report."""
+
+    id: str
+    status: CheckStatus
+    summary: str
+    hint: str | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "status": self.status,
+            "summary": self.summary,
+            "hint": self.hint,
+        }
+
+
+@dataclass(frozen=True)
+class ContractFacts:
+    """What bob-sase reads for one verb, and what bob answered when probed."""
+
+    verb: str
+    supported: tuple[int, ...]
+    writes: bool
+    observed: int | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "verb": self.verb,
+            "supported": list(self.supported),
+            "writes": self.writes,
+            "observed": self.observed,
+        }
+
+
+@dataclass(frozen=True)
+class HealthReport:
+    """Everything ``status`` and ``doctor`` print."""
+
+    bob_path: str | None
+    bob_version: str | None
+    agents_available: bool | None
+    contracts: tuple[ContractFacts, ...]
+    vault: Path
+    vault_exists: bool
+    config: BobSaseConfig
+    agents: AgentList | None
+    requests: tuple[int, int] | None = None
+    checks: tuple[Check, ...] = field(default=())
+
+    @property
+    def worst(self) -> CheckStatus:
+        worst: CheckStatus = "ok"
+        for check in self.checks:
+            if _SEVERITY[check.status] > _SEVERITY[worst]:
+                worst = check.status
+        return worst
+
+    def count(self, status: CheckStatus) -> int:
+        return sum(1 for check in self.checks if check.status == status)
+
+    def to_json(self, command: str) -> dict[str, Any]:
+        agents: dict[str, Any] | None = None
+        if self.agents is not None:
+            agents = {
+                "total": len(self.agents.agents),
+                "active": len(self.agents.active),
+                "by_state": self.agents.count_by_state(),
+            }
+        requests: dict[str, int] | None = None
+        if self.requests is not None:
+            requests = {"total": self.requests[0], "eligible": self.requests[1]}
+        return {
+            "schema_version": REPORT_SCHEMA_VERSION,
+            "command": command,
+            "ok": self.worst != "error",
+            "bob_sase": __version__,
+            "bob": {
+                "path": self.bob_path,
+                "version": self.bob_version,
+                "agents_available": self.agents_available,
+                "agents_release": BOB_AGENTS_RELEASE,
+            },
+            "contracts": [facts.to_json() for facts in self.contracts],
+            "vault": {"path": str(self.vault), "exists": self.vault_exists},
+            "config": self.config.summary(),
+            "agents": agents,
+            "requests": requests,
+            "checks": [check.to_json() for check in self.checks],
+        }
+
+
+def collect(
+    config: BobSaseConfig,
+    *,
+    client: BobClient | None = None,
+    env: Mapping[str, str] | None = None,
+    deep: bool = False,
+) -> HealthReport:
+    """Run every check. ``deep`` adds the ``bob agents requests`` probe."""
+    client = client or BobClient(config.bob_bin, env=env)
+    checks: list[Check] = []
+    observed: dict[str, int] = {}
+
+    vault = vault_dir(client.env)
+    vault_exists = vault.is_dir()
+    if vault_exists:
+        checks.append(Check("vault", "ok", f"Bob vault at {vault}"))
+    else:
+        checks.append(
+            Check(
+                "vault",
+                "error",
+                f"no Bob vault at {vault}",
+                hint="set BOB_DIR to your vault, or clone it to ~/bob",
+            )
+        )
+
+    checks.extend(_config_checks(config))
+
+    bob_path = bob_version = None
+    agents_available: bool | None = None
+    agents: AgentList | None = None
+    requests: tuple[int, int] | None = None
+    try:
+        bob_path = client.executable()
+    except BobSaseError as exc:
+        checks.append(Check("bob.executable", "error", exc.message, exc.hint))
+    else:
+        checks.append(Check("bob.executable", "ok", f"bob at {bob_path}"))
+        bob_version, version_check = _version_check(client)
+        checks.append(version_check)
+        agents_available, agents_check = _agents_check(client)
+        checks.append(agents_check)
+
+    if agents_available:
+        try:
+            agents = client.list_agents()
+        except BobSaseError as exc:
+            checks.append(Check("contract.agents-list", "error", exc.message, exc.hint))
+        else:
+            observed["agents list"] = agents.schema_version
+            checks.append(
+                Check(
+                    "contract.agents-list",
+                    "ok",
+                    f"`bob agents list` speaks schema_version {agents.schema_version}",
+                )
+            )
+            checks.extend(_agent_state_checks(agents))
+        if deep:
+            try:
+                report = client.requests()
+            except BobSaseError as exc:
+                checks.append(
+                    Check("contract.agents-requests", "error", exc.message, exc.hint)
+                )
+            else:
+                observed["agents requests"] = report.schema_version
+                eligible = sum(1 for request in report.requests if request.eligible)
+                requests = (len(report.requests), eligible)
+                checks.append(
+                    Check(
+                        "contract.agents-requests",
+                        "ok",
+                        f"`bob agents requests` speaks schema_version "
+                        f"{report.schema_version} ({len(report.requests)} tagged, "
+                        f"{eligible} eligible)",
+                    )
+                )
+
+    contracts = tuple(
+        ContractFacts(
+            verb=contract.verb,
+            supported=contract.supported,
+            writes=contract.writes,
+            observed=observed.get(contract.verb),
+        )
+        for contract in CONTRACTS.values()
+    )
+    return HealthReport(
+        bob_path=bob_path,
+        bob_version=bob_version,
+        agents_available=agents_available,
+        contracts=contracts,
+        vault=vault,
+        vault_exists=vault_exists,
+        config=config,
+        agents=agents,
+        requests=requests,
+        checks=tuple(checks),
+    )
+
+
+def _config_checks(config: BobSaseConfig) -> list[Check]:
+    if not config.issues:
+        return [Check("config", "ok", f"bob_sase config from {config.source}")]
+    return [
+        Check(
+            "config",
+            "warn",
+            issue,
+            hint="fix the bob_sase: block in your sase.yml",
+        )
+        for issue in config.issues
+    ]
+
+
+def _version_check(client: BobClient) -> tuple[str | None, Check]:
+    try:
+        version = client.version()
+    except BobSaseError as exc:
+        return None, Check("bob.version", "warn", exc.message, exc.hint)
+    newer = version.at_least(BOB_AGENTS_RELEASE)
+    if newer is None:
+        return version.text, Check(
+            "bob.version",
+            "warn",
+            f"could not parse `bob --version` output {version.raw!r}",
+        )
+    if not newer:
+        return version.text, Check(
+            "bob.version",
+            "warn",
+            f"bob {version.text} is older than {BOB_AGENTS_RELEASE}, the first "
+            "release expected to ship `bob agents`",
+            hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
+        )
+    return version.text, Check("bob.version", "ok", f"bob {version.text}")
+
+
+def _agents_check(client: BobClient) -> tuple[bool | None, Check]:
+    try:
+        available = client.agents_available()
+    except BobSaseError as exc:
+        return None, Check("bob.agents", "error", exc.message, exc.hint)
+    if available:
+        return True, Check("bob.agents", "ok", "`bob agents` is available")
+    return False, Check(
+        "bob.agents",
+        "error",
+        "this bob has no `bob agents` noun",
+        hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
+    )
+
+
+def _agent_state_checks(agents: AgentList) -> list[Check]:
+    unknown = sorted({note.state for note in agents.agents} - AGENT_STATES)
+    if not unknown:
+        return []
+    return [
+        Check(
+            "agents.states",
+            "warn",
+            f"agent notes use state(s) this bob-sase does not know: "
+            f"{', '.join(unknown)}",
+            hint="update bob-sase",
+        )
+    ]
+
+
+__all__ = [
+    "REPORT_SCHEMA_VERSION",
+    "Check",
+    "CheckStatus",
+    "ContractFacts",
+    "HealthReport",
+    "collect",
+]

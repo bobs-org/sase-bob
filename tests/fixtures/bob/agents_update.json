@@ -1,0 +1,25 @@
+{
+  "ok": true,
+  "schema_version": 1,
+  "changed": true,
+  "agent": {
+    "stem": "bob-cli-k3",
+    "path": "agents/2026/bob-cli-k3.md",
+    "agent": "bob-cli-k3",
+    "run": "20261214183300",
+    "task": "[[bob#^gkeep-images]]",
+    "project": "bob-cli",
+    "mode": "manual",
+    "origin": "bind",
+    "state": "review",
+    "state_since": "2026-12-14T18:33:00-05:00",
+    "model": "claude/opus",
+    "host": "athena",
+    "launched_at": "2026-12-14T18:33:00-05:00",
+    "ended_at": "2026-12-14T19:05:00-05:00",
+    "outcome": "done",
+    "summary": "Rendered Keep images inline",
+    "verify": "Open bob.md and press Z on the task",
+    "evidence": 2
+  }
+}

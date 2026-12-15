@@ -1,0 +1,482 @@
+"""Typed models for the ``bob agents … -f json`` contracts bob-sase reads.
+
+Parsing is strict about the fields bob-sase acts on (a missing or mistyped
+required field raises :class:`~bob_sase.errors.BobContractError`) and lenient
+about everything else: unknown fields are kept in ``raw`` so a newer bob that
+adds fields within the same ``schema_version`` never breaks the bridge.
+
+The field lists follow the epic plan ``bob_sase_agent_identity`` and are
+documented in ``docs/bob-contracts.md``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Final, Literal, cast
+
+from bob_sase.errors import BobContractError
+
+Json = Mapping[str, Any]
+
+#: Request modes, keyed by the reserved Bob tag family.
+RequestMode = Literal["agent", "agent_plan", "agent_research"]
+REQUEST_MODES: Final[frozenset[str]] = frozenset(
+    {"agent", "agent_plan", "agent_research"}
+)
+
+#: Every agent-note state bob reserves (epic 1 writes only a subset).
+AGENT_STATES: Final[frozenset[str]] = frozenset(
+    {
+        "claimed",
+        "queued",
+        "held",
+        "running",
+        "needs_you",
+        "review",
+        "review_thin",
+        "declined",
+        "failed",
+        "unknown",
+        "accepted",
+        "dropped",
+    }
+)
+#: States in which the bound agent has not yet returned.
+ACTIVE_AGENT_STATES: Final[frozenset[str]] = frozenset(
+    {"claimed", "queued", "held", "running", "needs_you"}
+)
+
+
+# --------------------------------------------------------------------------- #
+# Field readers
+# --------------------------------------------------------------------------- #
+
+
+def _where(context: str, key: str) -> str:
+    return f"{context}.{key}" if context else key
+
+
+def require_mapping(value: object, context: str) -> Json:
+    if not isinstance(value, Mapping):
+        raise BobContractError(
+            f"{context or 'bob output'}: expected a JSON object, got "
+            f"{type(value).__name__}"
+        )
+    return cast(Json, value)
+
+
+def _req_str(data: Json, key: str, context: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value:
+        raise BobContractError(
+            f"{_where(context, key)}: expected a non-empty string, got {value!r}"
+        )
+    return value
+
+
+def _opt_str(data: Json, key: str, context: str) -> str | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise BobContractError(
+            f"{_where(context, key)}: expected a string or null, got {value!r}"
+        )
+    return value or None
+
+
+def _opt_bool(data: Json, key: str, context: str, default: bool) -> bool:
+    value = data.get(key, default)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise BobContractError(
+            f"{_where(context, key)}: expected true or false, got {value!r}"
+        )
+    return value
+
+
+def _opt_int(data: Json, key: str, context: str) -> int | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise BobContractError(
+            f"{_where(context, key)}: expected a whole number, got {value!r}"
+        )
+    return value
+
+
+def _list(data: Json, key: str, context: str) -> Sequence[Any]:
+    value = data.get(key)
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise BobContractError(
+            f"{_where(context, key)}: expected a list, got {type(value).__name__}"
+        )
+    return value
+
+
+def _str_list(data: Json, key: str, context: str) -> tuple[str, ...]:
+    items = _list(data, key, context)
+    if not all(isinstance(item, str) for item in items):
+        raise BobContractError(f"{_where(context, key)}: expected a list of strings")
+    return tuple(items)
+
+
+def _text_of(item: object, context: str, keys: Sequence[str]) -> str:
+    """Read a list item that is either a bare string or an object with text."""
+    if isinstance(item, str):
+        return item
+    if isinstance(item, Mapping):
+        for key in keys:
+            value = item.get(key)
+            if isinstance(value, str):
+                return value
+    raise BobContractError(
+        f"{context}: expected a string or an object with one of {list(keys)}"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# bob agents requests
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class ParentChainEntry:
+    """One note on the way from a task's residence note up to the root."""
+
+    stem: str
+    kind: str | None
+    project_name_aliases: tuple[str, ...]
+    sase_project: str | None
+
+    @classmethod
+    def from_json(cls, value: object, context: str) -> ParentChainEntry:
+        data = require_mapping(value, context)
+        return cls(
+            stem=_req_str(data, "stem", context),
+            kind=_opt_str(data, "kind", context),
+            project_name_aliases=_str_list(data, "project_name_aliases", context),
+            sase_project=_opt_str(data, "sase_project", context),
+        )
+
+
+@dataclass(frozen=True)
+class TaskReq:
+    """One numbered task requirement."""
+
+    number: int
+    text: str
+
+
+@dataclass(frozen=True)
+class TaskNote:
+    """One stamped note bullet under a task."""
+
+    text: str
+    stamp: str | None = None
+
+
+@dataclass(frozen=True)
+class TaskSnapshot:
+    """The quoted task data an agent prompt may show (never macro-expanded)."""
+
+    title: str
+    reqs: tuple[TaskReq, ...]
+    notes: tuple[TaskNote, ...]
+    images: tuple[str, ...]
+
+    @classmethod
+    def from_json(cls, value: object, context: str) -> TaskSnapshot:
+        data = require_mapping(value, context)
+        reqs: list[TaskReq] = []
+        for index, item in enumerate(_list(data, "reqs", context), start=1):
+            item_context = f"{context}.reqs[{index - 1}]"
+            number = index
+            if isinstance(item, Mapping):
+                explicit = item.get("n", item.get("number"))
+                if isinstance(explicit, int) and not isinstance(explicit, bool):
+                    number = explicit
+            reqs.append(TaskReq(number, _text_of(item, item_context, ("text",))))
+        notes: list[TaskNote] = []
+        for index, item in enumerate(_list(data, "notes", context)):
+            item_context = f"{context}.notes[{index}]"
+            stamp = None
+            if isinstance(item, Mapping) and isinstance(item.get("stamp"), str):
+                stamp = item["stamp"]
+            notes.append(TaskNote(_text_of(item, item_context, ("text",)), stamp))
+        return cls(
+            title=_req_str(data, "title", context),
+            reqs=tuple(reqs),
+            notes=tuple(notes),
+            images=_str_list(data, "images", context),
+        )
+
+
+@dataclass(frozen=True)
+class RequestFlags:
+    """Facts that make a request ineligible for automatic dispatch."""
+
+    gmail: bool = False
+    recurring: bool = False
+    prj_line: bool = False
+
+    @classmethod
+    def from_json(cls, value: object, context: str) -> RequestFlags:
+        if value is None:
+            return cls()
+        data = require_mapping(value, context)
+        return cls(
+            gmail=_opt_bool(data, "gmail", context, False),
+            recurring=_opt_bool(data, "recurring", context, False),
+            prj_line=_opt_bool(data, "prj_line", context, False),
+        )
+
+
+@dataclass(frozen=True)
+class AgentRequest:
+    """One task record from ``bob agents requests``."""
+
+    locator: str
+    block_id: str | None
+    digest: str
+    lane: str
+    blocked_reason: str | None
+    eligible: bool
+    mode: RequestMode | None
+    residence: str
+    parent_chain: tuple[ParentChainEntry, ...]
+    snapshot: TaskSnapshot
+    flags: RequestFlags
+    agent_links: tuple[str, ...]
+    raw: Json = field(repr=False, compare=False)
+
+    @classmethod
+    def from_json(cls, value: object, context: str = "request") -> AgentRequest:
+        data = require_mapping(value, context)
+        mode = _opt_str(data, "mode", context)
+        if mode is not None and mode not in REQUEST_MODES:
+            raise BobContractError(
+                f"{context}.mode: expected one of {sorted(REQUEST_MODES)} or null, "
+                f"got {mode!r}"
+            )
+        blocked_reason = _opt_str(data, "blocked_reason", context)
+        chain = tuple(
+            ParentChainEntry.from_json(item, f"{context}.parent_chain[{i}]")
+            for i, item in enumerate(_list(data, "parent_chain", context))
+        )
+        links = tuple(
+            _text_of(
+                item, f"{context}.agent_links[{i}]", ("target", "path", "link", "stem")
+            )
+            for i, item in enumerate(_list(data, "agent_links", context))
+        )
+        return cls(
+            locator=_req_str(data, "locator", context),
+            block_id=_opt_str(data, "block_id", context),
+            digest=_req_str(data, "digest", context),
+            lane=_req_str(data, "lane", context),
+            blocked_reason=blocked_reason,
+            eligible=_opt_bool(data, "eligible", context, blocked_reason is None),
+            mode=cast("RequestMode | None", mode),
+            residence=_req_str(data, "residence", context),
+            parent_chain=chain,
+            snapshot=TaskSnapshot.from_json(
+                data.get("snapshot"), f"{context}.snapshot"
+            ),
+            flags=RequestFlags.from_json(data.get("flags"), f"{context}.flags"),
+            agent_links=links,
+            raw=data,
+        )
+
+
+@dataclass(frozen=True)
+class RequestsReport:
+    """``bob agents requests -f json``: every live task carrying a family tag."""
+
+    schema_version: int
+    requests: tuple[AgentRequest, ...]
+    raw: Json = field(repr=False, compare=False)
+
+    @classmethod
+    def from_json(cls, data: Json, schema_version: int) -> RequestsReport:
+        items = _list(data, "requests", "")
+        return cls(
+            schema_version=schema_version,
+            requests=tuple(
+                AgentRequest.from_json(item, f"requests[{i}]")
+                for i, item in enumerate(items)
+            ),
+            raw=data,
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Agent notes: bob agents list / show / update
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class AgentNote:
+    """The facts of one ``agents/<YYYY>/<stem>.md`` agent note."""
+
+    stem: str
+    state: str
+    state_since: str | None
+    task: str | None
+    project: str | None
+    run: str | None
+    agent: str | None
+    path: str | None
+    mode: str | None
+    origin: str | None
+    model: str | None
+    host: str | None
+    launched_at: str | None
+    ended_at: str | None
+    outcome: str | None
+    summary: str | None
+    verify: str | None
+    evidence: int | None
+    raw: Json = field(repr=False, compare=False)
+
+    @property
+    def is_active(self) -> bool:
+        """True while the bound agent has not yet returned."""
+        return self.state in ACTIVE_AGENT_STATES
+
+    @property
+    def is_known_state(self) -> bool:
+        return self.state in AGENT_STATES
+
+    @classmethod
+    def from_json(cls, value: object, context: str = "agent") -> AgentNote:
+        data = require_mapping(value, context)
+        return cls(
+            stem=_req_str(data, "stem", context),
+            state=_req_str(data, "state", context),
+            state_since=_opt_str(data, "state_since", context),
+            task=_opt_str(data, "task", context),
+            project=_opt_str(data, "project", context),
+            run=_opt_str(data, "run", context),
+            agent=_opt_str(data, "agent", context),
+            path=_opt_str(data, "path", context),
+            mode=_opt_str(data, "mode", context),
+            origin=_opt_str(data, "origin", context),
+            model=_opt_str(data, "model", context),
+            host=_opt_str(data, "host", context),
+            launched_at=_opt_str(data, "launched_at", context),
+            ended_at=_opt_str(data, "ended_at", context),
+            outcome=_opt_str(data, "outcome", context),
+            summary=_opt_str(data, "summary", context),
+            verify=_opt_str(data, "verify", context),
+            evidence=_opt_int(data, "evidence", context),
+            raw=data,
+        )
+
+
+@dataclass(frozen=True)
+class AgentList:
+    """``bob agents list -f json``."""
+
+    schema_version: int
+    agents: tuple[AgentNote, ...]
+    raw: Json = field(repr=False, compare=False)
+
+    @property
+    def active(self) -> tuple[AgentNote, ...]:
+        return tuple(note for note in self.agents if note.is_active)
+
+    def count_by_state(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for note in self.agents:
+            counts[note.state] = counts.get(note.state, 0) + 1
+        return dict(sorted(counts.items()))
+
+    @classmethod
+    def from_json(cls, data: Json, schema_version: int) -> AgentList:
+        return cls(
+            schema_version=schema_version,
+            agents=tuple(
+                AgentNote.from_json(item, f"agents[{i}]")
+                for i, item in enumerate(_list(data, "agents", ""))
+            ),
+            raw=data,
+        )
+
+
+@dataclass(frozen=True)
+class UpdateResult:
+    """``bob agents update -f json``: the agent note after the write."""
+
+    schema_version: int
+    changed: bool
+    agent: AgentNote
+    raw: Json = field(repr=False, compare=False)
+
+    @classmethod
+    def from_json(cls, data: Json, schema_version: int) -> UpdateResult:
+        return cls(
+            schema_version=schema_version,
+            changed=_opt_bool(data, "changed", "", False),
+            agent=AgentNote.from_json(data.get("agent"), "agent"),
+            raw=data,
+        )
+
+
+# --------------------------------------------------------------------------- #
+# bob agents bind
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class BindResult:
+    """``bob agents bind -f json``: one guarded task-line transaction."""
+
+    schema_version: int
+    changed: bool
+    task: str
+    block_id: str | None
+    lane: str | None
+    lane_raised: bool
+    replaced: str | None
+    agent: AgentNote
+    raw: Json = field(repr=False, compare=False)
+
+    @classmethod
+    def from_json(cls, data: Json, schema_version: int) -> BindResult:
+        return cls(
+            schema_version=schema_version,
+            changed=_opt_bool(data, "changed", "", False),
+            task=_req_str(data, "task", ""),
+            block_id=_opt_str(data, "block_id", ""),
+            lane=_opt_str(data, "lane", ""),
+            lane_raised=_opt_bool(data, "lane_raised", "", False),
+            replaced=_opt_str(data, "replaced", ""),
+            agent=AgentNote.from_json(data.get("agent"), "agent"),
+            raw=data,
+        )
+
+
+__all__ = [
+    "ACTIVE_AGENT_STATES",
+    "AGENT_STATES",
+    "REQUEST_MODES",
+    "AgentList",
+    "AgentNote",
+    "AgentRequest",
+    "BindResult",
+    "ParentChainEntry",
+    "RequestFlags",
+    "RequestMode",
+    "RequestsReport",
+    "TaskNote",
+    "TaskReq",
+    "TaskSnapshot",
+    "UpdateResult",
+    "require_mapping",
+]

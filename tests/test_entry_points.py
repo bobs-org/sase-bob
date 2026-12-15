@@ -1,0 +1,123 @@
+"""Packaging contracts: entry points, the sase_commands adapter, and sase itself."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tomllib
+from importlib.metadata import entry_points
+from pathlib import Path
+
+import pytest
+
+import bob_sase.cli as cli
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _pyproject() -> dict[str, object]:
+    with (ROOT / "pyproject.toml").open("rb") as handle:
+        return tomllib.load(handle)
+
+
+def test_pyproject_declares_the_plugin_entry_points() -> None:
+    groups = _pyproject()["project"]["entry-points"]  # type: ignore[index]
+    assert groups == {
+        "sase_commands": {"bob": "bob_sase.cli"},
+        "sase_macros": {"bob_sase": "bob_sase"},
+        "sase_config": {"bob_sase": "bob_sase"},
+        "sase_plugin_manifest": {"bob_sase": "bob_sase"},
+    }
+
+
+def test_installed_metadata_matches_pyproject() -> None:
+    for group, name, value in (
+        ("sase_commands", "bob", "bob_sase.cli"),
+        ("sase_macros", "bob_sase", "bob_sase"),
+        ("sase_config", "bob_sase", "bob_sase"),
+        ("sase_plugin_manifest", "bob_sase", "bob_sase"),
+    ):
+        (ep,) = [ep for ep in entry_points(group=group) if ep.name == name]
+        assert ep.value == value
+        assert ep.load() is not None
+
+
+def test_sase_command_adapter_contract() -> None:
+    assert cli.SASE_COMMAND_API == 1
+    assert isinstance(cli.SUMMARY, str) and cli.SUMMARY
+    parser = cli.build_parser("sase bob")
+    assert parser.prog == "sase bob"
+    assert parser.parse_args(["doctor", "-f", "json"]).format == "json"
+    assert parser.parse_args(["status"]).format == "text"
+
+
+def test_command_module_import_stays_cheap() -> None:
+    code = (
+        "import json, sys, bob_sase.cli, bob_sase; "
+        "print(json.dumps(sorted(m for m in ('sase', 'yaml') if m in sys.modules)))"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+    ).stdout
+    assert json.loads(out) == []
+
+
+def test_python_dash_m_runs_the_same_tree() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-m", "bob_sase", "--help"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+    )
+    assert "usage: python -m bob_sase" in proc.stdout
+
+
+@pytest.mark.contract
+def test_installed_sase_mounts_sase_bob() -> None:
+    from sase.plugin_commands.adapter import load_plugin_command
+    from sase.plugin_commands.registry import discover_plugin_commands
+
+    commands = discover_plugin_commands()
+    record = commands.mounted_by_name().get("bob")
+    assert record is not None, commands.problem_by_name("bob")
+    assert record.distribution == "bob-sase"
+    loaded = load_plugin_command(record)
+    assert loaded is not None
+
+
+@pytest.mark.contract
+def test_installed_sase_merges_the_plugin_defaults(tmp_path: Path) -> None:
+    # A fresh HOME keeps the developer's own ~/.config/sase/sase.yml out.
+    code = (
+        "import json; from bob_sase.config import load_config; "
+        "print(json.dumps(load_config().summary()))"
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        check=True,
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "SASE_HOME": str(tmp_path / "sase-home"),
+        },
+    )
+    assert json.loads(proc.stdout.strip().splitlines()[-1]) == {
+        "source": "sase config",
+        "bob_bin": "bob",
+        "public_ok": [],
+        "routes": {},
+        "issues": [],
+    }

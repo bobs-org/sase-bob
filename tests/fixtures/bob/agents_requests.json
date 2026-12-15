@@ -1,0 +1,126 @@
+{
+  "ok": true,
+  "schema_version": 1,
+  "requests": [
+    {
+      "locator": "bob.md#^gkeep-images",
+      "block_id": "gkeep-images",
+      "digest": "5c1d9e0a7b3f4e21",
+      "lane": "ready",
+      "blocked_reason": null,
+      "eligible": true,
+      "mode": "agent",
+      "residence": "bob.md",
+      "parent_chain": [
+        {
+          "stem": "bob",
+          "kind": "project",
+          "project_name_aliases": [
+            "bob-cli"
+          ],
+          "sase_project": "bob-cli"
+        },
+        {
+          "stem": "dev",
+          "kind": "area",
+          "project_name_aliases": [],
+          "sase_project": null
+        }
+      ],
+      "snapshot": {
+        "title": "Fix images from Google Keep!",
+        "reqs": [
+          {
+            "n": 1,
+            "text": "The image should be rendered (like `%c` does)"
+          },
+          {
+            "n": 2,
+            "text": "`Z` should work on that line"
+          }
+        ],
+        "notes": [
+          {
+            "stamp": "2026-12-14 18:20",
+            "text": "Seen on the Mac too #task [k:: v]"
+          }
+        ],
+        "images": [
+          "img/gkeep-20261214-1.png"
+        ]
+      },
+      "flags": {
+        "gmail": false,
+        "recurring": false,
+        "prj_line": false
+      },
+      "agent_links": []
+    },
+    {
+      "locator": "sase.md#^tui-crash",
+      "block_id": "tui-crash",
+      "digest": "a0b1c2d3e4f50617",
+      "lane": "blocked",
+      "blocked_reason": "waits on [[sase#^core-bump]]",
+      "eligible": false,
+      "mode": "agent_plan",
+      "residence": "sase.md",
+      "parent_chain": [
+        {
+          "stem": "sase",
+          "kind": "project",
+          "project_name_aliases": [],
+          "sase_project": "sase"
+        }
+      ],
+      "snapshot": {
+        "title": "TUI crashes on resize",
+        "reqs": [],
+        "notes": [],
+        "images": []
+      },
+      "flags": {
+        "gmail": false,
+        "recurring": false,
+        "prj_line": false
+      },
+      "agent_links": []
+    },
+    {
+      "locator": "inbox.md@1a2b3c4d",
+      "block_id": null,
+      "digest": "77e1f00dbaadf00d",
+      "lane": "in_progress",
+      "blocked_reason": null,
+      "eligible": true,
+      "mode": "agent",
+      "residence": "inbox.md",
+      "parent_chain": [
+        {
+          "stem": "inbox",
+          "kind": "inbox",
+          "project_name_aliases": [],
+          "sase_project": null
+        }
+      ],
+      "snapshot": {
+        "title": "Reply to the landlord",
+        "reqs": [
+          "Attach the lease"
+        ],
+        "notes": [
+          "Due Friday"
+        ],
+        "images": []
+      },
+      "flags": {
+        "gmail": true,
+        "recurring": false,
+        "prj_line": false
+      },
+      "agent_links": [
+        "agents/2026/sase-x7"
+      ]
+    }
+  ]
+}
