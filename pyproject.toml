@@ -3,7 +3,7 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "bob-sase"
+name = "sase-bob"
 version = "0.1.0"
 description = "SASE plugin that names the agents working on Bob tasks, through bob verbs only"
 readme = "README.md"
@@ -37,8 +37,8 @@ dev = [
 ]
 
 [project.urls]
-Repository = "https://github.com/bobs-org/bob-sase"
-Issues = "https://github.com/bobs-org/bob-sase/issues"
+Repository = "https://github.com/bobs-org/sase-bob"
+Issues = "https://github.com/bobs-org/sase-bob/issues"
 
 # `sase bob …`. The module is cheap to import and never imports sase at
 # module top level (sase calls main(argv, prog) and build_parser(prog)).

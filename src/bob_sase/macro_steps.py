@@ -61,7 +61,7 @@ _HINTS: Final = {
 }
 
 
-_UNRECORDED: Final = {"recorded": False, "state": "", "reason": "bob-sase error"}
+_UNRECORDED: Final = {"recorded": False, "state": "", "reason": "sase-bob error"}
 
 
 @dataclass(frozen=True)
@@ -94,7 +94,7 @@ def bind_step(
             "stem": "",
             "run": "",
             "locator": locator,
-            "reason": "bob-sase error",
+            "reason": "sase-bob error",
             "prompt": "",
         },
     )
@@ -240,7 +240,7 @@ def _bind_crash(
     locator: str, env: dict[str, str], exc: BaseException
 ) -> dict[str, Any]:
     facts = _safe_facts(env)
-    problem = _Problem("internal_error", f"bob-sase error: {exc}")
+    problem = _Problem("internal_error", f"sase-bob error: {exc}")
     _journal("bind", "error", problem, facts, locator, env=env)
     return _bind_payload(facts, locator, None, problem, vault_dir(env), unread=problem)
 
@@ -399,7 +399,7 @@ def _update_crash(
     env: dict[str, str],
     exc: BaseException,
 ) -> dict[str, Any]:
-    problem = _Problem("internal_error", f"bob-sase error: {exc}")
+    problem = _Problem("internal_error", f"sase-bob error: {exc}")
     facts = _safe_facts(env)
     _journal(step, "error", problem, facts, locator, env=env, stem=stem, run=run)
     return {"recorded": False, "state": "", "reason": problem.message}

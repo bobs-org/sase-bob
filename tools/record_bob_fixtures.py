@@ -7,7 +7,7 @@ Usage::
 
 The script builds a throwaway fixture vault in a temp dir (never the live
 vault: ``BOB_DIR``, ``HOME``, and every bob state path point into the temp
-dir), runs the ``bob agents … -f json`` calls bob-sase reads, and writes each
+dir), runs the ``bob agents … -f json`` calls sase-bob reads, and writes each
 answer, pretty-printed, into ``tests/fixtures/bob/``. Clocks are pinned with
 ``BOB_NOW`` and ``TZ=UTC`` and the host with ``HOSTNAME=athena``, so two runs
 against the same bob produce identical files.
@@ -225,7 +225,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     bob = os.path.abspath(args.bob)
     args.out.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="bob-sase-fixture-vault-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="sase-bob-fixture-vault-") as tmp:
         recorder = Recorder(bob, Path(tmp), args.out)
         recorder.setup()
         recorder.record()

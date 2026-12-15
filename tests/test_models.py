@@ -1,4 +1,4 @@
-"""Typed models: strict on what bob-sase acts on, lenient on extras."""
+"""Typed models: strict on what sase-bob acts on, lenient on extras."""
 
 from __future__ import annotations
 

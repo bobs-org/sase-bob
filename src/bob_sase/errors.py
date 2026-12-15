@@ -1,4 +1,4 @@
-"""Typed errors raised by bob-sase.
+"""Typed errors raised by sase-bob.
 
 Every error carries a one-line ``hint`` telling the reader what to do next,
 so ``sase bob status`` and ``sase bob doctor`` can teach instead of dumping a
@@ -12,7 +12,7 @@ from typing import Any
 
 
 class BobSaseError(Exception):
-    """Base class for every bob-sase failure."""
+    """Base class for every sase-bob failure."""
 
     def __init__(self, message: str, *, hint: str | None = None) -> None:
         super().__init__(message)
@@ -65,11 +65,11 @@ class BobAgentsUnavailableError(BobCommandError):
 
 
 class BobContractError(BobSaseError):
-    """``bob`` answered, but its JSON does not match the contract bob-sase reads."""
+    """``bob`` answered, but its JSON does not match the contract sase-bob reads."""
 
 
 class BobSchemaVersionError(BobContractError):
-    """``bob`` reported a ``schema_version`` this bob-sase does not understand."""
+    """``bob`` reported a ``schema_version`` this sase-bob does not understand."""
 
     def __init__(
         self,

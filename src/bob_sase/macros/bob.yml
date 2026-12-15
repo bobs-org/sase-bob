@@ -31,7 +31,7 @@ steps:
       except Exception as exc:
           print(json.dumps({"bound": False, "agent": "", "stem": "", "run": "",
                             "locator": "", "prompt": "",
-                            "reason": "bob-sase failed to start: %s" % exc}))
+                            "reason": "sase-bob failed to start: %s" % exc}))
     output:
       bound: bool
       agent: { type: line, default: "" }
@@ -60,7 +60,7 @@ steps:
           )
       except Exception as exc:
           print(json.dumps({"recorded": False, "state": "",
-                            "reason": "bob-sase failed to start: %s" % exc}))
+                            "reason": "sase-bob failed to start: %s" % exc}))
     output:
       recorded: bool
       state: { type: line, default: "" }
@@ -82,7 +82,7 @@ steps:
           )
       except Exception as exc:
           print(json.dumps({"recorded": False, "state": "",
-                            "reason": "bob-sase failed to start: %s" % exc}))
+                            "reason": "sase-bob failed to start: %s" % exc}))
     output:
       recorded: bool
       state: { type: line, default: "" }

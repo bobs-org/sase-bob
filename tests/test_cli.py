@@ -44,7 +44,7 @@ def test_status_with_a_modern_bob(
     fake_bob.modern()
     code, out = _run(capsys, "status")
     assert code == 0
-    assert out.splitlines()[0] == f"bob-sase {__version__}"
+    assert out.splitlines()[0] == f"sase-bob {__version__}"
     assert f"{fake_bob.path} · 0.10.0" in out
     assert "`bob agents` is available" in out
     assert "agents requests v1 · agents list v1 (bob: v1) · agents show v1" in out
@@ -335,7 +335,7 @@ def test_doctor_teaches_on_a_newer_contract(
     assert code == 1
     assert "✗ contract.agents-requests" in out
     assert "answered schema_version 2" in out
-    assert "hint: update bob-sase" in out
+    assert "hint: update sase-bob" in out
 
 
 def test_doctor_reports_a_broken_list(

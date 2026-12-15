@@ -102,7 +102,7 @@ def load_config(root: Mapping[str, Any] | None = None) -> BobSaseConfig:
             issues=(
                 *defaults.issues,
                 f"could not load the merged sase config ({exc}); "
-                "using bob-sase's packaged defaults",
+                "using sase-bob's packaged defaults",
             ),
         )
     if not isinstance(merged, Mapping):

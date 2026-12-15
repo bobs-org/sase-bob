@@ -4,7 +4,7 @@
 ``bin/`` directory and prepends that directory to ``PATH``. The script reads
 a scenario file of argv-prefix rules (the most specific rule wins), prints
 the matching rule's stdout and stderr, exits with its code, and appends every
-invocation to a JSONL log so tests can assert the exact argv bob-sase sent.
+invocation to a JSONL log so tests can assert the exact argv sase-bob sent.
 The scenario and log paths are baked into the script, so several fakes can
 share one ``PATH``.
 

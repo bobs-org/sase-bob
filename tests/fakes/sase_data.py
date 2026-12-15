@@ -2,7 +2,7 @@
 
 The shapes follow ``sase agent list -j -a``, ``sase project list --json``,
 and ``sase repo list --all --json`` (sase 0.18/0.19), trimmed to the fields
-bob-sase reads plus a few it ignores.
+sase-bob reads plus a few it ignores.
 """
 
 from __future__ import annotations

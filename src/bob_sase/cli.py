@@ -28,7 +28,7 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=prog,
         description=(
-            "Bridge SASE agents to the Bob tasks they work on. bob-sase only "
+            "Bridge SASE agents to the Bob tasks they work on. sase-bob only "
             "calls `bob` verbs; bob writes every vault byte."
         ),
     )
@@ -39,7 +39,7 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
         help="Show bob, its contract versions, the vault, config, and bound agents",
         description=(
             "Show the bob executable and version, the bob JSON contract versions "
-            "bob-sase reads, the vault path, the bob_sase config, how many "
+            "sase-bob reads, the vault path, the bob_sase config, how many "
             "bound agents have not yet returned, and recent #bob macro problems. "
             "Read-only. Running `sase bob` with no command runs this."
         ),
@@ -256,7 +256,7 @@ def _print_status(report: HealthReport, out: TextIO) -> None:
     if macro is not None:
         rows.append(("macro", f"{_GLYPHS[macro.status]} {macro.summary}"))
 
-    out.write(f"bob-sase {__version__}\n")
+    out.write(f"sase-bob {__version__}\n")
     width = max(len(label) for label, _ in rows)
     for label, value in rows:
         out.write(f"  {label.ljust(width)}  {value}\n")

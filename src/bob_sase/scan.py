@@ -19,7 +19,7 @@ note, in order:
 Names match a project's key, display name, or SASE aliases, ignoring case. An
 override or ``sase_project:`` that names no enabled project refuses instead of
 falling through: an explicit route is never second-guessed. No match at all
-refuses with a hint. bob-sase never guesses.
+refuses with a hint. sase-bob never guesses.
 
 **Refusals**, in the order they are reported: derived Blocked,
 ``#agent_plan``/``#agent_research`` (a later epic), Gmail-derived, recurring,

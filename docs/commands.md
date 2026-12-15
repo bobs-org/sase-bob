@@ -8,7 +8,7 @@ Three commands that work alongside the [`#bob` macro](macro.md):
 | `sase bob refresh [<agent>…]`  | Records the end of agents that never reported back                   | agent notes only            |
 | `sase bob scan --dry-run`      | Classifies every `#agent`-tagged task: route, privacy, refusals      | nothing                     |
 
-Every vault write is a `bob agents …` call: bob-sase never opens a vault file. Each
+Every vault write is a `bob agents …` call: sase-bob never opens a vault file. Each
 command prints text, or one JSON object with `-f json` (`schema_version: 1`).
 
 **Exit codes**
@@ -23,7 +23,7 @@ A failure prints `error:` and `hint:` lines on stderr. With `-f json`, it prints
 `{"schema_version": 1, "command", "ok": false, "error": {"code", "message", "hint"}}`
 on stdout instead.
 
-## What bob-sase reads from SASE
+## What sase-bob reads from SASE
 
 bob knows nothing about SASE, so the SASE facts come from SASE's own JSON outputs on
 this host:
@@ -118,7 +118,7 @@ failed.
 
 Classifies every task from `bob agents requests`. It writes nothing to the vault or a
 bead store, and launches nothing. This release only previews, so `--dry-run` is
-required. The only file it writes is its visibility cache (below), in bob-sase's
+required. The only file it writes is its visibility cache (below), in sase-bob's
 state dir.
 
 ```text
@@ -150,7 +150,7 @@ route of their own.
 An override or `sase_project:` that names no enabled project **refuses** instead of
 falling through, because an explicit route is never second-guessed. If nothing matches,
 the scan refuses with `no SASE project for <note> · add project_name_aliases or
-sase_project:`. bob-sase never guesses.
+sase_project:`. sase-bob never guesses.
 
 ### Bead store visibility (🔒 private, 🌐 public)
 

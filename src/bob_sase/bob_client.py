@@ -1,8 +1,8 @@
-"""``BobClient``: the only way bob-sase talks to the Bob vault.
+"""``BobClient``: the only way sase-bob talks to the Bob vault.
 
 bob owns every vault byte. This client runs ``bob agents … -f json`` as a
 subprocess, checks the ``schema_version`` of every answer against the
-versions this bob-sase understands, and parses it into the typed models in
+versions this sase-bob understands, and parses it into the typed models in
 :mod:`bob_sase.models`. An unsupported version raises a teaching
 :class:`~bob_sase.errors.BobSchemaVersionError` that names the bob release
 needed.
@@ -53,7 +53,7 @@ _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:[-+]([0-9A-Za-z.+-]+))?")
 
 @dataclass(frozen=True)
 class Contract:
-    """One ``bob agents`` JSON contract this bob-sase reads."""
+    """One ``bob agents`` JSON contract this sase-bob reads."""
 
     verb: str
     supported: tuple[int, ...]
@@ -64,7 +64,7 @@ class Contract:
         return tuple(self.verb.split())
 
 
-#: Every ``bob`` JSON contract bob-sase consumes, by verb.
+#: Every ``bob`` JSON contract sase-bob consumes, by verb.
 CONTRACTS: Final[Mapping[str, Contract]] = {
     contract.verb: contract
     for contract in (
@@ -282,7 +282,7 @@ class BobClient:
         if evidence is None:
             data, version = self._run_json("agents update", args)
             return UpdateResult.from_json(data, version)
-        with tempfile.TemporaryDirectory(prefix="bob-sase-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="sase-bob-") as tmp:
             evidence_path = Path(tmp) / "evidence.json"
             evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
             args += ["--evidence-json", f"@{evidence_path}"]
@@ -376,7 +376,7 @@ def check_schema_version(contract: Contract, data: Mapping[str, Any]) -> int:
     supported = ", ".join(str(v) for v in contract.supported)
     if version > max(contract.supported):
         hint = (
-            f"update bob-sase (this is {__version__}), or install a bob release "
+            f"update sase-bob (this is {__version__}), or install a bob release "
             f"that still emits schema_version {max(contract.supported)} for "
             f"`bob {contract.verb}`"
         )
@@ -384,7 +384,7 @@ def check_schema_version(contract: Contract, data: Mapping[str, Any]) -> int:
         hint = f"update bob-cli to {BOB_AGENTS_RELEASE} or newer"
     raise BobSchemaVersionError(
         f"`bob {contract.verb}` answered schema_version {version}, but this "
-        f"bob-sase understands only {supported}",
+        f"sase-bob understands only {supported}",
         verb=contract.verb,
         got=version,
         supported=contract.supported,

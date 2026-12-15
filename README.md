@@ -1,10 +1,10 @@
-# bob-sase
+# sase-bob
 
 The SASE side of the Bob → SASE agent loop. When Bryan hands a Bob task to a SASE
-agent, bob-sase names that agent on the task's own line in the Bob vault, through
+agent, sase-bob names that agent on the task's own line in the Bob vault, through
 `bob`, and reports how the bridge is doing.
 
-It is a [SASE](https://github.com/sase-org/sase) plugin (`pip` distribution `bob-sase`,
+It is a [SASE](https://github.com/sase-org/sase) plugin (`pip` distribution `sase-bob`,
 package `bob_sase`) that mounts `sase bob …`.
 
 ## Ownership rules
@@ -14,15 +14,15 @@ The loop spans three codebases, and each one owns one thing:
 | Who                                                           | Owns                                                  |
 | ------------------------------------------------------------- | ----------------------------------------------------- |
 | [bob-cli](https://github.com/bobs-org/bob-cli) (`bob`)        | every byte written to the Bob vault                   |
-| **bob-sase** (this repo)                                      | the SASE side: macros, `sase bob …`, routing to projects |
+| **sase-bob** (this repo)                                      | the SASE side: macros, `sase bob …`, routing to projects |
 | [bob-plugins](https://github.com/bobs-org/bob-plugins)        | Obsidian display only (the agent chip)                |
 
 The boundary this repo keeps:
 
-- **bob-sase calls only `bob` verbs** (`bob agents … -f json`), through one typed
+- **sase-bob calls only `bob` verbs** (`bob agents … -f json`), through one typed
   client, `bob_sase.bob_client.BobClient`. It never opens, parses, or writes a vault
   file itself.
-- **bob-sase never writes the vault.** Even the bind that puts an agent link on a task
+- **sase-bob never writes the vault.** Even the bind that puts an agent link on a task
   line is a `bob agents bind` call; bob performs the write.
 - **The LLM agent never writes the vault either.** Macro steps are host-side workflow
   steps, not agent actions.
@@ -106,10 +106,10 @@ that path.
 
 ## The bob contracts
 
-bob-sase reads five `bob agents` JSON contracts, all at `schema_version: 1`:
+sase-bob reads five `bob agents` JSON contracts, all at `schema_version: 1`:
 `requests`, `list`, `show`, `bind`, and `update`. Every answer's `schema_version` is
 checked; an unsupported one raises an error that names the release to install. See
-[docs/bob-contracts.md](docs/bob-contracts.md) for the fields bob-sase reads, and
+[docs/bob-contracts.md](docs/bob-contracts.md) for the fields sase-bob reads, and
 `tools/record_bob_fixtures.py` to re-record the test fixtures from a real bob.
 
 The `bob agents` noun first ships in bob-cli 0.10.0. A bob that reports an older
@@ -119,48 +119,48 @@ install.
 
 ## Install
 
-bob-sase is not published to PyPI. Install it as an editable plugin through sase's
+sase-bob is not published to PyPI. Install it as an editable plugin through sase's
 `just install-dev`, which installs your `sase` command from a sase checkout:
 
-1. Clone bob-sase somewhere durable, outside any SASE agent workspace:
+1. Clone sase-bob somewhere durable, outside any SASE agent workspace:
 
    ```bash
-   git clone https://github.com/bobs-org/bob-sase <dir>/bob-sase
+   git clone https://github.com/bobs-org/sase-bob <dir>/sase-bob
    ```
 
-2. Make the clone the sibling of your sase checkout, `<sase-checkout>/../bob-sase`.
+2. Make the clone the sibling of your sase checkout, `<sase-checkout>/../sase-bob`.
    That is where install-dev looks for a plugin that is not on PyPI. Clone it there
    directly, or link it there from the sase checkout's parent directory:
 
    ```bash
-   ln -s <dir>/bob-sase <sase-checkout>/../bob-sase
+   ln -s <dir>/sase-bob <sase-checkout>/../sase-bob
    ```
 
    install-dev takes the sibling only when that path is outside SASE's agent
-   workspaces and its `pyproject.toml` names `bob-sase`.
+   workspaces and its `pyproject.toml` names `sase-bob`.
 
-3. Run install-dev once from the sase checkout, adding bob-sase. Run it yourself:
+3. Run install-dev once from the sase checkout, adding sase-bob. Run it yourself:
    install-dev refuses to run inside a SASE agent.
 
    ```bash
    cd <sase-checkout>
-   just install-dev --with bob-sase
+   just install-dev --with sase-bob
    ```
 
-   bob-sase now installs editable from the sibling. Later `just install-dev` runs keep
+   sase-bob now installs editable from the sibling. Later `just install-dev` runs keep
    it, because they reinstall the current plugin set and keep each plugin's durable
    editable source.
 
 Check the install with `sase bob doctor`.
 
-Avoid these two installs. Each puts a git snapshot of bob-sase into sase's tool
+Avoid these two installs. Each puts a git snapshot of sase-bob into sase's tool
 environment, and the next `just install-dev` cannot keep it: without the sibling
-checkout, it asks PyPI for `bob-sase`, which is not there.
+checkout, it asks PyPI for `sase-bob`, which is not there.
 
-- `uv tool install sase --with "bob-sase @ git+https://github.com/bobs-org/bob-sase"`
+- `uv tool install sase --with "sase-bob @ git+https://github.com/bobs-org/sase-bob"`
   also rebuilds sase's whole tool environment from that one command line. It installs
   sase from PyPI and drops every other plugin, editable ones included.
-- `sase plugin install <git-url>` keeps your other plugins, but installs bob-sase as a
+- `sase plugin install <git-url>` keeps your other plugins, but installs sase-bob as a
   non-editable git snapshot.
 
 ## Development

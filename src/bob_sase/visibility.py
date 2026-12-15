@@ -10,7 +10,7 @@ Where the answer comes from, in order:
 1. **SASE repo metadata** (``sase repo list --all --json``): the store is the
    project's ``beads`` sidecar, else (an in-tree store) its primary repo. A
    ``visibility`` or ``private`` field there is used as-is.
-2. **A local cache** of earlier ``gh`` answers, under bob-sase's state dir
+2. **A local cache** of earlier ``gh`` answers, under sase-bob's state dir
    (never the vault), fresh for :data:`CACHE_TTL`.
 3. **``gh repo view <owner/repo> --json visibility``**, whose answer is cached.
 

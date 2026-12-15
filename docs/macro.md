@@ -11,7 +11,7 @@ task into the prompt, and records the agent's return on its agent note.
 
 The workflow ships as `src/bob_sase/macros/bob.yml` through the `sase_macros` entry
 point. Each step is a thin call into `bob_sase.macro_steps`. Every vault write is a
-`bob agents …` call: neither bob-sase nor the agent touches a vault file.
+`bob agents …` call: neither sase-bob nor the agent touches a vault file.
 
 ## Argument forms
 
@@ -32,7 +32,7 @@ checks these forms against the installed sase's own parser.
 
 ## What happens
 
-1. **`bind` (pre-step, hidden).** bob-sase reads the task with
+1. **`bind` (pre-step, hidden).** sase-bob reads the task with
    `bob agents requests --task <locator>`, then runs
    `bob agents bind --task <locator> --agent <name> --expect <digest> --run <key>
    [--model M] [--project P]`. If bob answers `digest_mismatch` (the task line just
@@ -41,13 +41,13 @@ checks these forms against the installed sase's own parser.
    vault rules, then the task snapshot (title, numbered requirements, stamped notes,
    absolute image paths) quoted inside one fenced `text` block, then the return-block
    instructions.
-3. **The agent runs.** bob-sase never reruns the model to get a result.
-4. **`record` (post-step, hidden; only when bound).** bob-sase reads the last
+3. **The agent runs.** sase-bob never reruns the model to get a result.
+4. **`record` (post-step, hidden; only when bound).** sase-bob reads the last
    `bob-return` block from the response and runs
    `bob agents update --agent <stem> --run <key> --state … [--outcome …] [--summary …]
    [--verify …] [--evidence-json @file] [--event …]`.
 5. **`failure` (finally step, hidden; only when bound).** When the run ends without a
-   response (agent failure, rejected review), bob-sase marks the note `failed` with the
+   response (agent failure, rejected review), sase-bob marks the note `failed` with the
    event `run ended without a return`. After a normal return it does nothing. A run
    suspended on a staged review (`workflow_state.json` status `waiting_hitl`) has not
    failed, so it is left alone.
@@ -84,7 +84,7 @@ it; the return block's `evidence` is the agent's own claim.
 The task text is Bryan's own writing, so the macro treats it as data. All of it sits
 inside one fenced block whose fence is longer than any backtick run in the task. SASE
 treats fenced code as a literal zone, so a `#name` macro, a `%` directive, or `$(...)`
-inside the task is never expanded. Only bob-sase's own sentences sit outside the
+inside the task is never expanded. Only sase-bob's own sentences sit outside the
 fence:
 
 > This task lives in Bryan's Bob vault. Its task line now links this agent as 🤖
@@ -113,7 +113,7 @@ evidence:                # commits, PRs, or file paths
 ```
 ````
 
-bob-sase reads the **last** `bob-return` block (fenced with ``` or ~~~, at most three
+sase-bob reads the **last** `bob-return` block (fenced with ``` or ~~~, at most three
 spaces of indent; an unclosed block runs to the end). It reads only the response's last
 8000 characters, because the return block ends the response and step code travels
 through argv. Longer text is trimmed with `…`. Evidence keeps up to 20 distinct items of
@@ -128,7 +128,7 @@ up to 300 characters each.
 | bad YAML, not a mapping, or an unknown `outcome`  | `review_thin`    | `invalid return block: <why>`  |
 | the run failed (no response)                      | `failed`         | `run ended without a return`   |
 
-Anything bob-sase had to adjust (several blocks, a trimmed summary, an ignored field)
+Anything sase-bob had to adjust (several blocks, a trimmed summary, an ignored field)
 is added to the event too, for example `2 return blocks; read the last`.
 
 ## Fan-out: one bind per swarm
@@ -158,7 +158,7 @@ bind its lead afterwards with `sase bob bind`.
 A SASE pre-step that fails blocks the launch, so the macro's steps never fail. Each one
 prints exactly one JSON object and exits 0, whatever happens: bob missing or too old,
 the vault absent, a bad locator, a closed task, a contract surprise, or a bug in
-bob-sase itself. The agent still runs, unbound, with whatever snapshot bob could read.
+sase-bob itself. The agent still runs, unbound, with whatever snapshot bob could read.
 
 Every step writes one line to the macro journal, `$SASE_HOME/bob_sase/macro_journal.jsonl`
 (default `~/.sase/bob_sase/`). It keeps the newest 400 entries once the file passes 256

@@ -35,7 +35,7 @@ def render_prompt_part(
     """Build the prompt part for one ``#bob(<locator>)`` expansion.
 
     Every string that comes from the vault or the macro argument stays inside
-    the quoted fence; only bob-sase's own words are outside it.
+    the quoted fence; only sase-bob's own words are outside it.
     """
     intro = "This task lives in Bryan's Bob vault."
     if bound_as:

@@ -53,7 +53,7 @@ class Check:
 
 @dataclass(frozen=True)
 class ContractFacts:
-    """What bob-sase reads for one verb, and what bob answered when probed."""
+    """What sase-bob reads for one verb, and what bob answered when probed."""
 
     verb: str
     supported: tuple[int, ...]
@@ -357,9 +357,9 @@ def _agent_state_checks(agents: AgentList) -> list[Check]:
         Check(
             "agents.states",
             "warn",
-            f"agent notes use state(s) this bob-sase does not know: "
+            f"agent notes use state(s) this sase-bob does not know: "
             f"{', '.join(unknown)}",
-            hint="update bob-sase",
+            hint="update sase-bob",
         )
     ]
 

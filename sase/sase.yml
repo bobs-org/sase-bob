@@ -13,9 +13,9 @@ tools:
       toolchain:
         python: [.venv/bin/python, --version]
         just: [just, --version]
-        bob-sase:
+        sase-bob:
           [
             .venv/bin/python,
             -c,
-            "from importlib.metadata import version; print(version('bob-sase'))",
+            "from importlib.metadata import version; print(version('sase-bob'))",
           ]

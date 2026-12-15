@@ -1,6 +1,6 @@
-"""Typed models for the ``bob agents … -f json`` contracts bob-sase reads.
+"""Typed models for the ``bob agents … -f json`` contracts sase-bob reads.
 
-Parsing is strict about the fields bob-sase acts on (a missing or mistyped
+Parsing is strict about the fields sase-bob acts on (a missing or mistyped
 required field raises :class:`~bob_sase.errors.BobContractError`) and lenient
 about everything else: unknown fields are kept in ``raw`` so a newer bob that
 adds fields within the same ``schema_version`` never breaks the bridge.

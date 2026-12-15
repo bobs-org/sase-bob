@@ -1,4 +1,4 @@
-# bob-sase task runner
+# sase-bob task runner
 
 venv_dir := ".venv"
 venv_bin := venv_dir / "bin"

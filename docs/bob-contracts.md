@@ -1,16 +1,16 @@
-# The bob contracts bob-sase reads
+# The bob contracts sase-bob reads
 
-bob-sase talks to the Bob vault only through `bob agents … -f json`, via
-`bob_sase.bob_client.BobClient`. This page lists the fields bob-sase reads from each
+sase-bob talks to the Bob vault only through `bob agents … -f json`, via
+`bob_sase.bob_client.BobClient`. This page lists the fields sase-bob reads from each
 answer. bob-cli documents the full contracts in its `docs/reference/json-outputs.md`.
 
 ## Framing
 
 - JSON is on stdout and chatter on stderr, as in every bob JSON output.
-- Every answer is an object with an integer `schema_version`. bob-sase checks it
+- Every answer is an object with an integer `schema_version`. sase-bob checks it
   against `bob_sase.bob_client.CONTRACTS`:
-  - A **newer** version than bob-sase understands raises `BobSchemaVersionError`, with
-    a hint to update bob-sase.
+  - A **newer** version than sase-bob understands raises `BobSchemaVersionError`, with
+    a hint to update sase-bob.
   - An **older** version raises the same error, with a hint to update bob-cli to
     0.10.0 or newer (the first release to ship `bob agents bind`).
 - A refusal is `{"ok": false, "schema_version": 1, "error": {"code", "message"}}` with
@@ -21,10 +21,10 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
   `agent_note_missing`, `state_regression`, `vault_missing`, ….
 - A bob without the `agents` noun (clap's `unrecognized subcommand 'agents'`) raises
   `BobAgentsUnavailableError`.
-- Fields bob-sase does not name below are kept in each model's `raw` mapping, so bob
+- Fields sase-bob does not name below are kept in each model's `raw` mapping, so bob
   can add fields within a `schema_version` without breaking the bridge.
 
-| Verb                   | Version | Writes | Envelope keys bob-sase reads           | Model            |
+| Verb                   | Version | Writes | Envelope keys sase-bob reads           | Model            |
 | ---------------------- | ------- | ------ | -------------------------------------- | ---------------- |
 | `bob agents requests`  | 1       | no     | `requests[]`, `warnings[]`             | `RequestsReport` |
 | `… requests --task L`  | 1       | no     | `request`, `warnings[]`                | `AgentRequest`   |

@@ -312,7 +312,7 @@ def test_newer_schema_version_teaches_to_update_bob_sase(fake_bob: FakeBob) -> N
     error = excinfo.value
     assert (error.verb, error.got, error.supported) == ("agents requests", 2, (1,))
     assert "understands only 1" in error.message
-    assert "update bob-sase" in (error.hint or "")
+    assert "update sase-bob" in (error.hint or "")
 
 
 def test_older_schema_version_teaches_to_update_bob() -> None:

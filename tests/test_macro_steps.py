@@ -355,10 +355,10 @@ def test_an_unexpected_crash_still_prints_a_payload(
     payload = _run(bind_step, "bob:gkeep-images")
     assert payload["bound"] is False
     assert "kaboom" in payload["reason"]
-    assert "bob-sase error: kaboom" in payload["prompt"]
+    assert "sase-bob error: kaboom" in payload["prompt"]
 
     monkeypatch.setattr(macro_steps, "_bind_crash", boom)
-    assert _run(bind_step, "bob:x")["reason"] == "bob-sase error"
+    assert _run(bind_step, "bob:x")["reason"] == "sase-bob error"
 
 
 def test_bind_step_prints_to_stdout_by_default(
@@ -480,7 +480,7 @@ def test_record_crash_falls_back(
     assert payload == {
         "recorded": False,
         "state": "",
-        "reason": "bob-sase error: parse bug",
+        "reason": "sase-bob error: parse bug",
     }
     assert _entries()[-1].code == "internal_error"
 

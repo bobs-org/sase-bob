@@ -35,7 +35,7 @@ PROBLEM_LEVELS: Final[frozenset[str]] = frozenset({"warn", "error"})
 
 
 def state_dir(env: Mapping[str, str] | None = None) -> Path:
-    """bob-sase's state dir on this host (never inside the vault)."""
+    """sase-bob's state dir on this host (never inside the vault)."""
     source = os.environ if env is None else env
     home = source.get("SASE_HOME", "").strip()
     root = Path(home).expanduser() if home else Path.home() / ".sase"

@@ -87,7 +87,7 @@ def test_installed_sase_mounts_sase_bob() -> None:
     commands = discover_plugin_commands()
     record = commands.mounted_by_name().get("bob")
     assert record is not None, commands.problem_by_name("bob")
-    assert record.distribution == "bob-sase"
+    assert record.distribution == "sase-bob"
     loaded = load_plugin_command(record)
     assert loaded is not None
 

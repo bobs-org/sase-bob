@@ -37,5 +37,5 @@ whenever bob-cli changes a `bob agents` contract, then reconcile
 
 Hand-derived variants (edit by hand, keep the real envelope):
 
-- `agents_list_unknown_state.json`: one note in a state this bob-sase does not know.
+- `agents_list_unknown_state.json`: one note in a state this sase-bob does not know.
 - `agents_requests_v2.json`: a future `schema_version: 2` answer.

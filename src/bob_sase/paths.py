@@ -1,4 +1,4 @@
-"""Filesystem locations bob-sase reports on (it never writes the vault)."""
+"""Filesystem locations sase-bob reports on (it never writes the vault)."""
 
 from __future__ import annotations
 

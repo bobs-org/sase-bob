@@ -10,7 +10,7 @@ machine-readable CLI outputs, run as subprocesses:
   store (the ``beads`` sidecar).
 
 Like :class:`~bob_sase.bob_client.BobClient`, parsing is strict about the
-fields bob-sase acts on and keeps everything else in ``raw``. The CLI is used
+fields sase-bob acts on and keeps everything else in ``raw``. The CLI is used
 instead of sase's Python internals because its JSON is the stable surface.
 """
 
@@ -49,7 +49,7 @@ _PHASES: Final[Mapping[str, RunPhase]] = {
 
 
 class SaseError(BobSaseError):
-    """A ``sase`` command failed, or answered something bob-sase cannot read."""
+    """A ``sase`` command failed, or answered something sase-bob cannot read."""
 
 
 class SaseNotFoundError(SaseError):
