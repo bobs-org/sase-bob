@@ -1,5 +1,8 @@
 {
+  "agents": [],
+  "count": 0,
+  "folder": "agents",
   "ok": true,
   "schema_version": 1,
-  "agents": []
+  "warnings": []
 }

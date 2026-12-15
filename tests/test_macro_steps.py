@@ -1,0 +1,518 @@
+"""The #bob macro's steps, run against the fake bob."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bob_sase import journal, macro_steps
+from bob_sase.macro_steps import (
+    FAILED_EVENT,
+    bind_step,
+    failure_step,
+    normalize_locator,
+    record_step,
+)
+from fakes.fake_bob import FakeBob
+
+RUN = "20261214183300"
+DONE = (
+    "Fixed.\n\n```bob-return\noutcome: done\nsummary: Pictures copy into img/\n"
+    "verify: Run bob gkeep pull\nevidence:\n  - abc1234\n```\n"
+)
+
+Launch = Callable[..., Path]
+
+
+@pytest.fixture
+def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_config: Any) -> Launch:
+    """Point the SASE launch env at a fresh artifacts dir with agent_meta.json."""
+
+    def setup(
+        name: str | None = "bob-cli-k3",
+        *,
+        env_name: bool = True,
+        clan: str | None = None,
+        run: str = RUN,
+    ) -> Path:
+        artifacts = tmp_path / "artifacts" / run
+        artifacts.mkdir(parents=True, exist_ok=True)
+        meta: dict[str, Any] = {"model": "opus"}
+        if name is not None:
+            meta["name"] = name
+        if clan is not None:
+            meta["agent_clan"] = clan
+        (artifacts / "agent_meta.json").write_text(json.dumps(meta))
+        monkeypatch.setenv("SASE_ARTIFACTS_DIR", str(artifacts))
+        monkeypatch.setenv(
+            "SASE_AGENT_PROJECT_FILE",
+            "/p/gh_bobs-org__bob-cli/gh_bobs-org__bob-cli.sase",
+        )
+        if env_name and name is not None:
+            monkeypatch.setenv("SASE_AGENT_NAME", name)
+        else:
+            monkeypatch.delenv("SASE_AGENT_NAME", raising=False)
+        return artifacts
+
+    return setup
+
+
+def _run(step: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any) -> Any:
+    """Run a step, check it printed exactly its payload, and return both."""
+    out = io.StringIO()
+    payload = step(*args, out=out, **kwargs)
+    assert out.getvalue().count("\n") == 1
+    assert json.loads(out.getvalue()) == payload
+    return payload
+
+
+def _entries() -> list[journal.JournalEntry]:
+    return journal.read()
+
+
+def _bob_calls(fake: FakeBob) -> list[list[str]]:
+    return [argv[:2] for argv in fake.argvs()]
+
+
+# --------------------------------------------------------------------------- #
+# bind_step
+# --------------------------------------------------------------------------- #
+
+
+def test_bind_binds_and_quotes_the_task(fake_bob: FakeBob, launch: Launch) -> None:
+    fake_bob.modern()
+    launch()
+
+    payload = _run(bind_step, "bob:gkeep-images")
+
+    assert payload["bound"] is True
+    assert payload["agent"] == "bob-cli-k3"
+    assert payload["stem"] == "bob-cli-k3"
+    assert payload["run"] == RUN
+    assert payload["locator"] == "bob.md#^gkeep-images"
+    assert payload["reason"] == "bound"
+    assert "links this agent as 🤖 bob-cli-k3" in payload["prompt"]
+    assert "```bob-return" in payload["prompt"]
+    assert fake_bob.argvs() == [
+        ["agents", "requests", "--task", "bob:gkeep-images", "-f", "json"],
+        [
+            "agents",
+            "bind",
+            "--task",
+            "bob.md#^gkeep-images",
+            "--agent",
+            "bob-cli-k3",
+            "--expect",
+            "234ada6d5833",
+            "--run",
+            RUN,
+            "--model",
+            "opus",
+            "--project",
+            "bob-cli",
+            "-f",
+            "json",
+        ],
+    ]
+    (entry,) = _entries()
+    assert (entry.step, entry.level, entry.code) == ("bind", "ok", "bound")
+    assert entry.message == "bound as bob-cli-k3 · lane ready -> in_progress"
+
+
+def test_bind_replay_is_reported(fake_bob: FakeBob, launch: Launch) -> None:
+    fake_bob.modern().respond(["agents", "bind"], fixture="agents_bind_replay.json")
+    launch()
+    payload = _run(bind_step, "bob:gkeep-images")
+    assert payload["bound"] is True
+    assert payload["reason"] == "already bound (replay)"
+
+
+def test_bind_names_the_link_it_replaced(fake_bob: FakeBob, launch: Launch) -> None:
+    from fakes.fake_bob import fixture_json
+
+    replaced = fixture_json("agents_bind.json")
+    replaced["replaced"] = "sase-x7"
+    fake_bob.modern().respond(["agents", "bind"], stdout=json.dumps(replaced))
+    launch()
+    assert _run(bind_step, "bob:gkeep-images")["reason"] == "bound, replacing sase-x7"
+
+
+def test_agent_name_falls_back_to_agent_meta(fake_bob: FakeBob, launch: Launch) -> None:
+    fake_bob.modern()
+    launch(env_name=False)
+    payload = _run(bind_step, "bob:gkeep-images")
+    assert payload["bound"] is True
+    assert fake_bob.argvs()[1][5] == "bob-cli-k3"
+
+
+def test_no_agent_name_runs_unbound(fake_bob: FakeBob, launch: Launch) -> None:
+    fake_bob.modern()
+    launch(name=None)
+    payload = _run(bind_step, "bob:gkeep-images")
+    assert payload["bound"] is False
+    assert payload["reason"].startswith("no agent name")
+    assert "Fix images from Google Keep!" in payload["prompt"]
+    assert _bob_calls(fake_bob) == [["agents", "requests"]]
+    assert _entries()[-1].code == "no_agent_name"
+
+
+@pytest.mark.parametrize(
+    ("setup", "code", "snapshot"),
+    [
+        # bob missing: nothing answers on PATH.
+        (lambda fake: fake.path.unlink(), "bob_missing", False),
+        # an old bob without `bob agents`.
+        (lambda fake: fake.legacy(), "bob_too_old", False),
+        # the vault is absent.
+        (
+            lambda fake: fake.respond(
+                ["agents", "requests"],
+                stdout=json.dumps(
+                    {
+                        "ok": False,
+                        "schema_version": 1,
+                        "error": {"code": "vault_missing", "message": "no vault"},
+                    }
+                ),
+                exit=2,
+            ),
+            "vault_missing",
+            False,
+        ),
+        # a bad locator.
+        (
+            lambda fake: fake.respond(
+                ["agents", "requests"], fixture="error_invalid_locator.json", exit=2
+            ),
+            "invalid_locator",
+            False,
+        ),
+        # the task is closed: readable, but bind refuses.
+        (
+            lambda fake: fake.modern().respond(
+                ["agents", "bind"], fixture="error_task_closed.json", exit=2
+            ),
+            "task_closed",
+            True,
+        ),
+        # bob answers garbage.
+        (
+            lambda fake: fake.respond(["agents", "requests"], stdout="{not json"),
+            "contract",
+            False,
+        ),
+    ],
+)
+def test_bind_failures_never_block_the_launch(
+    fake_bob: FakeBob,
+    launch: Launch,
+    setup: Callable[[FakeBob], object],
+    code: str,
+    snapshot: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    setup(fake_bob)
+    if code == "bob_missing":
+        monkeypatch.setenv("PATH", str(fake_bob.bin_dir))
+    launch()
+
+    payload = _run(bind_step, "bob:gkeep-images")
+
+    assert payload["bound"] is False
+    assert payload["stem"] == payload["run"] == ""
+    assert payload["prompt"].startswith("### Bob task")
+    assert "bob-return" not in payload["prompt"]
+    assert ("Fix images from Google Keep!" in payload["prompt"]) is snapshot
+    if not snapshot:
+        assert "bob could not read the task" in payload["prompt"]
+    entry = _entries()[-1]
+    assert (entry.step, entry.level, entry.code) == ("bind", "error", code)
+    assert entry.hint
+    assert entry.locator
+
+
+def test_bind_retries_once_when_the_block_just_changed(
+    fake_bob: FakeBob, launch: Launch
+) -> None:
+    fake_bob.modern().respond_sequence(
+        ["agents", "bind"],
+        [
+            {"fixture": "error_digest_mismatch.json", "exit": 3},
+            {"fixture": "agents_bind.json"},
+        ],
+    )
+    launch()
+    payload = _run(bind_step, "bob:gkeep-images")
+    assert payload["bound"] is True
+    assert _bob_calls(fake_bob) == [
+        ["agents", "requests"],
+        ["agents", "bind"],
+        ["agents", "requests"],
+        ["agents", "bind"],
+    ]
+
+
+def test_bind_gives_up_after_one_retry(fake_bob: FakeBob, launch: Launch) -> None:
+    fake_bob.modern().respond(
+        ["agents", "bind"], fixture="error_digest_mismatch.json", exit=3
+    )
+    launch()
+    payload = _run(bind_step, "bob:gkeep-images")
+    assert payload["bound"] is False
+    assert len([c for c in _bob_calls(fake_bob) if c == ["agents", "bind"]]) == 2
+    assert _entries()[-1].code == "digest_mismatch"
+
+
+def test_bind_retry_stops_when_the_task_vanishes(
+    fake_bob: FakeBob, launch: Launch
+) -> None:
+    fake_bob.modern()
+    fake_bob.respond_sequence(
+        ["agents", "requests", "--task"],
+        [
+            {"fixture": "agents_requests_task.json"},
+            {"fixture": "error_task_not_found.json", "exit": 2},
+        ],
+    )
+    fake_bob.respond(["agents", "bind"], fixture="error_digest_mismatch.json", exit=3)
+    launch()
+    assert _run(bind_step, "bob:gkeep-images")["bound"] is False
+    assert _entries()[-1].code == "task_not_found"
+
+
+def test_a_research_swarm_binds_exactly_once(fake_bob: FakeBob, launch: Launch) -> None:
+    fake_bob.modern()
+    clan = "research.6t"
+    bound = []
+    for index, member in enumerate(["cdx", "cld", "grk", "mus", "final", "plan"]):
+        launch(f"{clan}.{member}", clan=clan, run=f"2026121418330{index}")
+        payload = _run(bind_step, "bob:gkeep-images")
+        if payload["bound"]:
+            bound.append(payload["agent"])
+        assert "Fix images from Google Keep!" in payload["prompt"]
+    assert bound == ["research.6t.final"]
+    binds = [argv for argv in fake_bob.argvs() if argv[:2] == ["agents", "bind"]]
+    assert len(binds) == 1
+    assert binds[0][5] == "research.6t.final"
+    skipped = [entry for entry in _entries() if entry.code == "fanout_member"]
+    assert len(skipped) == 5
+    assert all(entry.level == "info" for entry in skipped)
+
+
+def test_empty_locator(fake_bob: FakeBob, launch: Launch) -> None:
+    fake_bob.modern()
+    launch()
+    payload = _run(bind_step, "  ")
+    assert payload["bound"] is False
+    assert fake_bob.argvs() == []
+    assert _entries()[-1].code == "invalid_locator"
+
+
+def test_an_unexpected_crash_still_prints_a_payload(
+    fake_bob: FakeBob, launch: Launch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_bob.modern()
+    launch()
+
+    def boom(*_args: object, **_kwargs: object) -> object:
+        print("noise that must not reach stdout")
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(macro_steps, "resolve_launch", boom)
+    payload = _run(bind_step, "bob:gkeep-images")
+    assert payload["bound"] is False
+    assert "kaboom" in payload["reason"]
+    assert "bob-sase error: kaboom" in payload["prompt"]
+
+    monkeypatch.setattr(macro_steps, "_bind_crash", boom)
+    assert _run(bind_step, "bob:x")["reason"] == "bob-sase error"
+
+
+def test_bind_step_prints_to_stdout_by_default(
+    fake_bob: FakeBob, launch: Launch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern()
+    launch()
+    payload = bind_step("bob:gkeep-images")
+    assert json.loads(capsys.readouterr().out) == payload
+
+
+@pytest.mark.parametrize(
+    ("raw", "locator"),
+    [
+        ("bob:gkeep-images", "bob:gkeep-images"),
+        (" `[[bob#^gkeep-images]]` ", "[[bob#^gkeep-images]]"),
+        ("![[bob#^gkeep-images|x]]", "[[bob#^gkeep-images|x]]"),
+        ("bob#^gkeep-images", "bob#^gkeep-images"),
+        ("a\nb", ""),
+        ("", ""),
+    ],
+)
+def test_normalize_locator(raw: str, locator: str) -> None:
+    assert normalize_locator(raw) == locator
+
+
+# --------------------------------------------------------------------------- #
+# record_step
+# --------------------------------------------------------------------------- #
+
+
+def _update_call(fake: FakeBob) -> dict[str, Any]:
+    (call,) = [c for c in fake.calls() if c["argv"][:2] == ["agents", "update"]]
+    return call
+
+
+def test_record_review_with_evidence(fake_bob: FakeBob, launch: Launch) -> None:
+    fake_bob.modern()
+    launch()
+    payload = _run(
+        record_step, stem="bob-cli-k3", run=RUN, locator="bob.md#^x", response=DONE
+    )
+    assert payload == {"recorded": True, "state": "review", "reason": ""}
+    call = _update_call(fake_bob)
+    argv = call["argv"]
+    assert argv[:6] == ["agents", "update", "--agent", "bob-cli-k3", "--run", RUN]
+    assert argv[argv.index("--state") + 1] == "review"
+    assert argv[argv.index("--outcome") + 1] == "done"
+    assert argv[argv.index("--summary") + 1] == "Pictures copy into img/"
+    assert argv[argv.index("--verify") + 1] == "Run bob gkeep pull"
+    assert "--event" not in argv
+    assert call["evidence"] == ["abc1234"]
+    assert _entries()[-1].message == "recorded review"
+
+
+def test_record_without_a_block_is_review_thin(
+    fake_bob: FakeBob, launch: Launch
+) -> None:
+    fake_bob.modern()
+    launch()
+    payload = _run(record_step, stem="bob-cli-k3", run=RUN, response="Done!")
+    assert payload == {
+        "recorded": True,
+        "state": "review_thin",
+        "reason": "no return block",
+    }
+    argv = _update_call(fake_bob)["argv"]
+    assert argv[argv.index("--event") + 1] == "no return block"
+    for flag in ("--outcome", "--summary", "--verify", "--evidence-json"):
+        assert flag not in argv
+
+
+def test_record_declined_and_no_evidence(fake_bob: FakeBob, launch: Launch) -> None:
+    fake_bob.modern()
+    launch()
+    declined = "```bob-return\noutcome: declined\nno_evidence: out of scope\n```"
+    assert (
+        _run(record_step, stem="s", run=RUN, response=declined)["state"] == "declined"
+    )
+    assert _update_call(fake_bob)["evidence"] == {"no_evidence": "out of scope"}
+
+
+def test_record_skips_an_unbound_agent(fake_bob: FakeBob, launch: Launch) -> None:
+    fake_bob.modern()
+    launch()
+    payload = _run(record_step, stem="", run="", response=DONE)
+    assert payload["recorded"] is False
+    assert fake_bob.argvs() == []
+
+
+def test_record_failure_is_journaled(fake_bob: FakeBob, launch: Launch) -> None:
+    fake_bob.modern().respond(
+        ["agents", "update"], fixture="error_note_missing.json", exit=2
+    )
+    launch()
+    payload = _run(record_step, stem="nobody", run=RUN, response=DONE)
+    assert payload["recorded"] is False
+    assert payload["state"] == "review"
+    entry = _entries()[-1]
+    assert (entry.step, entry.level, entry.code) == (
+        "record",
+        "error",
+        "agent_note_missing",
+    )
+    assert entry.agent == "nobody"
+    assert entry.hint is not None and "sase bob refresh" in entry.hint
+
+
+def test_record_crash_falls_back(
+    fake_bob: FakeBob, launch: Launch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch()
+
+    def boom(_response: object) -> object:
+        raise RuntimeError("parse bug")
+
+    monkeypatch.setattr(macro_steps, "read_return", boom)
+    payload = _run(record_step, stem="s", run=RUN, response=DONE)
+    assert payload == {
+        "recorded": False,
+        "state": "",
+        "reason": "bob-sase error: parse bug",
+    }
+    assert _entries()[-1].code == "internal_error"
+
+
+# --------------------------------------------------------------------------- #
+# failure_step (the finally step)
+# --------------------------------------------------------------------------- #
+
+
+def test_failure_marks_the_note_failed(fake_bob: FakeBob, launch: Launch) -> None:
+    fake_bob.modern()
+    launch()
+    payload = _run(failure_step, stem="bob-cli-k3", run=RUN, returned=False)
+    assert payload == {"recorded": True, "state": "failed", "reason": FAILED_EVENT}
+    argv = _update_call(fake_bob)["argv"]
+    assert argv[argv.index("--state") + 1] == "failed"
+    assert argv[argv.index("--event") + 1] == FAILED_EVENT
+    assert _entries()[-1].level == "info"
+
+
+def test_failure_does_nothing_after_a_return(fake_bob: FakeBob, launch: Launch) -> None:
+    fake_bob.modern()
+    launch()
+    payload = _run(failure_step, stem="bob-cli-k3", run=RUN, returned=True)
+    assert payload["recorded"] is False
+    assert payload["reason"] == "the agent returned"
+    assert fake_bob.argvs() == []
+    assert _run(failure_step, stem="", run="")["reason"] == "the agent was not bound"
+
+
+def test_failure_leaves_a_suspended_run_alone(
+    fake_bob: FakeBob, launch: Launch
+) -> None:
+    fake_bob.modern()
+    artifacts = launch()
+    (artifacts / "workflow_state.json").write_text('{"status": "waiting_hitl"}')
+    payload = _run(failure_step, stem="bob-cli-k3", run=RUN)
+    assert payload["recorded"] is False
+    assert fake_bob.argvs() == []
+    assert _entries()[-1].code == "suspended"
+    (artifacts / "workflow_state.json").write_text("{broken")
+    assert _run(failure_step, stem="bob-cli-k3", run=RUN)["recorded"] is True
+
+
+def test_failure_update_error_is_journaled(
+    fake_bob: FakeBob, launch: Launch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_bob.path.unlink()
+    monkeypatch.setenv("PATH", str(fake_bob.bin_dir))
+    launch()
+    payload = _run(failure_step, stem="bob-cli-k3", run=RUN)
+    assert payload["recorded"] is False
+    entry = _entries()[-1]
+    assert (entry.step, entry.code) == ("failure", "bob_missing")
+
+
+def test_failure_without_artifacts_dir(
+    fake_bob: FakeBob, monkeypatch: pytest.MonkeyPatch, use_config: Any
+) -> None:
+    fake_bob.modern()
+    monkeypatch.delenv("SASE_ARTIFACTS_DIR", raising=False)
+    assert _run(failure_step, stem="s", run=RUN, env=dict(os.environ))["recorded"]

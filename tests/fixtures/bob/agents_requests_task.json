@@ -1,60 +1,77 @@
 {
   "ok": true,
-  "schema_version": 1,
-  "requests": [
-    {
-      "locator": "bob.md#^gkeep-images",
-      "block_id": "gkeep-images",
-      "digest": "5c1d9e0a7b3f4e21",
-      "lane": "ready",
-      "blocked_reason": null,
-      "eligible": true,
-      "mode": "agent",
-      "residence": "bob.md",
-      "parent_chain": [
+  "request": {
+    "agent_links": [],
+    "block_id": "gkeep-images",
+    "blocked_reason": null,
+    "digest": "234ada6d5833",
+    "eligible": true,
+    "flags": {
+      "gmail": false,
+      "prj_line": false,
+      "recurring": false
+    },
+    "lane": "ready",
+    "line": 10,
+    "locator": "bob.md#^gkeep-images",
+    "mode": "agent",
+    "parent_chain": [
+      {
+        "kind": "project",
+        "path": "bob.md",
+        "project_name_aliases": [
+          "bob-cli"
+        ],
+        "sase_project": "bob-cli",
+        "stem": "bob"
+      },
+      {
+        "kind": "project",
+        "path": "dev.md",
+        "project_name_aliases": [],
+        "sase_project": null,
+        "stem": "dev"
+      }
+    ],
+    "residence": "bob.md",
+    "snapshot": {
+      "images": [
+        "img/gkeep-20261214-1.png"
+      ],
+      "notes": [
         {
-          "stem": "bob",
-          "kind": "project",
-          "project_name_aliases": [
-            "bob-cli"
-          ],
-          "sase_project": "bob-cli"
+          "depth": 1,
+          "signer": null,
+          "stamp": null,
+          "text": "The image should be rendered (like `%c` does)! ![[img/gkeep-20261214-1.png]]"
         },
         {
-          "stem": "dev",
-          "kind": "area",
-          "project_name_aliases": [],
-          "sase_project": null
+          "depth": 1,
+          "signer": null,
+          "stamp": "2026-12-14 18:20",
+          "text": "Seen on the Mac too"
         }
       ],
-      "snapshot": {
-        "title": "Fix images from Google Keep!",
-        "reqs": [
-          {
-            "n": 1,
-            "text": "The image should be rendered (like `%c` does)"
-          },
-          {
-            "n": 2,
-            "text": "`Z` should work on that line"
-          }
-        ],
-        "notes": [
-          {
-            "stamp": "2026-12-14 18:20",
-            "text": "Seen on the Mac too #task [k:: v]"
-          }
-        ],
-        "images": [
-          "img/gkeep-20261214-1.png"
-        ]
-      },
-      "flags": {
-        "gmail": false,
-        "recurring": false,
-        "prj_line": false
-      },
-      "agent_links": []
-    }
-  ]
+      "reqs": [
+        {
+          "depth": 1,
+          "n": 1,
+          "path": "1",
+          "state": "pending",
+          "text": "render the image inline"
+        },
+        {
+          "depth": 1,
+          "n": 2,
+          "path": "2",
+          "state": "pending",
+          "text": "make `Z` work on that line"
+        }
+      ],
+      "title": "Fix images from Google Keep!"
+    },
+    "status_symbol": " "
+  },
+  "schema_version": 1,
+  "warnings": []
 }

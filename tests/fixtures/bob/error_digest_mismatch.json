@@ -1,8 +1,8 @@
 {
-  "ok": false,
-  "schema_version": 1,
   "error": {
     "code": "digest_mismatch",
-    "message": "task bob.md#^gkeep-images changed since digest 5c1d9e0a7b3f4e21"
-  }
+    "message": "the task block at bob.md line 10 changed since it was read (expected digest 000000000000, now 234ada6d5833); read it again with `bob agents requests -t` and bind again"
+  },
+  "ok": false,
+  "schema_version": 1
 }

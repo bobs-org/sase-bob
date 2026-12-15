@@ -1,0 +1,52 @@
+{
+  "agent_note": {
+    "agent": "bob-cli-k3",
+    "ended_at": null,
+    "evidence": 0,
+    "evidence_items": [],
+    "evidence_reported": false,
+    "host": "athena",
+    "launched_at": "2026-12-14T18:33:00+00:00",
+    "mode": "direct",
+    "model": "opus",
+    "no_evidence": null,
+    "origin": "bind",
+    "outcome": null,
+    "parent": "[[bob]]",
+    "path": "agents/2026/bob-cli-k3.md",
+    "project": "bob-cli",
+    "run": "20261214183300",
+    "state": "running",
+    "state_since": "2026-12-14T18:33:00+00:00",
+    "stem": "bob-cli-k3",
+    "summary": null,
+    "task": "[[bob#^gkeep-images]]",
+    "terminal": false,
+    "timeline": [
+      {
+        "at": "2026-12-14 18:33",
+        "text": "running · picked up on athena"
+      }
+    ],
+    "verify": null
+  },
+  "block_id": "gkeep-images",
+  "block_id_minted": false,
+  "changed": false,
+  "consumed_tags": [],
+  "digest": "f0182fd526d7",
+  "digest_before": "f0182fd526d7",
+  "lane": "in_progress",
+  "lane_before": "in_progress",
+  "lane_raised": false,
+  "line": 10,
+  "link": "[[agents/2026/bob-cli-k3|🤖 bob-cli-k3]]",
+  "note_created": false,
+  "ok": true,
+  "path": "bob.md",
+  "replaced": null,
+  "schema_version": 1,
+  "task": "bob.md#^gkeep-images",
+  "task_link": "[[bob#^gkeep-images]]",
+  "work_log": null
+}

@@ -52,8 +52,9 @@ def test_status_with_a_modern_bob(
     assert (
         "test config · bob_bin=bob · public_ok: 0 projects · routes: 0 overrides" in out
     )
-    assert "2 agents not yet returned (running 2) · 4 agent notes" in out
-    assert "problem" not in out
+    assert "1 agent not yet returned (running 1) · 3 agent notes" in out
+    assert "✓ no #bob macro problems in 7 days" in out
+    assert "problems found" not in out
     # status is cheap: it never runs the vault-wide requests scan.
     assert fake_bob.argvs() == [
         ["--version"],
@@ -88,9 +89,9 @@ def test_status_json(
     }
     assert data["vault"] == {"path": str(vault), "exists": True}
     assert data["agents"] == {
-        "total": 4,
-        "active": 2,
-        "by_state": {"failed": 1, "review": 1, "running": 2},
+        "total": 3,
+        "active": 1,
+        "by_state": {"failed": 1, "review": 1, "running": 1},
     }
     assert data["requests"] is None
     contracts = {c["verb"]: c for c in data["contracts"]}
@@ -158,7 +159,7 @@ def test_doctor_all_clear(
     code, out = _run(capsys, "doctor")
     assert code == 0
     assert "✓ contract.agents-requests" in out
-    assert "(3 tagged, 2 eligible)" in out
+    assert "(4 tagged, 3 eligible)" in out
     assert "0 errors, 0 warnings (report-only; nothing was changed)" in out
     assert ["agents", "requests", "-f", "json"] in fake_bob.argvs()
     _assert_read_only(fake_bob)
@@ -171,7 +172,7 @@ def test_doctor_json_reports_requests(
     code, data = _json(capsys, "doctor")
     assert code == 0
     assert data["command"] == "doctor"
-    assert data["requests"] == {"total": 3, "eligible": 2}
+    assert data["requests"] == {"total": 4, "eligible": 3}
     assert {c["status"] for c in data["checks"]} == {"ok"}
 
 
@@ -295,6 +296,61 @@ def test_doctor_reports_a_failing_version(
     code, out = _run(capsys, "doctor")
     assert code == 0
     assert "⚠ bob.version" in out
+
+
+def _journal_problem(message: str = "bob not found") -> None:
+    from bob_sase import journal
+
+    journal.append(
+        journal.JournalEntry(
+            step="bind",
+            level="error",
+            message=message,
+            agent="bob-cli-k3",
+            run="20261214183300",
+            locator="bob:gkeep-images",
+            code="bob_missing",
+        )
+    )
+
+
+def test_doctor_surfaces_macro_problems(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from bob_sase import journal
+
+    fake_bob.modern()
+    journal.append(journal.JournalEntry(step="bind", level="ok", message="bound"))
+    _journal_problem("first")
+    _journal_problem("`bob` is not installed or not on PATH")
+    code, out = _run(capsys, "doctor")
+    assert code == 0  # a macro problem warns; it never fails doctor
+    assert "⚠ macro.journal" in out
+    assert (
+        "2 #bob macro problems in 7 days; latest: bind for bob-cli-k3 on "
+        "bob:gkeep-images: `bob` is not installed or not on PATH"
+    ) in out
+    assert f"see {journal.journal_path()} for each one" in out
+
+    code, data = _json(capsys, "doctor")
+    assert data["macro"]["journal"] == str(journal.journal_path())
+    assert data["macro"]["window_days"] == 7
+    assert [p["message"] for p in data["macro"]["problems"]] == [
+        "first",
+        "`bob` is not installed or not on PATH",
+    ]
+    assert data["macro"]["problems"][0]["code"] == "bob_missing"
+
+
+def test_status_surfaces_macro_problems(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern()
+    _journal_problem()
+    code, out = _run(capsys, "status")
+    assert code == 0
+    assert "macro      ⚠ 1 #bob macro problem in 7 days; latest: bind" in out
+    assert "1 problem found; run `sase bob doctor`." in out
 
 
 def test_help_lists_both_commands(capsys: pytest.CaptureFixture[str]) -> None:

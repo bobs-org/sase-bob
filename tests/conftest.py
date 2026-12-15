@@ -19,8 +19,13 @@ def _isolate(
 
     ``SASE_HOME`` points at a throwaway dir (sase refuses the real state home
     under tests), and ``BOB_DIR`` points at an empty fixture vault.
+    ``SASE_PYTEST_SANDBOX_DIR`` is where sase's own pytest guard sends the
+    temp files its macro loader writes.
     """
     monkeypatch.setenv("SASE_HOME", str(tmp_path_factory.mktemp("sase-home")))
+    monkeypatch.setenv(
+        "SASE_PYTEST_SANDBOX_DIR", str(tmp_path_factory.mktemp("sase-sandbox"))
+    )
     monkeypatch.setenv("BOB_DIR", str(tmp_path_factory.mktemp("vault")))
 
 

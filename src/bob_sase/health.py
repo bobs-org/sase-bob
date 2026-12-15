@@ -2,7 +2,9 @@
 
 Both commands are report-only: they run read-only ``bob`` verbs and never
 write anything. ``status`` probes ``bob agents list``; ``doctor`` (``deep``)
-also probes ``bob agents requests``. Write verbs are never probed.
+also probes ``bob agents requests``. Write verbs are never probed. Both also
+read the ``#bob`` macro journal (:mod:`bob_sase.journal`) and report its
+recent problems.
 """
 
 from __future__ import annotations
@@ -12,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from bob_sase import __version__
+from bob_sase import __version__, journal
 from bob_sase.bob_client import BOB_AGENTS_RELEASE, CONTRACTS, BobClient
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobSaseError
@@ -73,6 +75,8 @@ class HealthReport:
     config: BobSaseConfig
     agents: AgentList | None
     requests: tuple[int, int] | None = None
+    journal_path: Path | None = None
+    macro_problems: tuple[journal.JournalEntry, ...] = ()
     checks: tuple[Check, ...] = field(default=())
 
     @property
@@ -113,6 +117,11 @@ class HealthReport:
             "config": self.config.summary(),
             "agents": agents,
             "requests": requests,
+            "macro": {
+                "journal": str(self.journal_path) if self.journal_path else None,
+                "window_days": journal.PROBLEM_WINDOW.days,
+                "problems": [entry.to_json() for entry in self.macro_problems],
+            },
             "checks": [check.to_json() for check in self.checks],
         }
 
@@ -144,6 +153,9 @@ def collect(
         )
 
     checks.extend(_config_checks(config))
+    journal_path = journal.journal_path(client.env)
+    macro_problems = tuple(journal.recent_problems(journal.read(client.env)))
+    checks.append(_macro_check(macro_problems, journal_path))
 
     bob_path = bob_version = None
     agents_available: bool | None = None
@@ -215,6 +227,8 @@ def collect(
         config=config,
         agents=agents,
         requests=requests,
+        journal_path=journal_path,
+        macro_problems=macro_problems,
         checks=tuple(checks),
     )
 
@@ -231,6 +245,21 @@ def _config_checks(config: BobSaseConfig) -> list[Check]:
         )
         for issue in config.issues
     ]
+
+
+def _macro_check(problems: tuple[journal.JournalEntry, ...], path: Path) -> Check:
+    days = journal.PROBLEM_WINDOW.days
+    if not problems:
+        return Check("macro.journal", "ok", f"no #bob macro problems in {days} days")
+    count = len(problems)
+    noun = "problem" if count == 1 else "problems"
+    return Check(
+        "macro.journal",
+        "warn",
+        f"{count} #bob macro {noun} in {days} days; latest: "
+        f"{journal.describe(problems[-1])}",
+        hint=f"the macro never blocks a launch; see {path} for each one",
+    )
 
 
 def _version_check(client: BobClient) -> tuple[str | None, Check]:

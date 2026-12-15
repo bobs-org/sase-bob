@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": "agent_run_bound",
+    "message": "agent `bob-cli-k3` run `20261214183300` is already bound to [[bob#^gkeep-images]] (agents/2026/bob-cli-k3.md); one run binds one task"
+  },
+  "ok": false,
+  "schema_version": 1
+}

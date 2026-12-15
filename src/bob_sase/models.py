@@ -153,6 +153,7 @@ class ParentChainEntry:
     kind: str | None
     project_name_aliases: tuple[str, ...]
     sase_project: str | None
+    path: str | None = None
 
     @classmethod
     def from_json(cls, value: object, context: str) -> ParentChainEntry:
@@ -162,23 +163,29 @@ class ParentChainEntry:
             kind=_opt_str(data, "kind", context),
             project_name_aliases=_str_list(data, "project_name_aliases", context),
             sase_project=_opt_str(data, "sase_project", context),
+            path=_opt_str(data, "path", context),
         )
 
 
 @dataclass(frozen=True)
 class TaskReq:
-    """One numbered task requirement."""
+    """One numbered task requirement (``{n, path, depth, state, text}``)."""
 
     number: int
     text: str
+    path: str | None = None
+    depth: int = 1
+    state: str | None = None
 
 
 @dataclass(frozen=True)
 class TaskNote:
-    """One stamped note bullet under a task."""
+    """One note bullet under a task (``{stamp, signer, depth, text}``)."""
 
     text: str
     stamp: str | None = None
+    signer: str | None = None
+    depth: int = 1
 
 
 @dataclass(frozen=True)
@@ -196,19 +203,34 @@ class TaskSnapshot:
         reqs: list[TaskReq] = []
         for index, item in enumerate(_list(data, "reqs", context), start=1):
             item_context = f"{context}.reqs[{index - 1}]"
-            number = index
-            if isinstance(item, Mapping):
-                explicit = item.get("n", item.get("number"))
-                if isinstance(explicit, int) and not isinstance(explicit, bool):
-                    number = explicit
-            reqs.append(TaskReq(number, _text_of(item, item_context, ("text",))))
+            text = _text_of(item, item_context, ("text",))
+            if not isinstance(item, Mapping):
+                reqs.append(TaskReq(index, text))
+                continue
+            reqs.append(
+                TaskReq(
+                    number=_opt_int(item, "n", item_context) or index,
+                    text=text,
+                    path=_opt_str(item, "path", item_context),
+                    depth=_opt_int(item, "depth", item_context) or 1,
+                    state=_opt_str(item, "state", item_context),
+                )
+            )
         notes: list[TaskNote] = []
         for index, item in enumerate(_list(data, "notes", context)):
             item_context = f"{context}.notes[{index}]"
-            stamp = None
-            if isinstance(item, Mapping) and isinstance(item.get("stamp"), str):
-                stamp = item["stamp"]
-            notes.append(TaskNote(_text_of(item, item_context, ("text",)), stamp))
+            text = _text_of(item, item_context, ("text",))
+            if not isinstance(item, Mapping):
+                notes.append(TaskNote(text))
+                continue
+            notes.append(
+                TaskNote(
+                    text=text,
+                    stamp=_opt_str(item, "stamp", item_context),
+                    signer=_opt_str(item, "signer", item_context),
+                    depth=_opt_int(item, "depth", item_context) or 1,
+                )
+            )
         return cls(
             title=_req_str(data, "title", context),
             reqs=tuple(reqs),
@@ -245,6 +267,7 @@ class AgentRequest:
     block_id: str | None
     digest: str
     lane: str
+    line: int | None
     blocked_reason: str | None
     eligible: bool
     mode: RequestMode | None
@@ -280,6 +303,7 @@ class AgentRequest:
             block_id=_opt_str(data, "block_id", context),
             digest=_req_str(data, "digest", context),
             lane=_req_str(data, "lane", context),
+            line=_opt_int(data, "line", context),
             blocked_reason=blocked_reason,
             eligible=_opt_bool(data, "eligible", context, blocked_reason is None),
             mode=cast("RequestMode | None", mode),
@@ -300,7 +324,8 @@ class RequestsReport:
 
     schema_version: int
     requests: tuple[AgentRequest, ...]
-    raw: Json = field(repr=False, compare=False)
+    warnings: tuple[str, ...] = ()
+    raw: Json = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_json(cls, data: Json, schema_version: int) -> RequestsReport:
@@ -311,6 +336,7 @@ class RequestsReport:
                 AgentRequest.from_json(item, f"requests[{i}]")
                 for i, item in enumerate(items)
             ),
+            warnings=_str_list(data, "warnings", ""),
             raw=data,
         )
 
@@ -342,7 +368,10 @@ class AgentNote:
     summary: str | None
     verify: str | None
     evidence: int | None
-    raw: Json = field(repr=False, compare=False)
+    terminal: bool | None = None
+    evidence_items: tuple[str, ...] = ()
+    no_evidence: str | None = None
+    raw: Json = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def is_active(self) -> bool:
@@ -354,7 +383,7 @@ class AgentNote:
         return self.state in AGENT_STATES
 
     @classmethod
-    def from_json(cls, value: object, context: str = "agent") -> AgentNote:
+    def from_json(cls, value: object, context: str = "agent_note") -> AgentNote:
         data = require_mapping(value, context)
         return cls(
             stem=_req_str(data, "stem", context),
@@ -375,6 +404,13 @@ class AgentNote:
             summary=_opt_str(data, "summary", context),
             verify=_opt_str(data, "verify", context),
             evidence=_opt_int(data, "evidence", context),
+            terminal=(
+                None
+                if data.get("terminal") is None
+                else _opt_bool(data, "terminal", context, False)
+            ),
+            evidence_items=_str_list(data, "evidence_items", context),
+            no_evidence=_opt_str(data, "no_evidence", context),
             raw=data,
         )
 
@@ -385,7 +421,8 @@ class AgentList:
 
     schema_version: int
     agents: tuple[AgentNote, ...]
-    raw: Json = field(repr=False, compare=False)
+    warnings: tuple[str, ...] = ()
+    raw: Json = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def active(self) -> tuple[AgentNote, ...]:
@@ -405,6 +442,7 @@ class AgentList:
                 AgentNote.from_json(item, f"agents[{i}]")
                 for i, item in enumerate(_list(data, "agents", ""))
             ),
+            warnings=_str_list(data, "warnings", ""),
             raw=data,
         )
 
@@ -415,15 +453,23 @@ class UpdateResult:
 
     schema_version: int
     changed: bool
+    state: str | None
+    state_before: str | None
+    stale_run: bool
+    events_added: int
     agent: AgentNote
-    raw: Json = field(repr=False, compare=False)
+    raw: Json = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_json(cls, data: Json, schema_version: int) -> UpdateResult:
         return cls(
             schema_version=schema_version,
             changed=_opt_bool(data, "changed", "", False),
-            agent=AgentNote.from_json(data.get("agent"), "agent"),
+            state=_opt_str(data, "state", ""),
+            state_before=_opt_str(data, "state_before", ""),
+            stale_run=_opt_bool(data, "stale_run", "", False),
+            events_added=_opt_int(data, "events_added", "") or 0,
+            agent=AgentNote.from_json(data.get("agent_note"), "agent_note"),
             raw=data,
         )
 
@@ -441,11 +487,17 @@ class BindResult:
     changed: bool
     task: str
     block_id: str | None
+    block_id_minted: bool
+    lane_before: str | None
     lane: str | None
     lane_raised: bool
+    digest: str | None
+    link: str | None
     replaced: str | None
+    work_log: str | None
+    note_created: bool
     agent: AgentNote
-    raw: Json = field(repr=False, compare=False)
+    raw: Json = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_json(cls, data: Json, schema_version: int) -> BindResult:
@@ -454,10 +506,16 @@ class BindResult:
             changed=_opt_bool(data, "changed", "", False),
             task=_req_str(data, "task", ""),
             block_id=_opt_str(data, "block_id", ""),
+            block_id_minted=_opt_bool(data, "block_id_minted", "", False),
+            lane_before=_opt_str(data, "lane_before", ""),
             lane=_opt_str(data, "lane", ""),
             lane_raised=_opt_bool(data, "lane_raised", "", False),
+            digest=_opt_str(data, "digest", ""),
+            link=_opt_str(data, "link", ""),
             replaced=_opt_str(data, "replaced", ""),
-            agent=AgentNote.from_json(data.get("agent"), "agent"),
+            work_log=_opt_str(data, "work_log", ""),
+            note_created=_opt_bool(data, "note_created", "", False),
+            agent=AgentNote.from_json(data.get("agent_note"), "agent_note"),
             raw=data,
         )
 

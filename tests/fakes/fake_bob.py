@@ -46,6 +46,19 @@ with open(os.environ["FAKE_BOB_SCENARIO"], encoding="utf-8") as handle:
 for rule in sorted(rules, key=lambda r: len(r["argv"]), reverse=True):
     prefix = rule["argv"]
     if argv[: len(prefix)] == prefix:
+        answers = rule.get("sequence")
+        if answers:
+            # Answer in order, repeating the last answer once they run out.
+            counter = os.environ["FAKE_BOB_SCENARIO"] + ".count." + str(rule["id"])
+            try:
+                with open(counter, encoding="utf-8") as handle:
+                    seen = int(handle.read() or 0)
+            except OSError:
+                seen = 0
+            with open(counter, "w", encoding="utf-8") as handle:
+                handle.write(str(seen + 1))
+            rule = dict(rule)
+            rule.update(answers[min(seen, len(answers) - 1)])
         time.sleep(rule.get("sleep", 0))
         sys.stdout.write(rule.get("stdout", ""))
         sys.stderr.write(rule.get("stderr", ""))
@@ -121,6 +134,27 @@ class FakeBob:
                 "exit": exit,
                 "sleep": sleep,
             }
+        )
+        self._save()
+        return self
+
+    def respond_sequence(
+        self, argv: Sequence[str], answers: Sequence[Mapping[str, Any]]
+    ) -> FakeBob:
+        """Answer calls matching ``argv`` with ``answers`` in order.
+
+        Each answer takes ``fixture``, ``stdout``, ``stderr``, and ``exit``;
+        the last one repeats once the list runs out.
+        """
+        resolved = []
+        for answer in answers:
+            item = {key: value for key, value in answer.items() if key != "fixture"}
+            if "fixture" in answer:
+                item["stdout"] = fixture_text(str(answer["fixture"]))
+            resolved.append(item)
+        self._rules = [rule for rule in self._rules if rule["argv"] != list(argv)]
+        self._rules.append(
+            {"argv": list(argv), "id": len(self._rules), "sequence": resolved}
         )
         self._save()
         return self

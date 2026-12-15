@@ -1,30 +1,54 @@
 {
-  "ok": true,
-  "schema_version": 1,
-  "changed": true,
-  "task": "bob.md#^gkeep-images",
-  "block_id": "gkeep-images",
-  "lane": "in_progress",
-  "lane_raised": true,
-  "replaced": null,
-  "agent": {
-    "stem": "bob-cli-k3",
-    "path": "agents/2026/bob-cli-k3.md",
+  "agent_note": {
     "agent": "bob-cli-k3",
-    "run": "20261214183300",
-    "task": "[[bob#^gkeep-images]]",
-    "project": "bob-cli",
-    "mode": "manual",
-    "origin": "bind",
-    "state": "running",
-    "state_since": "2026-12-14T18:33:00-05:00",
-    "model": "claude/opus",
-    "host": "athena",
-    "launched_at": "2026-12-14T18:33:00-05:00",
     "ended_at": null,
+    "evidence": 0,
+    "evidence_items": [],
+    "evidence_reported": false,
+    "host": "athena",
+    "launched_at": "2026-12-14T18:33:00+00:00",
+    "mode": "direct",
+    "model": "opus",
+    "no_evidence": null,
+    "origin": "bind",
     "outcome": null,
+    "parent": "[[bob]]",
+    "path": "agents/2026/bob-cli-k3.md",
+    "project": "bob-cli",
+    "run": "20261214183300",
+    "state": "running",
+    "state_since": "2026-12-14T18:33:00+00:00",
+    "stem": "bob-cli-k3",
     "summary": null,
-    "verify": null,
-    "evidence": 0
-  }
+    "task": "[[bob#^gkeep-images]]",
+    "terminal": false,
+    "timeline": [
+      {
+        "at": "2026-12-14 18:33",
+        "text": "running · picked up on athena"
+      }
+    ],
+    "verify": null
+  },
+  "block_id": "gkeep-images",
+  "block_id_minted": false,
+  "changed": true,
+  "consumed_tags": [
+    "#agent"
+  ],
+  "digest": "f0182fd526d7",
+  "digest_before": "234ada6d5833",
+  "lane": "in_progress",
+  "lane_before": "ready",
+  "lane_raised": true,
+  "line": 10,
+  "link": "[[agents/2026/bob-cli-k3|🤖 bob-cli-k3]]",
+  "note_created": true,
+  "ok": true,
+  "path": "bob.md",
+  "replaced": null,
+  "schema_version": 1,
+  "task": "bob.md#^gkeep-images",
+  "task_link": "[[bob#^gkeep-images]]",
+  "work_log": "*2026-12-14 18:33* — 🤖 bob-cli-k3 picked up on athena"
 }

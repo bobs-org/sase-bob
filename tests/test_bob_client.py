@@ -105,8 +105,9 @@ def test_requests(fake_bob: FakeBob) -> None:
     assert report.schema_version == 1
     assert [r.locator for r in report.requests] == [
         "bob.md#^gkeep-images",
-        "sase.md#^tui-crash",
-        "inbox.md@1a2b3c4d",
+        "bob.md#^bridge",
+        "bob.md@370b9c67",
+        "bob.md#^apps",
     ]
     assert fake_bob.argvs() == [["agents", "requests", "-f", "json"]]
 
@@ -120,24 +121,35 @@ def test_request_for_task(fake_bob: FakeBob) -> None:
     ]
 
 
-def test_request_for_task_accepts_a_single_object(fake_bob: FakeBob) -> None:
+def test_request_for_task_reads_the_request_object(fake_bob: FakeBob) -> None:
     single = fixture_json("agents_requests_task.json")
-    single["request"] = single.pop("requests")[0]
+    assert set(single) >= {"request", "warnings"}
     fake_bob.respond(["agents", "requests"], stdout=json.dumps(single))
-    assert _client().request_for_task("x").locator == "bob.md#^gkeep-images"
+    request = _client().request_for_task("x")
+    assert request.locator == "bob.md#^gkeep-images"
+    assert request.digest == single["request"]["digest"]
 
 
-def test_request_for_task_must_be_one(fake_bob: FakeBob) -> None:
+def test_request_for_task_needs_a_request_object(fake_bob: FakeBob) -> None:
     fake_bob.respond(["agents", "requests"], fixture="agents_requests.json")
-    with pytest.raises(BobContractError, match="exactly one task, got 3"):
+    with pytest.raises(BobContractError, match="no `request` object"):
         _client().request_for_task("x")
+
+
+def test_request_for_task_bad_locator(fake_bob: FakeBob) -> None:
+    fake_bob.respond(
+        ["agents", "requests"], fixture="error_invalid_locator.json", exit=2
+    )
+    with pytest.raises(BobCommandError) as excinfo:
+        _client().request_for_task("[[bob#gkeep-images]]")
+    assert excinfo.value.error_code == "invalid_locator"
 
 
 def test_list_agents(fake_bob: FakeBob) -> None:
     fake_bob.modern()
     agents = _client().list_agents()
-    assert [a.stem for a in agents.active] == ["bob-cli-k3", "beads-2-6"]
-    assert agents.count_by_state() == {"failed": 1, "review": 1, "running": 2}
+    assert [a.stem for a in agents.active] == ["bob-cli-k3"]
+    assert agents.count_by_state() == {"failed": 1, "review": 1, "running": 1}
     assert fake_bob.argvs() == [["agents", "list", "-f", "json"]]
 
 
@@ -161,7 +173,7 @@ def test_bind_sends_every_given_flag(fake_bob: FakeBob) -> None:
     result = _client().bind(
         task="bob:gkeep-images",
         agent="bob-cli-k3",
-        expect="5c1d9e0a7b3f4e21",
+        expect="234ada6d5833",
         run="20261214183300",
         host="athena",
         model="claude/opus",
@@ -180,7 +192,7 @@ def test_bind_sends_every_given_flag(fake_bob: FakeBob) -> None:
             "--agent",
             "bob-cli-k3",
             "--expect",
-            "5c1d9e0a7b3f4e21",
+            "234ada6d5833",
             "--run",
             "20261214183300",
             "--host",
@@ -212,7 +224,7 @@ def test_bind_refusal_carries_bobs_error(fake_bob: FakeBob) -> None:
     error = excinfo.value
     assert error.returncode == 2
     assert error.error_code == "task_closed"
-    assert "bind refuses closed tasks" in error.message
+    assert "only a live task can be bound" in error.message
 
 
 def test_bind_stale_digest_exits_3(fake_bob: FakeBob) -> None:

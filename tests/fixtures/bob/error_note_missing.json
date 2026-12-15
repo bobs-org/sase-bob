@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": "agent_note_missing",
+    "message": "no agent note named `nobody` under agents/<YYYY>/; binding an agent to a task creates its note"
+  },
+  "ok": false,
+  "schema_version": 1
+}

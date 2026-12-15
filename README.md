@@ -31,10 +31,30 @@ The boundary this repo keeps:
 - **No personal data lives here.** Allowlists, route overrides, and host choices live
   in your own `sase.yml` (chezmoi on Bryan's hosts).
 
+## The `#bob` macro
+
+Hand a Bob task to any SASE agent by naming it in the prompt:
+
+```text
+#bob(bob:gkeep-images) Fix this, and keep the old path working.
+#bob:`[[bob#^gkeep-images]]` Fix this.
+```
+
+The macro binds the launching agent to the task with `bob agents bind` (a link on the
+task's own line to a Bob-owned agent note), quotes the task into the prompt as data,
+and asks the agent to end with a `bob-return` block. After the run, it records that
+block on the agent note with `bob agents update`, or marks the note `failed` if the run
+ended without a response. A research swarm binds once, through its `.final` member.
+
+The macro never blocks a launch: if bob is missing, the vault is absent, or the task is
+closed, the agent runs unbound and the problem goes to a local journal that
+`sase bob status` and `sase bob doctor` surface. See [docs/macro.md](docs/macro.md)
+for the argument forms, the return block, the state mapping, and the fan-out rule.
+
 ## Commands
 
 ```bash
-sase bob status          # bob + version, contract versions, vault, config, bound agents
+sase bob status          # bob + version, contracts, vault, config, bound agents, macro
 sase bob doctor          # every status check plus a requests probe, with a hint per problem
 sase bob status -f json  # the same report as JSON (schema_version 1)
 ```
@@ -43,8 +63,8 @@ Both commands are read-only. `status` always exits 0. `doctor` is report-only (i
 never fixes anything) and exits 1 when any check is an error, so scripts can gate on
 it. Running `sase bob` with no command runs `status`.
 
-Later phases add the `#bob(<locator>)` macro and `sase bob bind`, `refresh`, and
-`scan --dry-run`.
+Both also report `#bob` macro problems from the last 7 days as a warning. Later phases
+add `sase bob bind`, `refresh`, and `scan --dry-run`.
 
 ## Configuration
 
@@ -71,7 +91,8 @@ that path.
 bob-sase reads five `bob agents` JSON contracts, all at `schema_version: 1`:
 `requests`, `list`, `show`, `bind`, and `update`. Every answer's `schema_version` is
 checked; an unsupported one raises an error that names the release to install. See
-[docs/bob-contracts.md](docs/bob-contracts.md) for the fields bob-sase reads.
+[docs/bob-contracts.md](docs/bob-contracts.md) for the fields bob-sase reads, and
+`tools/record_bob_fixtures.py` to re-record the test fixtures from a real bob.
 
 The `bob agents` noun first ships in bob-cli 0.10.0. Against an older bob,
 `sase bob doctor` says so and names the release to install.

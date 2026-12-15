@@ -1,8 +1,8 @@
 {
-  "ok": false,
-  "schema_version": 1,
   "error": {
     "code": "task_closed",
-    "message": "task bob.md#^done-thing is closed ([x]); bind refuses closed tasks"
-  }
+    "message": "the task at bob.md line 21 is done; only a live task can be bound"
+  },
+  "ok": false,
+  "schema_version": 1
 }

@@ -45,8 +45,8 @@ Issues = "https://github.com/bobs-org/bob-sase/issues"
 [project.entry-points."sase_commands"]
 bob = "bob_sase.cli"
 
-# Macro workflows live in src/bob_sase/macros/ (the `#bob(...)` macro lands in
-# the bind-macro phase).
+# Macro workflows live in src/bob_sase/macros/: bob.yml is the `#bob(...)` macro
+# (docs/macro.md).
 [project.entry-points."sase_macros"]
 bob_sase = "bob_sase"
 

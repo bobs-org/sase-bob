@@ -1,126 +1,228 @@
 {
+  "count": 4,
+  "eligible": 3,
   "ok": true,
-  "schema_version": 1,
   "requests": [
     {
-      "locator": "bob.md#^gkeep-images",
+      "agent_links": [],
       "block_id": "gkeep-images",
-      "digest": "5c1d9e0a7b3f4e21",
-      "lane": "ready",
       "blocked_reason": null,
+      "digest": "234ada6d5833",
       "eligible": true,
+      "flags": {
+        "gmail": false,
+        "prj_line": false,
+        "recurring": false
+      },
+      "lane": "ready",
+      "line": 10,
+      "locator": "bob.md#^gkeep-images",
       "mode": "agent",
-      "residence": "bob.md",
       "parent_chain": [
         {
-          "stem": "bob",
           "kind": "project",
+          "path": "bob.md",
           "project_name_aliases": [
             "bob-cli"
           ],
-          "sase_project": "bob-cli"
+          "sase_project": "bob-cli",
+          "stem": "bob"
         },
         {
-          "stem": "dev",
-          "kind": "area",
+          "kind": "project",
+          "path": "dev.md",
           "project_name_aliases": [],
-          "sase_project": null
+          "sase_project": null,
+          "stem": "dev"
         }
       ],
+      "residence": "bob.md",
       "snapshot": {
-        "title": "Fix images from Google Keep!",
-        "reqs": [
-          {
-            "n": 1,
-            "text": "The image should be rendered (like `%c` does)"
-          },
-          {
-            "n": 2,
-            "text": "`Z` should work on that line"
-          }
-        ],
-        "notes": [
-          {
-            "stamp": "2026-12-14 18:20",
-            "text": "Seen on the Mac too #task [k:: v]"
-          }
-        ],
         "images": [
           "img/gkeep-20261214-1.png"
-        ]
-      },
-      "flags": {
-        "gmail": false,
-        "recurring": false,
-        "prj_line": false
-      },
-      "agent_links": []
-    },
-    {
-      "locator": "sase.md#^tui-crash",
-      "block_id": "tui-crash",
-      "digest": "a0b1c2d3e4f50617",
-      "lane": "blocked",
-      "blocked_reason": "waits on [[sase#^core-bump]]",
-      "eligible": false,
-      "mode": "agent_plan",
-      "residence": "sase.md",
-      "parent_chain": [
-        {
-          "stem": "sase",
-          "kind": "project",
-          "project_name_aliases": [],
-          "sase_project": "sase"
-        }
-      ],
-      "snapshot": {
-        "title": "TUI crashes on resize",
-        "reqs": [],
-        "notes": [],
-        "images": []
-      },
-      "flags": {
-        "gmail": false,
-        "recurring": false,
-        "prj_line": false
-      },
-      "agent_links": []
-    },
-    {
-      "locator": "inbox.md@1a2b3c4d",
-      "block_id": null,
-      "digest": "77e1f00dbaadf00d",
-      "lane": "in_progress",
-      "blocked_reason": null,
-      "eligible": true,
-      "mode": "agent",
-      "residence": "inbox.md",
-      "parent_chain": [
-        {
-          "stem": "inbox",
-          "kind": "inbox",
-          "project_name_aliases": [],
-          "sase_project": null
-        }
-      ],
-      "snapshot": {
-        "title": "Reply to the landlord",
-        "reqs": [
-          "Attach the lease"
         ],
         "notes": [
-          "Due Friday"
+          {
+            "depth": 1,
+            "signer": null,
+            "stamp": null,
+            "text": "The image should be rendered (like `%c` does)! ![[img/gkeep-20261214-1.png]]"
+          },
+          {
+            "depth": 1,
+            "signer": null,
+            "stamp": "2026-12-14 18:20",
+            "text": "Seen on the Mac too"
+          }
         ],
-        "images": []
+        "reqs": [
+          {
+            "depth": 1,
+            "n": 1,
+            "path": "1",
+            "state": "pending",
+            "text": "render the image inline"
+          },
+          {
+            "depth": 1,
+            "n": 2,
+            "path": "2",
+            "state": "pending",
+            "text": "make `Z` work on that line"
+          }
+        ],
+        "title": "Fix images from Google Keep!"
       },
+      "status_symbol": " "
+    },
+    {
+      "agent_links": [],
+      "block_id": "bridge",
+      "blocked_reason": "unknown",
+      "digest": "d3d0f324c37d",
+      "eligible": false,
+      "flags": {
+        "gmail": false,
+        "prj_line": false,
+        "recurring": false
+      },
+      "lane": "blocked",
+      "line": 16,
+      "locator": "bob.md#^bridge",
+      "mode": "agent_plan",
+      "parent_chain": [
+        {
+          "kind": "project",
+          "path": "bob.md",
+          "project_name_aliases": [
+            "bob-cli"
+          ],
+          "sase_project": "bob-cli",
+          "stem": "bob"
+        },
+        {
+          "kind": "project",
+          "path": "dev.md",
+          "project_name_aliases": [],
+          "sase_project": null,
+          "stem": "dev"
+        }
+      ],
+      "residence": "bob.md",
+      "snapshot": {
+        "images": [],
+        "notes": [],
+        "reqs": [],
+        "title": "Ship the bridge"
+      },
+      "status_symbol": "?"
+    },
+    {
+      "agent_links": [
+        {
+          "alias": "🤖 sase-x7",
+          "stem": "sase-x7",
+          "target": "agents/2026/sase-x7"
+        }
+      ],
+      "block_id": null,
+      "blocked_reason": null,
+      "digest": "881d5038556f",
+      "eligible": true,
       "flags": {
         "gmail": true,
-        "recurring": false,
-        "prj_line": false
+        "prj_line": false,
+        "recurring": false
       },
-      "agent_links": [
-        "agents/2026/sase-x7"
-      ]
+      "lane": "ready",
+      "line": 17,
+      "locator": "bob.md@370b9c67",
+      "mode": "agent",
+      "parent_chain": [
+        {
+          "kind": "project",
+          "path": "bob.md",
+          "project_name_aliases": [
+            "bob-cli"
+          ],
+          "sase_project": "bob-cli",
+          "stem": "bob"
+        },
+        {
+          "kind": "project",
+          "path": "dev.md",
+          "project_name_aliases": [],
+          "sase_project": null,
+          "stem": "dev"
+        }
+      ],
+      "residence": "bob.md",
+      "snapshot": {
+        "images": [],
+        "notes": [
+          {
+            "depth": 1,
+            "signer": null,
+            "stamp": null,
+            "text": "Due Friday"
+          }
+        ],
+        "reqs": [
+          {
+            "depth": 1,
+            "n": 1,
+            "path": "1",
+            "state": "pending",
+            "text": "Attach the lease"
+          }
+        ],
+        "title": "Reply to the landlord [[mail/2026/lease]]"
+      },
+      "status_symbol": " "
+    },
+    {
+      "agent_links": [],
+      "block_id": "apps",
+      "blocked_reason": null,
+      "digest": "93058c83752a",
+      "eligible": true,
+      "flags": {
+        "gmail": false,
+        "prj_line": false,
+        "recurring": false
+      },
+      "lane": "ready",
+      "line": 20,
+      "locator": "bob.md#^apps",
+      "mode": "agent_research",
+      "parent_chain": [
+        {
+          "kind": "project",
+          "path": "bob.md",
+          "project_name_aliases": [
+            "bob-cli"
+          ],
+          "sase_project": "bob-cli",
+          "stem": "bob"
+        },
+        {
+          "kind": "project",
+          "path": "dev.md",
+          "project_name_aliases": [],
+          "sase_project": null,
+          "stem": "dev"
+        }
+      ],
+      "residence": "bob.md",
+      "snapshot": {
+        "images": [],
+        "notes": [],
+        "reqs": [],
+        "title": "Compare note-taking apps"
+      },
+      "status_symbol": " "
     }
-  ]
+  ],
+  "schema_version": 1,
+  "warnings": []
 }

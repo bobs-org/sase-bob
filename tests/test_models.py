@@ -28,32 +28,53 @@ def _request(index: int = 0) -> dict[str, Any]:
 
 def test_requests_report_parses_the_fixture() -> None:
     report = RequestsReport.from_json(fixture_json("agents_requests.json"), 1)
-    gkeep, blocked, gmail = report.requests
+    gkeep, blocked, gmail, research = report.requests
+    assert report.warnings == ()
 
     assert gkeep.mode == "agent"
     assert gkeep.eligible is True
+    assert gkeep.line == 10
     assert gkeep.snapshot.title == "Fix images from Google Keep!"
     assert gkeep.snapshot.reqs == (
-        TaskReq(1, "The image should be rendered (like `%c` does)"),
-        TaskReq(2, "`Z` should work on that line"),
+        TaskReq(1, "render the image inline", path="1", depth=1, state="pending"),
+        TaskReq(2, "make `Z` work on that line", path="2", depth=1, state="pending"),
     )
     assert gkeep.snapshot.notes == (
-        TaskNote("Seen on the Mac too #task [k:: v]", "2026-12-14 18:20"),
+        TaskNote(
+            "The image should be rendered (like `%c` does)! "
+            "![[img/gkeep-20261214-1.png]]"
+        ),
+        TaskNote("Seen on the Mac too", stamp="2026-12-14 18:20"),
     )
     assert gkeep.snapshot.images == ("img/gkeep-20261214-1.png",)
     assert [entry.stem for entry in gkeep.parent_chain] == ["bob", "dev"]
     assert gkeep.parent_chain[0].sase_project == "bob-cli"
     assert gkeep.parent_chain[0].project_name_aliases == ("bob-cli",)
+    assert gkeep.parent_chain[1].path == "dev.md"
 
+    assert blocked.lane == "blocked"
     assert blocked.eligible is False
-    assert blocked.blocked_reason == "waits on [[sase#^core-bump]]"
+    assert blocked.blocked_reason == "unknown"
     assert blocked.mode == "agent_plan"
 
     assert gmail.block_id is None
     assert gmail.flags.gmail is True
     assert gmail.agent_links == ("agents/2026/sase-x7",)
-    assert gmail.snapshot.reqs == (TaskReq(1, "Attach the lease"),)
+    assert gmail.snapshot.reqs == (
+        TaskReq(1, "Attach the lease", path="1", depth=1, state="pending"),
+    )
     assert gmail.snapshot.notes == (TaskNote("Due Friday"),)
+
+    assert research.mode == "agent_research"
+
+
+def test_snapshot_items_may_be_bare_strings() -> None:
+    data = _request()
+    data["snapshot"]["reqs"] = ["first", "second"]
+    data["snapshot"]["notes"] = ["a note"]
+    snapshot = AgentRequest.from_json(data).snapshot
+    assert snapshot.reqs == (TaskReq(1, "first"), TaskReq(2, "second"))
+    assert snapshot.notes == (TaskNote("a note"),)
 
 
 def test_extra_fields_are_kept_raw() -> None:
@@ -118,18 +139,21 @@ def test_requests_must_be_a_list() -> None:
 
 def test_agent_list_and_states() -> None:
     agents = AgentList.from_json(fixture_json("agents_list.json"), 1)
-    running, _, review, failed = agents.agents
+    running, review, failed = agents.agents
     assert running.is_active and running.is_known_state
+    assert running.terminal is False
     assert not review.is_active
+    assert review.terminal is True
     assert review.evidence == 3
-    assert failed.ended_at == "2026-12-12T12:40:00-05:00"
+    assert failed.state == "failed"
+    assert agents.warnings == ()
     unknown = AgentList.from_json(fixture_json("agents_list_unknown_state.json"), 1)
     assert not unknown.agents[0].is_known_state
     assert not unknown.agents[0].is_active
 
 
 def test_agent_note_evidence_must_be_a_count() -> None:
-    data = fixture_json("agents_show.json")["agent"]
+    data = fixture_json("agents_show.json")["agent_note"]
     data["evidence"] = True
     with pytest.raises(BobContractError, match="evidence: expected a whole number"):
         AgentNote.from_json(data)
@@ -138,7 +162,7 @@ def test_agent_note_evidence_must_be_a_count() -> None:
 
 
 def test_agent_note_empty_strings_read_as_null() -> None:
-    data = fixture_json("agents_show.json")["agent"]
+    data = fixture_json("agents_show.json")["agent_note"]
     data["summary"] = ""
     assert AgentNote.from_json(data).summary is None
 
@@ -150,10 +174,26 @@ def test_bind_and_update_results() -> None:
         "gkeep-images",
         "in_progress",
     )
+    assert (bind.changed, bind.lane_before, bind.lane_raised) == (True, "ready", True)
     assert bind.replaced is None
+    assert bind.note_created is True
+    assert bind.link == "[[agents/2026/bob-cli-k3|🤖 bob-cli-k3]]"
+    assert bind.agent.stem == "bob-cli-k3"
+    assert bind.agent.state == "running"
+    replay = BindResult.from_json(fixture_json("agents_bind_replay.json"), 1)
+    assert replay.changed is False
+
     update = UpdateResult.from_json(fixture_json("agents_update.json"), 1)
+    assert (update.state_before, update.state) == ("running", "review")
     assert update.agent.outcome == "done"
+    assert update.agent.evidence_items == (
+        "abc1234",
+        "https://github.com/bobs-org/bob-cli/pull/7",
+    )
+    assert update.stale_run is False
     with pytest.raises(BobContractError, match="task"):
-        BindResult.from_json({"agent": fixture_json("agents_show.json")["agent"]}, 1)
-    with pytest.raises(BobContractError, match="agent: expected a JSON object"):
+        BindResult.from_json(
+            {"agent_note": fixture_json("agents_show.json")["agent_note"]}, 1
+        )
+    with pytest.raises(BobContractError, match="agent_note: expected a JSON object"):
         UpdateResult.from_json({"changed": True}, 1)

@@ -181,15 +181,12 @@ class BobClient:
     def request_for_task(self, locator: str) -> AgentRequest:
         """``bob agents requests --task <locator>``: one task, tagged or not."""
         data, _ = self._run_json("agents requests", ("--task", locator))
-        if "request" in data:
-            return AgentRequest.from_json(data["request"], "request")
-        report = RequestsReport.from_json(data, 0)
-        if len(report.requests) != 1:
+        if "request" not in data:
             raise BobContractError(
-                "`bob agents requests --task` must answer exactly one task, got "
-                f"{len(report.requests)}"
+                "`bob agents requests --task -f json` has no `request` object",
+                hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
             )
-        return report.requests[0]
+        return AgentRequest.from_json(data["request"], "request")
 
     def list_agents(self) -> AgentList:
         """``bob agents list``: every agent note in the vault."""
@@ -199,7 +196,7 @@ class BobClient:
     def show_agent(self, stem: str) -> AgentNote:
         """``bob agents show --agent <stem>``."""
         data, _ = self._run_json("agents show", ("--agent", stem))
-        return AgentNote.from_json(data.get("agent"), "agent")
+        return AgentNote.from_json(data.get("agent_note"), "agent_note")
 
     # ------------------------------------------------------------------ #
     # Write verbs (bob performs every vault write)

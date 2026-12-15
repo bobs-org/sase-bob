@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": "task_not_found",
+    "message": "no task with block ID ^nope in bob.md"
+  },
+  "ok": false,
+  "schema_version": 1
+}

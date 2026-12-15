@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Re-record ``tests/fixtures/bob/*.json`` from a real ``bob``.
+
+Usage::
+
+    python3 tools/record_bob_fixtures.py --bob /path/to/bob
+
+The script builds a throwaway fixture vault in a temp dir (never the live
+vault: ``BOB_DIR``, ``HOME``, and every bob state path point into the temp
+dir), runs the ``bob agents … -f json`` calls bob-sase reads, and writes each
+answer, pretty-printed, into ``tests/fixtures/bob/``. Clocks are pinned with
+``BOB_NOW`` and ``TZ=UTC`` and the host with ``HOSTNAME=athena``, so two runs
+against the same bob produce identical files.
+
+``agents_list_unknown_state.json`` and ``agents_requests_v2.json`` are
+hand-derived variants (an unknown state, a future schema_version) and are not
+written here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from collections.abc import Sequence
+from pathlib import Path
+
+FIXTURES = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "bob"
+
+DEV_NOTE = """---
+type: "[[project]]"
+---
+# dev
+"""
+
+BOB_NOTE = """---
+type: "[[project]]"
+parent: "[[dev]]"
+project_name_aliases: [bob-cli]
+sase_project: bob-cli
+---
+
+## Tasks
+
+- [ ] #task Fix images from Google Keep! #agent ^gkeep-images
+  - The image should be rendered (like `%c` does)! ![[img/gkeep-20261214-1.png]]
+  - *2026-12-14 18:20* — Seen on the Mac too
+  - [ ] render the image inline
+  - [ ] make `Z` work on that line
+- [ ] #task Bump sase-core first ^core-bump
+- [?] #task Ship the bridge #agent_plan [dependsOn:: core-bump] ^bridge
+- [ ] #task Reply to the landlord #agent [[mail/2026/lease]] [[agents/2026/sase-x7|🤖 sase-x7]]
+  - Due Friday
+  - [ ] Attach the lease
+- [ ] #task Compare note-taking apps #agent_research ^apps
+- [x] #task Already done #agent ^finished
+"""  # noqa: E501
+
+
+class Recorder:
+    def __init__(self, bob: str, root: Path, out: Path) -> None:
+        self.bob = bob
+        self.root = root
+        self.vault = root / "vault"
+        self.out = out
+        self.exits: dict[str, int] = {}
+
+    def setup(self) -> None:
+        (self.vault / "img").mkdir(parents=True)
+        (self.vault / "mail" / "2026").mkdir(parents=True)
+        (self.root / "home").mkdir()
+        (self.vault / "img" / "gkeep-20261214-1.png").write_bytes(b"png")
+        (self.vault / "mail" / "2026" / "lease.md").write_text("# lease thread\n")
+        (self.vault / "dev.md").write_text(DEV_NOTE)
+        (self.vault / "bob.md").write_text(BOB_NOTE)
+
+    def run(
+        self, name: str | None, now: str, args: Sequence[str], *, keep: bool = True
+    ) -> dict[str, object]:
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(self.root / "home"),
+            "BOB_DIR": str(self.vault),
+            "BOB_NOW": now,
+            "TZ": "UTC",
+            "NO_COLOR": "1",
+            "HOSTNAME": "athena",
+            "BOB_VAULT_SYNC_LOCK_FILE": str(self.root / "vault.lock"),
+            "BOB_VAULT_SYNC_STATE_FILE": str(self.root / "sync.json"),
+            "XDG_STATE_HOME": str(self.root / "state"),
+        }
+        proc = subprocess.run(
+            [self.bob, "agents", *args, "-f", "json"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        try:
+            payload: dict[str, object] = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            sys.exit(f"bob agents {' '.join(args)}: no JSON\n{proc.stderr}")
+        if name is not None:
+            self.exits[name] = proc.returncode
+            if keep:
+                text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+                (self.out / f"{name}.json").write_text(text, encoding="utf-8")
+        return payload
+
+    def record(self) -> None:
+        t0 = "2026-12-14 18:33"
+        bind_k3 = ["bind", "-t", "bob:gkeep-images", "-a", "bob-cli-k3"]
+        run_k3 = ["-r", "20261214183300"]
+        self.run("agents_list_empty", t0, ["list"])
+        requests = self.run("agents_requests", t0, ["requests"])
+        task = self.run(
+            "agents_requests_task", t0, ["requests", "-t", "bob:gkeep-images"]
+        )
+        digest = task["request"]["digest"]  # type: ignore[index]
+        self.run("error_digest_mismatch", t0, [*bind_k3, *run_k3, "-e", "0" * 12])
+        self.run(
+            "error_task_closed",
+            t0,
+            ["bind", "-t", "bob:finished", "-a", "bob-cli-k3", *run_k3],
+        )
+        self.run(
+            "error_task_not_found",
+            t0,
+            ["bind", "-t", "bob:nope", "-a", "bob-cli-k3", *run_k3],
+        )
+        self.run(
+            "error_invalid_locator", t0, ["requests", "-t", "[[bob#gkeep-images]]"]
+        )
+        facts = ["-M", "opus", "-p", "bob-cli"]
+        self.run("agents_bind", t0, [*bind_k3, *run_k3, "-e", str(digest), *facts])
+        self.run("agents_bind_replay", t0, [*bind_k3, *run_k3, *facts])
+        self.run(
+            "error_agent_run_bound",
+            t0,
+            ["bind", "-t", "bob:apps", "-a", "bob-cli-k3", *run_k3],
+        )
+        self.run("agents_show", t0, ["show", "-a", "bob-cli-k3"])
+
+        # Two more agents in other states, so `list` shows a spread.
+        research = ["-a", "research.6t.final", "-r", "20261214171000"]
+        self.run(
+            None,
+            "2026-12-14 17:10",
+            ["bind", "-t", "bob:apps", *research, "-M", "claude-fable-5", "-p", "dev"],
+        )
+        evidence3 = self._evidence(
+            "ev3.json",
+            [
+                "research:202612/apps/apps__final.md",
+                "abc1234",
+                "https://github.com/bobs-org/bob-cli/pull/7",
+            ],
+        )
+        self.run(
+            None,
+            "2026-12-14 18:05",
+            [
+                "update",
+                *research,
+                *("-s", "review", "-o", "done"),
+                *("-S", "Obsidian still wins", "-v", "Read the final report"),
+                *("-E", f"@{evidence3}"),
+            ],
+        )
+        lease = next(
+            item
+            for item in requests["requests"]  # type: ignore[attr-defined]
+            if item["snapshot"]["title"].startswith("Reply")
+        )
+        x8 = ["-a", "sase-x8", "-r", "20261214120000"]
+        self.run(
+            None,
+            "2026-12-14 12:00",
+            ["bind", "-t", lease["locator"], *x8, "-M", "opus", "-p", "sase"],
+        )
+        self.run(
+            None,
+            "2026-12-14 12:40",
+            ["update", *x8, "-s", "failed", "-e", "agent run failed"],
+        )
+        self.run("agents_list", "2026-12-14 18:40", ["list"])
+
+        evidence2 = self._evidence(
+            "ev2.json", ["abc1234", "https://github.com/bobs-org/bob-cli/pull/7"]
+        )
+        update_k3 = ["update", "-a", "bob-cli-k3", *run_k3, "-s", "review"]
+        update_k3 += ["-o", "done", "-S", "Pictures copy into img/"]
+        update_k3 += ["-v", "Run bob gkeep pull on a note with a picture"]
+        update_k3 += ["-E", f"@{evidence2}"]
+        self.run("agents_update", "2026-12-14 19:05", update_k3)
+        self.run("agents_update_replay", "2026-12-14 19:06", update_k3)
+        self.run(
+            "error_note_missing",
+            t0,
+            ["update", "-a", "nobody", "-r", "x", "-s", "failed"],
+        )
+        self.run(
+            "error_state_regression",
+            "2026-12-14 19:10",
+            ["update", "-a", "bob-cli-k3", *run_k3, "-s", "running"],
+        )
+
+    def _evidence(self, name: str, items: list[str]) -> Path:
+        path = self.root / name
+        path.write_text(json.dumps({"evidence": items}), encoding="utf-8")
+        return path
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(__doc__ or "").strip().splitlines()[0]
+    )
+    parser.add_argument("--bob", required=True, help="the bob executable to record")
+    parser.add_argument(
+        "--out", type=Path, default=FIXTURES, help=f"output dir (default: {FIXTURES})"
+    )
+    args = parser.parse_args(argv)
+    bob = os.path.abspath(args.bob)
+    args.out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="bob-sase-fixture-vault-") as tmp:
+        recorder = Recorder(bob, Path(tmp), args.out)
+        recorder.setup()
+        recorder.record()
+    version = subprocess.run(
+        [bob, "--version"], capture_output=True, text=True, check=False
+    ).stdout.strip()
+    print(f"recorded with {version}:")
+    for name, code in recorder.exits.items():
+        print(f"  {name}.json (exit {code})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -38,9 +38,9 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
         help="Show bob, its contract versions, the vault, config, and bound agents",
         description=(
             "Show the bob executable and version, the bob JSON contract versions "
-            "bob-sase reads, the vault path, the bob_sase config, and how many "
-            "bound agents have not yet returned. Read-only. Running `sase bob` "
-            "with no command runs this."
+            "bob-sase reads, the vault path, the bob_sase config, how many "
+            "bound agents have not yet returned, and recent #bob macro problems. "
+            "Read-only. Running `sase bob` with no command runs this."
         ),
     )
     _add_format(status)
@@ -148,6 +148,10 @@ def _print_status(report: HealthReport, out: TextIO) -> None:
             line += f" ({detail})"
         line += f" · {_plural(len(report.agents.agents), 'agent note')}"
         rows.append(("bound", line))
+
+    macro = _check(report, "macro.journal")
+    if macro is not None:
+        rows.append(("macro", f"{_GLYPHS[macro.status]} {macro.summary}"))
 
     out.write(f"bob-sase {__version__}\n")
     width = max(len(label) for label, _ in rows)

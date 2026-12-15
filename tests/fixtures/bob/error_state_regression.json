@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "state_regression",
+    "message": "agents/2026/bob-cli-k3.md is already `review`; within one run a terminal state never returns to `running`"
+  },
+  "ok": false,
+  "path": "agents/2026/bob-cli-k3.md",
+  "schema_version": 1
+}

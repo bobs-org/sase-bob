@@ -1,25 +1,48 @@
 {
-  "ok": true,
-  "schema_version": 1,
-  "changed": true,
-  "agent": {
-    "stem": "bob-cli-k3",
-    "path": "agents/2026/bob-cli-k3.md",
+  "agent_note": {
     "agent": "bob-cli-k3",
-    "run": "20261214183300",
-    "task": "[[bob#^gkeep-images]]",
-    "project": "bob-cli",
-    "mode": "manual",
-    "origin": "bind",
-    "state": "review",
-    "state_since": "2026-12-14T18:33:00-05:00",
-    "model": "claude/opus",
+    "ended_at": "2026-12-14T19:05:00+00:00",
+    "evidence": 2,
+    "evidence_items": [
+      "abc1234",
+      "https://github.com/bobs-org/bob-cli/pull/7"
+    ],
+    "evidence_reported": true,
     "host": "athena",
-    "launched_at": "2026-12-14T18:33:00-05:00",
-    "ended_at": "2026-12-14T19:05:00-05:00",
+    "launched_at": "2026-12-14T18:33:00+00:00",
+    "mode": "direct",
+    "model": "opus",
+    "no_evidence": null,
+    "origin": "bind",
     "outcome": "done",
-    "summary": "Rendered Keep images inline",
-    "verify": "Open bob.md and press Z on the task",
-    "evidence": 2
-  }
+    "parent": "[[bob]]",
+    "path": "agents/2026/bob-cli-k3.md",
+    "project": "bob-cli",
+    "run": "20261214183300",
+    "state": "review",
+    "state_since": "2026-12-14T19:05:00+00:00",
+    "stem": "bob-cli-k3",
+    "summary": "Pictures copy into img/",
+    "task": "[[bob#^gkeep-images]]",
+    "terminal": true,
+    "timeline": [
+      {
+        "at": "2026-12-14 18:33",
+        "text": "running · picked up on athena"
+      },
+      {
+        "at": "2026-12-14 19:05",
+        "text": "review"
+      }
+    ],
+    "verify": "Run bob gkeep pull on a note with a picture"
+  },
+  "changed": true,
+  "events_added": 1,
+  "ok": true,
+  "path": "agents/2026/bob-cli-k3.md",
+  "schema_version": 1,
+  "stale_run": false,
+  "state": "review",
+  "state_before": "running"
 }

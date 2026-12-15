@@ -1,0 +1,523 @@
+"""The ``#bob(<locator>)`` macro's host-side steps.
+
+``bob_sase/macros/bob.yml`` calls these from ``python:`` workflow steps:
+
+- :func:`bind_step` (pre-step) reads the task, binds the launching agent with
+  ``bob agents bind``, and renders the prompt part;
+- :func:`record_step` (post-step) reads the agent's ``bob-return`` block and
+  records it with ``bob agents update``;
+- :func:`failure_step` (``finally`` post-step) marks the agent note ``failed``
+  when the run ends without a return.
+
+**Never block, never fail.** Each step prints exactly one JSON object (its
+step output) and returns normally, whatever happens. If bob is missing, the
+vault is absent, the locator is bad, or the task is closed, the agent still
+runs, unbound, and the problem goes to the local journal
+(:mod:`bob_sase.journal`), which ``sase bob status`` and ``sase bob doctor``
+surface. The model is never rerun to deliver a result.
+
+Only bob writes the vault: these steps call ``bob`` verbs through
+:class:`~bob_sase.bob_client.BobClient` and nothing else.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final, TextIO
+
+from bob_sase import fanout, journal
+from bob_sase.bob_client import BobClient
+from bob_sase.errors import (
+    BobAgentsUnavailableError,
+    BobCommandError,
+    BobContractError,
+    BobNotFoundError,
+    BobSaseError,
+)
+from bob_sase.launch import LaunchFacts, resolve_launch
+from bob_sase.models import AgentRequest, BindResult
+from bob_sase.paths import vault_dir
+from bob_sase.prompt import render_prompt_part
+from bob_sase.returns import read_return, settle
+
+#: Each ``bob`` call a macro step makes gets this long before it gives up.
+BOB_TIMEOUT_SECONDS: Final = 30.0
+#: The event a ``failed`` agent note's timeline gets.
+FAILED_EVENT: Final = "run ended without a return"
+#: SASE's workflow state while a run waits on a staged review (not a failure).
+SUSPENDED_STATUS: Final = "waiting_hitl"
+
+#: Default hints for journal errors, by step.
+_HINTS: Final = {
+    "bind": "the agent ran unbound; bind it later with `sase bob bind`",
+    "record": "the agent note was not updated; `sase bob refresh` reconciles it",
+    "failure": "the agent note was not updated; `sase bob refresh` reconciles it",
+}
+
+
+_UNRECORDED: Final = {"recorded": False, "state": "", "reason": "bob-sase error"}
+
+
+@dataclass(frozen=True)
+class _Problem:
+    code: str
+    message: str
+    hint: str | None = None
+
+
+# --------------------------------------------------------------------------- #
+# Pre-step: bind
+# --------------------------------------------------------------------------- #
+
+
+def bind_step(
+    locator: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    client: BobClient | None = None,
+    out: TextIO | None = None,
+) -> dict[str, Any]:
+    """Bind the launching agent to ``locator`` and build the prompt part."""
+    source = dict(os.environ if env is None else env)
+    payload = _guarded(
+        lambda: _bind(locator, source, client),
+        lambda exc: _bind_crash(locator, source, exc),
+        minimal={
+            "bound": False,
+            "agent": "",
+            "stem": "",
+            "run": "",
+            "locator": locator,
+            "reason": "bob-sase error",
+            "prompt": "",
+        },
+    )
+    _emit(payload, out)
+    return payload
+
+
+def _bind(
+    raw_locator: str, env: dict[str, str], client: BobClient | None
+) -> dict[str, Any]:
+    facts = resolve_launch(env)
+    vault = vault_dir(env)
+    locator = normalize_locator(raw_locator)
+    if not locator:
+        problem = _Problem(
+            "invalid_locator",
+            "the #bob macro got no task locator",
+            "write #bob(<note>:<block-id>) or #bob:`[[note#^block-id]]`",
+        )
+        _journal("bind", "error", problem, facts, raw_locator, env=env)
+        return _bind_payload(facts, raw_locator, None, problem, vault)
+
+    client = client or _client(env)
+    request = _read_request(client, locator)
+    if isinstance(request, _Problem):
+        _journal("bind", "error", request, facts, locator, env=env)
+        return _bind_payload(facts, locator, None, request, vault, unread=request)
+
+    if facts.agent is None:
+        nameless = _Problem(
+            "no_agent_name",
+            "no agent name: $SASE_AGENT_NAME is unset and agent_meta.json has none",
+            "launch through SASE so the agent is named",
+        )
+        _journal("bind", "error", nameless, facts, request.locator, env=env)
+        return _bind_payload(facts, request.locator, request, nameless, vault)
+
+    decision = fanout.decide(facts.agent, facts.clan)
+    if not decision.binds:
+        skipped = _Problem("fanout_member", decision.reason)
+        _journal("bind", "info", skipped, facts, request.locator, env=env)
+        return _bind_payload(facts, request.locator, request, skipped, vault)
+
+    result = _bind_with_retry(client, request, facts, locator)
+    if isinstance(result, _Problem):
+        _journal("bind", "error", result, facts, request.locator, env=env)
+        return _bind_payload(facts, request.locator, request, result, vault)
+
+    note = result.agent
+    detail = f"lane {result.lane_before} -> {result.lane}" if result.lane else ""
+    message = "bound" if result.changed else "already bound (replay)"
+    if result.replaced:
+        message += f", replacing {result.replaced}"
+    _journal(
+        "bind",
+        "ok",
+        _Problem(
+            "bound", f"{message} as {note.stem}{' · ' + detail if detail else ''}"
+        ),
+        facts,
+        result.task,
+        env=env,
+    )
+    return {
+        "bound": True,
+        "agent": facts.agent,
+        "stem": note.stem,
+        "run": note.run or facts.run or facts.agent,
+        "locator": result.task,
+        "reason": message,
+        "prompt": render_prompt_part(
+            locator=result.task,
+            request=request,
+            vault=vault,
+            bound_as=note.agent or facts.agent,
+            ask_return=True,
+        ),
+    }
+
+
+def _read_request(client: BobClient, locator: str) -> AgentRequest | _Problem:
+    try:
+        return client.request_for_task(locator)
+    except BobSaseError as exc:
+        return _problem(exc)
+
+
+def _bind_with_retry(
+    client: BobClient, request: AgentRequest, facts: LaunchFacts, locator: str
+) -> BindResult | _Problem:
+    """Bind under ``--expect``; re-read and retry once if the block just moved."""
+    current = request
+    for attempt in range(2):
+        try:
+            return client.bind(
+                task=current.locator,
+                agent=facts.agent or "",
+                expect=current.digest,
+                run=facts.run,
+                model=facts.model,
+                project=facts.project,
+            )
+        except BobCommandError as exc:
+            if exc.error_code != "digest_mismatch" or attempt > 0:
+                return _problem(exc)
+        except BobSaseError as exc:
+            return _problem(exc)
+        fresh = _read_request(client, locator)
+        if isinstance(fresh, _Problem):
+            return fresh
+        current = fresh
+    return _Problem("digest_mismatch", "the task kept changing while binding")
+
+
+def _bind_payload(
+    facts: LaunchFacts,
+    locator: str,
+    request: AgentRequest | None,
+    problem: _Problem,
+    vault: Path,
+    *,
+    unread: _Problem | None = None,
+) -> dict[str, Any]:
+    return {
+        "bound": False,
+        "agent": facts.agent or "",
+        "stem": "",
+        "run": "",
+        "locator": request.locator if request is not None else locator,
+        "reason": problem.message,
+        "prompt": render_prompt_part(
+            locator=locator,
+            request=request,
+            vault=vault,
+            bound_as=None,
+            ask_return=False,
+            unread_reason=unread.message if unread is not None else None,
+        ),
+    }
+
+
+def _bind_crash(
+    locator: str, env: dict[str, str], exc: BaseException
+) -> dict[str, Any]:
+    facts = _safe_facts(env)
+    problem = _Problem("internal_error", f"bob-sase error: {exc}")
+    _journal("bind", "error", problem, facts, locator, env=env)
+    return _bind_payload(facts, locator, None, problem, vault_dir(env), unread=problem)
+
+
+# --------------------------------------------------------------------------- #
+# Post-steps: record the return, or the failure
+# --------------------------------------------------------------------------- #
+
+
+def record_step(
+    *,
+    stem: str,
+    run: str,
+    locator: str = "",
+    response: str = "",
+    env: Mapping[str, str] | None = None,
+    client: BobClient | None = None,
+    out: TextIO | None = None,
+) -> dict[str, Any]:
+    """Record the agent's ``bob-return`` block on its agent note."""
+    source = dict(os.environ if env is None else env)
+    payload = _guarded(
+        lambda: _record(stem, run, locator, response, source, client),
+        lambda exc: _update_crash("record", stem, run, locator, source, exc),
+        minimal=_UNRECORDED,
+    )
+    _emit(payload, out)
+    return payload
+
+
+def _record(
+    stem: str,
+    run: str,
+    locator: str,
+    response: str,
+    env: dict[str, str],
+    client: BobClient | None,
+) -> dict[str, Any]:
+    if not stem or not run:
+        return {"recorded": False, "state": "", "reason": "the agent was not bound"}
+    facts = resolve_launch(env)
+    settlement = settle(read_return(response))
+    block = settlement.block
+    try:
+        (client or _client(env)).update(
+            agent=stem,
+            run=run,
+            state=settlement.state,
+            outcome=block.outcome if block else None,
+            summary=block.summary if block else None,
+            verify=block.verify if block else None,
+            evidence=block.evidence_payload() if block else None,
+            event=settlement.event,
+        )
+    except BobSaseError as exc:
+        problem = _problem(exc)
+        _journal(
+            "record", "error", problem, facts, locator, env=env, stem=stem, run=run
+        )
+        return {"recorded": False, "state": settlement.state, "reason": problem.message}
+    note = f" ({settlement.event})" if settlement.event else ""
+    _journal(
+        "record",
+        "ok",
+        _Problem("recorded", f"recorded {settlement.state}{note}"),
+        facts,
+        locator,
+        env=env,
+        stem=stem,
+        run=run,
+    )
+    return {
+        "recorded": True,
+        "state": settlement.state,
+        "reason": settlement.event or "",
+    }
+
+
+def failure_step(
+    *,
+    stem: str,
+    run: str,
+    locator: str = "",
+    returned: bool = False,
+    env: Mapping[str, str] | None = None,
+    client: BobClient | None = None,
+    out: TextIO | None = None,
+) -> dict[str, Any]:
+    """Mark the agent note ``failed`` when the run ended without a return.
+
+    This is the workflow's ``finally`` step, so it also runs after a normal
+    return (``returned``), where it does nothing: :func:`record_step` already
+    recorded the return. A run suspended for a staged review has not failed
+    either, so it is left alone.
+    """
+    source = dict(os.environ if env is None else env)
+    payload = _guarded(
+        lambda: _fail(stem, run, locator, returned, source, client),
+        lambda exc: _update_crash("failure", stem, run, locator, source, exc),
+        minimal=_UNRECORDED,
+    )
+    _emit(payload, out)
+    return payload
+
+
+def _fail(
+    stem: str,
+    run: str,
+    locator: str,
+    returned: bool,
+    env: dict[str, str],
+    client: BobClient | None,
+) -> dict[str, Any]:
+    if not stem or not run:
+        return {"recorded": False, "state": "", "reason": "the agent was not bound"}
+    if returned:
+        return {"recorded": False, "state": "", "reason": "the agent returned"}
+    facts = resolve_launch(env)
+    if _suspended(facts.artifacts_dir):
+        skipped = _Problem("suspended", "the run is waiting on a review; not failed")
+        _journal(
+            "failure", "info", skipped, facts, locator, env=env, stem=stem, run=run
+        )
+        return {"recorded": False, "state": "", "reason": skipped.message}
+    try:
+        (client or _client(env)).update(
+            agent=stem, run=run, state="failed", event=FAILED_EVENT
+        )
+    except BobSaseError as exc:
+        problem = _problem(exc)
+        _journal(
+            "failure", "error", problem, facts, locator, env=env, stem=stem, run=run
+        )
+        return {"recorded": False, "state": "failed", "reason": problem.message}
+    _journal(
+        "failure",
+        "info",
+        _Problem("failed", f"agent run failed; recorded failed on {stem}"),
+        facts,
+        locator,
+        env=env,
+        stem=stem,
+        run=run,
+    )
+    return {"recorded": True, "state": "failed", "reason": FAILED_EVENT}
+
+
+def _update_crash(
+    step: str,
+    stem: str,
+    run: str,
+    locator: str,
+    env: dict[str, str],
+    exc: BaseException,
+) -> dict[str, Any]:
+    problem = _Problem("internal_error", f"bob-sase error: {exc}")
+    facts = _safe_facts(env)
+    _journal(step, "error", problem, facts, locator, env=env, stem=stem, run=run)
+    return {"recorded": False, "state": "", "reason": problem.message}
+
+
+def _suspended(artifacts_dir: Path | None) -> bool:
+    if artifacts_dir is None:
+        return False
+    try:
+        state = json.loads((artifacts_dir / "workflow_state.json").read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(state, Mapping) and state.get("status") == SUSPENDED_STATUS
+
+
+# --------------------------------------------------------------------------- #
+# Plumbing
+# --------------------------------------------------------------------------- #
+
+
+def normalize_locator(text: str) -> str:
+    """Trim a macro argument down to the locator bob reads.
+
+    bob accepts ``note:block-id``, ``[[note#^block-id]]`` (with or without an
+    alias), ``note#^block-id``, and stable keys; this only strips whitespace,
+    stray backticks, and an embed ``!`` so a pasted link works as-is.
+    """
+    value = text.strip().strip("`").strip()
+    if value.startswith("![["):
+        value = value[1:]
+    if "\n" in value or "\r" in value:
+        return ""
+    return value
+
+
+def _client(env: Mapping[str, str]) -> BobClient:
+    from bob_sase.config import load_config
+
+    return BobClient(load_config().bob_bin, env=env, timeout=BOB_TIMEOUT_SECONDS)
+
+
+def _problem(exc: BobSaseError) -> _Problem:
+    if isinstance(exc, BobNotFoundError):
+        return _Problem("bob_missing", exc.message, exc.hint)
+    if isinstance(exc, BobAgentsUnavailableError):
+        return _Problem("bob_too_old", exc.message, exc.hint)
+    if isinstance(exc, BobCommandError):
+        return _Problem(exc.error_code or "bob_failed", exc.message, exc.hint)
+    if isinstance(exc, BobContractError):
+        return _Problem("contract", exc.message, exc.hint)
+    return _Problem("bob_sase_error", exc.message, exc.hint)
+
+
+def _journal(
+    step: str,
+    level: journal.Level,
+    problem: _Problem,
+    facts: LaunchFacts,
+    locator: str,
+    *,
+    env: Mapping[str, str],
+    stem: str | None = None,
+    run: str | None = None,
+) -> None:
+    journal.append(
+        journal.JournalEntry(
+            step=step,
+            level=level,
+            message=problem.message,
+            agent=stem or facts.agent,
+            run=run or facts.run,
+            locator=locator or None,
+            code=problem.code,
+            hint=problem.hint or (_HINTS.get(step) if level == "error" else None),
+        ),
+        env=env,
+    )
+
+
+def _safe_facts(env: Mapping[str, str]) -> LaunchFacts:
+    try:
+        return resolve_launch(env)
+    except Exception:  # pragma: no cover - resolve_launch only reads files
+        return LaunchFacts(None, None, None, None, None, None)
+
+
+def _guarded(
+    work: Callable[[], dict[str, Any]],
+    fallback: Callable[[BaseException], dict[str, Any]],
+    *,
+    minimal: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Run ``work`` so that it cannot raise or print anything but the result.
+
+    stdout is held back, so the step prints only its JSON. A crash in
+    ``work`` falls back to ``fallback(exc)``, and a crash there to ``minimal``.
+    """
+    held = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(held):
+            return work()
+    except Exception as exc:
+        try:
+            with contextlib.redirect_stdout(held):
+                return fallback(exc)
+        except Exception:
+            return dict(minimal)
+
+
+def _emit(payload: Mapping[str, Any], out: TextIO | None) -> None:
+    stream = sys.stdout if out is None else out
+    stream.write(json.dumps(payload) + "\n")
+    stream.flush()
+
+
+__all__ = [
+    "BOB_TIMEOUT_SECONDS",
+    "FAILED_EVENT",
+    "bind_step",
+    "failure_step",
+    "normalize_locator",
+    "record_step",
+]

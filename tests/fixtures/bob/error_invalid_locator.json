@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": "invalid_locator",
+    "message": "`[[bob#gkeep-images]]` is not a task locator; use note:block-id, [[note#^block-id]], or a stable key (path#^id or path@hex8)"
+  },
+  "ok": false,
+  "schema_version": 1
+}
