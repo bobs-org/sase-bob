@@ -205,7 +205,9 @@ def _print_status(report: HealthReport, out: TextIO) -> None:
     rows: list[tuple[str, str]] = []
     if report.bob_path:
         version = report.bob_version or "version unknown"
-        rows.append(("bob", f"{_GLYPHS['ok']} {report.bob_path} · {version}"))
+        version_check = _check(report, "bob.version")
+        glyph = _GLYPHS[version_check.status if version_check else "ok"]
+        rows.append(("bob", f"{glyph} {report.bob_path} · {version}"))
     else:
         rows.append(("bob", f"{_GLYPHS['error']} not found ({report.config.bob_bin})"))
     agents_check = _check(report, "bob.agents")
@@ -258,9 +260,16 @@ def _print_status(report: HealthReport, out: TextIO) -> None:
     width = max(len(label) for label, _ in rows)
     for label, value in rows:
         out.write(f"  {label.ljust(width)}  {value}\n")
-    problems = report.count("error") + report.count("warn")
-    if problems:
-        out.write(f"\n{_plural(problems, 'problem')} found; run `sase bob doctor`.\n")
+    errors, warnings = report.count("error"), report.count("warn")
+    if errors:
+        found = f"{_plural(errors, 'problem')} found"
+        if warnings:
+            found += f", {_plural(warnings, 'warning')}"
+    elif warnings:
+        found = _plural(warnings, "warning")
+    else:
+        return
+    out.write(f"\n{found}; run `sase bob doctor`.\n")
 
 
 def _print_doctor(report: HealthReport, out: TextIO) -> None:

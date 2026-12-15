@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from bob_sase.fanout import LEAD_SUFFIX, decide, lead_of
+from bob_sase.fanout import LEAD_SUFFIX, decide, is_fanout, lead_of
 from bob_sase.launch import project_label, resolve_launch, run_key_for
 
 PROJECT_FILE = "/p/gh_bobs-org__bob-cli/gh_bobs-org__bob-cli.sase"
@@ -29,6 +29,7 @@ def test_facts_from_env_and_agent_meta(tmp_path: Path) -> None:
             "name": "from-meta",
             "model": "opus",
             "agent_clan": "research.6t",
+            "clan_tribe": "research",
             "workspace_num": 3,
         },
     )
@@ -45,6 +46,7 @@ def test_facts_from_env_and_agent_meta(tmp_path: Path) -> None:
     assert facts.model == "opus"
     assert facts.project == "bob-cli"
     assert facts.clan == "research.6t"
+    assert facts.clan_tribe == "research"
     assert facts.artifacts_dir == artifacts
     assert facts.meta["workspace_num"] == 3
 
@@ -68,6 +70,7 @@ def test_no_name_anywhere(tmp_path: Path, meta: object | None) -> None:
     assert facts.agent is None
     assert facts.agent_source is None
     assert facts.clan is None and facts.model is None
+    assert facts.clan_tribe is None
 
 
 def test_without_artifacts_dir_the_timestamp_is_the_run() -> None:
@@ -99,17 +102,54 @@ def test_a_single_launch_binds_itself() -> None:
     assert decision.clan is None
 
 
-def test_a_research_swarm_binds_exactly_once_through_its_final() -> None:
+@pytest.mark.parametrize("tribe", ["research", None])
+def test_a_research_swarm_binds_exactly_once_through_its_final(
+    tribe: str | None,
+) -> None:
     clan = "research.6t"
     members = ["cdx", "cld", "grk", "mus", "final", "image", "linker", "plan"]
-    decisions = [decide(f"{clan}.{member}", clan) for member in members]
+    decisions = [decide(f"{clan}.{member}", clan, tribe) for member in members]
     binders = [d for d in decisions if d.binds]
     assert len(binders) == 1
     assert binders[0].lead == f"{clan}.{LEAD_SUFFIX}" == lead_of(clan)
+    assert binders[0].clan == clan
     skipped = [d for d in decisions if not d.binds]
     assert all(d.lead == "research.6t.final" for d in skipped)
-    assert "fan-out member of clan research.6t" in skipped[0].reason
+    assert "fan-out member of swarm research.6t" in skipped[0].reason
 
 
-def test_a_clan_without_a_final_never_binds_automatically() -> None:
-    assert not decide("beads-2.7", "beads-2").binds
+@pytest.mark.parametrize(
+    ("agent", "clan", "tribe"),
+    [
+        ("beads-2.land", "beads-2", "epic"),
+        ("beads-2.7", "beads-2", "epic"),
+        ("triage.4", "triage", "chop"),
+        ("beads-2.land", "beads-2", None),  # older SASE: not a research.<id> clan
+        ("research.6t.cdx", "research.6t", "epic"),  # the tribe beats the name
+    ],
+)
+def test_a_clan_that_is_not_a_swarm_binds_each_member(
+    agent: str, clan: str, tribe: str | None
+) -> None:
+    decision = decide(agent, clan, tribe)
+    assert decision.binds
+    assert decision.lead == agent
+    assert decision.clan is None
+    assert (
+        f"{clan} is a" in decision.reason and "not a fan-out swarm" in decision.reason
+    )
+
+
+def test_which_clans_are_swarms() -> None:
+    assert is_fanout("research.6t", "research")
+    assert is_fanout("research.6t")
+    assert is_fanout("anything", "research")
+    assert not is_fanout("research")  # no swarm id
+    assert not is_fanout("research.")
+    assert not is_fanout("beads-2", None)
+    assert not is_fanout("beads-2", "epic")
+    assert not is_fanout(None, "research")
+
+
+def test_a_swarm_without_a_final_never_binds_automatically() -> None:
+    assert not decide("research.6t.cdx", "research.6t", "research").binds

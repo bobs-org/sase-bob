@@ -15,7 +15,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 from bob_sase import __version__, journal
-from bob_sase.bob_client import BOB_AGENTS_RELEASE, CONTRACTS, BobClient
+from bob_sase.bob_client import (
+    AGENTS_VERBS,
+    BOB_AGENTS_RELEASE,
+    CONTRACTS,
+    BobClient,
+    BobVersion,
+    parse_agents_verbs,
+)
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobSaseError
 from bob_sase.models import AGENT_STATES, AgentList
@@ -167,9 +174,12 @@ def collect(
         checks.append(Check("bob.executable", "error", exc.message, exc.hint))
     else:
         checks.append(Check("bob.executable", "ok", f"bob at {bob_path}"))
-        bob_version, version_check = _version_check(client)
+        version = _read_version(client)
+        agents_available, agents_help, agents_check = _agents_check(client)
+        bob_version, version_check = _version_check(
+            version, agents_available, agents_help
+        )
         checks.append(version_check)
-        agents_available, agents_check = _agents_check(client)
         checks.append(agents_check)
 
     if agents_available:
@@ -262,11 +272,26 @@ def _macro_check(problems: tuple[journal.JournalEntry, ...], path: Path) -> Chec
     )
 
 
-def _version_check(client: BobClient) -> tuple[str | None, Check]:
+def _read_version(client: BobClient) -> BobVersion | Check:
     try:
-        version = client.version()
+        return client.version()
     except BobSaseError as exc:
-        return None, Check("bob.version", "warn", exc.message, exc.hint)
+        return Check("bob.version", "warn", exc.message, exc.hint)
+
+
+def _version_check(
+    version: BobVersion | Check,
+    agents_available: bool | None,
+    agents_help: str | None,
+) -> tuple[str | None, Check]:
+    """Judge ``bob --version``; below the release, judge the verbs bob lists.
+
+    A post-release dev build (``0.9.1+17.g…``) reads as older than
+    :data:`BOB_AGENTS_RELEASE` yet may already ship every ``bob agents`` verb,
+    so an older version warns only when ``bob agents --help`` lacks a verb.
+    """
+    if isinstance(version, Check):
+        return None, version
     newer = version.at_least(BOB_AGENTS_RELEASE)
     if newer is None:
         return version.text, Check(
@@ -274,29 +299,53 @@ def _version_check(client: BobClient) -> tuple[str | None, Check]:
             "warn",
             f"could not parse `bob --version` output {version.raw!r}",
         )
-    if not newer:
+    if newer:
+        return version.text, Check("bob.version", "ok", f"bob {version.text}")
+    update = f"update bob-cli to {BOB_AGENTS_RELEASE} or newer"
+    if agents_available is None:
         return version.text, Check(
             "bob.version",
             "warn",
-            f"bob {version.text} is older than {BOB_AGENTS_RELEASE}, the first "
-            "release expected to ship `bob agents`",
-            hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
+            f"bob {version.text} is older than {BOB_AGENTS_RELEASE}, and "
+            "`bob agents --help` failed, so its verbs are unknown",
+            hint=update,
         )
-    return version.text, Check("bob.version", "ok", f"bob {version.text}")
+    listed = parse_agents_verbs(agents_help or "")
+    missing = [verb for verb in AGENTS_VERBS if verb not in listed]
+    if not missing:
+        return version.text, Check(
+            "bob.version",
+            "ok",
+            f"bob {version.text} (older than {BOB_AGENTS_RELEASE}, but it ships "
+            "every `bob agents` verb)",
+        )
+    noun = "verb" if len(missing) == 1 else "verbs"
+    return version.text, Check(
+        "bob.version",
+        "warn",
+        f"bob {version.text} is older than {BOB_AGENTS_RELEASE} and lacks the "
+        f"`bob agents` {noun} {', '.join(missing)}",
+        hint=update,
+    )
 
 
-def _agents_check(client: BobClient) -> tuple[bool | None, Check]:
+def _agents_check(client: BobClient) -> tuple[bool | None, str | None, Check]:
+    """Probe ``bob agents --help``: (available, help text, check)."""
     try:
-        available = client.agents_available()
+        help_text = client.agents_help()
     except BobSaseError as exc:
-        return None, Check("bob.agents", "error", exc.message, exc.hint)
-    if available:
-        return True, Check("bob.agents", "ok", "`bob agents` is available")
-    return False, Check(
-        "bob.agents",
-        "error",
-        "this bob has no `bob agents` noun",
-        hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
+        return None, None, Check("bob.agents", "error", exc.message, exc.hint)
+    if help_text is not None:
+        return True, help_text, Check("bob.agents", "ok", "`bob agents` is available")
+    return (
+        False,
+        None,
+        Check(
+            "bob.agents",
+            "error",
+            "this bob has no `bob agents` noun",
+            hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
+        ),
     )
 
 

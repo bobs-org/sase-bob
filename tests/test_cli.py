@@ -54,7 +54,7 @@ def test_status_with_a_modern_bob(
     )
     assert "1 agent not yet returned (running 1) · 3 agent notes" in out
     assert "✓ no #bob macro problems in 7 days" in out
-    assert "problems found" not in out
+    assert "sase bob doctor" not in out  # nothing to report
     # status is cheap: it never runs the vault-wide requests scan.
     assert fake_bob.argvs() == [
         ["--version"],
@@ -111,10 +111,37 @@ def test_status_with_todays_bob(
     fake_bob.legacy()
     code, out = _run(capsys, "status")
     assert code == 0  # status informs; doctor is the gate
-    assert "0.9.0+24.g2f5437d" in out
+    assert f"⚠ {fake_bob.path} · 0.9.0+24.g2f5437d" in out
     assert "✗ this bob has no `bob agents` noun" in out
     assert "unknown (bob agents unavailable)" in out
-    assert "2 problems found; run `sase bob doctor`." in out
+    assert "1 problem found, 1 warning; run `sase bob doctor`." in out
+
+
+def test_status_with_a_dev_build_that_has_every_verb(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.dev_build()
+    code, out = _run(capsys, "status")
+    assert code == 0
+    assert f"✓ {fake_bob.path} · 0.9.1+17.g2a10fd6" in out
+    assert "sase bob doctor" not in out  # nothing to report
+    # One `bob agents --help` serves both the version and the agents checks.
+    assert fake_bob.argvs() == [
+        ["--version"],
+        ["agents", "--help"],
+        ["agents", "list", "-f", "json"],
+    ]
+
+
+def test_status_with_a_dev_build_missing_a_verb(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.dev_build(missing=["bind"])
+    code, out = _run(capsys, "status")
+    assert code == 0
+    assert f"⚠ {fake_bob.path} · 0.9.1+17.g2a10fd6" in out
+    assert "1 warning; run `sase bob doctor`." in out
+    assert "problems found" not in out
 
 
 def test_status_without_bob(
@@ -188,6 +215,52 @@ def test_doctor_with_todays_bob_explains_the_fix(
     assert "hint: update bob-cli to 0.10.0 or newer" in out
     assert "1 error, 1 warning" in out
     _assert_read_only(fake_bob)
+
+
+def test_doctor_passes_a_dev_build_that_has_every_verb(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.dev_build()
+    code, out = _run(capsys, "doctor")
+    assert code == 0
+    assert "✓ bob.version" in out
+    assert "0.9.1+17.g2a10fd6 (older than 0.10.0, but it ships every" in out
+    assert "0 errors, 0 warnings" in out
+    _assert_read_only(fake_bob)
+
+    code, data = _json(capsys, "doctor")
+    assert data["bob"]["version"] == "0.9.1+17.g2a10fd6"
+    assert {c["status"] for c in data["checks"]} == {"ok"}
+
+
+def test_doctor_names_the_verbs_a_dev_build_lacks(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.dev_build(missing=["bind"])
+    code, out = _run(capsys, "doctor")
+    assert code == 0  # a warning; `bob agents` itself is there
+    assert "⚠ bob.version" in out
+    assert (
+        "bob 0.9.1+17.g2a10fd6 is older than 0.10.0 and lacks the `bob agents` "
+        "verb bind"
+    ) in out
+    assert "hint: update bob-cli to 0.10.0 or newer" in out
+    assert "0 errors, 1 warning" in out
+
+    fake_bob.dev_build(missing=["bind", "update"])
+    _code, out = _run(capsys, "doctor")
+    assert "lacks the `bob agents` verbs bind, update" in out
+
+
+def test_doctor_with_an_old_bob_and_a_failing_probe(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.dev_build().respond(["agents", "--help"], stderr="kaboom\n", exit=101)
+    code, out = _run(capsys, "doctor")
+    assert code == 1
+    assert "⚠ bob.version" in out
+    assert "`bob agents --help` failed, so its verbs are unknown" in out
+    assert "✗ bob.agents" in out
 
 
 def test_doctor_json_is_not_ok_with_todays_bob(
@@ -350,7 +423,8 @@ def test_status_surfaces_macro_problems(
     code, out = _run(capsys, "status")
     assert code == 0
     assert "macro      ⚠ 1 #bob macro problem in 7 days; latest: bind" in out
-    assert "1 problem found; run `sase bob doctor`." in out
+    assert "1 warning; run `sase bob doctor`." in out
+    assert "problem found" not in out
 
 
 def test_help_lists_both_commands(capsys: pytest.CaptureFixture[str]) -> None:

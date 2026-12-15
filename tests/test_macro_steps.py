@@ -39,6 +39,7 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_config: Any) -> 
         *,
         env_name: bool = True,
         clan: str | None = None,
+        tribe: str | None = None,
         run: str = RUN,
     ) -> Path:
         artifacts = tmp_path / "artifacts" / run
@@ -48,6 +49,8 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_config: Any) -> 
             meta["name"] = name
         if clan is not None:
             meta["agent_clan"] = clan
+        if tribe is not None:
+            meta["clan_tribe"] = tribe
         (artifacts / "agent_meta.json").write_text(json.dumps(meta))
         monkeypatch.setenv("SASE_ARTIFACTS_DIR", str(artifacts))
         monkeypatch.setenv(
@@ -286,12 +289,15 @@ def test_bind_retry_stops_when_the_task_vanishes(
     assert _entries()[-1].code == "task_not_found"
 
 
-def test_a_research_swarm_binds_exactly_once(fake_bob: FakeBob, launch: Launch) -> None:
+@pytest.mark.parametrize("tribe", ["research", None])
+def test_a_research_swarm_binds_exactly_once(
+    fake_bob: FakeBob, launch: Launch, tribe: str | None
+) -> None:
     fake_bob.modern()
     clan = "research.6t"
     bound = []
     for index, member in enumerate(["cdx", "cld", "grk", "mus", "final", "plan"]):
-        launch(f"{clan}.{member}", clan=clan, run=f"2026121418330{index}")
+        launch(f"{clan}.{member}", clan=clan, tribe=tribe, run=f"2026121418330{index}")
         payload = _run(bind_step, "bob:gkeep-images")
         if payload["bound"]:
             bound.append(payload["agent"])
@@ -303,6 +309,27 @@ def test_a_research_swarm_binds_exactly_once(fake_bob: FakeBob, launch: Launch) 
     skipped = [entry for entry in _entries() if entry.code == "fanout_member"]
     assert len(skipped) == 5
     assert all(entry.level == "info" for entry in skipped)
+
+
+@pytest.mark.parametrize(
+    ("agent", "clan", "tribe"),
+    [
+        ("beads-2.land", "beads-2", "epic"),
+        ("triage.4", "triage", "chop"),
+    ],
+)
+def test_an_epic_or_chop_clan_member_binds(
+    fake_bob: FakeBob, launch: Launch, agent: str, clan: str, tribe: str
+) -> None:
+    fake_bob.modern()
+    launch(agent, clan=clan, tribe=tribe)
+    payload = _run(bind_step, "bob:gkeep-images")
+    assert payload["bound"] is True
+    assert payload["agent"] == agent
+    binds = [argv for argv in fake_bob.argvs() if argv[:2] == ["agents", "bind"]]
+    assert len(binds) == 1
+    assert binds[0][binds[0].index("--agent") + 1] == agent
+    assert not any(entry.code == "fanout_member" for entry in _entries())
 
 
 def test_empty_locator(fake_bob: FakeBob, launch: Launch) -> None:

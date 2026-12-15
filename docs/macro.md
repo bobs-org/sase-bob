@@ -52,6 +52,14 @@ checks these forms against the installed sase's own parser.
    suspended on a staged review (`workflow_state.json` status `waiting_hitl`) has not
    failed, so it is left alone.
 
+   The event carries no error summary, because SASE gives a `finally` step none. The
+   step sees the macro's own context (its input and the `bind` output) and sase's
+   global template variables, and none of them describe the failure. When the step
+   runs, `workflow_state.json` does not yet hold the failed step's error, and
+   `done.json` (with its `error`) does not exist yet.
+   A failed note is terminal, so `sase bob refresh` never adds the error later either.
+   Once the run ends, its error is the `error` field of the run's `done.json`.
+
 The facts the host can vouch for reach the note without the agent's help: the bind
 records the model (`--model`, from `agent_meta.json`) and the host (bob's hostname
 slug), and bob stamps `launched_at` at the bind and `ended_at` at the first terminal
@@ -69,6 +77,7 @@ it; the return block's `evidence` is the agent's own claim.
 | project | `$SASE_AGENT_PROJECT_FILE`'s stem by its repo part (`gh_owner__repo` → `repo`) |
 | host    | left to bob (its default is this machine's hostname slug)                       |
 | clan    | `agent_clan` in `agent_meta.json` (see fan-out below)                          |
+| tribe   | `clan_tribe` in `agent_meta.json`: the clan's kind (see fan-out below)         |
 
 ## The prompt part
 
@@ -122,18 +131,26 @@ up to 300 characters each.
 Anything bob-sase had to adjust (several blocks, a trimmed summary, an ignored field)
 is added to the event too, for example `2 return blocks; read the last`.
 
-## Fan-out: one bind per group
+## Fan-out: one bind per swarm
 
 One prompt can start several agents. A research swarm renders the request into every
 member (`research.<id>.cdx`, `.cld`, …, `.final`, `.image`, `.plan`), so each member
 expands the same `#bob(...)`.
 
-- A launch outside any SASE agent clan binds.
-- In clan `C`, only `C.final` binds: the member that synthesizes the others' work.
-- Every other member skips the bind and records nothing, but keeps the task snapshot.
+Other SASE agent clans are not swarms. An epic's phase agents (`beads-2.land` in clan
+`beads-2`, tribe `epic`) and a chop's agents (tribe `chop`) each got their own prompt,
+so each one binds as a single launch.
+
+- A clan is a fan-out swarm when its `clan_tribe` is `research`. When `agent_meta.json`
+  has no `clan_tribe` (older SASE), a clan named `research.<id>` is a swarm.
+- A launch outside any clan, or in a clan that is not a swarm, binds.
+- In swarm `C`, only `C.final` binds: the member that synthesizes the others' work.
+- Every other swarm member skips the bind and records nothing, but keeps the task
+  snapshot. The macro journal records each skip as `info`, which `status` and `doctor`
+  do not report.
 
 Each member decides from its own `agent_meta.json`, so the outcome does not depend on
-which member starts first. A clan with no `.final` member never binds automatically;
+which member starts first. A swarm with no `.final` member never binds automatically;
 bind its lead afterwards with `sase bob bind`.
 
 ## Never blocking a launch

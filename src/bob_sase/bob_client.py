@@ -76,6 +76,33 @@ CONTRACTS: Final[Mapping[str, Contract]] = {
     )
 }
 
+#: The ``bob agents`` verbs those contracts need, in contract order.
+AGENTS_VERBS: Final[tuple[str, ...]] = tuple(
+    contract.args[1] for contract in CONTRACTS.values()
+)
+
+_HELP_COMMANDS_HEADER = re.compile(r"^(?:sub)?commands:\s*$", re.IGNORECASE)
+_HELP_COMMAND = re.compile(r"^\s+([A-Za-z][\w-]*)")
+
+
+def parse_agents_verbs(help_text: str) -> frozenset[str]:
+    """The verbs listed under ``Commands:`` in ``bob agents --help``.
+
+    clap lists each subcommand on its own indented line, and the section ends
+    at the first blank line. Help without that section lists no verbs.
+    """
+    verbs: set[str] = set()
+    in_commands = False
+    for line in help_text.splitlines():
+        if not in_commands:
+            in_commands = bool(_HELP_COMMANDS_HEADER.match(line.strip()))
+            continue
+        match = _HELP_COMMAND.match(line)
+        if match is None:
+            break
+        verbs.add(match.group(1))
+    return frozenset(verbs)
+
 
 @dataclass(frozen=True)
 class BobVersion:
@@ -160,14 +187,18 @@ class BobClient:
             raise self._command_error(("--version",), proc)
         return BobVersion.parse(proc.stdout)
 
-    def agents_available(self) -> bool:
-        """True when this bob has the ``bob agents`` noun."""
+    def agents_help(self) -> str | None:
+        """``bob agents --help``; ``None`` when this bob has no ``agents`` noun."""
         proc = self._run(("agents", "--help"))
         if proc.returncode == 0:
-            return True
+            return proc.stdout
         if _UNRECOGNIZED_AGENTS.search(proc.stderr):
-            return False
+            return None
         raise self._command_error(("agents", "--help"), proc)
+
+    def agents_available(self) -> bool:
+        """True when this bob has the ``bob agents`` noun."""
+        return self.agents_help() is not None
 
     # ------------------------------------------------------------------ #
     # Read verbs
@@ -406,11 +437,13 @@ def _last_line(text: str) -> str:
 
 
 __all__ = [
+    "AGENTS_VERBS",
     "BOB_AGENTS_RELEASE",
     "CONTRACTS",
     "BobClient",
     "BobVersion",
     "Contract",
     "check_schema_version",
+    "parse_agents_verbs",
     "parse_release",
 ]

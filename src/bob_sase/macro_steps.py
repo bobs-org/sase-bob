@@ -132,7 +132,7 @@ def _bind(
         _journal("bind", "error", nameless, facts, request.locator, env=env)
         return _bind_payload(facts, request.locator, request, nameless, vault)
 
-    decision = fanout.decide(facts.agent, facts.clan)
+    decision = fanout.decide(facts.agent, facts.clan, facts.clan_tribe)
     if not decision.binds:
         skipped = _Problem("fanout_member", decision.reason)
         _journal("bind", "info", skipped, facts, request.locator, env=env)
@@ -335,6 +335,9 @@ def failure_step(
     return (``returned``), where it does nothing: :func:`record_step` already
     recorded the return. A run suspended for a staged review has not failed
     either, so it is left alone.
+
+    The event is always :data:`FAILED_EVENT`: SASE gives a ``finally`` step no
+    error summary (see docs/macro.md).
     """
     source = dict(os.environ if env is None else env)
     payload = _guarded(

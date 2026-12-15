@@ -12,8 +12,10 @@ run's ``agent_meta.json``:
 - **model:** ``agent_meta.json`` ``model``;
 - **project:** the SASE project key (``$SASE_AGENT_PROJECT_FILE``'s stem), shown
   by its repo part (``gh_bbugyi200__dev`` reads ``dev``);
-- **clan:** ``agent_meta.json`` ``agent_clan``, the fan-out group
-  (:mod:`bob_sase.fanout`).
+- **clan:** ``agent_meta.json`` ``agent_clan``, the launch's SASE agent clan;
+- **clan tribe:** ``agent_meta.json`` ``clan_tribe``, the clan's kind
+  (``research``, ``epic``, ``chop``, …), which decides whether the clan is a
+  fan-out swarm (:mod:`bob_sase.fanout`).
 
 The host is left to bob, which stamps its own hostname slug: the macro's
 ``bob`` calls run on the launching host.
@@ -35,7 +37,7 @@ AGENT_META: Final = "agent_meta.json"
 
 @dataclass(frozen=True)
 class LaunchFacts:
-    """Who is running, in which run, project, and fan-out group."""
+    """Who is running, in which run, project, and clan."""
 
     agent: str | None
     run: str | None
@@ -43,6 +45,7 @@ class LaunchFacts:
     project: str | None
     clan: str | None
     artifacts_dir: Path | None
+    clan_tribe: str | None = None
     agent_source: str | None = None
     meta: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
@@ -74,6 +77,7 @@ def resolve_launch(env: Mapping[str, str] | None = None) -> LaunchFacts:
         project=project,
         clan=_text(meta.get("agent_clan")),
         artifacts_dir=artifacts_dir,
+        clan_tribe=_text(meta.get("clan_tribe")),
         agent_source=agent_source,
         meta=meta,
     )

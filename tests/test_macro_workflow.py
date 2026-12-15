@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from bob_sase import journal
+from bob_sase.run_end import FAILED_EVENT
 from fakes.fake_bob import FakeBob, fixture_json
 
 pytestmark = [pytest.mark.contract, pytest.mark.usefixtures("use_config")]
@@ -174,6 +175,8 @@ def test_finally_marks_a_failed_run(executor: Any, fake_bob: FakeBob) -> None:
     assert context["failure"]["state"] == "failed"
     (update,) = [a for a in fake_bob.argvs() if a[:2] == ["agents", "update"]]
     assert update[update.index("--state") + 1] == "failed"
+    # sase hands a finally step no error summary, so the event is fixed.
+    assert update[update.index("--event") + 1] == FAILED_EVENT
 
 
 def test_an_unbound_run_skips_the_post_steps(executor: Any, fake_bob: FakeBob) -> None:

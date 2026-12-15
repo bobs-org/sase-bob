@@ -44,7 +44,8 @@ The macro binds the launching agent to the task with `bob agents bind` (a link o
 task's own line to a Bob-owned agent note), quotes the task into the prompt as data,
 and asks the agent to end with a `bob-return` block. After the run, it records that
 block on the agent note with `bob agents update`, or marks the note `failed` if the run
-ended without a response. A research swarm binds once, through its `.final` member.
+ended without a response. A research swarm binds once, through its `.final` member;
+every other launch, an epic's or a chop's agents included, binds itself.
 
 The macro never blocks a launch: if bob is missing, the vault is absent, or the task is
 closed, the agent runs unbound and the problem goes to a local journal that
@@ -63,9 +64,10 @@ sase bob refresh                                  # record the end of agents tha
 sase bob scan --dry-run                           # route + classify every #agent task; writes nothing
 ```
 
-`status` and `doctor` are read-only. `status` always exits 0. `doctor` is report-only
-(it never fixes anything) and exits 1 when any check is an error, so scripts can gate
-on it. Running `sase bob` with no command runs `status`. Both also report `#bob` macro
+`status` and `doctor` are read-only. `status` always exits 0, and ends with a count of
+problems (errors) and warnings when there are any. `doctor` is report-only (it never
+fixes anything) and exits 1 when any check is an error, so scripts can gate on it.
+Running `sase bob` with no command runs `status`. Both also report `#bob` macro
 problems from the last 7 days as a warning.
 
 - **`bind <locator> <agent>`** binds an agent this host launched without `#bob`. It
@@ -110,16 +112,56 @@ checked; an unsupported one raises an error that names the release to install. S
 [docs/bob-contracts.md](docs/bob-contracts.md) for the fields bob-sase reads, and
 `tools/record_bob_fixtures.py` to re-record the test fixtures from a real bob.
 
-The `bob agents` noun first ships in bob-cli 0.10.0. Against an older bob,
-`sase bob doctor` says so and names the release to install.
+The `bob agents` noun first ships in bob-cli 0.10.0. A bob that reports an older
+version, such as a dev build, passes when `bob agents --help` lists all five verbs.
+Otherwise `sase bob doctor` warns, names the missing verbs, and names the release to
+install.
 
 ## Install
 
-bob-sase is not published to PyPI. Install it into the same environment as `sase`:
+bob-sase is not published to PyPI. Install it as an editable plugin through sase's
+`just install-dev`, which installs your `sase` command from a sase checkout:
 
-```bash
-uv tool install sase --with "bob-sase @ git+https://github.com/bobs-org/bob-sase"
-```
+1. Clone bob-sase somewhere durable, outside any SASE agent workspace:
+
+   ```bash
+   git clone https://github.com/bobs-org/bob-sase <dir>/bob-sase
+   ```
+
+2. Make the clone the sibling of your sase checkout, `<sase-checkout>/../bob-sase`.
+   That is where install-dev looks for a plugin that is not on PyPI. Clone it there
+   directly, or link it there from the sase checkout's parent directory:
+
+   ```bash
+   ln -s <dir>/bob-sase <sase-checkout>/../bob-sase
+   ```
+
+   install-dev takes the sibling only when that path is outside SASE's agent
+   workspaces and its `pyproject.toml` names `bob-sase`.
+
+3. Run install-dev once from the sase checkout, adding bob-sase. Run it yourself:
+   install-dev refuses to run inside a SASE agent.
+
+   ```bash
+   cd <sase-checkout>
+   just install-dev --with bob-sase
+   ```
+
+   bob-sase now installs editable from the sibling. Later `just install-dev` runs keep
+   it, because they reinstall the current plugin set and keep each plugin's durable
+   editable source.
+
+Check the install with `sase bob doctor`.
+
+Avoid these two installs. Each puts a git snapshot of bob-sase into sase's tool
+environment, and the next `just install-dev` cannot keep it: without the sibling
+checkout, it asks PyPI for `bob-sase`, which is not there.
+
+- `uv tool install sase --with "bob-sase @ git+https://github.com/bobs-org/bob-sase"`
+  also rebuilds sase's whole tool environment from that one command line. It installs
+  sase from PyPI and drops every other plugin, editable ones included.
+- `sase plugin install <git-url>` keeps your other plugins, but installs bob-sase as a
+  non-editable git snapshot.
 
 ## Development
 

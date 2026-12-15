@@ -29,6 +29,37 @@ FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "bob"
 
 MODERN_VERSION = "bob 0.10.0"
 LEGACY_VERSION = "bob 0.9.0+24.g2f5437d"
+#: A post-release dev build: older than 0.10.0 by version, but it may already
+#: ship every ``bob agents`` verb.
+DEV_BUILD_VERSION = "bob 0.9.1+17.g2a10fd6"
+
+#: ``bob agents --help`` as bob-cli's clap prints it, one line per verb.
+_AGENTS_HELP_VERBS = {
+    "bind": "Bind an agent run to its task: one guarded task-line write",
+    "list": "List agent notes with state, task, project, and run (default)",
+    "requests": "List live tasks tagged #agent, #agent_plan, or #agent_research",
+    "show": "Show one agent note's facts, evidence, and timeline",
+    "update": "Record an agent run's state, return, and events",
+}
+
+
+def agents_help(missing: Sequence[str] = ()) -> str:
+    """``bob agents --help`` listing every verb except ``missing``."""
+    commands = "".join(
+        f"  {verb:<9} {summary}\n"
+        for verb, summary in _AGENTS_HELP_VERBS.items()
+        if verb not in missing
+    )
+    return (
+        "Bind agents; list requests; list, show, and update agent notes\n\n"
+        "Usage: bob agents [COMMAND]\n\n"
+        f"Commands:\n{commands}\n"
+        "Options:\n  -h, --help  Print help\n\n"
+        "Examples:\n"
+        "  bob agents bind -t work:x -a k3  Link an agent on its task's line, once\n"
+        "  bob agents update -a bob-cli-k3 -r RUN -s review -o done -S 'Fixed it'\n"
+    )
+
 
 _SCRIPT = r"""#!{python}
 import json
@@ -220,6 +251,13 @@ class FakeBob(FakeCli):
         self.respond(["agents", "show"], fixture="agents_show.json")
         self.respond(["agents", "bind"], fixture="agents_bind.json")
         self.respond(["agents", "update"], fixture="agents_update.json")
+        return self
+
+    def dev_build(self, *, missing: Sequence[str] = ()) -> FakeBob:
+        """A pre-0.10.0 dev build whose ``bob agents --help`` lacks ``missing``."""
+        self.modern()
+        self.respond(["--version"], stdout=f"{DEV_BUILD_VERSION}\n")
+        self.respond(["agents", "--help"], stdout=agents_help(missing))
         return self
 
     def legacy(self) -> FakeBob:

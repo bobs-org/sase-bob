@@ -8,11 +8,13 @@ from pathlib import Path
 import pytest
 
 from bob_sase.bob_client import (
+    AGENTS_VERBS,
     BOB_AGENTS_RELEASE,
     CONTRACTS,
     BobClient,
     BobVersion,
     check_schema_version,
+    parse_agents_verbs,
     parse_release,
 )
 from bob_sase.errors import (
@@ -22,7 +24,7 @@ from bob_sase.errors import (
     BobNotFoundError,
     BobSchemaVersionError,
 )
-from fakes.fake_bob import FakeBob, fixture_json
+from fakes.fake_bob import FakeBob, agents_help, fixture_json
 
 
 def _client() -> BobClient:
@@ -86,6 +88,26 @@ def test_agents_available(fake_bob: FakeBob) -> None:
     assert _client().agents_available() is True
     fake_bob.legacy()
     assert _client().agents_available() is False
+
+
+def test_agents_help_lists_the_verbs(fake_bob: FakeBob) -> None:
+    fake_bob.dev_build(missing=["show"])
+    help_text = _client().agents_help()
+    assert help_text is not None
+    assert parse_agents_verbs(help_text) == {"bind", "list", "requests", "update"}
+    fake_bob.legacy()
+    assert _client().agents_help() is None
+
+
+def test_parse_agents_verbs() -> None:
+    assert AGENTS_VERBS == ("requests", "list", "show", "bind", "update")
+    assert parse_agents_verbs(agents_help()) == set(AGENTS_VERBS)
+    # Only the Commands section counts: examples and options never do.
+    assert parse_agents_verbs("Usage: bob agents <COMMAND>\n") == frozenset()
+    legacy_clap = "SUBCOMMANDS:\n    list    List\n    help    Print help\n"
+    assert parse_agents_verbs(legacy_clap) == {"list", "help"}
+    trailing = "Commands:\n  bind  Bind\nOptions:\n  show  not a verb\n"
+    assert parse_agents_verbs(trailing) == {"bind"}
 
 
 def test_agents_probe_other_failure_raises(fake_bob: FakeBob) -> None:
