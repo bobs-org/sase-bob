@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import socket
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -102,6 +104,18 @@ def project_label(key: str) -> str:
     return key
 
 
+def host_slug(env: Mapping[str, str] | None = None) -> str:
+    """This host as bob stamps it: ``$HOSTNAME``, else the hostname, slugged.
+
+    Mirrors bob-cli's ``hostname_slug``: lowercase ASCII letters, digits,
+    ``-`` and ``_``, every other character a ``-``, edges trimmed.
+    """
+    source = os.environ if env is None else env
+    raw = source.get("HOSTNAME", "").strip() or socket.gethostname().strip()
+    slug = re.sub(r"[^a-z0-9_-]", "-", raw.lower()).strip("-")
+    return slug or "unknown"
+
+
 def _text(value: object) -> str | None:
     if isinstance(value, str) and value.strip():
         return value.strip()
@@ -116,6 +130,7 @@ def _path(value: str | None) -> Path | None:
 __all__ = [
     "AGENT_META",
     "LaunchFacts",
+    "host_slug",
     "project_label",
     "read_agent_meta",
     "resolve_launch",

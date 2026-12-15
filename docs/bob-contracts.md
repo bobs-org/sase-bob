@@ -34,7 +34,10 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 | `bob agents update`    | 1       | yes    | top level + `agent_note`               | `UpdateResult`   |
 
 `sase bob status` and `sase bob doctor` never call a write verb. The `#bob` macro
-([macro.md](macro.md)) calls `requests --task`, `bind`, and `update`.
+([macro.md](macro.md)) calls `requests --task`, `bind`, and `update`. Of the bridge
+commands ([commands.md](commands.md)), `sase bob bind` calls `bind` (and `update` for
+an agent that already finished), `sase bob refresh` calls `list` and `update`, and
+`sase bob scan --dry-run` calls only `requests`.
 
 ## Request records (`requests`)
 

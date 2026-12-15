@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, TextIO
 
 if TYPE_CHECKING:
+    from bob_sase.config import BobSaseConfig
     from bob_sase.health import Check, HealthReport
 
 SASE_COMMAND_API = 1
@@ -55,16 +56,83 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
         ),
     )
     _add_format(doctor)
+
+    bind = commands.add_parser(
+        "bind",
+        help="Bind an agent that already launched to a Bob task",
+        description=(
+            "Bind an agent this host already launched (one you forgot to tag with "
+            "#bob, say) to a Bob task: read its record from `sase agent list -j -a`, "
+            "then `bob agents bind`. If the agent has already finished, also record "
+            "its end on the agent note, as the #bob macro would have: its bob-return "
+            "block, or `failed`. bob writes every vault byte."
+        ),
+    )
+    bind.add_argument(
+        "locator",
+        help="the Bob task: note:block-id, [[note#^block-id]], or a stable key",
+    )
+    bind.add_argument(
+        "agent", help="the SASE agent name, as `sase agent list` shows it"
+    )
+    bind.add_argument(
+        "-r",
+        "--run",
+        metavar="KEY",
+        help="bind this run (artifacts dir name) instead of the agent's newest",
+    )
+    _add_format(bind)
+
+    refresh = commands.add_parser(
+        "refresh",
+        help="Reconcile agent notes that have not returned with this host's agents",
+        description=(
+            "Reconcile every agent note that has not yet returned (or only the "
+            "named agents) against `sase agent list -j -a` on this host. A "
+            "finished agent gets its end recorded; one that is no longer running "
+            "and has no recorded end becomes `unknown`. Notes bound on other "
+            "hosts are skipped: only their own host can see their agents."
+        ),
+    )
+    refresh.add_argument(
+        "agents",
+        nargs="*",
+        metavar="agent",
+        help="only these agents (name or note stem); default: every waiting note",
+    )
+    _add_format(refresh)
+
+    scan = commands.add_parser(
+        "scan",
+        help="Classify every #agent-tagged Bob task (--dry-run: writes nothing)",
+        description=(
+            "Route every task from `bob agents requests` to an enabled SASE "
+            "project, report its bead store's visibility, and list why any task "
+            "would be refused. Nothing launches in this release, so --dry-run is "
+            "required: no vault, bead store, or agent is touched."
+        ),
+    )
+    scan.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="classify only (required: this release never launches)",
+    )
+    _add_format(scan)
     return parser
 
 
 def main(argv: Sequence[str] | None = None, prog: str = "sase bob") -> int:
     """Run ``sase bob`` on the argv after the command word."""
-    args = build_parser(prog).parse_args(list(sys.argv[1:] if argv is None else argv))
+    parser = build_parser(prog)
+    args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     command = args.command or "status"
     fmt = getattr(args, "format", "text")
 
     from bob_sase.config import load_config
+
+    if command in ("bind", "refresh", "scan"):
+        return _run_bridge(parser, args, command, fmt, load_config())
+
     from bob_sase.health import collect
 
     report = collect(load_config(), deep=command == "doctor")
@@ -79,6 +147,39 @@ def main(argv: Sequence[str] | None = None, prog: str = "sase bob") -> int:
     if command == "doctor" and report.worst == "error":
         return 1
     return 0
+
+
+def _run_bridge(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    command: str,
+    fmt: str,
+    config: BobSaseConfig,
+) -> int:
+    from bob_sase import commands
+
+    out, err = sys.stdout, sys.stderr
+    if command == "bind":
+        return commands.run_bind(
+            args.locator,
+            args.agent,
+            run=args.run,
+            fmt=fmt,
+            config=config,
+            out=out,
+            err=err,
+        )
+    if command == "refresh":
+        return commands.run_refresh(
+            args.agents, fmt=fmt, config=config, out=out, err=err
+        )
+    if not args.dry_run:
+        err.write(
+            f"{parser.prog} scan: this release only classifies; pass --dry-run "
+            "(dispatch arrives with the #agent loop)\n"
+        )
+        return 2
+    return commands.run_scan(fmt=fmt, config=config, out=out, err=err)
 
 
 def _add_format(parser: argparse.ArgumentParser) -> None:

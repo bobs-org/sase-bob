@@ -1,13 +1,18 @@
-"""A fake ``bob`` executable that replays recorded JSON.
+"""Fake ``bob``, ``sase``, and ``gh`` executables that replay recorded output.
 
-:class:`FakeBob` writes a small Python script named ``bob`` into a temp
+:class:`FakeCli` writes a small Python script named after the tool into a temp
 ``bin/`` directory and prepends that directory to ``PATH``. The script reads
 a scenario file of argv-prefix rules (the most specific rule wins), prints
 the matching rule's stdout and stderr, exits with its code, and appends every
 invocation to a JSONL log so tests can assert the exact argv bob-sase sent.
+The scenario and log paths are baked into the script, so several fakes can
+share one ``PATH``.
 
-No rule matches -> the script behaves like a bob without that noun: it prints
-clap's ``unrecognized subcommand`` error and exits 2.
+No rule matches -> the script behaves like a CLI without that subcommand: it
+prints clap's ``unrecognized subcommand`` error and exits 2.
+
+:class:`FakeBob` is the ``bob`` fake, with presets for a modern and a legacy
+bob.
 """
 
 from __future__ import annotations
@@ -18,7 +23,7 @@ import stat
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "bob"
 
@@ -38,10 +43,10 @@ if "--evidence-json" in argv:
     if ref.startswith("@"):
         with open(ref[1:], encoding="utf-8") as handle:
             entry["evidence"] = json.load(handle)
-with open(os.environ["FAKE_BOB_LOG"], "a", encoding="utf-8") as log:
+with open({log_path!r}, "a", encoding="utf-8") as log:
     log.write(json.dumps(entry) + "\n")
 
-with open(os.environ["FAKE_BOB_SCENARIO"], encoding="utf-8") as handle:
+with open({scenario_path!r}, encoding="utf-8") as handle:
     rules = json.load(handle)["rules"]
 for rule in sorted(rules, key=lambda r: len(r["argv"]), reverse=True):
     prefix = rule["argv"]
@@ -49,7 +54,7 @@ for rule in sorted(rules, key=lambda r: len(r["argv"]), reverse=True):
         answers = rule.get("sequence")
         if answers:
             # Answer in order, repeating the last answer once they run out.
-            counter = os.environ["FAKE_BOB_SCENARIO"] + ".count." + str(rule["id"])
+            counter = {scenario_path!r} + ".count." + str(rule["id"])
             try:
                 with open(counter, encoding="utf-8") as handle:
                     seen = int(handle.read() or 0)
@@ -66,7 +71,7 @@ for rule in sorted(rules, key=lambda r: len(r["argv"]), reverse=True):
 
 word = argv[0] if argv else ""
 sys.stderr.write(
-    "error: unrecognized subcommand '%s'\n\nUsage: bob <COMMAND>\n\n"
+    "error: unrecognized subcommand '%s'\n\nUsage: {name} <COMMAND>\n\n"
     "For more information, try '--help'.\n" % word
 )
 sys.exit(2)
@@ -81,18 +86,27 @@ def fixture_json(name: str) -> Any:
     return json.loads(fixture_text(name))
 
 
-class FakeBob:
-    """A recorded-JSON ``bob`` on a private ``PATH`` entry."""
+class FakeCli:
+    """A recorded-output CLI named ``name`` on a private ``PATH`` entry."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, name: str = "bob") -> None:
         self.root = root
+        self.name = name
         self.bin_dir = root / "bin"
         self.bin_dir.mkdir(parents=True, exist_ok=True)
-        self.path = self.bin_dir / "bob"
+        self.path = self.bin_dir / name
         self.scenario_path = root / "scenario.json"
         self.log_path = root / "calls.jsonl"
         self._rules: list[dict[str, Any]] = []
-        self.path.write_text(_SCRIPT.format(python=sys.executable), encoding="utf-8")
+        self.path.write_text(
+            _SCRIPT.format(
+                python=sys.executable,
+                name=name,
+                log_path=str(self.log_path),
+                scenario_path=str(self.scenario_path),
+            ),
+            encoding="utf-8",
+        )
         self.path.chmod(self.path.stat().st_mode | stat.S_IXUSR)
         self._save()
 
@@ -117,14 +131,21 @@ class FakeBob:
         argv: Sequence[str],
         *,
         fixture: str | None = None,
+        json_data: object = None,
         stdout: str = "",
         stderr: str = "",
         exit: int = 0,
         sleep: float = 0,
-    ) -> FakeBob:
-        """Answer every call whose argv starts with ``argv``."""
+    ) -> Self:
+        """Answer every call whose argv starts with ``argv``.
+
+        ``fixture`` names a recorded file in ``tests/fixtures/bob/``;
+        ``json_data`` is dumped as the answer instead.
+        """
         if fixture is not None:
             stdout = fixture_text(fixture)
+        elif json_data is not None:
+            stdout = json.dumps(json_data)
         self._rules = [rule for rule in self._rules if rule["argv"] != list(argv)]
         self._rules.append(
             {
@@ -140,7 +161,7 @@ class FakeBob:
 
     def respond_sequence(
         self, argv: Sequence[str], answers: Sequence[Mapping[str, Any]]
-    ) -> FakeBob:
+    ) -> Self:
         """Answer calls matching ``argv`` with ``answers`` in order.
 
         Each answer takes ``fixture``, ``stdout``, ``stderr``, and ``exit``;
@@ -157,26 +178,6 @@ class FakeBob:
             {"argv": list(argv), "id": len(self._rules), "sequence": resolved}
         )
         self._save()
-        return self
-
-    def modern(self) -> FakeBob:
-        """A bob that ships every ``bob agents`` verb at schema_version 1."""
-        self.respond(["--version"], stdout=f"{MODERN_VERSION}\n")
-        self.respond(["agents", "--help"], stdout="Usage: bob agents <COMMAND>\n")
-        self.respond(["agents", "requests"], fixture="agents_requests.json")
-        self.respond(
-            ["agents", "requests", "--task"], fixture="agents_requests_task.json"
-        )
-        self.respond(["agents", "list"], fixture="agents_list.json")
-        self.respond(["agents", "show"], fixture="agents_show.json")
-        self.respond(["agents", "bind"], fixture="agents_bind.json")
-        self.respond(["agents", "update"], fixture="agents_update.json")
-        return self
-
-    def legacy(self) -> FakeBob:
-        """Today's bob: no ``bob agents`` noun at all."""
-        self._rules = []
-        self.respond(["--version"], stdout=f"{LEGACY_VERSION}\n")
         return self
 
     def _save(self) -> None:
@@ -199,3 +200,30 @@ class FakeBob:
 
     def argvs(self) -> list[list[str]]:
         return [call["argv"] for call in self.calls()]
+
+
+class FakeBob(FakeCli):
+    """A recorded-JSON ``bob`` on a private ``PATH`` entry."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root, "bob")
+
+    def modern(self) -> FakeBob:
+        """A bob that ships every ``bob agents`` verb at schema_version 1."""
+        self.respond(["--version"], stdout=f"{MODERN_VERSION}\n")
+        self.respond(["agents", "--help"], stdout="Usage: bob agents <COMMAND>\n")
+        self.respond(["agents", "requests"], fixture="agents_requests.json")
+        self.respond(
+            ["agents", "requests", "--task"], fixture="agents_requests_task.json"
+        )
+        self.respond(["agents", "list"], fixture="agents_list.json")
+        self.respond(["agents", "show"], fixture="agents_show.json")
+        self.respond(["agents", "bind"], fixture="agents_bind.json")
+        self.respond(["agents", "update"], fixture="agents_update.json")
+        return self
+
+    def legacy(self) -> FakeBob:
+        """Today's bob: no ``bob agents`` noun at all."""
+        self._rules = []
+        self.respond(["--version"], stdout=f"{LEGACY_VERSION}\n")
+        return self

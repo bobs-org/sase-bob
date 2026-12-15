@@ -57,14 +57,30 @@ for the argument forms, the return block, the state mapping, and the fan-out rul
 sase bob status          # bob + version, contracts, vault, config, bound agents, macro
 sase bob doctor          # every status check plus a requests probe, with a hint per problem
 sase bob status -f json  # the same report as JSON (schema_version 1)
+
+sase bob bind bob:gkeep-images research.6t.final  # bind an agent that already launched
+sase bob refresh                                  # record the end of agents that never reported
+sase bob scan --dry-run                           # route + classify every #agent task; writes nothing
 ```
 
-Both commands are read-only. `status` always exits 0. `doctor` is report-only (it
-never fixes anything) and exits 1 when any check is an error, so scripts can gate on
-it. Running `sase bob` with no command runs `status`.
+`status` and `doctor` are read-only. `status` always exits 0. `doctor` is report-only
+(it never fixes anything) and exits 1 when any check is an error, so scripts can gate
+on it. Running `sase bob` with no command runs `status`. Both also report `#bob` macro
+problems from the last 7 days as a warning.
 
-Both also report `#bob` macro problems from the last 7 days as a warning. Later phases
-add `sase bob bind`, `refresh`, and `scan --dry-run`.
+- **`bind <locator> <agent>`** binds an agent this host launched without `#bob`. It
+  reads the agent from `sase agent list -j -a`, runs `bob agents bind`, and, if the
+  agent already finished, records its end from the run's artifacts, as the macro's
+  post-steps would have.
+- **`refresh [<agent>…]`** reconciles agent notes that have not returned with this
+  host's agents. A finished agent gets its end recorded. One that is no longer running
+  and has no recorded end becomes `unknown`. Notes bound on other hosts are skipped.
+- **`scan --dry-run`** routes every `#agent`-family task to an enabled SASE project
+  through its Bob parent chain. It reports the bead store's visibility (🔒/🌐; unknown
+  counts as public) and every reason a dispatch would be refused. It launches nothing.
+
+See [docs/commands.md](docs/commands.md) for the rules, the SASE fields read, and the
+JSON shapes.
 
 ## Configuration
 
@@ -75,7 +91,7 @@ through the `sase_config` entry point. Override them in `~/.config/sase/sase.yml
 bob_sase:
   bob_bin: bob # the bob executable; a bare name is looked up on PATH
   public_ok: [] # projects whose public bead stores may receive Bob task text
-  routes: {} # Bob note stem -> SASE project, beating every other route signal
+  routes: {} # Bob note stem -> SASE project, beating every other signal on that note
 ```
 
 - `public_ok` ships empty, so every public bead store refuses until you allow it

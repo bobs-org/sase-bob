@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from fakes.fake_bob import FakeBob
+from fakes.fake_bob import FakeBob, FakeCli
 
 
 @pytest.fixture(autouse=True)
@@ -63,3 +63,26 @@ def use_config(monkeypatch: pytest.MonkeyPatch) -> Callable[[Any], None]:
 
     install(None)
     return install
+
+
+def _prepend_path(monkeypatch: pytest.MonkeyPatch, fake: FakeCli) -> None:
+    import os
+
+    current = os.environ.get("PATH", "")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(fake.bin_dir), current]))
+
+
+@pytest.fixture
+def fake_sase(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeCli:
+    """A recorded-JSON ``sase`` first on PATH (no rules until you add some)."""
+    fake = FakeCli(tmp_path / "fake-sase", "sase")
+    _prepend_path(monkeypatch, fake)
+    return fake
+
+
+@pytest.fixture
+def fake_gh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeCli:
+    """A recorded ``gh`` first on PATH, so tests never reach GitHub."""
+    fake = FakeCli(tmp_path / "fake-gh", "gh")
+    _prepend_path(monkeypatch, fake)
+    return fake

@@ -46,11 +46,10 @@ from bob_sase.models import AgentRequest, BindResult
 from bob_sase.paths import vault_dir
 from bob_sase.prompt import render_prompt_part
 from bob_sase.returns import read_return, settle
+from bob_sase.run_end import FAILED_EVENT
 
 #: Each ``bob`` call a macro step makes gets this long before it gives up.
 BOB_TIMEOUT_SECONDS: Final = 30.0
-#: The event a ``failed`` agent note's timeline gets.
-FAILED_EVENT: Final = "run ended without a return"
 #: SASE's workflow state while a run waits on a staged review (not a failure).
 SUSPENDED_STATUS: Final = "waiting_hitl"
 

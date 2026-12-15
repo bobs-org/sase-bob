@@ -11,5 +11,6 @@ bob_sase:
   # store is public. Empty means every public store refuses (fail closed).
   public_ok: []
   # Route overrides for `sase bob scan`: Bob note stem -> SASE project name.
-  # An override beats note stems, project_name_aliases, and sase_project:.
+  # On its note, an override beats the stem, project_name_aliases, and
+  # sase_project:; a nearer note's own route still beats a farther override.
   routes: {}
