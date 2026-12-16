@@ -563,3 +563,83 @@ def test_dispatch_verbs_stay_out_of_the_status_verb_list() -> None:
     assert set(DISPATCH_CONTRACTS) == {"agents anchor", "agents refuse"}
     assert all(contract.writes for contract in DISPATCH_CONTRACTS.values())
     assert "anchor" not in AGENTS_VERBS and "refuse" not in AGENTS_VERBS
+
+
+# --------------------------------------------------------------------------- #
+# Claim mode (bind --state claimed --origin dispatch)
+# --------------------------------------------------------------------------- #
+
+CLAIM_REQUEST = "00000000-0000-4000-8000-000000000001"
+
+
+def test_claim_sends_the_claim_flags_with_the_request_as_run(
+    fake_bob: FakeBob,
+) -> None:
+    fake_bob.respond(["agents", "bind"], fixture="agents_bind_claim.json")
+    result = _client().claim(
+        task="garden.md#^water-plants",
+        bead="sase-q1",
+        request=CLAIM_REQUEST,
+        expect="0123456789ab",
+        project="bob-cli",
+        mode="direct",
+    )
+    assert result.changed is True and result.adopted is False
+    assert result.consumed_tags == ("#agent",)
+    assert result.link == "[[agents/2026/sase-q1|🤖 sase-q1]]"
+    assert result.lane_raised is True
+    note = result.agent
+    assert (note.state, note.origin) == ("claimed", "dispatch")
+    assert (note.request, note.bead, note.run) == (
+        CLAIM_REQUEST,
+        "sase-q1",
+        CLAIM_REQUEST,
+    )
+    assert note.host is None and note.launched_at is None
+    assert fake_bob.argvs() == [
+        [
+            "agents",
+            "bind",
+            "--task",
+            "garden.md#^water-plants",
+            "--agent",
+            "sase-q1",
+            "--run",
+            CLAIM_REQUEST,
+            "--state",
+            "claimed",
+            "--origin",
+            "dispatch",
+            "--request",
+            CLAIM_REQUEST,
+            "--bead",
+            "sase-q1",
+            "--project",
+            "bob-cli",
+            "--mode",
+            "direct",
+            "--expect",
+            "0123456789ab",
+            "-f",
+            "json",
+        ]
+    ]
+
+
+def test_claim_omits_unset_options(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "bind"], fixture="agents_bind_claim_replay.json")
+    result = _client().claim(task="t", bead="sase-q1", request=CLAIM_REQUEST)
+    assert result.changed is False and result.consumed_tags == ()
+    (argv,) = fake_bob.argvs()
+    assert "--expect" not in argv and "--project" not in argv
+    assert "--mode" not in argv
+
+
+def test_a_claim_for_another_request_is_a_request_conflict(
+    fake_bob: FakeBob,
+) -> None:
+    fake_bob.respond(["agents", "bind"], fixture="error_request_conflict.json", exit=2)
+    with pytest.raises(BobCommandError) as excinfo:
+        _client().claim(task="t", bead="sase-q1", request="other")
+    assert excinfo.value.returncode == 2
+    assert excinfo.value.error_code == "request_conflict"

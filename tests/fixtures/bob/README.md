@@ -3,8 +3,8 @@
 The fake `bob` (`tests/fakes/fake_bob.py`) replays these files.
 
 Every file except the two hand-derived variants below was recorded from a real
-`bob` (a debug build of bob-cli `a2921b64`, the commit that added
-`bob agents refuse`) against a throwaway fixture vault by:
+`bob` (a debug build of bob-cli `02f9dc36`, which has `bob agents refuse` and the
+dispatch claim mode) against a throwaway fixture vault by:
 
 ```bash
 python3 tools/record_bob_fixtures.py --bob /path/to/bob
@@ -14,7 +14,7 @@ The recorder never touches a live vault: `BOB_DIR`, `HOME`, and every bob state
 path point into a temp dir, and `BOB_NOW`, `TZ=UTC`, and `HOSTNAME=athena` pin the
 clock and host, so re-recording against the same bob is byte-identical. The
 recorder's Bob config sets `agents.writer: athena`, so the dispatch writes
-(`anchor`, `refuse`) pass bob's writer pin; `error_not_writer.json` runs as `apollo`. Re-record
+(`anchor`, `refuse`, and claims) pass bob's writer pin; `error_not_writer.json` runs as `apollo`. Re-record
 whenever bob-cli changes a `bob agents` contract, then reconcile
 `bob_sase/models.py` and `docs/bob-contracts.md`.
 
@@ -44,6 +44,9 @@ whenever bob-cli changes a `bob agents` contract, then reconcile
 | `agents_refuse.json`         | `refuse -t garden.md#^water-plants -r … -F …`| 0    |
 | `agents_refuse_replay.json`  | the same refuse again (`unchanged`)          | 0    |
 | `agents_refuse_clear.json`   | `refuse … -c`                                | 0    |
+| `agents_bind_claim.json`     | `bind … -s claimed -o dispatch -q … -B sase-q1` of that twin | 0 |
+| `agents_bind_claim_replay.json` | the same claim again (`changed: false`)   | 0    |
+| `error_request_conflict.json` | a claim of that twin by another request     | 2    |
 
 Hand-derived variants (edit by hand, keep the real envelope):
 

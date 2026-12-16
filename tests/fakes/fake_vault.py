@@ -1,15 +1,22 @@
 """An in-memory ``bob`` for intake tests: a tiny vault that answers like bob.
 
 :class:`FakeVault` keeps task lines per note and answers the ``bob agents``
-verbs intake calls (``requests``, ``requests --task``, ``list``, ``anchor``,
-``refuse``) with the same identity rules bob-cli documents:
+verbs the dispatch tick calls (``requests``, ``requests --task``, ``list``,
+``anchor``, ``refuse``, and ``bind`` in claim mode) with the same identity
+rules bob-cli documents:
 
-- ``intent_digest`` reads only the task's own text and tag, so a block ID, an
-  agent link, or a refusal row never changes it; ``digest`` reads them all;
+- ``intent_digest`` reads the task's own text, tag, lane, and Work Log, so a
+  block ID, an agent link, or a refusal row never changes it (a claim does:
+  it consumes the tag, raises the lane, and stamps a pickup); ``digest``
+  reads them all;
 - ``occurrence`` numbers identical lines (twins) in one note, in order;
 - an id-less line's locator is ``path@hex8`` (``~N`` for the Nth twin);
 - ``note_revision`` changes with any edit to the note;
-- dispatch writes refuse with ``not_writer`` unless ``writer_ok``.
+- dispatch writes refuse with ``not_writer`` unless ``writer_ok``;
+- a claim is keyed by its request: an exact retry writes nothing (and, like
+  bob, never re-consumes a tag restored next to its link), another request
+  for the same agent or the same request with another bead refuses with
+  ``request_conflict``, and a stale ``expect`` digest exits 3.
 
 Every call is appended to :attr:`FakeVault.calls`, so tests can count vault
 writes exactly.
@@ -28,11 +35,14 @@ from bob_sase.models import (
     AgentList,
     AgentRequest,
     AnchorResult,
+    BindResult,
     RefuseResult,
     RequestsReport,
 )
 
-WRITE_VERBS = frozenset({"anchor", "refuse"})
+WRITE_VERBS = frozenset({"anchor", "refuse", "claim"})
+#: The agents folder and year every fake agent link lives under.
+AGENTS_DIR = "agents/2026"
 
 
 def _hex(text: str, n: int) -> str:
@@ -52,10 +62,15 @@ class Task:
     row: str | None = None
     closed: bool = False
     flags: dict[str, bool] = field(default_factory=dict)
+    #: Work Log pickup lines a claim stamped under the task.
+    pickups: int = 0
+    reqs: list[dict[str, Any]] = field(default_factory=list)
+    notes: list[dict[str, Any]] = field(default_factory=list)
+    images: list[str] = field(default_factory=list)
 
     @property
     def intent(self) -> str:
-        return f"{self.title}|{self.mode}|{self.lane}"
+        return f"{self.title}|{self.mode}|{self.lane}|{self.pickups}"
 
     @property
     def full(self) -> str:
@@ -73,6 +88,8 @@ class FakeVault:
         self.calls: list[tuple[str, ...]] = []
         self.fail_next: dict[str, str] = {}
         self.project = project
+        #: Claimed agent notes by agent (bead) name: request, bead, and task.
+        self.claims: dict[str, dict[str, str]] = {}
 
     # ------------------------------------------------------------------ #
     # Building the vault
@@ -139,13 +156,19 @@ class FakeVault:
             "occurrence": self.occurrence(path, task),
             "note_revision": self.revision(path),
             "intent_digest": intent,
-            "lane": task.lane,
+            "lane": "done" if task.closed else task.lane,
             "status_symbol": " ",
             "blocked_reason": task.blocked_reason,
-            "eligible": task.lane in ("ready", "next", "in_progress"),
+            "eligible": not task.closed
+            and task.lane in ("ready", "next", "in_progress"),
             "mode": task.mode,
             "parent_chain": self.chains[path],
-            "snapshot": {"title": task.title, "reqs": [], "notes": [], "images": []},
+            "snapshot": {
+                "title": task.title,
+                "reqs": task.reqs,
+                "notes": task.notes,
+                "images": task.images,
+            },
             "flags": {"gmail": False, "recurring": False, "prj_line": False}
             | task.flags,
             "agent_links": [{"target": link} for link in task.links],
@@ -235,6 +258,72 @@ class FakeVault:
             "intent_digest": _hex(found.intent, 12),
         }
         return RefuseResult.from_json(data, 1)
+
+    def claim(
+        self,
+        *,
+        task: str,
+        bead: str,
+        request: str,
+        expect: str | None = None,
+        project: str | None = None,
+        mode: str | None = None,
+    ) -> BindResult:
+        """``bob agents bind`` in claim mode, keyed by its request."""
+        self.calls.append(("claim", task, bead, request, expect or ""))
+        self._writer("bind")
+        self._injected("claim")
+        path, found = self.resolve(task)
+        if found.closed:
+            raise self._error("bind", "task_closed", "closed")
+        if expect is not None and expect != self.record(path, found)["digest"]:
+            raise self._error("bind", "digest_mismatch", "changed", exit=3)
+        prior = self.claims.get(bead)
+        if prior is not None and prior["request"] != request:
+            raise self._error("bind", "request_conflict", "another request")
+        if any(
+            note["request"] == request and name != bead
+            for name, note in self.claims.items()
+        ):
+            raise self._error("bind", "request_conflict", "another bead")
+        link = f"{AGENTS_DIR}/{bead}"
+        consumed: list[str] = []
+        if link not in found.links:
+            if found.mode is not None:
+                consumed.append(f"#{found.mode}")
+            found.mode = None
+            found.links.append(link)
+            if found.lane in ("ready", "next"):
+                found.lane = "in_progress"
+            found.pickups += 1
+        if found.block_id is None:
+            found.block_id = self._mint(path, found)
+        created = prior is None
+        if created:
+            self.claims[bead] = {"request": request, "bead": bead, "task": task}
+        data = {
+            "changed": created or bool(consumed),
+            "task": self.locator(path, found),
+            "block_id": found.block_id,
+            "link": f"[[{link}|🤖 {bead}]]",
+            "note_created": created,
+            "consumed_tags": consumed,
+            "agent_note": {
+                "stem": bead,
+                "state": "claimed",
+                "origin": "dispatch",
+                "request": request,
+                "bead": bead,
+                "run": request,
+                "project": project,
+                "mode": mode,
+            },
+        }
+        return BindResult.from_json(data, 1)
+
+    def pickups(self) -> int:
+        """Every Work Log pickup line in the vault."""
+        return sum(task.pickups for tasks in self.notes.values() for task in tasks)
 
     # ------------------------------------------------------------------ #
     # Plumbing

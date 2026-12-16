@@ -96,6 +96,8 @@ DISPATCH_CONTRACTS: Final[Mapping[str, Contract]] = {
 
 #: The ``--origin`` every dispatch write passes (bob checks its writer pin).
 DISPATCH_ORIGIN: Final = "dispatch"
+#: The agent-note state a dispatch claim writes (``bind --state``).
+CLAIMED_STATE: Final = "claimed"
 
 _ALL_CONTRACTS: Final[Mapping[str, Contract]] = {**CONTRACTS, **DISPATCH_CONTRACTS}
 
@@ -273,6 +275,32 @@ class BobClient:
             ("--project", project),
             ("--mode", mode),
         )
+        data, version = self._run_json("agents bind", args)
+        return BindResult.from_json(data, version)
+
+    def claim(
+        self,
+        *,
+        task: str,
+        bead: str,
+        request: str,
+        expect: str | None = None,
+        project: str | None = None,
+        mode: str | None = None,
+    ) -> BindResult:
+        """``bob agents bind`` in claim mode: the dispatch bridge's bind.
+
+        Writes the agent note as ``claimed`` with ``origin: dispatch``, the
+        request, and the bead (whose ID is the agent name), and its run is the
+        request ID. It is pinned to bob's ``agents.writer`` host. A retry with
+        the same agent and request returns the prior result with
+        ``changed: false``; another request for the same task and agent exits
+        2 (``request_conflict``). A stale ``expect`` digest exits 3.
+        """
+        args = ["--task", task, "--agent", bead, "--run", request]
+        args += ["--state", CLAIMED_STATE, "--origin", DISPATCH_ORIGIN]
+        args += ["--request", request, "--bead", bead]
+        args += _flags(("--project", project), ("--mode", mode), ("--expect", expect))
         data, version = self._run_json("agents bind", args)
         return BindResult.from_json(data, version)
 
@@ -500,6 +528,7 @@ def _last_line(text: str) -> str:
 __all__ = [
     "AGENTS_VERBS",
     "BOB_AGENTS_RELEASE",
+    "CLAIMED_STATE",
     "CONTRACTS",
     "DISPATCH_CONTRACTS",
     "DISPATCH_ORIGIN",

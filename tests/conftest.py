@@ -29,6 +29,28 @@ def _isolate(
     monkeypatch.setenv("BOB_DIR", str(tmp_path_factory.mktemp("vault")))
 
 
+@pytest.fixture(autouse=True)
+def _no_real_bead_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never lease a real machine-owned bead store from a test.
+
+    The dispatch tick defaults to :class:`bob_sase.sase_api.SaseBeads`; a test
+    that forgot to pass a fake must fail closed instead of drafting a bead in
+    a live project store. Contract tests that exercise the lease path patch
+    in their own fake store.
+    """
+    import functools
+
+    import sase.bead.background_store as background_store
+
+    real = background_store.writable_bead_store_for_machine
+
+    @functools.wraps(real)  # keeps the real signature for contract tests
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("tests never lease a real bead store")
+
+    monkeypatch.setattr(background_store, "writable_bead_store_for_machine", refuse)
+
+
 @pytest.fixture
 def vault() -> Path:
     import os

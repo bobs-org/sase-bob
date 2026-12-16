@@ -12,9 +12,9 @@ answer, pretty-printed, into ``tests/fixtures/bob/``. Clocks are pinned with
 ``BOB_NOW`` and ``TZ=UTC`` and the host with ``HOSTNAME=athena``, so two runs
 against the same bob produce identical files.
 
-The dispatch verbs (``anchor``, ``refuse``) need bob's ``agents.writer``
-pin: the recorder's Bob config names ``athena``, and ``error_not_writer``
-runs as ``apollo``.
+The dispatch verbs (``anchor``, ``refuse``, and ``bind`` in claim mode)
+need bob's ``agents.writer`` pin: the recorder's Bob config names
+``athena``, and ``error_not_writer`` runs as ``apollo``.
 
 ``agents_list_unknown_state.json`` and ``agents_requests_v2.json`` are
 hand-derived variants (an unknown state, a future schema_version) and are not
@@ -75,6 +75,11 @@ sase_project: bob-cli
 - [ ] #task Water the plants #agent
 - [ ] #task Water the plants #agent
 """
+
+#: The dispatch claim's synthetic bead (the agent name) and request IDs.
+CLAIM_BEAD = "sase-q1"
+CLAIM_REQUEST = "00000000-0000-4000-8000-000000000001"
+OTHER_REQUEST = "00000000-0000-4000-8000-000000000002"
 
 #: Bob config for the recorder: this host (athena) is the dispatch writer.
 BOB_CONFIG = """agents:
@@ -268,6 +273,24 @@ class Recorder:
         self.run("agents_refuse", t0, [*refuse, *why])
         self.run("agents_refuse_replay", t0, [*refuse, *why])
         self.run("agents_refuse_clear", t0, [*refuse, "-c"])
+        self.record_claim(str(anchored["locator"]))
+
+    def record_claim(self, locator: str) -> None:
+        """A dispatch claim of the anchored twin, its retry, and a conflict."""
+        t0 = "2026-12-14 20:05"
+        claim = ["bind", "-t", locator, "-a", CLAIM_BEAD, "-r", CLAIM_REQUEST]
+        claim += ["-s", "claimed", "-o", "dispatch", "-q", CLAIM_REQUEST]
+        claim += ["-B", CLAIM_BEAD, "-p", "bob-cli", "-m", "direct"]
+        before = self.run(None, t0, ["requests", "-t", locator])
+        digest = str(before["request"]["digest"])  # type: ignore[index]
+        self.run("agents_bind_claim", t0, [*claim, "-e", digest])
+        after = self.run(None, t0, ["requests", "-t", locator])
+        digest = str(after["request"]["digest"])  # type: ignore[index]
+        self.run("agents_bind_claim_replay", t0, [*claim, "-e", digest])
+        other = ["bind", "-t", locator, "-a", CLAIM_BEAD, "-r", OTHER_REQUEST]
+        other += ["-s", "claimed", "-o", "dispatch", "-q", OTHER_REQUEST]
+        other += ["-B", CLAIM_BEAD]
+        self.run("error_request_conflict", t0, other)
 
     def _evidence(self, name: str, items: list[str]) -> Path:
         path = self.root / name

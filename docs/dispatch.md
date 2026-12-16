@@ -3,8 +3,8 @@
 The `#agent` dispatch loop turns one tag on an open Bob task into one request, one
 `bob` bead, one claimed agent note, and one "Launch <bead>?" gate. This page covers
 the parts that hold its state and policy: the config keys, the routine and tick that
-run it, intake, the athena-local ledger, the `bob` task type, and the routing and
-exposure rules it shares with
+run it, intake, draft and claim, the athena-local ledger, the `bob` task type, and the
+routing and exposure rules it shares with
 [`sase bob scan --dry-run`](commands.md#sase-bob-scan---dry-run--f-json).
 
 **Everything here is inert by default.** The routine's job is disabled, intake is off,
@@ -94,9 +94,10 @@ Each tick:
 
 1. Takes the ledger's writer lock. A tick that finds it held exits at once with outcome
    `busy`, so two ticks never overlap.
-2. Runs **intake** only while `dispatch.enabled` is true and no trip is set. This is the
-   kill switch: with intake off, no stage before claim runs, and intake makes no bob
-   call at all.
+2. Runs the **intake-gated stages** only while `dispatch.enabled` is true and no trip
+   is set: [intake](#intake), then [draft, then claim](#draft-and-claim). This is the
+   kill switch: with intake off, no stage up to and including claim runs, so the tick
+   makes no bob call and drafts no bead.
 3. Runs the stages that do not depend on intake on every tick (launch gates, then
    harvest, as later releases register them).
 
@@ -105,7 +106,7 @@ next stage still runs. The tick prints one summary line and writes the job resul
 both **counts only**:
 
 ```text
-dispatch_tick: outcome=ok intake=on tagged=3 baselined=0 settled=1 anchored=1 rows_written=0 rows_cleared=0 reserved=1 joined=0 held=0 raced=0 deferred=0 forgotten=0 errors=0
+dispatch_tick: outcome=ok intake=on tagged=3 baselined=0 settled=1 anchored=1 rows_written=0 rows_cleared=0 reserved=1 joined=0 held=0 raced=0 deferred=0 forgotten=0 drafted=1 adopted=0 claimed=1 reclaimed=0 unpublished=0 errors=0
 ```
 
 | Outcome   | Job status    | When                                                                |
@@ -185,6 +186,90 @@ A Done or Cancelled task keeps its row: bob never edits a closed task.
 **Writer pin.** A `not_writer` refusal from bob stops intake for the tick: the tick's
 outcome is `refused`, and nothing is posted. Harvest owns notifications. Any other bob
 refusal (`stale_note`, `lock_busy`, a closed task) defers that line to the next tick.
+
+## Draft and claim
+
+Two more intake-gated stages turn each reserved request into exactly one `bob` bead
+and one claimed agent note. Neither stores vault text in the ledger; the bead carries
+only the snapshot parts listed below.
+
+### Draft
+
+Each `reserved` request is drafted into its **persisted** destination project, through
+sase-bob's one adapter for sase's Python surface (`bob_sase.sase_api`):
+
+1. **Re-check.** `bob agents requests --task <anchor>` re-reads the line. It must still
+   carry the tag with the intent it was reserved with, still route to the same project
+   key and pass [exposure](#routing-and-exposure), and its bead store must still have
+   the visibility it was reserved with. Drift holds the request as `changed` (after
+   recording any bead a lost earlier draft left behind; see below), and nothing is
+   created.
+2. **Dedupe first.** A machine-owned writable store for the project is leased (never
+   your primary checkout) and refreshed. Under the store's write lock, every bead in
+   every status, closed included, is searched for `external_ref: bob:req:<digest12>`.
+   - Exactly one match that is a `bob` bead with this request's `request_digest` and
+     `generation`, and that no other request owns, is **adopted** (this is how a crash
+     between the bead commit and the ledger write converges on one bead).
+   - Anything else (two matches, another type, other fields, another request's bead)
+     holds the request as `ID collision` and creates nothing.
+3. **Create.** Otherwise sase's own task-type validator checks the fields, then one
+   `task` bead is created `open` (never `ready`, which would race TaskTriage), with
+   size `medium`, task type `bob`, the [fields](#the-bob-task-type),
+   `external_ref: bob:req:<digest12>`, creation reason `Bob #agent request`, and the
+   snapshot title as its title. It is committed under the same lock, then published.
+4. **Record.** The ledger records the bead ID (its published ID, after any relocation)
+   and moves to `drafted`. A request's bead never changes, so a later route change can
+   never draft a second bead in another project.
+
+**What the worker reads.** The worker sees its bead through `sase bead read`, so the
+bead's stored description carries everything it needs (nothing relies on a
+`body_template`):
+
+- the vault rules: "This task lives in Bryan's Bob vault. Never edit vault files.
+  Read-only `bob query` is fine.";
+- the snapshot, as quoted data inside one text fence: the title and at most 12 **open**
+  requirement lines, each at most 240 characters. Every link (wikilink, Markdown link,
+  bare URL) and image is stripped whole, target and alias alike. Met, dropped, or
+  carried requirements, note bullets, image paths, mail, and sibling or child tasks
+  never cross;
+- the `bob-return` contract: `outcome`, `summary` (≤ 160), `verify` (≤ 240), and
+  `evidence` or `no_evidence: <reason>`.
+
+**Unpublished drafts.** A bead whose commit did not reach its store's remote is still
+recorded, with reason `unpublished`, so a retry never drafts a second one. Claim then
+waits until a lookup sees the bead under its recorded ID. A lookup that finds it under
+another ID (publication relocated it) holds the request as `ID collision`, because the
+bead ID becomes the agent's name.
+
+### Claim
+
+Each `drafted` request is claimed through bob's
+[claim mode](bob-contracts.md#claims), pinned to `agents.writer`:
+
+```bash
+bob agents bind --task <path#^id> --agent <bead> --run <request-id> \
+  --state claimed --origin dispatch --request <request-id> --bead <bead> \
+  --project <display name> --mode direct --expect <digest>
+```
+
+- The line is re-read and re-checked first, as at draft. A line that already carries
+  this request's own link (a claim that landed before a crash) is not drift: the bind
+  is an exact retry, writes nothing, and the ledger catches up.
+- On success the ledger moves to `claimed`, and the line reads
+  `[[agents/<YYYY>/<bead>|🤖 <bead>]]` in an In Progress lane with one Work Log pickup.
+- A stale digest (exit 3) leaves the request `drafted` for the next tick (`raced`).
+- `request_conflict` holds it as `request conflict`; a closed or vanished task holds
+  it as `changed`; `not_writer` stops the stage (outcome `refused`); any other bob
+  refusal defers it to the next tick.
+
+**Re-claim.** When a claimed request's tag reappears on its anchored line, intake hands
+the line back to its live generation (`joined`). Claim re-runs the same bind only when
+the line reads exactly as the request did (a sync restored the pre-claim copy), and bob
+heals it with one link and one pickup (`reclaimed`). Any other reappearance no longer
+matches the request, and intake holds it as `changed`.
+
+Holds from draft and claim are ledger-only: a request held before its claim has no
+agent note yet.
 
 ## The ledger
 
@@ -319,4 +404,5 @@ Its fields hold only values the bridge sets:
 | `generation`     | integer             | the request generation                             |
 
 The note path, the block ID, and every other piece of vault text stay out of the
-fields. The worker reads its task from the bead's stored description instead.
+fields. The worker reads its task from the bead's stored description instead (see
+[Draft](#draft)).

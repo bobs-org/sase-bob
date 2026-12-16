@@ -397,6 +397,9 @@ class AgentNote:
     evidence_items: tuple[str, ...] = ()
     no_evidence: str | None = None
     raw: Json = field(default_factory=dict, repr=False, compare=False)
+    #: A dispatch claim's request ID and bead (``origin: dispatch`` only).
+    request: str | None = None
+    bead: str | None = None
 
     @property
     def is_active(self) -> bool:
@@ -437,6 +440,8 @@ class AgentNote:
             evidence_items=_str_list(data, "evidence_items", context),
             no_evidence=_opt_str(data, "no_evidence", context),
             raw=data,
+            request=_opt_str(data, "request", context),
+            bead=_opt_str(data, "bead", context),
         )
 
 
@@ -523,6 +528,10 @@ class BindResult:
     note_created: bool
     agent: AgentNote
     raw: Json = field(default_factory=dict, repr=False, compare=False)
+    #: True when a bind adopted an existing dispatch claim's note.
+    adopted: bool = False
+    #: The family tags this bind consumed from the task line (``#agent``).
+    consumed_tags: tuple[str, ...] = ()
 
     @classmethod
     def from_json(cls, data: Json, schema_version: int) -> BindResult:
@@ -542,6 +551,8 @@ class BindResult:
             note_created=_opt_bool(data, "note_created", "", False),
             agent=AgentNote.from_json(data.get("agent_note"), "agent_note"),
             raw=data,
+            adopted=_opt_bool(data, "adopted", "", False),
+            consumed_tags=_str_list(data, "consumed_tags", ""),
         )
 
 

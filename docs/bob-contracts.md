@@ -35,11 +35,12 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 | `bob agents anchor`    | 1       | yes    | top level                              | `AnchorResult`   |
 | `bob agents refuse`    | 1       | yes    | top level                              | `RefuseResult`   |
 
-`anchor` and `refuse` are the dispatch writes. sase-bob always passes
-`--origin dispatch`, so bob checks its `agents.writer` pin first and refuses with
-`not_writer` (exit 2) on any other host, or while the pin is unset. They live in
-`bob_client.DISPATCH_CONTRACTS`, apart from `CONTRACTS`, so `status` and `doctor` keep
-judging a bob by the verbs every host needs.
+`anchor`, `refuse`, and `bind` in [claim mode](#claims) are the dispatch writes.
+sase-bob always passes `--origin dispatch`, so bob checks its `agents.writer` pin first
+and refuses with `not_writer` (exit 2) on any other host, or while the pin is unset.
+`anchor` and `refuse` live in `bob_client.DISPATCH_CONTRACTS`, apart from `CONTRACTS`,
+so `status` and `doctor` keep judging a bob by the verbs every host needs. A claim is a
+`bind`, so it shares that verb's contract.
 
 `sase bob status` and `sase bob doctor` never call a write verb. The `#bob` macro
 ([macro.md](macro.md)) calls `requests --task`, `bind`, and `update`. Of the bridge
@@ -47,7 +48,10 @@ commands ([commands.md](commands.md)), `sase bob bind` calls `bind` (and `update
 an agent that already finished), `sase bob refresh` calls `list` and `update`, and
 `sase bob scan --dry-run` calls only `requests`. The dispatch tick's intake
 ([dispatch.md](dispatch.md#intake)) calls `requests` (and `requests --task` to tell a
-restored line from a twin), `list` (for the review hold), `anchor`, and `refuse`.
+restored line from a twin), `list` (for the review hold), `anchor`, and `refuse`. Its
+draft and claim stages ([dispatch.md](dispatch.md#draft-and-claim)) call
+`requests --task` (to re-check the anchored line before each write) and `bind` in claim
+mode.
 
 ## Request records (`requests`)
 
@@ -81,7 +85,8 @@ takes (`note:block-id`, `[[note#^block-id]]`, `note#^block-id`, or a stable key)
 - **Required:** `stem` and `state`.
 - **Optional:** `path`, `agent`, `run`, `task`, `project`, `mode`, `origin`,
   `state_since`, `model`, `host`, `launched_at`, `ended_at`, `terminal`, `outcome`,
-  `summary`, `verify`, `evidence` (a count), `evidence_items[]`, and `no_evidence`.
+  `summary`, `verify`, `evidence` (a count), `evidence_items[]`, and `no_evidence`,
+  plus a dispatch claim's `request` and `bead`.
 
 **States.** bob reserves `claimed`, `queued`, `held`, `running`, `needs_you`, `review`,
 `review_thin`, `declined`, `failed`, `unknown`, `accepted`, and `dropped`.
@@ -95,11 +100,34 @@ takes (`note:block-id`, `[[note#^block-id]]`, `note#^block-id`, or a stable key)
 - **Required:** `task` (the bound task's locator) and `agent_note`.
 - **Optional:** `changed` (false on an idempotent replay), `block_id`,
   `block_id_minted`, `lane_before`, `lane`, `lane_raised`, `digest`, `link`,
-  `replaced` (the previously linked agent, if any), `work_log`, and `note_created`.
+  `replaced` (the previously linked agent, if any), `work_log`, `note_created`,
+  `adopted` (a manual bind adopted a dispatch claim's note), and `consumed_tags[]`.
 
 The macro passes `--task`, `--agent`, `--expect` (the digest it just read), `--run`,
 and, when known, `--model` and `--project`. bob picks the host (its hostname slug) and
 the mode (from the task's family tag).
+
+### Claims
+
+The dispatch claim stage (`BobClient.claim`) binds in claim mode:
+
+```bash
+bob agents bind --task <path#^id> --agent <bead> --run <request-id> \
+  --state claimed --origin dispatch --request <request-id> --bead <bead> \
+  --project <display name> --mode direct --expect <digest> -f json
+```
+
+- The bead ID is the agent name, and the request ID is the run. bob writes the note as
+  `claimed` with `origin: dispatch`, `request`, and `bead`, and no `host` or
+  `launched_at`. It consumes the tag, links `[[agents/<YYYY>/<bead>|🤖 <bead>]]`,
+  raises the lane, and stamps one host-less Work Log pickup.
+- `--expect` is the line's current `digest`, read with `requests --task` just before.
+  A stale one exits 3 (`digest_mismatch`), **even on a retry**, so a retry re-reads it.
+- An exact retry (same agent and request) answers `changed: false` and writes nothing.
+  It finishes a task-line write a crash cut short, but it never re-consumes a tag
+  restored next to its link.
+- Another request for the same task and agent, or the same request with another bead,
+  exits 2 (`request_conflict`).
 
 ## Update results
 

@@ -1,0 +1,62 @@
+{
+  "adopted": false,
+  "agent_note": {
+    "agent": "sase-q1",
+    "bead": "sase-q1",
+    "ended_at": null,
+    "evidence": 0,
+    "evidence_items": [],
+    "evidence_reported": false,
+    "host": null,
+    "host_artifacts": null,
+    "host_commits": null,
+    "host_outcome": null,
+    "launched_at": null,
+    "mode": "direct",
+    "model": null,
+    "no_evidence": null,
+    "observed_at": null,
+    "origin": "dispatch",
+    "outcome": null,
+    "parent": "[[garden]]",
+    "path": "agents/2026/sase-q1.md",
+    "project": "bob-cli",
+    "reason": null,
+    "request": "00000000-0000-4000-8000-000000000001",
+    "run": "00000000-0000-4000-8000-000000000001",
+    "state": "claimed",
+    "state_since": "2026-12-14T20:05:00+00:00",
+    "stem": "sase-q1",
+    "summary": null,
+    "task": "[[garden#^water-plants]]",
+    "terminal": false,
+    "timeline": [
+      {
+        "at": "2026-12-14 20:05",
+        "text": "claimed · picked up"
+      }
+    ],
+    "verify": null
+  },
+  "block_id": "water-plants",
+  "block_id_minted": false,
+  "changed": true,
+  "consumed_tags": [
+    "#agent"
+  ],
+  "digest": "b13725aac0e2",
+  "digest_before": "e20d91aa28ae",
+  "lane": "in_progress",
+  "lane_before": "ready",
+  "lane_raised": true,
+  "line": 10,
+  "link": "[[agents/2026/sase-q1|🤖 sase-q1]]",
+  "note_created": true,
+  "ok": true,
+  "path": "garden.md",
+  "replaced": null,
+  "schema_version": 1,
+  "task": "garden.md#^water-plants",
+  "task_link": "[[garden#^water-plants]]",
+  "work_log": "*2026-12-14 20:05* — 🤖 sase-q1 picked up"
+}

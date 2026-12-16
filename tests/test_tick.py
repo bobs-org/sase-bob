@@ -20,9 +20,12 @@ from bob_sase.errors import BobContractError
 from bob_sase.intake import SaseDirectory
 from bob_sase.ledger import Ledger, LedgerSchemaError, ledger_path, writer_lock
 from bob_sase.tick import (
+    CLAIM,
+    DRAFT,
     INTAKE,
     JOB_NAME,
     ROUTINE_NAME,
+    TICK_COUNT_KEYS,
     Stage,
     TickContext,
     TickResult,
@@ -30,6 +33,7 @@ from bob_sase.tick import (
     default_stages,
     run_tick,
 )
+from fakes.fake_beads import FakeBeads
 from fakes.fake_vault import FakeVault, tagged
 from fakes.sase_data import PROJECTS
 
@@ -59,10 +63,22 @@ def _config(enabled: bool = True, **dispatch: Any) -> Any:
     )
 
 
-def _tick(vault: FakeVault, config: Any, **kwargs: Any) -> TickResult:
+def _tick(
+    vault: FakeVault, config: Any, beads: FakeBeads | None = None, **kwargs: Any
+) -> TickResult:
     return run_tick(
-        config, bob=vault, directory=Directory(), clock=lambda: NOON, **kwargs
+        config,
+        bob=vault,
+        directory=Directory(),
+        beads=beads or FakeBeads(),
+        clock=lambda: NOON,
+        **kwargs,
     )
+
+
+def test_the_default_stages_are_intake_then_draft_then_claim() -> None:
+    assert default_stages() == (INTAKE, DRAFT, CLAIM)
+    assert all(stage.intake for stage in default_stages())
 
 
 def test_intake_runs_while_enabled() -> None:
@@ -71,24 +87,45 @@ def test_intake_runs_while_enabled() -> None:
     first = _tick(vault, _config())
     assert first.outcome == "ok"
     assert first.intake == "on"
-    assert first.stages == ("intake",)
+    assert first.stages == ("intake", "draft", "claim")
     assert first.counts["baselined"] == 1
     vault.add("bob.md", tagged("New"))
-    _tick(vault, _config())
-    second = _tick(vault, _config())
+    beads = FakeBeads()
+    _tick(vault, _config(), beads)
+    second = _tick(vault, _config(), beads)
     assert second.counts["reserved"] == 1
+    assert second.counts["drafted"] == 1
+    assert second.counts["claimed"] == 1
     assert second.job_status == "ok"
+    assert [bead.id for bead in beads.all()] == ["bob-cli-1"]
+    assert vault.claims.keys() == {"bob-cli-1"}
 
 
 def test_kill_switch_off_runs_no_intake_and_touches_no_vault() -> None:
     vault = FakeVault()
     vault.add("bob.md", tagged("Water"))
-    result = _tick(vault, _config(enabled=False))
+    beads = FakeBeads()
+    result = _tick(vault, _config(enabled=False), beads)
     assert result.outcome == "no_op"
     assert result.reason == "intake_off"
     assert result.intake == "off"
     assert result.stages == ()
     assert vault.calls == []
+    assert beads.calls == []
+
+
+def test_kill_switch_off_stops_draft_and_claim_of_reserved_requests() -> None:
+    vault = FakeVault()
+    _tick(vault, _config())
+    vault.add("bob.md", tagged("Water"))
+    _tick(vault, _config(), stages=(INTAKE,))
+    reserved = _tick(vault, _config(), stages=(INTAKE,))
+    assert reserved.counts["reserved"] == 1
+    beads = FakeBeads()
+    vault.calls.clear()
+    result = _tick(vault, _config(enabled=False), beads)
+    assert result.stages == ()
+    assert beads.calls == [] and vault.calls == []
 
 
 def test_a_trip_turns_intake_off_but_other_stages_still_run() -> None:
@@ -222,11 +259,15 @@ def test_a_ledger_too_new_fails_the_tick(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_summary_fields_are_counts_only() -> None:
-    result = TickResult(outcome="ok", intake="on", counts={"reserved": 2})
+    result = TickResult(outcome="ok", intake="on", counts={"reserved": 2, "claimed": 1})
     fields = result.summary_fields()
     assert fields["outcome"] == "ok"
     assert fields["reserved"] == 2
+    assert fields["claimed"] == 1
+    assert fields["drafted"] == 0
     assert fields["tagged"] == 0
+    assert list(fields)[2 : 2 + len(TICK_COUNT_KEYS)] == list(TICK_COUNT_KEYS)
+    assert len(set(TICK_COUNT_KEYS)) == len(TICK_COUNT_KEYS)
     assert fields["errors"] == 0
     assert TickResult(outcome="busy").summary_fields()["intake"] == "-"
 

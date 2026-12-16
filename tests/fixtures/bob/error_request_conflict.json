@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": "request_conflict",
+    "message": "agent `sase-q1` is already claimed for this task by request `00000000-0000-4000-8000-000000000001` (agents/2026/sase-q1.md); one request claims one task for one agent"
+  },
+  "ok": false,
+  "schema_version": 1
+}

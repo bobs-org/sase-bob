@@ -6,7 +6,8 @@ the one host bob's ``agents.writer`` names (athena). Each tick:
 1. takes the dispatch ledger's writer lock; a tick that finds it held exits
    at once with outcome ``busy``, so two ticks never overlap;
 2. runs the **intake** stages only while ``bob_sase.dispatch.enabled`` is true
-   and no trip is set (the kill switch);
+   and no trip is set (the kill switch): intake, then draft, then claim
+   (:mod:`bob_sase.draft`);
 3. then runs the stages that do not depend on intake, whatever the switch
    says (launch gates, then harvest, as later releases register them).
 
@@ -25,16 +26,17 @@ from typing import Final, Literal
 
 from bob_sase.bob_client import BobClient
 from bob_sase.config import BobSaseConfig
+from bob_sase.draft import DRAFT_COUNT_KEYS, DispatchBob, run_claim, run_draft
 from bob_sase.errors import BobSaseError
 from bob_sase.intake import (
     COUNT_KEYS,
     Directory,
-    IntakeBob,
     NotWriterError,
     SaseDirectory,
     run_intake,
 )
 from bob_sase.ledger import Clock, Ledger, LedgerBusyError, LedgerError, open_ledger
+from bob_sase.sase_api import Beads, SaseBeads
 from bob_sase.sase_client import SaseClient, SaseProject
 from bob_sase.visibility import StoreVisibility, VisibilityResolver
 
@@ -57,7 +59,16 @@ ACTION_KEYS: Final = frozenset(
         "held",
         "raced",
         "forgotten",
+        "drafted",
+        "adopted",
+        "claimed",
+        "reclaimed",
     }
+)
+#: Every count a tick reports, in summary order.
+TICK_COUNT_KEYS: Final = (
+    *COUNT_KEYS,
+    *(key for key in DRAFT_COUNT_KEYS if key not in COUNT_KEYS),
 )
 
 
@@ -66,9 +77,10 @@ class TickContext:
     """What every stage of one tick shares (the writer lock is held)."""
 
     ledger: Ledger
-    bob: IntakeBob
+    bob: DispatchBob
     directory: Directory
     config: BobSaseConfig
+    beads: Beads
 
 
 StageRun = Callable[[TickContext], Mapping[str, int]]
@@ -94,13 +106,35 @@ def _intake_stage(ctx: TickContext) -> Mapping[str, int]:
     return report.as_counts()
 
 
-#: The tick's stages, in order. Later releases add draft and claim after
-#: intake (intake-gated), then launch gates and harvest (every tick).
+def _draft_stage(ctx: TickContext) -> Mapping[str, int]:
+    return run_draft(
+        ledger=ctx.ledger,
+        bob=ctx.bob,
+        directory=ctx.directory,
+        config=ctx.config,
+        beads=ctx.beads,
+    )
+
+
+def _claim_stage(ctx: TickContext) -> Mapping[str, int]:
+    return run_claim(
+        ledger=ctx.ledger,
+        bob=ctx.bob,
+        directory=ctx.directory,
+        config=ctx.config,
+        beads=ctx.beads,
+    )
+
+
+#: The tick's stages, in order: intake, draft, and claim (intake-gated).
+#: Later releases add launch gates and harvest (every tick).
 INTAKE: Final = Stage("intake", _intake_stage, intake=True)
+DRAFT: Final = Stage("draft", _draft_stage, intake=True)
+CLAIM: Final = Stage("claim", _claim_stage, intake=True)
 
 
 def default_stages() -> tuple[Stage, ...]:
-    return (INTAKE,)
+    return (INTAKE, DRAFT, CLAIM)
 
 
 @dataclass(frozen=True)
@@ -127,7 +161,7 @@ class TickResult:
             "outcome": self.outcome,
             "intake": self.intake or "-",
         }
-        for key in COUNT_KEYS:
+        for key in TICK_COUNT_KEYS:
             fields[key] = int(self.counts.get(key, 0))
         fields["errors"] = len(self.errors)
         return fields
@@ -148,8 +182,9 @@ def run_tick(
     *,
     env: Mapping[str, str] | None = None,
     clock: Clock | None = None,
-    bob: IntakeBob | None = None,
+    bob: DispatchBob | None = None,
     directory: Directory | None = None,
+    beads: Beads | None = None,
     stages: Sequence[Stage] | None = None,
 ) -> TickResult:
     """Run one tick under the ledger's writer lock (or report ``busy``)."""
@@ -160,6 +195,7 @@ def run_tick(
                 bob=bob or BobClient(config.bob_bin, env=env),
                 directory=directory or default_directory(env),
                 config=config,
+                beads=beads or SaseBeads(),
             )
             return _run_stages(ctx, default_stages() if stages is None else stages)
     except LedgerBusyError:
@@ -231,9 +267,12 @@ def _kind(exc: BaseException) -> str:
 
 __all__ = [
     "ACTION_KEYS",
+    "CLAIM",
+    "DRAFT",
     "INTAKE",
     "JOB_NAME",
     "ROUTINE_NAME",
+    "TICK_COUNT_KEYS",
     "Stage",
     "TickContext",
     "TickResult",
