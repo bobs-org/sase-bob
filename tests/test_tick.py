@@ -23,6 +23,7 @@ from bob_sase.tick import (
     CLAIM,
     DRAFT,
     GATES,
+    HARVEST,
     INTAKE,
     JOB_NAME,
     ROUTINE_NAME,
@@ -34,6 +35,7 @@ from bob_sase.tick import (
     default_stages,
     run_tick,
 )
+from fakes.fake_agents import FakeAgents, FakeNotifier
 from fakes.fake_beads import FakeBeads
 from fakes.fake_gates import FakeGates, FakeLauncher
 from fakes.fake_vault import FakeVault, tagged
@@ -70,6 +72,8 @@ def _tick(
 ) -> TickResult:
     kwargs.setdefault("gates", FakeGates())
     kwargs.setdefault("launcher", FakeLauncher())
+    kwargs.setdefault("agents", FakeAgents())
+    kwargs.setdefault("notifier", FakeNotifier())
     return run_tick(
         config,
         bob=vault,
@@ -80,9 +84,15 @@ def _tick(
     )
 
 
-def test_the_default_stages_are_intake_draft_claim_then_gates() -> None:
-    assert default_stages() == (INTAKE, DRAFT, CLAIM, GATES)
-    assert [stage.intake for stage in default_stages()] == [True, True, True, False]
+def test_the_default_stages_are_intake_draft_claim_gates_then_harvest() -> None:
+    assert default_stages() == (INTAKE, DRAFT, CLAIM, GATES, HARVEST)
+    assert [stage.intake for stage in default_stages()] == [
+        True,
+        True,
+        True,
+        False,
+        False,
+    ]
 
 
 def test_intake_runs_while_enabled() -> None:
@@ -91,7 +101,7 @@ def test_intake_runs_while_enabled() -> None:
     first = _tick(vault, _config())
     assert first.outcome == "ok"
     assert first.intake == "on"
-    assert first.stages == ("intake", "draft", "claim", "gates")
+    assert first.stages == ("intake", "draft", "claim", "gates", "harvest")
     assert first.counts["baselined"] == 1
     vault.add("bob.md", tagged("New"))
     beads = FakeBeads()
@@ -119,8 +129,9 @@ def test_kill_switch_off_runs_no_intake_and_touches_no_vault() -> None:
     assert result.outcome == "no_op"
     assert result.reason == "intake_off"
     assert result.intake == "off"
-    assert result.stages == ("gates",)
-    assert vault.calls == []
+    assert result.stages == ("gates", "harvest")
+    assert vault.writes() == []
+    assert [call[0] for call in vault.calls] == ["list"]
     assert beads.calls == [] and beads.ops == []
 
 
@@ -134,28 +145,23 @@ def test_kill_switch_off_stops_draft_and_claim_of_reserved_requests() -> None:
     beads = FakeBeads()
     vault.calls.clear()
     result = _tick(vault, _config(enabled=False), beads)
-    assert result.stages == ("gates",)
-    assert beads.calls == [] and beads.ops == [] and vault.calls == []
+    assert result.stages == ("gates", "harvest")
+    assert beads.ops == []
+    assert vault.writes() == []
+    assert {call[0] for call in vault.calls} <= {"list", "requests"}
 
 
 def test_a_trip_turns_intake_off_but_other_stages_still_run() -> None:
     with _ledger() as ledger:
         ledger.trip("duplicate launch")
-    ran: list[str] = []
-
-    def harvest(ctx: TickContext) -> Mapping[str, int]:
-        ran.append("harvest")
-        return {}
-
     vault = FakeVault()
     vault.add("bob.md", tagged("Water"))
-    stages = (*default_stages(), Stage("harvest", harvest, intake=False))
-    result = _tick(vault, _config(), stages=stages)
+    result = _tick(vault, _config())
     assert result.intake == "tripped"
-    assert result.reason == "tripped"
     assert result.stages == ("gates", "harvest")
-    assert ran == ["harvest"]
-    assert vault.calls == []
+    assert result.counts.get("notified", 0) == 1
+    assert vault.writes() == []
+    assert [call[0] for call in vault.calls] == ["list"]
 
 
 class _ledger:

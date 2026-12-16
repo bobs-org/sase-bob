@@ -444,3 +444,46 @@ def test_help_lists_both_commands(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert "usage: sase bob" in out
     assert "status" in out and "doctor" in out
+    assert "dispatch" in out
+
+
+# --------------------------------------------------------------------------- #
+# dispatch
+# --------------------------------------------------------------------------- #
+
+
+def test_dispatch_status_and_pause_resume(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern()
+    code, data = _json(capsys, "dispatch", "status")
+    assert code == 0
+    assert data["command"] == "dispatch.status"
+    assert data["ok"] is True
+    assert data["intake"] == "off"
+    assert data["trip"] is None
+    code, out = _run(capsys, "dispatch", "pause")
+    assert code == 0
+    assert "Dispatch paused" in out
+    code, data = _json(capsys, "dispatch", "status")
+    assert data["intake"] == "tripped"
+    assert data["trip"]["reason"] == "paused"
+    code, out = _run(capsys, "dispatch", "resume", "--reason", "cleared")
+    assert code == 0
+    assert "Dispatch resumed" in out
+    code, data = _json(capsys, "dispatch", "status")
+    assert data["intake"] == "off"
+    assert data["trip"] is None
+
+
+def test_doctor_reports_dispatch_checks(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern()
+    code, out = _run(capsys, "doctor")
+    assert code == 0
+    assert "✓ dispatch.ledger" in out
+    assert "✓ dispatch.trip" in out
+    assert "✓ dispatch.intake" in out
+    assert "✓ dispatch.routine" in out
+    assert "✓ dispatch.writer" in out

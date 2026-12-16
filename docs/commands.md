@@ -1,12 +1,14 @@
-# `sase bob bind`, `refresh`, and `scan --dry-run`
+# `sase bob bind`, `refresh`, `scan --dry-run`, and `dispatch`
 
-Three commands that work alongside the [`#bob` macro](macro.md):
+Commands that work alongside the [`#bob` macro](macro.md) and the
+[`#agent` dispatch loop](dispatch.md):
 
 | Command                        | What it does                                                         | Writes (through bob)        |
 | ------------------------------ | -------------------------------------------------------------------- | --------------------------- |
 | `sase bob bind <loc> <agent>`  | Binds an agent that already launched to a Bob task                   | the task line + agent note  |
 | `sase bob refresh [<agent>…]`  | Records the end of agents that never reported back                   | agent notes only            |
 | `sase bob scan --dry-run`      | Classifies every `#agent`-tagged task: route, privacy, refusals      | nothing                     |
+| `sase bob dispatch`            | Status, pause, or resume the `#agent` dispatch loop                  | the ledger trip only        |
 
 Every vault write is a `bob agents …` call: sase-bob never opens a vault file. Each
 command prints text, or one JSON object with `-f json` (`schema_version: 1`).
@@ -98,6 +100,7 @@ note stem) limits the run to those notes.
 | bound on this host, but SASE no longer lists its run          | `unknown`, with a hint                         |
 | bound on another host                                         | skipped: only that host can see the agent      |
 | already terminal (only when named)                            | skipped                                        |
+| `origin: dispatch`                                            | skipped: harvest owns that note                |
 
 A note matches a SASE agent by agent name **and** run key, so a newer run of the same
 name never stands in for an older one. "This host" is bob's hostname slug (`$HOSTNAME`,
@@ -106,13 +109,30 @@ else the hostname), the same one bob stamps on the note at bind time.
 `sase agent list -a` keeps only recent finished agents, so a run that dropped out of
 the list becomes `unknown` rather than guessed at. Check its chat and settle the task
 in Bob by hand. refresh never touches a terminal note, so a recorded return is never
-overwritten. It runs by hand in this release; the dispatch loop will run it as a
-routine.
+overwritten. It runs by hand, and harvest also runs it for `origin: bind` notes each tick.
 
 **JSON:** `host`, `counts` (`updated`, `running`, `skipped`, `error`), `agents[]`
 (`stem`, `agent`, `run`, `host`, `state_before`, `state`, `action`, `reason`, `hint`,
 `sase_status`), and `unmatched` (named agents with no note). Exits 1 when any update
 failed.
+
+## `sase bob dispatch [status|pause|resume] [-f json]`
+
+Operate the `#agent` dispatch loop. With no subcommand this prints **status**: counts
+by ledger state, whether a trip is set, today's New York-day budget, and the last
+tick. Counts only; no locators or vault text. JSON `schema_version` is 1
+(`command: dispatch.status`).
+
+```bash
+sase bob dispatch
+sase bob dispatch status -f json
+sase bob dispatch pause
+sase bob dispatch resume --reason "false Review was a fixture"
+```
+
+**pause** sets the intake trip (reason `paused`). Harvest and the launch gates keep
+running. **resume** requires `--reason` (`-r`) and stores it on the ledger as the audit
+trail. Intake then follows `bob_sase.dispatch.enabled` again.
 
 ## `sase bob scan --dry-run [-f json]`
 

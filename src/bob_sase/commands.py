@@ -28,6 +28,7 @@ from bob_sase.bridge import (
 )
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobCommandError, BobSaseError
+from bob_sase.harvest import DispatchStatus, pause_dispatch, resume_dispatch
 from bob_sase.sase_client import SaseClient
 from bob_sase.scan import ScanItem, ScanReport, scan
 from bob_sase.visibility import VisibilityResolver
@@ -295,6 +296,120 @@ def _print_scan(report: ScanReport, out: TextIO) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# dispatch
+# --------------------------------------------------------------------------- #
+
+
+def run_dispatch_status(
+    *,
+    fmt: str,
+    config: BobSaseConfig,
+    out: TextIO,
+    err: TextIO,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    from bob_sase.harvest import dispatch_status
+
+    try:
+        status = dispatch_status(config, env=env)
+    except BobSaseError as exc:
+        return _fail("dispatch.status", exc, fmt, out, err)
+    if fmt == "json":
+        _dump(status.to_json(), out)
+    else:
+        _print_dispatch_status(status, out)
+    return 0
+
+
+def run_dispatch_pause(
+    *,
+    fmt: str,
+    out: TextIO,
+    err: TextIO,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    try:
+        reason = pause_dispatch(env)
+    except BobSaseError as exc:
+        return _fail("dispatch.pause", exc, fmt, out, err)
+    if fmt == "json":
+        _dump(
+            {
+                "schema_version": COMMANDS_SCHEMA_VERSION,
+                "command": "dispatch.pause",
+                "ok": True,
+                "trip": reason,
+            },
+            out,
+        )
+    else:
+        out.write(
+            f"Dispatch paused (intake tripped: {reason}). Harvest keeps running.\n"
+        )
+    return 0
+
+
+def run_dispatch_resume(
+    reason: str,
+    *,
+    fmt: str,
+    out: TextIO,
+    err: TextIO,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    try:
+        cleared = resume_dispatch(reason, env=env)
+    except ValueError as exc:
+        err.write(f"error: {exc}\n")
+        return 2
+    except BobSaseError as exc:
+        return _fail("dispatch.resume", exc, fmt, out, err)
+    if fmt == "json":
+        _dump(
+            {
+                "schema_version": COMMANDS_SCHEMA_VERSION,
+                "command": "dispatch.resume",
+                "ok": True,
+                "cleared": cleared,
+            },
+            out,
+        )
+    elif cleared:
+        out.write(f"Dispatch resumed (cleared: {cleared}).\n")
+    else:
+        out.write("Dispatch was not tripped.\n")
+    return 0
+
+
+def _print_dispatch_status(status: DispatchStatus, out: TextIO) -> None:
+    trip = (
+        "none"
+        if status.trip_reason is None
+        else f"{status.trip_reason} at {status.trip_at}"
+    )
+    counts = (
+        " · ".join(f"{state} {n}" for state, n in sorted(status.counts.items()))
+        or "none"
+    )
+    last = status.last_tick
+    if last:
+        last_line = (
+            f"outcome={last.get('outcome')} intake={last.get('intake')}"
+            f" reason={last.get('reason') or '-'}"
+        )
+    else:
+        last_line = "none"
+    out.write(f"Dispatch intake {status.intake}\n")
+    out.write(f"  trip    {trip}\n")
+    out.write(
+        f"  budget  {status.budget_used} used · {status.budget_left} left · "
+        f"cap {status.budget_cap} ({status.budget_day})\n"
+    )
+    out.write(f"  counts  {counts}\n")
+    out.write(f"  last    {last_line}\n")
+
+
+# --------------------------------------------------------------------------- #
 # Plumbing
 # --------------------------------------------------------------------------- #
 
@@ -362,6 +477,9 @@ __all__ = [
     "display_width",
     "exit_code",
     "run_bind",
+    "run_dispatch_pause",
+    "run_dispatch_resume",
+    "run_dispatch_status",
     "run_refresh",
     "run_scan",
 ]

@@ -50,6 +50,7 @@ class StoredBead:
             fields=dict(self.fields),
             title=self.title,
             size=self.size,
+            description=self.description,
         )
 
 

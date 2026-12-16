@@ -1,0 +1,757 @@
+"""Harvest: truthful agent-note status every tick, intake on or off.
+
+This is the dispatch tick's fifth stage (:mod:`bob_sase.tick`). It runs on
+every tick, whatever the intake switch says:
+
+1. **Dispatch requests.** Each non-terminal request is looked up by bead
+   name (``find_named_agent``, including dead runs), plus the bead, any
+   ``done.json``, and a pending worker gate. Live agents become ``running``
+   with host-attested facts; a waiter is ``needs_you`` (note only); a
+   finished run reuses :mod:`bob_sase.returns` for Review / Review · thin /
+   Declined; a failure is ``failed``. An unavailable lookup writes nothing,
+   so a stale ``observed_at`` shows Checking.
+2. **Unproven launches.** ``launching`` with a submit and no acknowledgement
+   is proven from a live agent or an ``in_progress`` bead, else held
+   ``launch unproven``. Nothing relaunches.
+3. **Closed tasks.** Closed before launch cancels the draft (``dropped``,
+   reason ``task closed``). Closed mid-run is left to finish.
+4. **Manual binds.** ``origin: bind`` notes on this host are refreshed by
+   the same per-name lookup as ``sase bob refresh``.
+5. **Notifications and the trip.** One notification per failure, deduped in
+   the ledger. Duplicate launches, a false Review, an unintended settlement,
+   and a privacy leak trip intake off and post one 🚨.
+
+Counts only: no vault text in the ledger, the tick summary, or a
+notification beyond a bead ID.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Final, Protocol
+
+from bob_sase.bridge import refresh
+from bob_sase.config import BobSaseConfig
+from bob_sase.draft import leaks_links
+from bob_sase.errors import BobCommandError, BobSaseError
+from bob_sase.intake import NotWriterError
+from bob_sase.launch import host_slug, read_agent_meta
+from bob_sase.launch_gate import CLOSED_LANES, TASK_CLOSED, GateBob
+from bob_sase.ledger import (
+    Clock,
+    Ledger,
+    LedgerError,
+    LedgerState,
+    Request,
+    new_york_day,
+    open_ledger,
+)
+from bob_sase.ledger.rows import iso
+from bob_sase.models import AgentList, AgentRequest, UpdateResult
+from bob_sase.run_end import DONE_FILE, FAILED_EVENT, end_update, read_run_end
+from bob_sase.sase_api import (
+    AgentLookup,
+    Agents,
+    Beads,
+    Gates,
+    NamedAgentRecord,
+    Notifier,
+    SaseApiError,
+)
+
+S = LedgerState
+
+#: Hold reason for a launch that was handed to sase and never proved.
+UNPROVEN: Final = "launch unproven"
+#: Note-only reason while a worker gate or ``waiting.json`` is pending.
+WAITING_REASON: Final = "waiting"
+#: How long a refusal row may sit before harvest posts one notification.
+REFUSAL_HOLD: Final = timedelta(days=1)
+#: Agent-note states that need a ``done.json`` (a write without one is a trip).
+REVIEW_NOTES: Final = frozenset({"review", "review_thin"})
+#: Meta key for the last tick's counts-only summary (no schema bump).
+LAST_TICK_KEY: Final = "last_tick"
+#: Meta key for the reason the last ``resume`` cleared a trip.
+RESUME_REASON_KEY: Final = "resume_reason"
+#: Default pause trip reason.
+PAUSED: Final = "paused"
+
+HARVEST_COUNT_KEYS: Final = (
+    "harvested",
+    "refreshed",
+    "notified",
+    "tripped",
+    "acked",
+    "unproven",
+    "closed_tasks",
+)
+
+TRIP_DUPLICATE: Final = "duplicate launch"
+TRIP_FALSE_REVIEW: Final = "false Review"
+TRIP_SETTLEMENT: Final = "unintended settlement"
+TRIP_PRIVACY: Final = "privacy incident"
+
+
+class HarvestBob(GateBob, Protocol):
+    """The ``bob`` verbs harvest calls, including host-attested update flags."""
+
+    def list_agents(self) -> AgentList: ...
+
+    def request_for_task(self, locator: str) -> AgentRequest: ...
+
+    def update(
+        self,
+        *,
+        agent: str,
+        run: str,
+        state: str | None = None,
+        outcome: str | None = None,
+        summary: str | None = None,
+        verify: str | None = None,
+        evidence: object | None = None,
+        event: str | None = None,
+    ) -> UpdateResult: ...
+
+    def dispatch_update(
+        self,
+        *,
+        agent: str,
+        request: str,
+        state: str,
+        reason: str | None = None,
+        observed_at: str | None = None,
+        host: str | None = None,
+        launched_at: str | None = None,
+        ended_at: str | None = None,
+        model: str | None = None,
+        host_outcome: str | None = None,
+        host_commits: str | None = None,
+        host_artifacts: str | None = None,
+    ) -> UpdateResult: ...
+
+
+# --------------------------------------------------------------------------- #
+# The stage
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class Harvest:
+    """One harvest pass under the ledger writer lock."""
+
+    ledger: Ledger
+    bob: HarvestBob
+    config: BobSaseConfig
+    beads: Beads
+    gates: Gates
+    agents: Agents
+    notifier: Notifier
+    counts: Counter[str] = field(default_factory=Counter)
+    _tripped: bool = False
+
+    def run(self) -> Mapping[str, int]:
+        self._notify_stale_refusals()
+        for request in self.ledger.requests():
+            if request.is_terminal:
+                continue
+            try:
+                self._harvest_one(self._fresh(request))
+            except NotWriterError:
+                self._notify_not_writer()
+                raise
+            except (BobSaseError, SaseApiError, LedgerError):
+                self.counts["deferred"] += 1
+        self._refresh_binds()
+        self._notify_trip()
+        return dict(self.counts)
+
+    def _harvest_one(self, request: Request) -> None:
+        if request.bead_id is None:
+            if self._closed_before_launch(request, live=False):
+                self._drop_closed(request)
+            return
+
+        lookup = self.agents.lookup(request.bead_id)
+        if lookup.unavailable:
+            return
+
+        if request.state is S.REVOKED:
+            self._notify(
+                f"revoked:{request.request_id}",
+                f"{request.bead_id} handed to triage",
+                "The bridge revoked this request after 24 h or two failed launches.",
+                request_id=request.request_id,
+            )
+
+        if lookup.live_count > 1 or self._duplicate_beads(request):
+            self._trip(TRIP_DUPLICATE)
+            return
+
+        bead = self.beads.bead(request.destination.key, request.bead_id)
+        if self._privacy_leak(request, bead):
+            self._trip(TRIP_PRIVACY)
+            return
+
+        if _is_unproven(request):
+            self._resolve_unproven(request, lookup, bead)
+            return
+
+        live = bool(lookup.agent and (lookup.agent.is_live or lookup.agent.is_done))
+        if self._closed_before_launch(request, live=live):
+            self._drop_closed(request)
+            return
+
+        if request.state is S.REVOKED and lookup.agent and lookup.agent.is_live:
+            self.ledger.transition(request.request_id, expect=S.REVOKED, to=S.LAUNCHED)
+            request = self._fresh(request)
+
+        self._map_note(request, lookup)
+
+    def _resolve_unproven(
+        self, request: Request, lookup: AgentLookup, bead: object
+    ) -> None:
+        in_progress = getattr(bead, "in_progress", False)
+        proven = in_progress or bool(lookup.agent and lookup.agent.is_live)
+        if not proven:
+            self.ledger.transition(
+                request.request_id, expect=S.LAUNCHING, to=S.HELD, reason=UNPROVEN
+            )
+            self.counts["unproven"] += 1
+            self._notify(
+                f"launch_unproven:{request.request_id}",
+                f"Launch of {request.bead_id} was unproven",
+                f"Held · {UNPROVEN}. Nothing relaunches.",
+                request_id=request.request_id,
+            )
+            self._write_note(self._fresh(request), "held", UNPROVEN)
+            return
+        self.ledger.annotate(
+            request.request_id,
+            expect=S.LAUNCHING,
+            launch_acked_at=self.ledger.now(),
+            launch_proc_id=request.launch_proc_id or "harvest",
+        )
+        self.ledger.transition(request.request_id, expect=S.LAUNCHING, to=S.LAUNCHED)
+        self.counts["acked"] += 1
+        self._map_note(self._fresh(request), lookup)
+
+    def _map_note(self, request: Request, lookup: AgentLookup) -> None:
+        agent = lookup.agent
+        if lookup.waiting:
+            self._write_note(request, "needs_you", WAITING_REASON)
+            return
+        if agent is not None and agent.is_live:
+            self._write_running(request, agent)
+            return
+        if agent is not None and agent.is_done:
+            self._settle_end(request, agent)
+            return
+        if agent is not None:
+            end = read_run_end(agent.artifacts_dir)
+            if end is not None:
+                self._settle_end(request, agent)
+            elif request.state in (S.LAUNCHED, S.LAUNCHING, S.REVOKED):
+                self._fail(request, FAILED_EVENT)
+            return
+        # Miss: a launched worker that dropped out of the index stays Checking.
+        return
+
+    def _write_running(self, request: Request, agent: NamedAgentRecord) -> None:
+        if request.state is S.LAUNCHING:
+            self.ledger.transition(
+                request.request_id, expect=S.LAUNCHING, to=S.LAUNCHED
+            )
+            request = self._fresh(request)
+        meta = read_agent_meta(agent.artifacts_dir) if agent.artifacts_dir else {}
+        facts = _live_facts(meta, host=host_slug(), now=iso(self.ledger.now()))
+        self._write_note(request, "running", None, facts=facts)
+        self.counts["harvested"] += 1
+
+    def _settle_end(self, request: Request, agent: NamedAgentRecord) -> None:
+        artifacts = agent.artifacts_dir
+        done = artifacts / DONE_FILE if artifacts is not None else None
+        if done is None or not done.is_file():
+            self._trip(TRIP_FALSE_REVIEW)
+            return
+        end = read_run_end(artifacts)
+        if end is None:
+            self._trip(TRIP_FALSE_REVIEW)
+            return
+        update = end_update(end, status=agent.outcome)
+        if update.state in REVIEW_NOTES and not done.is_file():
+            self._trip(TRIP_FALSE_REVIEW)
+            return
+        target = _ledger_state(update.state)
+        reason = update.event if target is S.FAILED else None
+        request = self._ensure_launched(request)
+        if request.state in (S.LAUNCHED, S.REVOKED) and target is not None:
+            self.ledger.transition(
+                request.request_id,
+                expect=request.state,
+                to=target,
+                reason=reason if target in (S.FAILED, S.HELD) else None,
+            )
+            request = self._fresh(request)
+        facts = _end_facts(agent, end, host=host_slug(), now=iso(self.ledger.now()))
+        self._write_note(request, update.state, reason, facts=facts)
+        self.counts["harvested"] += 1
+
+    def _fail(self, request: Request, reason: str) -> None:
+        request = self._ensure_launched(request)
+        if request.state in (S.LAUNCHED, S.REVOKED, S.LAUNCHING):
+            self.ledger.transition(
+                request.request_id, expect=request.state, to=S.FAILED, reason=reason
+            )
+            request = self._fresh(request)
+        self._write_note(request, "failed", reason)
+        self.counts["harvested"] += 1
+        self._notify(
+            f"launch_failed:{request.request_id}",
+            f"Launch of {request.bead_id} failed",
+            reason,
+            request_id=request.request_id,
+        )
+
+    def _ensure_launched(self, request: Request) -> Request:
+        if request.state is S.LAUNCHING:
+            self.ledger.transition(
+                request.request_id, expect=S.LAUNCHING, to=S.LAUNCHED
+            )
+            return self._fresh(request)
+        return request
+
+    def _closed_before_launch(self, request: Request, *, live: bool) -> bool:
+        if request.state is S.LAUNCHED or request.acknowledged or live:
+            return False
+        try:
+            line = self.bob.request_for_task(request.anchor)
+        except BobCommandError as exc:
+            return exc.error_code == "task_closed"
+        return line.lane in CLOSED_LANES
+
+    def _drop_closed(self, request: Request) -> None:
+        if request.gate_request_id:
+            try:
+                self.gates.cancel(request.gate_request_id, reason=TASK_CLOSED)
+            except SaseApiError:
+                self.counts["deferred"] += 1
+        if request.state not in TERMINAL_FROM:
+            self.ledger.transition(
+                request.request_id,
+                expect=request.state,
+                to=S.DROPPED,
+                reason=TASK_CLOSED,
+            )
+            request = self._fresh(request)
+        if request.has_note:
+            self._write_note(request, "dropped", TASK_CLOSED, dropping=True)
+        self.counts["closed_tasks"] += 1
+
+    def _duplicate_beads(self, request: Request) -> bool:
+        try:
+            found = self.beads.draft(
+                request.destination.key, request.external_ref, None
+            )
+        except SaseApiError:
+            return False
+        open_ids = [bead.id for bead in found.matches if not bead.is_closed]
+        return len(open_ids) > 1
+
+    def _privacy_leak(self, request: Request, bead: object) -> bool:
+        description = str(getattr(bead, "description", "") or "")
+        if leaks_links(description):
+            return True
+        if not request.gate_request_id:
+            return False
+        try:
+            body = "\n".join(self.gates.presentation(request.gate_request_id))
+        except SaseApiError:
+            return False
+        return leaks_links(body)
+
+    def _write_note(
+        self,
+        request: Request,
+        state: str,
+        reason: str | None,
+        *,
+        dropping: bool = False,
+        facts: Mapping[str, str | None] | None = None,
+    ) -> None:
+        if request.bead_id is None or not request.has_note:
+            return
+        payload = {
+            key: value for key, value in (facts or {}).items() if value is not None
+        }
+        if (state, reason) == (request.note_state, request.note_reason) and not payload:
+            return
+        try:
+            result = self.bob.dispatch_update(
+                agent=request.bead_id,
+                request=request.request_id,
+                state=state,
+                reason=reason,
+                observed_at=payload.get("observed_at"),
+                host=payload.get("host"),
+                launched_at=payload.get("launched_at"),
+                ended_at=payload.get("ended_at"),
+                model=payload.get("model"),
+                host_outcome=payload.get("host_outcome"),
+                host_commits=payload.get("host_commits"),
+                host_artifacts=payload.get("host_artifacts"),
+            )
+        except TypeError:
+            result = self.bob.dispatch_update(
+                agent=request.bead_id,
+                request=request.request_id,
+                state=state,
+                reason=reason,
+            )
+        except BobCommandError as exc:
+            if exc.error_code == "not_writer":
+                raise NotWriterError(exc.message, hint=exc.hint) from exc
+            if exc.error_code == "agent_note_missing":
+                self.ledger.annotate(
+                    request.request_id,
+                    expect=request.state,
+                    note_state=None,
+                    note_reason=None,
+                )
+                return
+            self.counts["deferred"] += 1
+            return
+        if not dropping and _reports_closed_lane(result):
+            self._trip(TRIP_SETTLEMENT)
+            return
+        self.ledger.annotate(
+            request.request_id,
+            expect=request.state,
+            note_state=state,
+            note_reason=reason,
+        )
+        self.counts["notes"] += 1
+
+    def _refresh_binds(self) -> None:
+        try:
+            notes = self.bob.list_agents().agents
+        except BobSaseError:
+            return
+        names = [
+            note.agent or note.stem
+            for note in notes
+            if note.origin and note.origin != "dispatch" and note.is_active
+        ]
+        if not names:
+            return
+        report = refresh(names, bob=self.bob, sase=None, agents=self.agents)
+        self.counts["refreshed"] += report.count("updated")
+
+    def _notify_stale_refusals(self) -> None:
+        cutoff = self.ledger.now() - REFUSAL_HOLD
+        for obs in self.ledger.observations(S.REFUSED):
+            if obs.state_since > cutoff:
+                continue
+            self._notify(
+                f"refusal_held:{obs.id}",
+                "A dispatch refusal has held more than a day",
+                "Clear the ⚠️ AGENT row or remove the tag.",
+            )
+
+    def _notify_not_writer(self) -> None:
+        if not self.config.dispatch.enabled:
+            return
+        self._notify(
+            "not_writer",
+            "Dispatch is not the bob writer",
+            "This host is not bob's agents.writer while intake is on. Set the pin.",
+        )
+
+    def _notify_trip(self) -> None:
+        trip = self.ledger.active_trip()
+        if trip is None:
+            return
+        if not self.ledger.claim_notification(f"trip:{trip.id}"):
+            return
+        self.notifier.notify(
+            key=f"trip:{trip.id}",
+            title="Dispatch tripped",
+            notes=(trip.reason,),
+            icon="🚨",
+        )
+        self.counts["notified"] += 1
+
+    def _notify(
+        self, key: str, title: str, detail: str, *, request_id: str | None = None
+    ) -> None:
+        if not self.ledger.claim_notification(key, request_id=request_id):
+            return
+        self.notifier.notify(key=key, title=title, notes=(detail,))
+        self.counts["notified"] += 1
+
+    def _trip(self, reason: str) -> None:
+        if self.ledger.active_trip() is None:
+            self.ledger.trip(reason)
+            self.counts["tripped"] += 1
+            self._tripped = True
+
+    def _fresh(self, request: Request) -> Request:
+        found = self.ledger.request(request.request_id)
+        assert found is not None
+        return found
+
+
+TERMINAL_FROM: Final = frozenset(
+    {S.REVIEW, S.REVIEW_THIN, S.DECLINED, S.FAILED, S.DROPPED}
+)
+
+
+def _is_unproven(request: Request) -> bool:
+    return (
+        request.state is S.LAUNCHING
+        and request.launch_submitted_at is not None
+        and not request.acknowledged
+    )
+
+
+def _ledger_state(note_state: str) -> LedgerState | None:
+    try:
+        return LedgerState(note_state)
+    except ValueError:
+        return None
+
+
+def _reports_closed_lane(result: UpdateResult) -> bool:
+    lane = result.raw.get("lane")
+    return isinstance(lane, str) and lane in CLOSED_LANES
+
+
+def _live_facts(
+    meta: Mapping[str, object], *, host: str, now: str
+) -> dict[str, str | None]:
+    return {
+        "observed_at": now,
+        "host": _text(meta.get("hostname")) or _text(meta.get("host")) or host,
+        "launched_at": _text(meta.get("started_at")) or _text(meta.get("launched_at")),
+        "model": _text(meta.get("model")),
+    }
+
+
+def _end_facts(
+    agent: NamedAgentRecord,
+    end: object,
+    *,
+    host: str,
+    now: str,
+) -> dict[str, str | None]:
+    meta = read_agent_meta(agent.artifacts_dir) if agent.artifacts_dir else {}
+    facts = _live_facts(meta, host=host, now=now)
+    outcome = getattr(end, "outcome", None)
+    failed = bool(getattr(end, "failed", False))
+    if failed:
+        host_outcome = "failed"
+    elif outcome:
+        host_outcome = "completed"
+    else:
+        host_outcome = "unknown"
+    commits = getattr(end, "commits", 0) or 0
+    facts.update(
+        ended_at=getattr(end, "finished_at", None),
+        host_outcome=host_outcome,
+        host_commits=str(commits) if commits else None,
+        host_artifacts=_artifact_names(agent.artifacts_dir),
+    )
+    return facts
+
+
+def _artifact_names(artifacts_dir: Path | None) -> str | None:
+    if artifacts_dir is None or not artifacts_dir.is_dir():
+        return None
+    names = sorted(
+        path.name
+        for path in artifacts_dir.iterdir()
+        if path.name and not path.name.startswith(".")
+    )
+    return ",".join(names) if names else None
+
+
+def _text(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Entry points
+# --------------------------------------------------------------------------- #
+
+
+def run_harvest(
+    *,
+    ledger: Ledger,
+    bob: HarvestBob,
+    config: BobSaseConfig,
+    beads: Beads,
+    gates: Gates,
+    agents: Agents,
+    notifier: Notifier,
+) -> Mapping[str, int]:
+    """One harvest pass; raises :class:`NotWriterError` on bob's writer pin."""
+    return Harvest(
+        ledger=ledger,
+        bob=bob,
+        config=config,
+        beads=beads,
+        gates=gates,
+        agents=agents,
+        notifier=notifier,
+    ).run()
+
+
+def record_last_tick(ledger: Ledger, payload: Mapping[str, object]) -> None:
+    """Store the tick's counts-only summary in ``meta`` (no schema bump)."""
+    ledger.set_meta(LAST_TICK_KEY, json.dumps(dict(payload), sort_keys=True))
+
+
+def load_last_tick(ledger: Ledger) -> dict[str, object] | None:
+    raw = ledger.get_meta(LAST_TICK_KEY)
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+@dataclass(frozen=True)
+class DispatchStatus:
+    """Aggregate ``sase bob dispatch status`` facts, counts only."""
+
+    intake: str
+    trip_reason: str | None
+    trip_at: str | None
+    budget_day: str
+    budget_used: int
+    budget_cap: int
+    counts: Mapping[str, int]
+    last_tick: Mapping[str, object] | None
+
+    @property
+    def budget_left(self) -> int:
+        return max(self.budget_cap - self.budget_used, 0)
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "schema_version": 1,
+            "command": "dispatch.status",
+            "ok": True,
+            "intake": self.intake,
+            "trip": (
+                None
+                if self.trip_reason is None
+                else {"reason": self.trip_reason, "tripped_at": self.trip_at}
+            ),
+            "budget": {
+                "day": self.budget_day,
+                "used": self.budget_used,
+                "left": self.budget_left,
+                "cap": self.budget_cap,
+            },
+            "counts": dict(self.counts),
+            "last_tick": dict(self.last_tick) if self.last_tick else None,
+        }
+
+
+def dispatch_status(
+    config: BobSaseConfig,
+    *,
+    env: Mapping[str, str] | None = None,
+    clock: Clock | None = None,
+) -> DispatchStatus:
+    """Read-only dispatch snapshot (no writer lock)."""
+    from bob_sase.ledger import ledger_path
+    from bob_sase.ledger.store import Ledger
+
+    path = ledger_path(env)
+    if not path.is_file():
+        day = new_york_day((clock or _utc_now)())
+        return DispatchStatus(
+            intake=_intake_mode(config, tripped=False),
+            trip_reason=None,
+            trip_at=None,
+            budget_day=day.isoformat(),
+            budget_used=0,
+            budget_cap=config.dispatch.daily_cap,
+            counts={},
+            last_tick=None,
+        )
+    ledger = Ledger.connect(path, clock=clock, synchronous="NORMAL")
+    try:
+        trip = ledger.active_trip()
+        day = new_york_day(ledger.now())
+        return DispatchStatus(
+            intake=_intake_mode(config, tripped=trip is not None),
+            trip_reason=trip.reason if trip else None,
+            trip_at=iso(trip.tripped_at) if trip else None,
+            budget_day=day.isoformat(),
+            budget_used=ledger.budget_used(day),
+            budget_cap=config.dispatch.daily_cap,
+            counts=ledger.counts_by_state(),
+            last_tick=load_last_tick(ledger),
+        )
+    finally:
+        ledger.close()
+
+
+def pause_dispatch(
+    env: Mapping[str, str] | None = None, *, reason: str = PAUSED
+) -> str:
+    """Set the intake trip. Harvest keeps running."""
+    with open_ledger(env) as ledger:
+        trip = ledger.trip(reason)
+        return trip.reason
+
+
+def resume_dispatch(reason: str, env: Mapping[str, str] | None = None) -> str | None:
+    """Clear the active trip. ``reason`` is stored for the audit trail."""
+    text = reason.strip()
+    if not text:
+        raise ValueError("resume needs a reason")
+    with open_ledger(env) as ledger:
+        ledger.set_meta(RESUME_REASON_KEY, text)
+        trip = ledger.clear_trip()
+        return trip.reason if trip else None
+
+
+def _intake_mode(config: BobSaseConfig, *, tripped: bool) -> str:
+    if tripped:
+        return "tripped"
+    return "on" if config.dispatch.enabled else "off"
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+__all__ = [
+    "HARVEST_COUNT_KEYS",
+    "LAST_TICK_KEY",
+    "PAUSED",
+    "RESUME_REASON_KEY",
+    "UNPROVEN",
+    "WAITING_REASON",
+    "DispatchStatus",
+    "Harvest",
+    "HarvestBob",
+    "dispatch_status",
+    "load_last_tick",
+    "pause_dispatch",
+    "record_last_tick",
+    "resume_dispatch",
+    "run_harvest",
+]

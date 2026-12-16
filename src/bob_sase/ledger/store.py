@@ -680,6 +680,27 @@ class Ledger:
     # Budget, notifications, trips
     # ------------------------------------------------------------------ #
 
+    def get_meta(self, key: str) -> str | None:
+        """One ``meta`` value, or ``None`` when the key has never been set."""
+        row = self._one("SELECT value FROM meta WHERE key = ?", key)
+        return None if row is None else str(row["value"])
+
+    def set_meta(self, key: str, value: str) -> None:
+        """Write one ``meta`` row. No schema bump: ``meta`` has been there since v1."""
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    def counts_by_state(self) -> dict[str, int]:
+        """How many request rows sit in each ledger state (counts only)."""
+        rows = self._conn.execute(
+            "SELECT state, COUNT(*) AS n FROM requests GROUP BY state"
+        )
+        return {str(row["state"]): int(row["n"]) for row in rows}
+
     def budget_used(self, day: date) -> int:
         """Reservations debited on one New York day."""
         return self._budget_used(day)

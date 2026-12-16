@@ -365,18 +365,37 @@ class BobClient:
         request: str,
         state: str,
         reason: str | None = None,
+        observed_at: str | None = None,
+        host: str | None = None,
+        launched_at: str | None = None,
+        ended_at: str | None = None,
+        model: str | None = None,
+        host_outcome: str | None = None,
+        host_commits: str | None = None,
+        host_artifacts: str | None = None,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch``: one dispatch-state write.
 
-        Writes the claimed note's reserved state (``needs_you``, ``queued``,
-        ``held``, ``dropped``) and its reason, for the request the note was
-        claimed for (whose ID is also the note's run). ``reason=None`` clears
-        the reason. Pinned to bob's ``agents.writer`` host; an update for
-        another request is an older generation and never regresses the note.
+        Writes the claimed note's reserved state and its reason, for the
+        request the note was claimed for (whose ID is also the note's run).
+        ``reason=None`` clears the reason. Harvest also supplies host-attested
+        run facts when it has them. Pinned to bob's ``agents.writer`` host; an
+        update for another request is an older generation and never regresses
+        the note.
         """
         args = ["--agent", agent, "--run", request, "--state", state]
         args += ["--reason", reason or "", "--request", request]
         args += ["--origin", DISPATCH_ORIGIN]
+        args += _flags(
+            ("--observed-at", observed_at),
+            ("--host", host),
+            ("--launched-at", launched_at),
+            ("--ended-at", ended_at),
+            ("--model", model),
+            ("--host-outcome", host_outcome),
+            ("--host-commits", host_commits),
+            ("--host-artifacts", host_artifacts),
+        )
         data, version = self._run_json("agents update", args)
         return UpdateResult.from_json(data, version)
 

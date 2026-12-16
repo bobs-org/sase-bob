@@ -4,10 +4,10 @@ The dispatch bridge talks to SASE two ways. Read-only facts come from SASE's
 machine-readable CLI (:mod:`bob_sase.sase_client`). Everything that needs
 sase's Python surface lives **here and only here**: drafting, looking up,
 closing, and handing ``bob`` beads to triage; creating, polling, and
-cancelling launch gates; and submitting a launch (named-agent lookup and
-notifications follow as later stages add them). Each function has a
-``contract`` test that runs against the installed sase, so a sase change
-breaks exactly this file.
+cancelling launch gates; submitting a launch; looking up a named agent;
+and posting a failure notification. Each function has a ``contract`` test
+that runs against the installed sase, so a sase change breaks exactly this
+file.
 
 sase is imported lazily inside each function, so importing this module stays
 cheap and never needs sase. Every sase failure is re-raised as
@@ -26,11 +26,13 @@ sidecar-convergence hint.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol
+from uuid import uuid4
 
 from bob_sase.errors import BobSaseError
 from bob_sase.task_types import BOB_DEFAULT_SIZE, BOB_TASK_TYPE, task_type_spec
@@ -77,7 +79,7 @@ class FieldProblemError(SaseApiError):
 
 @dataclass(frozen=True)
 class BeadRecord:
-    """The facts of one bead the bridge acts on (never its description)."""
+    """The facts of one bead the bridge acts on."""
 
     id: str
     status: str
@@ -87,16 +89,26 @@ class BeadRecord:
     #: The bead title (a ``bob`` bead's is the snapshot title) and size.
     title: str = ""
     size: str = ""
+    #: The worker-facing description (snapshot parts only). Harvest scans it
+    #: for leftover link syntax before any note write.
+    description: str = ""
+    #: Host-run identity stamped on a close, when sase recorded one.
+    close_provenance: Mapping[str, str] | None = None
 
     @property
     def is_closed(self) -> bool:
         return self.status == "closed"
+
+    @property
+    def in_progress(self) -> bool:
+        return self.status == "in_progress"
 
     @classmethod
     def of(cls, issue: Any) -> BeadRecord:
         status = getattr(issue.status, "value", issue.status)
         size = getattr(issue, "size", None)
         size = getattr(size, "value", size)
+        provenance = getattr(issue, "close_provenance", None)
         return cls(
             id=str(issue.id),
             status=str(status),
@@ -105,7 +117,15 @@ class BeadRecord:
             fields=dict(issue.task_type_fields or {}),
             title=str(getattr(issue, "title", "") or ""),
             size=str(size or ""),
+            description=str(getattr(issue, "description", "") or ""),
+            close_provenance=_provenance(provenance),
         )
+
+
+def _provenance(value: object) -> Mapping[str, str] | None:
+    if not isinstance(value, Mapping):
+        return None
+    return {str(key): str(item) for key, item in value.items() if item is not None}
 
 
 @dataclass(frozen=True)
@@ -171,6 +191,8 @@ class Gates(Protocol):
     def cancel(self, request_id: str, *, reason: str) -> bool: ...
 
     def command_script(self, body: str) -> str: ...
+
+    def presentation(self, request_id: str) -> tuple[str, ...]: ...
 
 
 @dataclass(frozen=True)
@@ -323,6 +345,10 @@ def draft_in_store(
             task_type=record.task_type,
             external_ref=record.external_ref,
             fields=record.fields,
+            title=record.title,
+            size=record.size,
+            description=record.description,
+            close_provenance=record.close_provenance,
         )
     return DraftResult(created=record, published=published)
 
@@ -543,6 +569,33 @@ class SaseGates:
         script: str = python_gate_command_script(body)
         return script
 
+    def presentation(self, request_id: str) -> tuple[str, ...]:
+        """Title and body notes of one gate, or empty when it is missing."""
+        import json
+
+        from sase.notification_gates.paths import bundle_paths
+
+        paths = bundle_paths(GATE_KIND, request_id)
+        if not paths.request.is_file():
+            return ()
+        try:
+            data = json.loads(paths.request.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return ()
+        if not isinstance(data, Mapping):
+            return ()
+        pres = data.get("presentation")
+        if not isinstance(pres, Mapping):
+            return ()
+        title = pres.get("title")
+        notes = pres.get("notes")
+        parts: list[str] = []
+        if isinstance(title, str) and title.strip():
+            parts.append(title)
+        if isinstance(notes, list):
+            parts.extend(str(note) for note in notes if note)
+        return tuple(parts)
+
 
 # --------------------------------------------------------------------------- #
 # Launch
@@ -559,6 +612,137 @@ class SaseLauncher:
         return LaunchAck(proc_id=str(proc.proc_id), status=str(proc.status))
 
 
+# --------------------------------------------------------------------------- #
+# Named agents and notifications
+# --------------------------------------------------------------------------- #
+
+WAITING_FILE: Final = "waiting.json"
+PENDING_QUESTION_FILE: Final = "pending_question.json"
+NOTIFY_SENDER: Final = "bob-dispatch"
+
+
+@dataclass(frozen=True)
+class NamedAgentRecord:
+    """One named agent harvest can map, from sase's indexed lookup."""
+
+    name: str
+    artifacts_dir: Path | None
+    is_done: bool
+    outcome: str | None
+    is_live: bool
+
+    @property
+    def waiting(self) -> bool:
+        if self.artifacts_dir is None:
+            return False
+        return (self.artifacts_dir / WAITING_FILE).is_file() or (
+            self.artifacts_dir / PENDING_QUESTION_FILE
+        ).is_file()
+
+
+@dataclass(frozen=True)
+class AgentLookup:
+    """The result of one per-name lookup. ``unavailable`` writes nothing."""
+
+    agent: NamedAgentRecord | None = None
+    live_count: int = 0
+    unavailable: bool = False
+    pending_gate: bool = False
+
+    @property
+    def waiting(self) -> bool:
+        if self.pending_gate:
+            return True
+        return bool(self.agent is not None and self.agent.waiting)
+
+
+class Agents(Protocol):
+    """Named-agent lookup harvest and ``sase bob refresh`` share."""
+
+    def lookup(self, name: str) -> AgentLookup: ...
+
+
+class Notifier(Protocol):
+    """One failure notification, already deduped by the ledger."""
+
+    def notify(
+        self, *, key: str, title: str, notes: Sequence[str], icon: str = "⚠"
+    ) -> None: ...
+
+
+class LookupUnavailable(SaseApiError):
+    """sase could not prove a named-agent hit or miss."""
+
+    def __init__(self, cause: BaseException | None = None) -> None:
+        super().__init__("named_agent", cause)
+
+
+class SaseAgents:
+    """:class:`Agents` over ``find_named_agent(..., include_dead=True)``."""
+
+    def lookup(self, name: str) -> AgentLookup:
+        from sase.agent.names._lookup_named import (
+            AgentNamedLookupUnavailable,
+            find_named_agent,
+        )
+
+        try:
+            found = find_named_agent(name, include_dead=True)
+        except AgentNamedLookupUnavailable:
+            return AgentLookup(unavailable=True)
+        if found is None:
+            return AgentLookup()
+        artifacts = Path(found.artifacts_dir) if found.artifacts_dir else None
+        live = not found.is_done and _process_alive(artifacts)
+        record = NamedAgentRecord(
+            name=found.name,
+            artifacts_dir=artifacts,
+            is_done=bool(found.is_done),
+            outcome=found.outcome,
+            is_live=live,
+        )
+        return AgentLookup(
+            agent=record,
+            live_count=1 if live else 0,
+            pending_gate=record.waiting,
+        )
+
+
+def _process_alive(artifacts: Path | None) -> bool:
+    if artifacts is None:
+        return False
+    from sase.agent.names._common import is_process_alive
+
+    from bob_sase.launch import read_agent_meta
+
+    meta = dict(read_agent_meta(artifacts))
+    return bool(is_process_alive(meta, artifacts))
+
+
+class SaseNotifier:
+    """:class:`Notifier` over ``sase.notifications.store.upsert_notification``."""
+
+    def notify(
+        self, *, key: str, title: str, notes: Sequence[str], icon: str = "⚠"
+    ) -> None:
+        from sase.notifications.models import Notification
+        from sase.notifications.store import upsert_notification
+
+        notification = Notification(
+            id=str(uuid4()),
+            timestamp=datetime.now(UTC).isoformat(),
+            sender=NOTIFY_SENDER,
+            icon=icon,
+            notes=[title, *notes],
+            tags=["bob-dispatch"],
+            dedup_key=key,
+        )
+        try:
+            upsert_notification(notification)
+        except Exception as exc:
+            raise SaseApiError("notify", exc) from exc
+
+
 __all__ = [
     "CANCELED_RESOLUTION",
     "CREATION_REASON",
@@ -567,7 +751,12 @@ __all__ = [
     "GATE_KIND",
     "GATE_SOURCE",
     "LAUNCH_ORIGIN",
+    "NOTIFY_SENDER",
+    "PENDING_QUESTION_FILE",
     "READY_STATUS",
+    "WAITING_FILE",
+    "AgentLookup",
+    "Agents",
     "BeadDraft",
     "BeadRecord",
     "Beads",
@@ -578,10 +767,15 @@ __all__ = [
     "Gates",
     "LaunchAck",
     "Launcher",
+    "LookupUnavailable",
+    "NamedAgentRecord",
+    "Notifier",
+    "SaseAgents",
     "SaseApiError",
     "SaseBeads",
     "SaseGates",
     "SaseLauncher",
+    "SaseNotifier",
     "StoreOpener",
     "bead_in_store",
     "bob_field_problems",

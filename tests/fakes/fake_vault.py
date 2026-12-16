@@ -93,6 +93,10 @@ class FakeVault:
         self.project = project
         #: Claimed agent notes by agent (bead) name: request, bead, and task.
         self.claims: dict[str, dict[str, str]] = {}
+        #: When True, a dispatch update reports a closed task lane (trip).
+        self.closed_lane = False
+        #: Extra ``bob agents list`` rows (bind-refresh tests set origin).
+        self.listed: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------ #
     # Building the vault
@@ -198,11 +202,34 @@ class FakeVault:
 
     def list_agents(self) -> AgentList:
         self.calls.append(("list",))
-        agents = [
+        agents = list(self.listed)
+        agents.extend(
             {"stem": f"note-{i}", "state": state}
             for i, state in enumerate(self.agent_states)
-        ]
+        )
         return AgentList.from_json({"agents": agents}, 1)
+
+    def update(
+        self,
+        *,
+        agent: str,
+        run: str,
+        state: str | None = None,
+        outcome: str | None = None,
+        summary: str | None = None,
+        verify: str | None = None,
+        evidence: object | None = None,
+        event: str | None = None,
+    ) -> UpdateResult:
+        """``bob agents update`` for a manual bind (harvest bind-refresh)."""
+        self.calls.append(("update", agent, run, state or "", event or ""))
+        data = {
+            "changed": True,
+            "state": state or "running",
+            "state_before": "running",
+            "agent_note": {"stem": agent, "state": state or "running"},
+        }
+        return UpdateResult.from_json(data, 1)
 
     def anchor(
         self, *, task: str, intent_digest: str, note_revision: str, occurrence: int
@@ -325,9 +352,32 @@ class FakeVault:
         return BindResult.from_json(data, 1)
 
     def dispatch_update(
-        self, *, agent: str, request: str, state: str, reason: str | None = None
+        self,
+        *,
+        agent: str,
+        request: str,
+        state: str,
+        reason: str | None = None,
+        observed_at: str | None = None,
+        host: str | None = None,
+        launched_at: str | None = None,
+        ended_at: str | None = None,
+        model: str | None = None,
+        host_outcome: str | None = None,
+        host_commits: str | None = None,
+        host_artifacts: str | None = None,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch`` on a claimed note."""
+        facts = {
+            "observed_at": observed_at,
+            "host": host,
+            "launched_at": launched_at,
+            "ended_at": ended_at,
+            "model": model,
+            "host_outcome": host_outcome,
+            "host_commits": host_commits,
+            "host_artifacts": host_artifacts,
+        }
         self.calls.append(("update", agent, request, state, reason or ""))
         self._writer("update")
         self._injected("update")
@@ -339,6 +389,7 @@ class FakeVault:
         changed = not older and before != (state, reason or "")
         if not older:
             note["state"], note["reason"] = state, reason or ""
+            note["facts"] = {key: value for key, value in facts.items() if value}
         data = {
             "changed": changed,
             "state": note.get("state", "claimed"),
@@ -353,12 +404,19 @@ class FakeVault:
                 "run": note["request"],
             },
         }
+        if getattr(self, "closed_lane", False):
+            data["lane"] = "done"
         return UpdateResult.from_json(data, 1)
 
     def note(self, agent: str) -> tuple[str, str]:
         """A claimed note's (state, reason)."""
         note = self.claims[agent]
         return note.get("state", "claimed"), note.get("reason", "")
+
+    def facts(self, agent: str) -> dict[str, str]:
+        """Host-attested facts harvest last wrote on a claimed note."""
+        note = self.claims[agent]
+        return dict(note.get("facts") or {})
 
     def pickups(self) -> int:
         """Every Work Log pickup line in the vault."""

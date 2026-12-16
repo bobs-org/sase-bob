@@ -118,6 +118,59 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
         help="classify only (required: this release never launches)",
     )
     _add_format(scan)
+
+    dispatch = commands.add_parser(
+        "dispatch",
+        help="Show, pause, or resume the #agent dispatch loop",
+        description=(
+            "Operate the #agent dispatch loop. With no subcommand this prints "
+            "status: counts by ledger state, the trip, today's New York-day "
+            "budget, and the last tick. pause sets the intake trip (harvest "
+            "keeps running). resume --reason clears it."
+        ),
+    )
+    _add_format(dispatch)
+    dispatch_commands = dispatch.add_subparsers(
+        dest="dispatch_command", metavar="<command>"
+    )
+    pause = dispatch_commands.add_parser(
+        "pause",
+        help="Trip intake off; harvest keeps running",
+        description=(
+            "Set the dispatch trip so intake, draft, and claim skip the next "
+            "ticks. Harvest and the launch gates keep running. Clear it with "
+            "`sase bob dispatch resume --reason`."
+        ),
+    )
+    _add_format(pause)
+    resume = dispatch_commands.add_parser(
+        "resume",
+        help="Clear the dispatch trip (intake may run again)",
+        description=(
+            "Clear the active dispatch trip. --reason is required and stored "
+            "on the ledger as the audit trail. Intake then follows "
+            "`bob_sase.dispatch.enabled` again."
+        ),
+    )
+    resume.add_argument(
+        "-r",
+        "--reason",
+        required=True,
+        metavar="TEXT",
+        help="why the trip is being cleared",
+    )
+    _add_format(resume)
+    dispatch_status = dispatch_commands.add_parser(
+        "status",
+        help="Counts by ledger state, the trip, today's budget, and the last tick",
+        description=(
+            "Show aggregate dispatch counts: ledger states, whether a trip is "
+            "set, how much of today's New York-day budget is left, and the "
+            "last tick. Counts only; no locators or vault text. Running "
+            "`sase bob dispatch` with no subcommand runs this."
+        ),
+    )
+    _add_format(dispatch_status)
     return parser
 
 
@@ -129,6 +182,9 @@ def main(argv: Sequence[str] | None = None, prog: str = "sase bob") -> int:
     fmt = getattr(args, "format", "text")
 
     from bob_sase.config import load_config
+
+    if command == "dispatch":
+        return _run_dispatch(args, fmt, load_config())
 
     if command in ("bind", "refresh", "scan"):
         return _run_bridge(parser, args, command, fmt, load_config())
@@ -147,6 +203,18 @@ def main(argv: Sequence[str] | None = None, prog: str = "sase bob") -> int:
     if command == "doctor" and report.worst == "error":
         return 1
     return 0
+
+
+def _run_dispatch(args: argparse.Namespace, fmt: str, config: BobSaseConfig) -> int:
+    from bob_sase import commands
+
+    sub = args.dispatch_command or "status"
+    out, err = sys.stdout, sys.stderr
+    if sub == "pause":
+        return commands.run_dispatch_pause(fmt=fmt, out=out, err=err)
+    if sub == "resume":
+        return commands.run_dispatch_resume(args.reason, fmt=fmt, out=out, err=err)
+    return commands.run_dispatch_status(fmt=fmt, config=config, out=out, err=err)
 
 
 def _run_bridge(
@@ -236,14 +304,18 @@ def _print_status(report: HealthReport, out: TextIO) -> None:
         )
     )
     intake = "on" if config.dispatch.enabled else "off"
-    rows.append(
-        (
-            "dispatch",
-            f"intake {intake} · "
-            f"dispatch_ok: {_plural(len(config.dispatch_ok), 'project')} · "
-            f"private_sources: {_plural(len(config.private_sources), 'note')}",
-        )
+    trip = None
+    if report.dispatch and isinstance(report.dispatch.get("trip"), dict):
+        trip = report.dispatch["trip"].get("reason")
+        intake = str(report.dispatch.get("intake") or intake)
+    dispatch = (
+        f"intake {intake} · "
+        f"dispatch_ok: {_plural(len(config.dispatch_ok), 'project')} · "
+        f"private_sources: {_plural(len(config.private_sources), 'note')}"
     )
+    if trip:
+        dispatch += f" · tripped: {trip}"
+    rows.append(("dispatch", dispatch))
 
     if report.agents is None:
         rows.append(("bound", "unknown (bob agents unavailable)"))

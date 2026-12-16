@@ -149,13 +149,19 @@ bob agents update --agent <bead> --run <request-id> --state <state> \
   --reason <reason or ""> --request <request-id> --origin dispatch -f json
 ```
 
-- `--state` is `needs_you`, `queued`, `held`, or `dropped`. Only `--origin dispatch`
-  may write them, and it is pinned to `agents.writer` (`not_writer` elsewhere).
+- `--state` is `needs_you`, `queued`, `held`, `dropped`, `running`, `review`,
+  `review_thin`, `declined`, or `failed`. Only `--origin dispatch` may write the
+  dispatch-reserved states, and it is pinned to `agents.writer` (`not_writer`
+  elsewhere).
 - `--reason` is always passed: an empty one clears the reason (at most 60 characters).
 - `--request` orders generations: an update for another request is an older
   generation, answered with `stale_run: true` and no state change.
 - A note that does not exist exits 2 (`agent_note_missing`); the launch gate then stops
   writing it.
+- Harvest also passes host-attested run facts when it has them: `--observed-at`,
+  `--host`, `--launched-at`, `--ended-at`, `--model`, `--host-outcome`
+  (`completed` / `failed` / `unknown`), `--host-commits`, and `--host-artifacts`
+  (comma-separated non-dot names from the artifacts dir). The launch gate omits them.
 
 The launch gate also probes the writer pin with a no-op `bob agents anchor` replay of
 the claimed line, passing the line's current `intent_digest`, `note_revision`, and

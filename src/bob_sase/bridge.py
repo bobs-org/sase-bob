@@ -8,7 +8,8 @@ makes the update the ``#bob`` macro's post-steps would have made, from the
 response in the run's artifacts.
 
 **refresh.** :func:`refresh` reconciles every agent note that has not yet
-returned (``bob agents list``) against ``sase agent list -j -a`` on this host:
+returned (``bob agents list``) against a per-name ``find_named_agent`` lookup
+on this host:
 
 - an agent SASE still runs is left alone;
 - a finished one gets its end facts (the return block, or ``failed``);
@@ -24,14 +25,15 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import Final, Literal, Protocol
 
 from bob_sase.bob_client import BobClient
 from bob_sase.errors import BobSaseError
 from bob_sase.launch import host_slug
 from bob_sase.macro_steps import normalize_locator
-from bob_sase.models import AgentNote, BindResult
+from bob_sase.models import AgentList, AgentNote, BindResult, UpdateResult
 from bob_sase.run_end import end_update, read_run_end
+from bob_sase.sase_api import AgentLookup, Agents, NamedAgentRecord
 from bob_sase.sase_client import SaseAgent, SaseClient
 
 #: The ``unknown`` event for a finished run that left no ``done.json``.
@@ -170,15 +172,35 @@ class RefreshReport:
         return self.count("error") == 0
 
 
+class RefreshBob(Protocol):
+    """The ``bob`` verbs ``refresh`` calls (list plus a non-dispatch update)."""
+
+    def list_agents(self) -> AgentList: ...
+
+    def update(
+        self,
+        *,
+        agent: str,
+        run: str,
+        state: str | None = None,
+        outcome: str | None = None,
+        summary: str | None = None,
+        verify: str | None = None,
+        evidence: object | None = None,
+        event: str | None = None,
+    ) -> UpdateResult: ...
+
+
 def refresh(
     names: Sequence[str] = (),
     *,
-    bob: BobClient,
-    sase: SaseClient,
+    bob: RefreshBob,
+    sase: SaseClient | None = None,
+    agents: Agents | None = None,
     env: Mapping[str, str] | None = None,
 ) -> RefreshReport:
     """Reconcile non-terminal agent notes with the agents this host can see."""
-    host = host_slug(env if env is not None else bob.env)
+    host = host_slug(env if env is not None else getattr(bob, "env", None))
     notes = bob.list_agents().agents
     wanted = {name.strip() for name in names if name.strip()}
     unmatched: tuple[str, ...] = ()
@@ -188,19 +210,33 @@ def refresh(
         notes = tuple(note for note in notes if wanted.intersection(_names_of(note)))
 
     items: list[RefreshItem] = []
-    pending = [note for note in notes if not _is_terminal(note)]
+    pending = [
+        note for note in notes if not _is_terminal(note) and note.origin != "dispatch"
+    ]
     for note in notes:
         if _is_terminal(note):
             items.append(_item(note, "skipped", f"already {note.state}"))
-    rows = sase.agents() if pending else ()
-    for note in pending:
-        items.append(_reconcile(note, rows, host, bob))
+        elif note.origin == "dispatch":
+            items.append(_item(note, "skipped", "dispatch harvest owns this note"))
+    if agents is not None:
+        for note in pending:
+            items.append(
+                _reconcile_named(
+                    note, agents.lookup(note.agent or note.stem), host, bob
+                )
+            )
+    elif pending:
+        client = sase or SaseClient(env=env)
+        rows = client.agents()
+        for note in pending:
+            items.append(_reconcile(note, rows, host, bob))
     return RefreshReport(host=host, items=tuple(items), unmatched=unmatched)
 
 
 def _reconcile(
-    note: AgentNote, rows: Sequence[SaseAgent], host: str, bob: BobClient
+    note: AgentNote, rows: Sequence[SaseAgent], host: str, bob: RefreshBob
 ) -> RefreshItem:
+    """Legacy list-based reconcile; tests that still pass ``sase.agents()`` rows."""
     if note.host and note.host != host:
         return _item(
             note,
@@ -209,6 +245,23 @@ def _reconcile(
             hint=f"run `sase bob refresh` on {note.host}",
         )
     agent = match_note(note, rows)
+    lookup = _lookup_from_sase(agent)
+    return _reconcile_named(note, lookup, host, bob)
+
+
+def _reconcile_named(
+    note: AgentNote, lookup: AgentLookup, host: str, bob: RefreshBob
+) -> RefreshItem:
+    if note.host and note.host != host:
+        return _item(
+            note,
+            "skipped",
+            f"bound on {note.host}; not visible from {host}",
+            hint=f"run `sase bob refresh` on {note.host}",
+        )
+    if lookup.unavailable:
+        return _item(note, "skipped", "agent lookup unavailable")
+    agent = lookup.agent
     if agent is None:
         if not note.host:
             return _item(
@@ -222,14 +275,19 @@ def _reconcile(
             reason=f"not in `sase agent list -a` on {host}",
             hint=GONE_HINT,
         )
-    if agent.phase == "live":
-        return _item(
-            note, "running", f"still {agent.status} on {host}", status=agent.status
-        )
+    if agent.is_live:
+        status = "RUNNING" if not agent.is_done else (agent.outcome or "live")
+        return _item(note, "running", f"still {status} on {host}", status=status)
     try:
-        recorded = _record_end(bob, note.stem, note.run or agent.run, agent)
+        recorded = _record_end_from_dir(
+            bob,
+            note.stem,
+            note.run or (agent.artifacts_dir.name if agent.artifacts_dir else None),
+            agent.artifacts_dir,
+            status=agent.outcome,
+        )
     except BobSaseError as exc:
-        return _item(note, "error", exc.message, hint=exc.hint, status=agent.status)
+        return _item(note, "error", exc.message, hint=exc.hint, status=agent.outcome)
     hint = UNKNOWN_HINT if recorded.state == "unknown" else None
     return RefreshItem(
         stem=note.stem,
@@ -241,7 +299,23 @@ def _reconcile(
         action="updated",
         reason=recorded.event,
         hint=hint,
-        sase_status=agent.status,
+        sase_status=agent.outcome,
+    )
+
+
+def _lookup_from_sase(agent: SaseAgent | None) -> AgentLookup:
+    if agent is None:
+        return AgentLookup()
+    live = agent.phase == "live"
+    return AgentLookup(
+        agent=NamedAgentRecord(
+            name=agent.name,
+            artifacts_dir=agent.artifacts_dir,
+            is_done=agent.phase != "live",
+            outcome=agent.status,
+            is_live=live,
+        ),
+        live_count=1 if live else 0,
     )
 
 
@@ -260,7 +334,7 @@ def match_note(note: AgentNote, rows: Iterable[SaseAgent]) -> SaseAgent | None:
 
 def _update(
     note: AgentNote,
-    bob: BobClient,
+    bob: RefreshBob,
     *,
     state: str,
     event: str,
@@ -314,16 +388,36 @@ def _item(
 
 
 def _record_end(
-    bob: BobClient, stem: str, run: str | None, agent: SaseAgent
+    bob: RefreshBob, stem: str, run: str | None, agent: SaseAgent
 ) -> Recorded:
     """Make the post-step update for a finished run (``unknown`` without an end)."""
-    end = read_run_end(agent.artifacts_dir)
-    key = run or agent.run or agent.name
+    return _record_end_from_dir(
+        bob,
+        stem,
+        run or agent.run or agent.name,
+        agent.artifacts_dir,
+        status=agent.status,
+    )
+
+
+def _record_end_from_dir(
+    bob: RefreshBob,
+    stem: str,
+    run: str | None,
+    artifacts_dir: object,
+    *,
+    status: str | None,
+) -> Recorded:
+    from pathlib import Path
+
+    directory = artifacts_dir if isinstance(artifacts_dir, Path) else None
+    end = read_run_end(directory)
+    key = run or stem
     if end is None:
-        event = f"{NO_END_EVENT} (sase {agent.status})"
+        event = f"{NO_END_EVENT} (sase {status})" if status else NO_END_EVENT
         result = bob.update(agent=stem, run=key, state="unknown", event=event)
     else:
-        update = end_update(end, status=agent.status)
+        update = end_update(end, status=status)
         event = update.event
         result = bob.update(agent=stem, run=key, **update.update_kwargs())
     return Recorded(

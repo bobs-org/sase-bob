@@ -156,6 +156,11 @@ def clean_line(text: str) -> str:
     return " ".join(text.split())
 
 
+def leaks_links(text: str) -> bool:
+    """True when ``text`` still contains link or image syntax harvest must refuse."""
+    return bool(text) and any(pattern.search(text) for pattern in _STRIPPED)
+
+
 def _cap(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
@@ -498,6 +503,7 @@ __all__ = [
     "bead_description",
     "bead_draft",
     "clean_line",
+    "leaks_links",
     "run_claim",
     "run_draft",
 ]

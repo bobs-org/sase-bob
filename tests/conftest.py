@@ -52,6 +52,26 @@ def _no_real_bead_store(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_real_notify(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never post a real SASE notification from a test.
+
+    Harvest defaults to :class:`bob_sase.sase_api.SaseNotifier`; a test that
+    forgot a fake notifier must fail closed instead of writing the inbox.
+    """
+    import functools
+
+    import sase.notifications.store as store
+
+    real = store.upsert_notification
+
+    @functools.wraps(real)
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("tests never post a real notification")
+
+    monkeypatch.setattr(store, "upsert_notification", refuse)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_launch(monkeypatch: pytest.MonkeyPatch) -> None:
     """Never submit a real ``sase bead work`` launch from a test.
 

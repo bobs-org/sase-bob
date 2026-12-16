@@ -62,6 +62,9 @@ sase bob status -f json  # the same report as JSON (schema_version 1)
 sase bob bind bob:gkeep-images research.6t.final  # bind an agent that already launched
 sase bob refresh                                  # record the end of agents that never reported
 sase bob scan --dry-run                           # route + classify every #agent task; writes nothing
+sase bob dispatch                                 # dispatch counts, the trip, and the last tick
+sase bob dispatch pause                           # trip intake off; harvest keeps running
+sase bob dispatch resume --reason "…"             # clear the trip
 ```
 
 `status` and `doctor` are read-only. `status` always exits 0, and ends with a count of
@@ -81,6 +84,9 @@ problems from the last 7 days as a warning.
   through its Bob parent chain. It reports the bead store's visibility (🔒/🌐; an
   unknown store holds every task) and every reason a dispatch would be refused. It
   launches nothing.
+- **`dispatch`** prints counts by ledger state, the intake trip, today's budget, and
+  the last tick. `pause` trips intake off; `resume --reason` clears it. Harvest still
+  runs while intake is tripped. See [docs/dispatch.md](docs/dispatch.md#harvest).
 
 See [docs/commands.md](docs/commands.md) for the rules, the SASE fields read, and the
 JSON shapes.

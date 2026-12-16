@@ -53,6 +53,9 @@ def test_sase_command_adapter_contract() -> None:
     assert parser.prog == "sase bob"
     assert parser.parse_args(["doctor", "-f", "json"]).format == "json"
     assert parser.parse_args(["status"]).format == "text"
+    assert parser.parse_args(["dispatch"]).dispatch_command is None
+    assert parser.parse_args(["dispatch", "pause"]).dispatch_command == "pause"
+    assert parser.parse_args(["dispatch", "resume", "-r", "ok"]).reason == "ok"
 
 
 def test_command_module_import_stays_cheap() -> None:

@@ -685,6 +685,32 @@ def test_dispatch_update_without_a_reason_clears_it(fake_bob: FakeBob) -> None:
     assert argv[argv.index("--reason") + 1] == ""
 
 
+def test_dispatch_update_passes_host_attested_facts(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
+    _client().dispatch_update(
+        agent="sase-q1",
+        request=CLAIM_REQUEST,
+        state="running",
+        observed_at="2026-12-15T17:00:00+00:00",
+        host="athena",
+        launched_at="2026-12-14T18:33:00+00:00",
+        ended_at="2026-12-14 18:40 UTC",
+        model="opus",
+        host_outcome="completed",
+        host_commits="3",
+        host_artifacts="done.json,report.md",
+    )
+    (argv,) = fake_bob.argvs()
+    assert argv[argv.index("--observed-at") + 1] == "2026-12-15T17:00:00+00:00"
+    assert argv[argv.index("--host") + 1] == "athena"
+    assert argv[argv.index("--launched-at") + 1] == "2026-12-14T18:33:00+00:00"
+    assert argv[argv.index("--ended-at") + 1] == "2026-12-14 18:40 UTC"
+    assert argv[argv.index("--model") + 1] == "opus"
+    assert argv[argv.index("--host-outcome") + 1] == "completed"
+    assert argv[argv.index("--host-commits") + 1] == "3"
+    assert argv[argv.index("--host-artifacts") + 1] == "done.json,report.md"
+
+
 def test_dispatch_update_for_an_older_request_changes_no_state(
     fake_bob: FakeBob,
 ) -> None:

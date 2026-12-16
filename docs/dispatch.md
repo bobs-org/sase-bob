@@ -97,9 +97,10 @@ Each tick:
 2. Runs the **intake-gated stages** only while `dispatch.enabled` is true and no trip
    is set: [intake](#intake), then [draft, then claim](#draft-and-claim). This is the
    kill switch: with intake off, no stage up to and including claim runs, so the tick
-   makes no bob call and drafts no bead.
+   drafts no bead and makes no intake write.
 3. Runs the stages that do not depend on intake on every tick: the
-   [launch gates](#the-launch-gate), then harvest (a later release registers it).
+   [launch gates](#the-launch-gate), then [harvest](#harvest). Harvest still reads
+   `bob agents list` so bind notes stay truthful while intake is off.
 
 A stage that fails is reported by its name and error class, never its message, and the
 next stage still runs. The tick prints one summary line and writes the job result,
@@ -385,6 +386,50 @@ writing only when the state or reason changed:
 
 `not_writer` stops the stage (outcome `refused`) and the write is retried later; a note
 that no longer exists is left alone.
+
+## Harvest
+
+Harvest is the fifth tick stage. It runs on every tick, whatever the intake switch
+says, and is the only stage that maps a named agent onto its agent note after launch.
+
+Each non-terminal request is looked up by bead name (`find_named_agent`, including dead
+runs). An unavailable lookup writes nothing, so a stale `observed_at` shows Checking.
+
+| What harvest sees | Note | Ledger |
+| ----------------- | ---- | ------ |
+| live process | `running`, with host-attested facts | `launching` → `launched` if still unacked |
+| `waiting.json` or a pending worker gate | `needs_you` / `waiting` (note only) | unchanged |
+| `done.json` with a return | `review` / `review_thin` / `declined` | same terminal state |
+| a finished run with no `done.json` | `failed` | `failed` |
+| `launching` with a submit and no ack, and neither a live process nor an `in_progress` bead | `held` / `launch unproven` | `launching` → `held`; nothing relaunches |
+| the Bob task closed before launch | `dropped` / `task closed` | `dropped`; a pending launch gate is cancelled |
+| the Bob task closed mid-run | left to finish | unchanged |
+
+Host-attested facts come from `agent_meta.json` (`host`, `launched_at`, `model`) and
+`done.json` (`ended_at`, `host_outcome` `completed`/`failed`/`unknown`, `host_commits`,
+`host_artifacts` as the non-dot names in the artifacts dir). Harvest passes them as
+`--observed-at --host --launched-at --ended-at --model --host-outcome --host-commits
+--host-artifacts` on `bob agents update --origin dispatch`.
+
+Manual `origin: bind` notes are refreshed by the same per-name lookup as
+`sase bob refresh`. Dispatch-owned notes are skipped there: harvest already owns them.
+
+**Notifications.** One per failure, deduped in the ledger `notifications` table:
+launch failed, launch unproven, revoked, a refusal held more than a day, and
+`not_writer` while intake is enabled. Successes stay quiet.
+
+**Trips.** Duplicate live agents (or two open beads for one request), a Review write
+without `done.json`, an update that reports a closed task lane, and leftover link
+syntax (`[[`, `![[`, `mailto:`, a URL) in the bead description or a launch-gate body
+each set the intake trip and post one 🚨. Harvest keeps running. Clear a trip with
+`sase bob dispatch resume --reason`. `sase bob dispatch pause` sets a trip so intake
+stops; harvest does not.
+
+The last tick's counts-only summary is stored in ledger `meta` (`last_tick`; no schema
+bump). `sase bob dispatch status` prints intake, the trip, today's New York-day budget,
+counts by ledger state, and that last tick. `sase bob doctor` adds
+`dispatch.ledger`, `dispatch.trip`, `dispatch.intake`, `dispatch.routine`, and
+`dispatch.writer` checks.
 
 ## The ledger
 

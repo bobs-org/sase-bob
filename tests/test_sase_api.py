@@ -34,14 +34,18 @@ from bob_sase.returns import FENCE_INFO
 from bob_sase.sase_api import (
     CREATION_REASON,
     DRAFT_WORKFLOW,
+    NOTIFY_SENDER,
     BeadDraft,
+    BeadRecord,
     DraftResult,
     FieldProblemError,
     LaunchAck,
+    SaseAgents,
     SaseApiError,
     SaseBeads,
     SaseGates,
     SaseLauncher,
+    SaseNotifier,
     bead_in_store,
     close_in_store,
     draft_bead,
@@ -509,3 +513,106 @@ def test_the_launcher_calls_submit_task_launch_for_project(
 def test_tests_never_submit_a_real_launch() -> None:
     with pytest.raises(AssertionError, match="never submit a real task launch"):
         SaseLauncher().submit("gh_o__p", "sase-x7")
+
+
+def test_bead_record_carries_description_and_in_progress() -> None:
+    issue = SimpleNamespace(
+        id="x",
+        status="in_progress",
+        task_type="bob",
+        external_ref="r",
+        task_type_fields={},
+        title="T",
+        size="medium",
+        description="body [[no]]",
+        close_provenance={"host": "athena"},
+    )
+    rec = BeadRecord.of(issue)
+    assert rec.description == "body [[no]]"
+    assert rec.in_progress
+    assert rec.close_provenance == {"host": "athena"}
+
+
+def test_named_agent_waiting_sees_pending_question_json(tmp_path: Path) -> None:
+    from bob_sase.sase_api import PENDING_QUESTION_FILE, NamedAgentRecord
+
+    record = NamedAgentRecord(
+        name="x",
+        artifacts_dir=tmp_path,
+        is_done=False,
+        outcome=None,
+        is_live=True,
+    )
+    assert record.waiting is False
+    (tmp_path / PENDING_QUESTION_FILE).write_text("{}", encoding="utf-8")
+    assert record.waiting is True
+
+
+def test_sase_agents_lookup_includes_dead(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sase.agent.names._lookup_named as named
+
+    seen: list[bool] = []
+
+    def fake(name: str, *, include_dead: bool = False, **kwargs: Any) -> Any:
+        seen.append(include_dead)
+        return SimpleNamespace(
+            name=name,
+            artifacts_dir=str(tmp_path),
+            is_done=True,
+            outcome="DONE",
+        )
+
+    monkeypatch.setattr(named, "find_named_agent", fake)
+    monkeypatch.setattr("bob_sase.sase_api._process_alive", lambda artifacts: False)
+    lookup = SaseAgents().lookup("bob-cli-1")
+    assert seen == [True]
+    assert lookup.agent is not None
+    assert lookup.agent.is_done
+    assert lookup.live_count == 0
+
+
+def test_sase_agents_lookup_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sase.agent.names._lookup_named as named
+
+    def fail(name: str, *, include_dead: bool = False, **kwargs: Any) -> Any:
+        raise named.AgentNamedLookupUnavailable(
+            availability="unavailable", source="test", diagnostic=None
+        )
+
+    monkeypatch.setattr(named, "find_named_agent", fail)
+    assert SaseAgents().lookup("x").unavailable is True
+
+
+def test_sase_notifier_posts_with_sender(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
+    monkeypatch.setattr(
+        "sase.notifications.store.upsert_notification", lambda n: seen.append(n)
+    )
+    SaseNotifier().notify(key="k", title="t", notes=("n",), icon="🚨")
+    assert seen[0].sender == NOTIFY_SENDER
+    assert seen[0].dedup_key == "k"
+    assert seen[0].icon == "🚨"
+    assert seen[0].notes == ["t", "n"]
+
+
+def test_gate_presentation_reads_title_and_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = tmp_path / "request.json"
+    request.write_text(
+        json.dumps(
+            {"presentation": {"title": "Launch x?", "notes": ["Water", "→ bob 🔒"]}}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "sase.notification_gates.paths.bundle_paths",
+        lambda kind, rid: SimpleNamespace(request=request),
+    )
+    assert SaseGates().presentation("bob-launch-x") == (
+        "Launch x?",
+        "Water",
+        "→ bob 🔒",
+    )

@@ -85,6 +85,7 @@ class HealthReport:
     journal_path: Path | None = None
     macro_problems: tuple[journal.JournalEntry, ...] = ()
     checks: tuple[Check, ...] = field(default=())
+    dispatch: Mapping[str, Any] | None = None
 
     @property
     def worst(self) -> CheckStatus:
@@ -129,6 +130,7 @@ class HealthReport:
                 "window_days": journal.PROBLEM_WINDOW.days,
                 "problems": [entry.to_json() for entry in self.macro_problems],
             },
+            "dispatch": self.dispatch,
             "checks": [check.to_json() for check in self.checks],
         }
 
@@ -163,6 +165,8 @@ def collect(
     journal_path = journal.journal_path(client.env)
     macro_problems = tuple(journal.recent_problems(journal.read(client.env)))
     checks.append(_macro_check(macro_problems, journal_path))
+    dispatch_snapshot, dispatch_checks = _dispatch_checks(config, env=env)
+    checks.extend(dispatch_checks)
 
     bob_path = bob_version = None
     agents_available: bool | None = None
@@ -240,6 +244,7 @@ def collect(
         journal_path=journal_path,
         macro_problems=macro_problems,
         checks=tuple(checks),
+        dispatch=dispatch_snapshot,
     )
 
 
@@ -347,6 +352,53 @@ def _agents_check(client: BobClient) -> tuple[bool | None, str | None, Check]:
             hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
         ),
     )
+
+
+def _dispatch_checks(
+    config: BobSaseConfig, *, env: Mapping[str, str] | None = None
+) -> tuple[dict[str, Any], list[Check]]:
+    """Ledger, trip, intake, and the inert routine: report-only, never a write."""
+    from bob_sase.harvest import dispatch_status
+    from bob_sase.ledger import ledger_path
+    from bob_sase.tick import JOB_NAME, ROUTINE_NAME
+
+    status = dispatch_status(config, env=env)
+    path = ledger_path(env)
+    snapshot = status.to_json()
+    checks: list[Check] = []
+    if path.is_file():
+        checks.append(Check("dispatch.ledger", "ok", f"dispatch ledger at {path}"))
+    else:
+        checks.append(
+            Check("dispatch.ledger", "ok", "no dispatch ledger yet (the loop is inert)")
+        )
+    if status.trip_reason:
+        checks.append(
+            Check(
+                "dispatch.trip",
+                "warn",
+                f"intake tripped: {status.trip_reason}",
+                hint="clear it with `sase bob dispatch resume --reason`",
+            )
+        )
+    else:
+        checks.append(Check("dispatch.trip", "ok", "intake is not tripped"))
+    checks.append(Check("dispatch.intake", "ok", f"intake {status.intake}"))
+    checks.append(
+        Check(
+            "dispatch.routine",
+            "ok",
+            f"{ROUTINE_NAME}.{JOB_NAME} ships disabled until rollout enables it",
+        )
+    )
+    checks.append(
+        Check(
+            "dispatch.writer",
+            "ok",
+            "dispatch writes are pinned to bob's agents.writer host",
+        )
+    )
+    return snapshot, checks
 
 
 def _agent_state_checks(agents: AgentList) -> list[Check]:

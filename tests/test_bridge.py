@@ -476,6 +476,22 @@ def test_refresh_without_bob_fails_cleanly(
     assert "no `bob agents` noun" in data["error"]["message"]
 
 
+def test_refresh_skips_dispatch_notes(
+    fake_bob: FakeBob, fake_sase: FakeCli, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern()
+    note = _note("x", run="r", host="athena")
+    note["origin"] = "dispatch"
+    fake_bob.respond(["agents", "list"], json_data=_agents_list(note))
+    code, data = _json(capsys, "refresh")
+    assert code == 0
+    (item,) = data["agents"]
+    assert item["action"] == "skipped"
+    assert item["reason"] == "dispatch harvest owns this note"
+    assert fake_sase.argvs() == []
+    assert _updates(fake_bob) == []
+
+
 def test_refresh_notes_without_a_host_are_skipped(
     fake_bob: FakeBob, fake_sase: FakeCli, capsys: pytest.CaptureFixture[str]
 ) -> None:

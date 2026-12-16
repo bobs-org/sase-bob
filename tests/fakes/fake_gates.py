@@ -51,6 +51,17 @@ class FakeGates:
     def command_script(self, body: str) -> str:
         return body
 
+    def presentation(self, request_id: str) -> tuple[str, ...]:
+        spec = self.specs.get(request_id)
+        if spec is None:
+            return ()
+        pres = spec.get("presentation") or {}
+        title = pres.get("title") or ""
+        notes = list(pres.get("notes") or [])
+        parts = [str(title)] if title else []
+        parts.extend(str(note) for note in notes)
+        return tuple(parts)
+
     # Test helpers ------------------------------------------------------
 
     def answer(self, request_id: str) -> None:
