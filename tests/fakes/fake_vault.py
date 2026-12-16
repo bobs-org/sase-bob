@@ -1,0 +1,300 @@
+"""An in-memory ``bob`` for intake tests: a tiny vault that answers like bob.
+
+:class:`FakeVault` keeps task lines per note and answers the ``bob agents``
+verbs intake calls (``requests``, ``requests --task``, ``list``, ``anchor``,
+``refuse``) with the same identity rules bob-cli documents:
+
+- ``intent_digest`` reads only the task's own text and tag, so a block ID, an
+  agent link, or a refusal row never changes it; ``digest`` reads them all;
+- ``occurrence`` numbers identical lines (twins) in one note, in order;
+- an id-less line's locator is ``path@hex8`` (``~N`` for the Nth twin);
+- ``note_revision`` changes with any edit to the note;
+- dispatch writes refuse with ``not_writer`` unless ``writer_ok``.
+
+Every call is appended to :attr:`FakeVault.calls`, so tests can count vault
+writes exactly.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from bob_sase.errors import BobCommandError
+from bob_sase.models import (
+    AgentList,
+    AgentRequest,
+    AnchorResult,
+    RefuseResult,
+    RequestsReport,
+)
+
+WRITE_VERBS = frozenset({"anchor", "refuse"})
+
+
+def _hex(text: str, n: int) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:n]
+
+
+@dataclass
+class Task:
+    """One task line and the managed bits bob keeps under it."""
+
+    title: str
+    mode: str | None = "agent"
+    lane: str = "ready"
+    blocked_reason: str | None = None
+    block_id: str | None = None
+    links: list[str] = field(default_factory=list)
+    row: str | None = None
+    closed: bool = False
+    flags: dict[str, bool] = field(default_factory=dict)
+
+    @property
+    def intent(self) -> str:
+        return f"{self.title}|{self.mode}|{self.lane}"
+
+    @property
+    def full(self) -> str:
+        return f"{self.intent}|{self.block_id}|{self.links}|{self.row}"
+
+
+class FakeVault:
+    """A vault of notes (path -> task lines) and the bob verbs over it."""
+
+    def __init__(self, *, project: str = "bob-cli") -> None:
+        self.notes: dict[str, list[Task]] = {}
+        self.chains: dict[str, list[dict[str, Any]]] = {}
+        self.writer_ok = True
+        self.agent_states: list[str] = []
+        self.calls: list[tuple[str, ...]] = []
+        self.fail_next: dict[str, str] = {}
+        self.project = project
+
+    # ------------------------------------------------------------------ #
+    # Building the vault
+    # ------------------------------------------------------------------ #
+
+    def add(self, path: str, *tasks: Task, project: str | None = None) -> list[Task]:
+        self.notes.setdefault(path, []).extend(tasks)
+        stem = path.removesuffix(".md").rsplit("/", 1)[-1]
+        self.chains[path] = [
+            {
+                "stem": stem,
+                "path": path,
+                "kind": "project",
+                "project_name_aliases": [],
+                "sase_project": project or self.project,
+            }
+        ]
+        return list(tasks)
+
+    def task(self, path: str, index: int = 0) -> Task:
+        return self.notes[path][index]
+
+    def writes(self) -> list[tuple[str, ...]]:
+        return [call for call in self.calls if call[0] in WRITE_VERBS]
+
+    # ------------------------------------------------------------------ #
+    # Identity
+    # ------------------------------------------------------------------ #
+
+    def revision(self, path: str) -> str:
+        return _hex("\n".join(task.full for task in self.notes[path]), 16)
+
+    def occurrence(self, path: str, task: Task) -> int:
+        twins = [t for t in self.notes[path] if t.intent == task.intent]
+        return next(i for i, t in enumerate(twins) if t is task)
+
+    def locator(self, path: str, task: Task) -> str:
+        if task.block_id:
+            return f"{path}#^{task.block_id}"
+        n = self.occurrence(path, task)
+        key = f"{path}@{_hex(task.intent, 8)}"
+        return key if n == 0 else f"{key}~{n + 1}"
+
+    def resolve(self, locator: str) -> tuple[str, Task]:
+        for path, tasks in self.notes.items():
+            for task in tasks:
+                if self.locator(path, task) == locator:
+                    return path, task
+        raise self._error("requests", "task_not_found", f"no task {locator}")
+
+    def record(self, path: str, task: Task) -> dict[str, Any]:
+        intent = _hex(task.intent, 12)
+        digest = (
+            intent
+            if not (task.block_id or task.links or task.row)
+            else _hex(task.full, 12)
+        )
+        return {
+            "locator": self.locator(path, task),
+            "block_id": task.block_id,
+            "residence": path,
+            "line": 1 + self.notes[path].index(task),
+            "digest": digest,
+            "occurrence": self.occurrence(path, task),
+            "note_revision": self.revision(path),
+            "intent_digest": intent,
+            "lane": task.lane,
+            "status_symbol": " ",
+            "blocked_reason": task.blocked_reason,
+            "eligible": task.lane in ("ready", "next", "in_progress"),
+            "mode": task.mode,
+            "parent_chain": self.chains[path],
+            "snapshot": {"title": task.title, "reqs": [], "notes": [], "images": []},
+            "flags": {"gmail": False, "recurring": False, "prj_line": False}
+            | task.flags,
+            "agent_links": [{"target": link} for link in task.links],
+        }
+
+    # ------------------------------------------------------------------ #
+    # The bob verbs
+    # ------------------------------------------------------------------ #
+
+    def requests(self) -> RequestsReport:
+        self.calls.append(("requests",))
+        records = [
+            self.record(path, task)
+            for path, tasks in self.notes.items()
+            for task in tasks
+            if task.mode is not None and not task.closed
+        ]
+        return RequestsReport.from_json({"requests": records}, 1)
+
+    def request_for_task(self, locator: str) -> AgentRequest:
+        self.calls.append(("requests", "--task", locator))
+        path, task = self.resolve(locator)
+        return AgentRequest.from_json(self.record(path, task))
+
+    def list_agents(self) -> AgentList:
+        self.calls.append(("list",))
+        agents = [
+            {"stem": f"note-{i}", "state": state}
+            for i, state in enumerate(self.agent_states)
+        ]
+        return AgentList.from_json({"agents": agents}, 1)
+
+    def anchor(
+        self, *, task: str, intent_digest: str, note_revision: str, occurrence: int
+    ) -> AnchorResult:
+        self.calls.append(
+            ("anchor", task, intent_digest, note_revision, str(occurrence))
+        )
+        self._writer("anchor")
+        self._injected("anchor")
+        path, found = self._resolve_for_anchor(task, intent_digest, occurrence)
+        if found.closed:
+            raise self._error("anchor", "task_closed", "closed")
+        if _hex(found.intent, 12) != intent_digest:
+            raise self._error("anchor", "digest_mismatch", "changed", exit=3)
+        minted = found.block_id is None
+        if minted:
+            found.block_id = self._mint(path, found)
+        data = {
+            "changed": minted,
+            "locator": self.locator(path, found),
+            "block_id": found.block_id,
+            "block_id_minted": minted,
+            "path": path,
+            "intent_digest": intent_digest,
+            "note_revision": self.revision(path),
+        }
+        return AnchorResult.from_json(data, 1)
+
+    def refuse(
+        self,
+        *,
+        task: str,
+        reason: str | None = None,
+        fix: str | None = None,
+        clear: bool = False,
+    ) -> RefuseResult:
+        self.calls.append(("refuse", task, "clear" if clear else f"{reason} · {fix}"))
+        self._writer("refuse")
+        self._injected("refuse")
+        path, found = self.resolve(task)
+        if found.closed:
+            raise self._error("refuse", "task_closed", "closed")
+        row = None if clear else f"⚠️ AGENT: {reason} · {fix}"
+        if row == found.row:
+            action = "unchanged"
+        elif row is None:
+            action = "cleared"
+        else:
+            action = "replaced" if found.row else "added"
+        found.row = row
+        data = {
+            "changed": action != "unchanged",
+            "action": action,
+            "locator": self.locator(path, found),
+            "row": row,
+            "intent_digest": _hex(found.intent, 12),
+        }
+        return RefuseResult.from_json(data, 1)
+
+    # ------------------------------------------------------------------ #
+    # Plumbing
+    # ------------------------------------------------------------------ #
+
+    def _resolve_for_anchor(
+        self, locator: str, intent_digest: str, occurrence: int
+    ) -> tuple[str, Task]:
+        try:
+            return self.resolve(locator)
+        except BobCommandError:
+            pass
+        # An id-less key may name nothing after an edit: re-resolve by intent.
+        path = re.split(r"[@#]", locator, maxsplit=1)[0]
+        twins = [
+            t for t in self.notes.get(path, ()) if _hex(t.intent, 12) == intent_digest
+        ]
+        if len(twins) > occurrence:
+            return path, twins[occurrence]
+        raise self._error("anchor", "digest_mismatch", "changed", exit=3)
+
+    def _mint(self, path: str, task: Task) -> str:
+        base = re.sub(r"[^a-z0-9]+", "-", task.title.lower()).strip("-") or "task"
+        taken = {t.block_id for t in self.notes[path]}
+        candidate, n = base, 1
+        while candidate in taken:
+            n += 1
+            candidate = f"{base}-{n}"
+        return candidate
+
+    def _writer(self, verb: str) -> None:
+        if not self.writer_ok:
+            raise self._error(verb, "not_writer", "agents.writer is unset")
+
+    def _injected(self, verb: str) -> None:
+        code = self.fail_next.pop(verb, None)
+        if code is not None:
+            exit_code = 3 if code == "digest_mismatch" else 1
+            raise self._error(verb, code, "injected", exit=exit_code)
+
+    @staticmethod
+    def _error(verb: str, code: str, message: str, *, exit: int = 2) -> BobCommandError:
+        return BobCommandError(
+            f"`bob agents {verb}` failed (exit {exit}): {message}",
+            argv=("agents", verb),
+            returncode=exit,
+            payload={"ok": False, "error": {"code": code, "message": message}},
+        )
+
+
+def tagged(title: str, **changes: Any) -> Task:
+    return Task(title=title, **changes)
+
+
+def strip_tag(task: Task, *, link: str | None = None) -> None:
+    """What a claim does to the line: consume the tag, maybe add a link."""
+    task.mode = None
+    if link:
+        task.links.append(link)
+
+
+def calls_of(vault: FakeVault, verb: str) -> Sequence[tuple[str, ...]]:
+    return [call for call in vault.calls if call[0] == verb]

@@ -40,6 +40,10 @@ dev = [
 Repository = "https://github.com/bobs-org/sase-bob"
 Issues = "https://github.com/bobs-org/sase-bob/issues"
 
+# The `bob_dispatch` axe routine's job (default_config.yml ships it disabled).
+[project.scripts]
+bob-sase-dispatch-tick = "bob_sase.dispatch_tick:main"
+
 # `sase bob …`. The module is cheap to import and never imports sase at
 # module top level (sase calls main(argv, prog) and build_parser(prog)).
 [project.entry-points."sase_commands"]

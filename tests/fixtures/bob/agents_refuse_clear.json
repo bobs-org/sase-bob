@@ -1,0 +1,13 @@
+{
+  "action": "cleared",
+  "changed": true,
+  "digest": "e20d91aa28ae",
+  "intent_digest": "04939dd36c9b",
+  "line": 10,
+  "locator": "garden.md#^water-plants",
+  "note_revision": "5e157353198f9422",
+  "ok": true,
+  "path": "garden.md",
+  "row": null,
+  "schema_version": 1
+}

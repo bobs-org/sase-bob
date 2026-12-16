@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": "not_writer",
+    "message": "this host (apollo) is not the writer: agents.writer is athena; run the write on athena, or set agents.writer: apollo"
+  },
+  "ok": false,
+  "schema_version": 1
+}

@@ -273,6 +273,25 @@ class Ledger:
         assert found is not None
         return found
 
+    def forget(self, observation_id: int, *, expect: LedgerState) -> bool:
+        """Drop one observation still in ``expect`` (its tag is gone).
+
+        False when the row is already gone; a row that moved on raises
+        :class:`StaleStateError`.
+        """
+        with self._write() as conn:
+            row = self._one(
+                "SELECT state FROM observations WHERE id = ?", observation_id
+            )
+            if row is None:
+                return False
+            if state_of(row["state"]) is not expect:
+                raise StaleStateError(
+                    f"observation {observation_id} is {row['state']}, not {expect}"
+                )
+            conn.execute("DELETE FROM observations WHERE id = ?", (observation_id,))
+        return True
+
     def forget_unseen(self, since: datetime) -> tuple[Observation, ...]:
         """Drop every observation not seen since ``since`` (its tag is gone)."""
         cutoff = iso(since)

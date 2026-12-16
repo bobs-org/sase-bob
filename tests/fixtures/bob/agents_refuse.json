@@ -1,0 +1,13 @@
+{
+  "action": "added",
+  "changed": true,
+  "digest": "f191b09ac879",
+  "intent_digest": "04939dd36c9b",
+  "line": 10,
+  "locator": "garden.md#^water-plants",
+  "note_revision": "837b2ca8e3e4b642",
+  "ok": true,
+  "path": "garden.md",
+  "row": "⚠️ AGENT: not open for dispatch · add bob-cli to dispatch_ok",
+  "schema_version": 1
+}

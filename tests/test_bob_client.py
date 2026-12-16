@@ -392,3 +392,174 @@ def test_bob_vanishing_between_lookup_and_run(
     monkeypatch.setattr(client, "executable", lambda: str(fake_bob.root / "gone"))
     with pytest.raises(BobNotFoundError, match="could not run"):
         client.version()
+
+
+# --------------------------------------------------------------------------- #
+# Dispatch writes: anchor and refuse (recorded from a real bob)
+# --------------------------------------------------------------------------- #
+
+
+def test_requests_carry_the_dispatch_identity_fields(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "requests"], fixture="agents_requests_twins.json")
+    requests = _client().requests().requests
+    twins = [r for r in requests if r.residence == "garden.md"]
+    assert [t.occurrence for t in twins] == [0, 1]
+    assert all(t.dispatch_ready for t in requests)
+    assert twins[0].intent_digest == twins[1].intent_digest
+    assert twins[1].locator == "garden.md#^water-plants"
+    assert twins[1].digest != twins[1].intent_digest  # the block ID is excluded
+    assert twins[0].note_revision == twins[1].note_revision
+
+
+def test_requests_from_an_older_bob_are_not_dispatch_ready() -> None:
+    from bob_sase.models import AgentRequest
+
+    data = fixture_json("agents_requests.json")["requests"][0]
+    for key in ("occurrence", "note_revision", "intent_digest"):
+        data.pop(key, None)
+    request = AgentRequest.from_json(data)
+    assert request.occurrence is None
+    assert not request.dispatch_ready
+
+
+def test_link_stems_name_the_linked_agent_notes() -> None:
+    from bob_sase.models import AgentRequest
+
+    data = fixture_json("agents_requests.json")["requests"][2]
+    request = AgentRequest.from_json(data)
+    assert request.link_stems == ("sase-x7",)
+
+
+def test_anchor_sends_the_guards_and_the_dispatch_origin(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "anchor"], fixture="agents_anchor.json")
+    result = _client().anchor(
+        task="garden.md@4b1d0e2a~2",
+        intent_digest="04939dd36c9b",
+        note_revision="5e157353198f9422",
+        occurrence=1,
+    )
+    assert result.changed is True
+    assert result.block_id_minted is True
+    assert result.locator == "garden.md#^water-plants"
+    assert result.block_id == "water-plants"
+    assert result.intent_digest == "04939dd36c9b"
+    assert fake_bob.argvs() == [
+        [
+            "agents",
+            "anchor",
+            "--task",
+            "garden.md@4b1d0e2a~2",
+            "--expect",
+            "04939dd36c9b",
+            "--revision",
+            "5e157353198f9422",
+            "--occurrence",
+            "1",
+            "--origin",
+            "dispatch",
+            "-f",
+            "json",
+        ]
+    ]
+
+
+def test_anchor_replay_reports_unchanged(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "anchor"], fixture="agents_anchor_replay.json")
+    result = _client().anchor(
+        task="garden.md#^water-plants",
+        intent_digest="04939dd36c9b",
+        note_revision="0" * 16,
+        occurrence=1,
+    )
+    assert (result.changed, result.block_id_minted) == (False, False)
+
+
+def test_anchor_digest_mismatch_exits_3(fake_bob: FakeBob) -> None:
+    fake_bob.respond(
+        ["agents", "anchor"], fixture="error_anchor_digest_mismatch.json", exit=3
+    )
+    with pytest.raises(BobCommandError) as excinfo:
+        _client().anchor(
+            task="t", intent_digest="0" * 12, note_revision="0" * 16, occurrence=0
+        )
+    assert excinfo.value.returncode == 3
+    assert excinfo.value.error_code == "digest_mismatch"
+
+
+def test_a_host_that_is_not_the_writer_is_refused(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "anchor"], fixture="error_not_writer.json", exit=2)
+    with pytest.raises(BobCommandError) as excinfo:
+        _client().anchor(
+            task="t", intent_digest="0" * 12, note_revision="0" * 16, occurrence=0
+        )
+    assert excinfo.value.error_code == "not_writer"
+    assert "agents.writer" in excinfo.value.message
+
+
+def test_refuse_writes_one_row(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "refuse"], fixture="agents_refuse.json")
+    result = _client().refuse(
+        task="garden.md#^water-plants",
+        reason="not open for dispatch",
+        fix="add bob-cli to dispatch_ok",
+    )
+    assert (result.changed, result.action) == (True, "added")
+    assert result.row == "⚠️ AGENT: not open for dispatch · add bob-cli to dispatch_ok"
+    assert fake_bob.argvs() == [
+        [
+            "agents",
+            "refuse",
+            "--task",
+            "garden.md#^water-plants",
+            "--reason",
+            "not open for dispatch",
+            "--fix",
+            "add bob-cli to dispatch_ok",
+            "--origin",
+            "dispatch",
+            "-f",
+            "json",
+        ]
+    ]
+
+
+def test_refuse_replay_and_clear(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "refuse"], fixture="agents_refuse_replay.json")
+    replay = _client().refuse(task="t", reason="r", fix="f")
+    assert (replay.changed, replay.action) == (False, "unchanged")
+    fake_bob.respond(["agents", "refuse"], fixture="agents_refuse_clear.json")
+    cleared = _client().refuse(task="t", clear=True)
+    assert (cleared.changed, cleared.action, cleared.row) == (True, "cleared", None)
+    assert fake_bob.argvs()[-1] == [
+        "agents",
+        "refuse",
+        "--task",
+        "t",
+        "--clear",
+        "--origin",
+        "dispatch",
+        "-f",
+        "json",
+    ]
+
+
+def test_refuse_needs_a_reason_and_a_fix_unless_clearing() -> None:
+    with pytest.raises(ValueError, match="reason and a fix"):
+        _client().refuse(task="t", reason="r")
+
+
+def test_refuse_rejects_an_unknown_action() -> None:
+    from bob_sase.errors import BobContractError
+    from bob_sase.models import RefuseResult
+
+    data = {**fixture_json("agents_refuse.json"), "action": "exploded"}
+    with pytest.raises(BobContractError, match="action"):
+        RefuseResult.from_json(data, 1)
+
+
+def test_dispatch_verbs_stay_out_of_the_status_verb_list() -> None:
+    from bob_sase.bob_client import DISPATCH_CONTRACTS
+
+    assert set(DISPATCH_CONTRACTS) == {"agents anchor", "agents refuse"}
+    assert all(contract.writes for contract in DISPATCH_CONTRACTS.values())
+    assert "anchor" not in AGENTS_VERBS and "refuse" not in AGENTS_VERBS

@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": "digest_mismatch",
+    "message": "the task at garden.md changed since it was read (line 10: expected intent digest 000000000000, now 04939dd36c9b); read it again with `bob agents requests` and anchor again"
+  },
+  "ok": false,
+  "schema_version": 1
+}

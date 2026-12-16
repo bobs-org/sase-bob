@@ -1,0 +1,649 @@
+"""Dispatch intake: a settled ``#agent`` tag becomes a reserved request or one row.
+
+Intake is the dispatch tick's first stage (:mod:`bob_sase.tick`). It runs only
+while ``bob_sase.dispatch.enabled`` is true and no trip is set, and it walks
+every tagged task bob reports through:
+
+1. **observe**: ``bob agents requests`` once; each tagged line is recorded in
+   the ledger by its locator, occurrence, and ``intent_digest``.
+2. **settle**: a line settles after two sightings at least
+   ``settle_seconds`` apart with one ``intent_digest``. The first intake run
+   ever only records a **baseline** of every tag present and fires none of
+   them; a baselined tag fires only after it disappears for one tick and
+   returns.
+3. **qualify**: epic 1's task refusals, then routing and exposure
+   (:mod:`bob_sase.scan`), then the caps: ``daily_cap`` new generations per
+   New York day, and a hold while ``unreviewed_hold`` returns await review.
+4. **anchor**: ``bob agents anchor`` gives the line a block ID, guarded by
+   its intent digest, note revision, and occurrence (twin-safe). A refusal
+   row needs that stable locator too, so a refused line is anchored first.
+5. **refuse** or **reserve**: a refused line gets one self-clearing
+   ``⚠️ AGENT: <reason> · <fix>`` row (rewritten only when the reason
+   changes, cleared once the cause or the tag is gone); a qualified line is
+   reserved, which draws its request ID and debits the budget.
+
+Every write goes through bob, pinned to bob's ``agents.writer`` host. A
+``not_writer`` refusal stops intake for the tick (:class:`NotWriterError`):
+nothing is posted, because harvest owns notifications.
+
+Intake never puts vault text in the ledger or in its counts.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Final, Literal, Protocol
+
+from bob_sase.config import BobSaseConfig
+from bob_sase.errors import BobCommandError, BobContractError, BobSaseError
+from bob_sase.ledger import (
+    BudgetExhaustedError,
+    DigestCollisionError,
+    Ledger,
+    LedgerState,
+    Observation,
+    ObservedLine,
+    Request,
+    new_york_day,
+    request_fingerprint,
+)
+from bob_sase.ledger.states import HOLDABLE
+from bob_sase.models import (
+    AgentList,
+    AgentRequest,
+    AnchorResult,
+    RefuseResult,
+    RequestsReport,
+)
+from bob_sase.sase_client import SaseProject
+from bob_sase.scan import (
+    Destination,
+    Refusal,
+    Route,
+    qualify_exposure,
+    route_request,
+    task_refusals,
+)
+from bob_sase.visibility import StoreVisibility, Visibility
+
+S = LedgerState
+
+#: The bead ``mode`` field for an ``#agent`` request.
+DIRECT_MODE: Final = "direct"
+#: The reason a request is held when its line no longer matches it.
+CHANGED: Final = "changed"
+#: Agent-note states that count as returns awaiting Bryan's review.
+UNREVIEWED_STATES: Final = frozenset({"review", "review_thin"})
+#: bob refusals that mean the task line is gone for good (forget it).
+_GONE_CODES: Final = frozenset(
+    {"task_not_found", "task_closed", "not_a_task", "invalid_locator"}
+)
+#: Row copy for refusals whose scan message has no `` · <fix>`` part.
+_ROW_COPY: Final[Mapping[str, tuple[str, str]]] = {
+    "later_epic": (
+        "plan and research requests come in a later epic",
+        "use the plain agent tag, or remove the tag",
+    ),
+    "gmail": ("mail tasks never dispatch", "remove the tag"),
+    "recurring": ("recurring tasks never dispatch", "remove the tag"),
+    "prj_line": ("project lines never dispatch", "tag one of its tasks instead"),
+    "route_unknown_project": (
+        "its bob_sase.routes target is not an enabled SASE project",
+        "fix the route in sase.yml, or remove the tag",
+    ),
+    "sase_project_unknown": (
+        "its sase_project is not an enabled SASE project",
+        "fix sase_project in the note, or remove the tag",
+    ),
+}
+
+
+class NotWriterError(BobSaseError):
+    """bob refused a dispatch write: this host is not ``agents.writer``."""
+
+    code: Final = "not_writer"
+
+
+class IntakeBob(Protocol):
+    """The ``bob`` verbs intake calls (:class:`~bob_sase.bob_client.BobClient`)."""
+
+    def requests(self) -> RequestsReport: ...
+
+    def request_for_task(self, locator: str) -> AgentRequest: ...
+
+    def list_agents(self) -> AgentList: ...
+
+    def anchor(
+        self, *, task: str, intent_digest: str, note_revision: str, occurrence: int
+    ) -> AnchorResult: ...
+
+    def refuse(
+        self,
+        *,
+        task: str,
+        reason: str | None = None,
+        fix: str | None = None,
+        clear: bool = False,
+    ) -> RefuseResult: ...
+
+
+class Directory(Protocol):
+    """Enabled SASE projects and their bead stores' visibility."""
+
+    def projects(self) -> Sequence[SaseProject]: ...
+
+    def visibility(self, project: SaseProject) -> StoreVisibility: ...
+
+
+@dataclass(frozen=True)
+class Qualified:
+    """A line that may be reserved, and where it would go."""
+
+    route: Route
+    store: StoreVisibility
+    #: The terminal generation an explicit re-tag supersedes, if any.
+    supersedes: str | None = None
+
+
+Decision = Qualified | Refusal
+
+#: Every count intake reports, in report order.
+COUNT_KEYS: Final = (
+    "tagged",
+    "baselined",
+    "settled",
+    "anchored",
+    "rows_written",
+    "rows_cleared",
+    "reserved",
+    "joined",
+    "held",
+    "raced",
+    "deferred",
+    "forgotten",
+)
+
+
+@dataclass
+class IntakeReport:
+    """Counts only: never a title, path, or locator."""
+
+    counts: Counter[str] = field(default_factory=Counter)
+    baseline_taken: bool = False
+
+    def as_counts(self) -> dict[str, int]:
+        return {key: self.counts[key] for key in COUNT_KEYS}
+
+
+# --------------------------------------------------------------------------- #
+# Refusal rows
+# --------------------------------------------------------------------------- #
+
+
+def refusal_row(
+    refusal: Refusal, request: AgentRequest | None = None
+) -> tuple[str, str]:
+    """The ``(reason, fix)`` of the one ``⚠️ AGENT:`` row a refusal writes."""
+    if refusal.code == "blocked":
+        if request is not None and request.lane != "blocked":
+            return (
+                "its checkbox is not open for dispatch",
+                "use an open checkbox, or remove the tag",
+            )
+        key = (request.blocked_reason if request else None) or "unknown"
+        return (f"the task is blocked ({key})", "unblock it, or remove the tag")
+    copy = _ROW_COPY.get(refusal.code)
+    if copy is not None:
+        return copy
+    reason, sep, fix = refusal.message.partition(" · ")
+    if sep and reason.strip() and fix.strip():
+        return reason.strip(), fix.strip()
+    return refusal.message.strip() or refusal.code, "remove the tag"
+
+
+def row_text(reason: str, fix: str) -> str:
+    return f"{reason} · {fix}"
+
+
+def daily_cap_refusal(cap: int) -> Refusal:
+    return Refusal("daily_cap", f"daily cap of {cap} reached · runs after midnight")
+
+
+def unreviewed_refusal(waiting: int) -> Refusal:
+    noun = "return awaits" if waiting == 1 else "returns await"
+    return Refusal("unreviewed_hold", f"{waiting} {noun} review · review one to resume")
+
+
+def retag_refusal() -> Refusal:
+    return Refusal(
+        "retag_needs_link",
+        "this request already ran · keep its 🤖 link and tag again, or remove the tag",
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Intake
+# --------------------------------------------------------------------------- #
+
+
+Lookup = Literal["owner", "twin", "unknown"]
+
+
+class Intake:
+    """One intake pass over one ledger (the caller holds the writer lock)."""
+
+    def __init__(
+        self,
+        *,
+        ledger: Ledger,
+        bob: IntakeBob,
+        directory: Directory,
+        config: BobSaseConfig,
+    ) -> None:
+        self.ledger = ledger
+        self.bob = bob
+        self.directory = directory
+        self.config = config
+        self.report = IntakeReport()
+        self._counts = self.report.counts
+        self._unreviewed: int | None = None
+        self._tick_locators: frozenset[str] = frozenset()
+
+    # ------------------------------------------------------------------ #
+    # The pass
+    # ------------------------------------------------------------------ #
+
+    def run(self) -> IntakeReport:
+        lines = self._observe()
+        self._counts["tagged"] = len(lines)
+        self._tick_locators = frozenset(line.locator for line in lines)
+        observed = [_observed_line(line) for line in lines]
+        if self.ledger.baseline_taken_at() is None:
+            self.ledger.take_baseline(observed)
+            self.report.baseline_taken = True
+            self._counts["baselined"] = len(observed)
+            return self.report
+        live = self._skip_baselined(lines)
+        # Forget lines that went away first, so a line anchored this tick can
+        # never collide with a stale observation of the same key.
+        self._vanish({_key(line) for line in live})
+        for line in live:
+            obs = self.ledger.observe(_observed_line(line))
+            self._advance(obs, line)
+        return self.report
+
+    def _observe(self) -> list[AgentRequest]:
+        report = self.bob.requests()
+        lines = [line for line in report.requests if line.mode is not None]
+        if any(not line.dispatch_ready for line in lines):
+            raise BobContractError(
+                "`bob agents requests` lacks occurrence, note_revision, or "
+                "intent_digest, which dispatch needs",
+                hint="update bob-cli to a build with `bob agents anchor`",
+            )
+        return lines
+
+    def _skip_baselined(self, lines: Sequence[AgentRequest]) -> list[AgentRequest]:
+        """Lines not in the baseline; baselined tags that went away are dropped."""
+        baseline = {
+            (entry.locator, entry.occurrence) for entry in self.ledger.baseline()
+        }
+        if not baseline:
+            return list(lines)
+        present = {_key(line) for line in lines}
+        gone = baseline - present
+        if gone:
+            self.ledger.drop_baseline(sorted(gone))
+        return [line for line in lines if _key(line) not in baseline]
+
+    def _advance(self, obs: Observation, line: AgentRequest) -> None:
+        if obs.state is S.OBSERVED:
+            if not obs.is_steady(self.config.dispatch.settle_seconds):
+                return
+            obs = self.ledger.transition_observation(
+                obs.id, expect=S.OBSERVED, to=S.SETTLED
+            )
+            self._counts["settled"] += 1
+        if obs.state is S.RESERVED:
+            self._check_reserved(obs)
+            return
+        try:
+            self._decide(obs, line)
+        except BobCommandError as exc:
+            self._bob_refused(exc)
+
+    # ------------------------------------------------------------------ #
+    # Qualify, anchor, refuse, reserve
+    # ------------------------------------------------------------------ #
+
+    def _decide(self, obs: Observation, line: AgentRequest) -> None:
+        if line.block_id is None and obs.block_id is None:
+            lookup, owner = self._restored_owner(line)
+            if lookup == "unknown":
+                self._counts["deferred"] += 1
+                return
+            if owner is not None:
+                # An older copy of a live request's line: never a new generation.
+                self._hold(owner)
+                return
+        current = self.ledger.current_request(line.locator) if line.block_id else None
+        if current is not None and not current.is_terminal:
+            # The line belongs to its live generation: no routing, no new debit.
+            self._join(obs, line, current)
+            return
+        had_block = obs.block_id is not None
+        decision = self._qualify(line, current)
+        if isinstance(decision, Refusal):
+            self._write_row(obs, line, decision)
+            return
+        if obs.state is S.SETTLED:
+            anchored = self._anchor(obs, line)
+            if anchored is None:
+                return
+            obs = anchored
+        if obs.state is S.REFUSED or had_block:
+            self._clear_row(obs.locator)
+            if obs.state is S.REFUSED:
+                obs = self.ledger.transition_observation(
+                    obs.id, expect=S.REFUSED, to=S.ANCHORED
+                )
+        self._reserve(obs, line, decision)
+
+    def _qualify(self, line: AgentRequest, current: Request | None) -> Decision:
+        """Refusals first, then the route and exposure, then the caps.
+
+        ``current`` is the block's terminal generation, if it has one: only
+        Bryan's explicit re-tag (the line still links that generation's
+        agent) supersedes it.
+        """
+        refusals = task_refusals(line)
+        if refusals:
+            return refusals[0]
+        routed = route_request(line, self.directory.projects(), self.config.routes)
+        if isinstance(routed, Refusal):
+            return routed
+        store = self.directory.visibility(routed.project)
+        exposure = qualify_exposure(line, routed, store, self.config)
+        if exposure:
+            return exposure[0]
+        supersedes: str | None = None
+        if current is not None:
+            if current.bead_id is None or current.bead_id not in line.link_stems:
+                return retag_refusal()
+            supersedes = current.request_id
+        cap = self.config.dispatch.daily_cap
+        if self.ledger.budget_used(new_york_day(self.ledger.now())) >= cap:
+            return daily_cap_refusal(cap)
+        waiting = self._unreviewed_count()
+        if waiting >= self.config.dispatch.unreviewed_hold:
+            return unreviewed_refusal(waiting)
+        return Qualified(routed, store, supersedes)
+
+    def _anchor(self, obs: Observation, line: AgentRequest) -> Observation | None:
+        assert line.intent_digest and line.note_revision
+        assert line.occurrence is not None
+        try:
+            result = self.bob.anchor(
+                task=line.locator,
+                intent_digest=line.intent_digest,
+                note_revision=line.note_revision,
+                occurrence=line.occurrence,
+            )
+        except BobCommandError as exc:
+            if exc.error_code == "digest_mismatch":
+                # The line changed under us: drop back and re-settle.
+                self.ledger.transition_observation(
+                    obs.id, expect=obs.state, to=S.OBSERVED
+                )
+                self._counts["raced"] += 1
+                return None
+            raise
+        if result.block_id_minted or result.changed:
+            self._counts["anchored"] += 1
+        return self.ledger.transition_observation(
+            obs.id,
+            expect=obs.state,
+            to=S.ANCHORED,
+            locator=result.locator,
+            block_id=result.block_id,
+        )
+
+    def _write_row(
+        self, obs: Observation, line: AgentRequest, refusal: Refusal
+    ) -> None:
+        reason, fix = refusal_row(refusal, line)
+        text = row_text(reason, fix)
+        if obs.state is S.REFUSED and obs.reason == text:
+            return
+        if obs.state is S.SETTLED:
+            anchored = self._anchor(obs, line)
+            if anchored is None:
+                return
+            obs = anchored
+        result = self.bob.refuse(task=obs.locator, reason=reason, fix=fix)
+        if result.changed:
+            self._counts["rows_written"] += 1
+        self.ledger.transition_observation(
+            obs.id, expect=obs.state, to=S.REFUSED, reason=text
+        )
+
+    def _clear_row(self, locator: str) -> None:
+        result = self.bob.refuse(task=locator, clear=True)
+        if result.changed:
+            self._counts["rows_cleared"] += 1
+
+    def _join(self, obs: Observation, line: AgentRequest, current: Request) -> None:
+        """Hand a reappearing line back to its live generation (no debit)."""
+        if obs.state is S.SETTLED:
+            anchored = self._anchor(obs, line)
+            if anchored is None:
+                return
+            obs = anchored
+        elif obs.state is S.REFUSED:
+            self._clear_row(obs.locator)
+            obs = self.ledger.transition_observation(
+                obs.id, expect=S.REFUSED, to=S.ANCHORED
+            )
+        self._hand_to(obs, line, current.destination, current.visibility, None)
+
+    def _reserve(self, obs: Observation, line: AgentRequest, ok: Qualified) -> None:
+        self._hand_to(
+            obs, line, ok.route.destination, ok.store.visibility, ok.supersedes
+        )
+
+    def _hand_to(
+        self,
+        obs: Observation,
+        line: AgentRequest,
+        destination: Destination,
+        visibility: Visibility,
+        supersedes: str | None,
+    ) -> None:
+        assert line.intent_digest is not None
+        fingerprint = request_fingerprint(
+            intent_digest=line.intent_digest,
+            destination=destination,
+            visibility=visibility,
+            mode=DIRECT_MODE,
+        )
+        try:
+            made = self.ledger.reserve(
+                obs.id,
+                destination=destination,
+                visibility=visibility,
+                fingerprint=fingerprint,
+                daily_cap=self.config.dispatch.daily_cap,
+                supersedes=supersedes,
+            )
+        except BudgetExhaustedError:
+            # Another reservation took the last slot first.
+            self._write_row(
+                obs, line, daily_cap_refusal(self.config.dispatch.daily_cap)
+            )
+            return
+        except DigestCollisionError:
+            # Never reuse another request's digest; draw again next tick.
+            self._counts["deferred"] += 1
+            return
+        if made.created:
+            self._counts["reserved"] += 1
+            return
+        self._counts["joined"] += 1
+        if made.request.intent_digest != line.intent_digest:
+            self._hold(made.request)
+
+    # ------------------------------------------------------------------ #
+    # Identity
+    # ------------------------------------------------------------------ #
+
+    def _check_reserved(self, obs: Observation) -> None:
+        """A handed-off line whose intent moved holds its request as changed."""
+        if obs.request_id is None:
+            return
+        request = self.ledger.request(obs.request_id)
+        if request is not None and request.intent_digest != obs.intent_digest:
+            self._hold(request)
+
+    def _restored_owner(self, line: AgentRequest) -> tuple[Lookup, Request | None]:
+        """The live request an id-less line is an older copy of, if any.
+
+        A sync can restore a line without its block ID or link. Such a line
+        **is** the live request with the same residence and intent whose
+        anchored line has vanished. A twin whose anchored sibling still
+        exists is a separate request.
+        """
+        assert line.intent_digest is not None
+        for request in self.ledger.live_requests_matching(
+            line.residence, line.intent_digest
+        ):
+            if request.anchor in self._tick_locators:
+                continue
+            try:
+                self.bob.request_for_task(request.anchor)
+            except BobCommandError as exc:
+                if exc.error_code == "task_not_found":
+                    return "owner", request
+                return "unknown", None
+        return "twin", None
+
+    def _hold(self, request: Request) -> None:
+        """Hold a live request as ``changed`` (only from a holdable state)."""
+        if request.state not in HOLDABLE:
+            return
+        self.ledger.transition(
+            request.request_id, expect=request.state, to=S.HELD, reason=CHANGED
+        )
+        self._counts["held"] += 1
+
+    def _unreviewed_count(self) -> int:
+        if self._unreviewed is None:
+            notes = self.bob.list_agents().agents
+            self._unreviewed = sum(
+                1 for note in notes if note.state in UNREVIEWED_STATES
+            )
+        return self._unreviewed
+
+    # ------------------------------------------------------------------ #
+    # Lines that went away
+    # ------------------------------------------------------------------ #
+
+    def _vanish(self, present: Collection[tuple[str, int]]) -> None:
+        """Forget every line not seen this tick, clearing its row first."""
+        for obs in self.ledger.observations():
+            if (obs.locator, obs.occurrence) in present:
+                continue
+            if obs.block_id is not None and obs.state is not S.RESERVED:
+                try:
+                    self._clear_row(obs.locator)
+                except BobCommandError as exc:
+                    if exc.error_code == "not_writer":
+                        raise NotWriterError(exc.message, hint=exc.hint) from exc
+                    if exc.error_code not in _GONE_CODES:
+                        self._counts["deferred"] += 1
+                        continue
+            if self.ledger.forget(obs.id, expect=obs.state):
+                self._counts["forgotten"] += 1
+
+    def _bob_refused(self, exc: BobCommandError) -> None:
+        if exc.error_code == "not_writer":
+            raise NotWriterError(exc.message, hint=exc.hint) from exc
+        # stale_note, lock_busy, a closed or vanished task: try next tick.
+        self._counts["deferred"] += 1
+
+
+def _observed_line(line: AgentRequest) -> ObservedLine:
+    assert line.occurrence is not None and line.intent_digest is not None
+    return ObservedLine(
+        locator=line.locator,
+        occurrence=line.occurrence,
+        residence=line.residence,
+        intent_digest=line.intent_digest,
+    )
+
+
+def _key(line: AgentRequest) -> tuple[str, int]:
+    assert line.occurrence is not None
+    return line.locator, line.occurrence
+
+
+# --------------------------------------------------------------------------- #
+# The real directory
+# --------------------------------------------------------------------------- #
+
+
+class SaseDirectory:
+    """:class:`Directory` over the ``sase`` CLI, read at most once per tick."""
+
+    def __init__(
+        self,
+        load_projects: Callable[[], Sequence[SaseProject]],
+        load_visibility: Callable[[], Callable[[SaseProject], StoreVisibility]],
+    ) -> None:
+        self._load_projects = load_projects
+        self._load_visibility = load_visibility
+        self._projects: Sequence[SaseProject] | None = None
+        self._visibility: Callable[[SaseProject], StoreVisibility] | None = None
+
+    def projects(self) -> Sequence[SaseProject]:
+        if self._projects is None:
+            self._projects = tuple(self._load_projects())
+        return self._projects
+
+    def visibility(self, project: SaseProject) -> StoreVisibility:
+        if self._visibility is None:
+            self._visibility = self._load_visibility()
+        return self._visibility(project)
+
+
+def run_intake(
+    *,
+    ledger: Ledger,
+    bob: IntakeBob,
+    directory: Directory,
+    config: BobSaseConfig,
+) -> IntakeReport:
+    """One intake pass; raises :class:`NotWriterError` on bob's writer pin."""
+    return Intake(ledger=ledger, bob=bob, directory=directory, config=config).run()
+
+
+__all__ = [
+    "CHANGED",
+    "COUNT_KEYS",
+    "DIRECT_MODE",
+    "UNREVIEWED_STATES",
+    "Directory",
+    "Intake",
+    "IntakeBob",
+    "IntakeReport",
+    "NotWriterError",
+    "Qualified",
+    "SaseDirectory",
+    "daily_cap_refusal",
+    "refusal_row",
+    "retag_refusal",
+    "row_text",
+    "run_intake",
+    "unreviewed_refusal",
+]

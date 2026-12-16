@@ -40,3 +40,29 @@ bob_sase:
     held_revoke_hours: 24
     # Failed launches before a request is handed to ordinary triage.
     max_failed_launches: 2
+
+# The `#agent` dispatch tick, an axe routine for athena only. Its job ships
+# disabled: enabling it (and bob_sase.dispatch.enabled) is a rollout step.
+axe:
+  routines:
+    bob_dispatch:
+      description: |-
+        Turn settled #agent tags on Bob tasks into dispatch requests once a minute
+
+        Runs every 60 seconds on the one host that bob's agents.writer names, so a tag becomes a
+        reserved request (or one inline refusal row) within about two minutes. Intake runs only while
+        bob_sase.dispatch.enabled is true and no trip is set; the stages that keep agent notes in step
+        run every tick. This lane owns the #agent dispatch loop only, never other Bob or SASE work.
+      interval: 60
+      job_timeout: "3m"
+      jobs:
+        dispatch_tick:
+          script: bob-sase-dispatch-tick
+          enabled: false
+          description: |-
+            Run one single-instance dispatch tick and report counts only
+
+            Takes the dispatch ledger lock (a second tick exits as busy), then observes tagged tasks,
+            settles them, applies refusals and caps, anchors, and reserves. Every vault write goes through
+            bob verbs pinned to agents.writer; a not_writer refusal stops intake for the tick. The first
+            tick with intake on only records a baseline of existing tags.

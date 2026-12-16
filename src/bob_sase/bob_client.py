@@ -34,7 +34,9 @@ from bob_sase.models import (
     AgentList,
     AgentNote,
     AgentRequest,
+    AnchorResult,
     BindResult,
+    RefuseResult,
     RequestsReport,
     UpdateResult,
     require_mapping,
@@ -80,6 +82,22 @@ CONTRACTS: Final[Mapping[str, Contract]] = {
 AGENTS_VERBS: Final[tuple[str, ...]] = tuple(
     contract.args[1] for contract in CONTRACTS.values()
 )
+
+#: The dispatch loop's write contracts, pinned to bob's ``agents.writer`` host.
+#: Kept apart from :data:`CONTRACTS` so ``status`` and ``doctor`` keep judging
+#: a bob by the verbs every host needs; only the athena routine calls these.
+DISPATCH_CONTRACTS: Final[Mapping[str, Contract]] = {
+    contract.verb: contract
+    for contract in (
+        Contract("agents anchor", (1,), writes=True),
+        Contract("agents refuse", (1,), writes=True),
+    )
+}
+
+#: The ``--origin`` every dispatch write passes (bob checks its writer pin).
+DISPATCH_ORIGIN: Final = "dispatch"
+
+_ALL_CONTRACTS: Final[Mapping[str, Contract]] = {**CONTRACTS, **DISPATCH_CONTRACTS}
 
 _HELP_COMMANDS_HEADER = re.compile(r"^(?:sub)?commands:\s*$", re.IGNORECASE)
 _HELP_COMMAND = re.compile(r"^\s+([A-Za-z][\w-]*)")
@@ -290,6 +308,49 @@ class BobClient:
         return UpdateResult.from_json(data, version)
 
     # ------------------------------------------------------------------ #
+    # Dispatch writes (``--origin dispatch``; bob checks agents.writer)
+    # ------------------------------------------------------------------ #
+
+    def anchor(
+        self,
+        *,
+        task: str,
+        intent_digest: str,
+        note_revision: str,
+        occurrence: int,
+    ) -> AnchorResult:
+        """``bob agents anchor``: give one requested task a block ID, twin-safe.
+
+        Pass the task's ``requests`` record facts. A changed intent exits 3
+        (``digest_mismatch``) and writes nothing.
+        """
+        args = ["--task", task, "--expect", intent_digest]
+        args += ["--revision", note_revision, "--occurrence", str(occurrence)]
+        args += ["--origin", DISPATCH_ORIGIN]
+        data, version = self._run_json("agents anchor", args)
+        return AnchorResult.from_json(data, version)
+
+    def refuse(
+        self,
+        *,
+        task: str,
+        reason: str | None = None,
+        fix: str | None = None,
+        clear: bool = False,
+    ) -> RefuseResult:
+        """``bob agents refuse``: write (or ``clear``) one ``⚠️ AGENT:`` row."""
+        args = ["--task", task]
+        if clear:
+            args.append("--clear")
+        else:
+            if not (reason and fix):
+                raise ValueError("a refusal row needs both a reason and a fix")
+            args += ["--reason", reason, "--fix", fix]
+        args += ["--origin", DISPATCH_ORIGIN]
+        data, version = self._run_json("agents refuse", args)
+        return RefuseResult.from_json(data, version)
+
+    # ------------------------------------------------------------------ #
     # Plumbing
     # ------------------------------------------------------------------ #
 
@@ -321,7 +382,7 @@ class BobClient:
     def _run_json(
         self, verb: str, extra: Sequence[str]
     ) -> tuple[Mapping[str, Any], int]:
-        contract = CONTRACTS[verb]
+        contract = _ALL_CONTRACTS[verb]
         args = (*contract.args, *extra, "-f", "json")
         proc = self._run(args)
         if proc.returncode != 0:
@@ -440,6 +501,8 @@ __all__ = [
     "AGENTS_VERBS",
     "BOB_AGENTS_RELEASE",
     "CONTRACTS",
+    "DISPATCH_CONTRACTS",
+    "DISPATCH_ORIGIN",
     "BobClient",
     "BobVersion",
     "Contract",

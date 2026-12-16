@@ -11,10 +11,13 @@
       "prj_line": false,
       "recurring": false
     },
+    "intent_digest": "c0271fa42141",
     "lane": "ready",
     "line": 10,
     "locator": "bob.md#^gkeep-images",
     "mode": "agent",
+    "note_revision": "d1230be6d9f7fa4f",
+    "occurrence": 0,
     "parent_chain": [
       {
         "kind": "project",

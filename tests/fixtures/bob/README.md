@@ -3,8 +3,8 @@
 The fake `bob` (`tests/fakes/fake_bob.py`) replays these files.
 
 Every file except the two hand-derived variants below was recorded from a real
-`bob` (bob-cli `f79b2674`, the commit that added `bob agents bind`) against a
-throwaway fixture vault by:
+`bob` (a debug build of bob-cli `a2921b64`, the commit that added
+`bob agents refuse`) against a throwaway fixture vault by:
 
 ```bash
 python3 tools/record_bob_fixtures.py --bob /path/to/bob
@@ -12,7 +12,9 @@ python3 tools/record_bob_fixtures.py --bob /path/to/bob
 
 The recorder never touches a live vault: `BOB_DIR`, `HOME`, and every bob state
 path point into a temp dir, and `BOB_NOW`, `TZ=UTC`, and `HOSTNAME=athena` pin the
-clock and host, so re-recording against the same bob is byte-identical. Re-record
+clock and host, so re-recording against the same bob is byte-identical. The
+recorder's Bob config sets `agents.writer: athena`, so the dispatch writes
+(`anchor`, `refuse`) pass bob's writer pin; `error_not_writer.json` runs as `apollo`. Re-record
 whenever bob-cli changes a `bob agents` contract, then reconcile
 `bob_sase/models.py` and `docs/bob-contracts.md`.
 
@@ -34,6 +36,14 @@ whenever bob-cli changes a `bob agents` contract, then reconcile
 | `error_agent_run_bound.json` | `bind` of a bound run to a second task       | 2    |
 | `error_note_missing.json`    | `update -a nobody …`                         | 2    |
 | `error_state_regression.json`| `update … -s running` after `review`         | 2    |
+| `error_not_writer.json`      | `anchor … -o dispatch` as host `apollo`      | 2    |
+| `error_anchor_digest_mismatch.json` | `anchor … -e 000000000000`            | 3    |
+| `agents_anchor.json`         | `anchor` of the second of two twins          | 0    |
+| `agents_anchor_replay.json`  | the same anchor again (`changed: false`)     | 0    |
+| `agents_requests_twins.json` | `requests` after that anchor                 | 0    |
+| `agents_refuse.json`         | `refuse -t garden.md#^water-plants -r … -F …`| 0    |
+| `agents_refuse_replay.json`  | the same refuse again (`unchanged`)          | 0    |
+| `agents_refuse_clear.json`   | `refuse … -c`                                | 0    |
 
 Hand-derived variants (edit by hand, keep the real envelope):
 

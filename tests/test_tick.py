@@ -1,0 +1,380 @@
+"""The dispatch tick: the single-instance runner, the kill switch, and the job."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from bob_sase import dispatch_tick
+from bob_sase.config import parse_config
+from bob_sase.errors import BobContractError
+from bob_sase.intake import SaseDirectory
+from bob_sase.ledger import Ledger, LedgerSchemaError, ledger_path, writer_lock
+from bob_sase.tick import (
+    INTAKE,
+    JOB_NAME,
+    ROUTINE_NAME,
+    Stage,
+    TickContext,
+    TickResult,
+    default_directory,
+    default_stages,
+    run_tick,
+)
+from fakes.fake_vault import FakeVault, tagged
+from fakes.sase_data import PROJECTS
+
+ROOT = Path(__file__).resolve().parent.parent
+NOON = datetime(2026, 12, 15, 17, 0, tzinfo=UTC)
+
+
+class Directory:
+    def projects(self) -> list[Any]:
+        from bob_sase.sase_client import SaseProject
+
+        return [SaseProject.from_json(row, "p") for row in PROJECTS]
+
+    def visibility(self, project: Any) -> Any:
+        from bob_sase.visibility import StoreVisibility
+
+        return StoreVisibility("o/r", "private", "gh")
+
+
+def _config(enabled: bool = True, **dispatch: Any) -> Any:
+    return parse_config(
+        {
+            "dispatch_ok": ["bob-cli"],
+            "dispatch": {"enabled": enabled, "settle_seconds": 0, **dispatch},
+        },
+        source="test",
+    )
+
+
+def _tick(vault: FakeVault, config: Any, **kwargs: Any) -> TickResult:
+    return run_tick(
+        config, bob=vault, directory=Directory(), clock=lambda: NOON, **kwargs
+    )
+
+
+def test_intake_runs_while_enabled() -> None:
+    vault = FakeVault()
+    vault.add("bob.md", tagged("Old"))
+    first = _tick(vault, _config())
+    assert first.outcome == "ok"
+    assert first.intake == "on"
+    assert first.stages == ("intake",)
+    assert first.counts["baselined"] == 1
+    vault.add("bob.md", tagged("New"))
+    _tick(vault, _config())
+    second = _tick(vault, _config())
+    assert second.counts["reserved"] == 1
+    assert second.job_status == "ok"
+
+
+def test_kill_switch_off_runs_no_intake_and_touches_no_vault() -> None:
+    vault = FakeVault()
+    vault.add("bob.md", tagged("Water"))
+    result = _tick(vault, _config(enabled=False))
+    assert result.outcome == "no_op"
+    assert result.reason == "intake_off"
+    assert result.intake == "off"
+    assert result.stages == ()
+    assert vault.calls == []
+
+
+def test_a_trip_turns_intake_off_but_other_stages_still_run() -> None:
+    with _ledger() as ledger:
+        ledger.trip("duplicate launch")
+    ran: list[str] = []
+
+    def harvest(ctx: TickContext) -> Mapping[str, int]:
+        ran.append("harvest")
+        return {}
+
+    vault = FakeVault()
+    vault.add("bob.md", tagged("Water"))
+    stages = (*default_stages(), Stage("harvest", harvest, intake=False))
+    result = _tick(vault, _config(), stages=stages)
+    assert result.intake == "tripped"
+    assert result.reason == "tripped"
+    assert result.stages == ("harvest",)
+    assert ran == ["harvest"]
+    assert vault.calls == []
+
+
+class _ledger:
+    """Open this host's ledger directly (no lock) for test setup."""
+
+    def __enter__(self) -> Ledger:
+        self.ledger = Ledger.connect(ledger_path(), synchronous="OFF")
+        return self.ledger
+
+    def __exit__(self, *exc: object) -> None:
+        self.ledger.close()
+
+
+def test_a_second_tick_process_gets_busy() -> None:
+    vault = FakeVault()
+    with writer_lock():
+        result = _tick(vault, _config())
+    assert result.outcome == "busy"
+    assert result.reason == "busy"
+    assert result.job_status == "no_op"
+    assert vault.calls == []
+
+
+def test_a_concurrent_tick_in_another_process_gets_busy(tmp_path: Path) -> None:
+    code = (
+        "import json, sys\n"
+        "from bob_sase.config import parse_config\n"
+        "from bob_sase.tick import run_tick\n"
+        "print(json.dumps(run_tick(parse_config({}, source='t')).to_json()))\n"
+    )
+    with writer_lock():
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+        )
+    assert json.loads(proc.stdout)["outcome"] == "busy"
+
+
+def test_not_writer_makes_the_tick_refused_and_posts_nothing() -> None:
+    vault = FakeVault()
+    _tick(vault, _config())  # baseline
+    vault.add("bob.md", tagged("Water"))
+    _tick(vault, _config())  # first sighting
+    vault.writer_ok = False
+    result = _tick(vault, _config())
+    assert result.outcome == "refused"
+    assert result.reason == "not_writer"
+    assert result.job_status == "no_op"
+    assert result.errors == ()
+
+
+def test_not_writer_skips_later_intake_stages_but_not_harvest() -> None:
+    ran: list[str] = []
+
+    def stage(name: str) -> Stage:
+        def run(ctx: TickContext) -> Mapping[str, int]:
+            ran.append(name)
+            return {}
+
+        return Stage(name, run, intake=name != "harvest")
+
+    vault = FakeVault()
+    _tick(vault, _config())
+    vault.add("bob.md", tagged("Water"))
+    _tick(vault, _config())
+    vault.writer_ok = False
+    stages = (INTAKE, stage("draft"), stage("harvest"))
+    result = _tick(vault, _config(), stages=stages)
+    assert result.outcome == "refused"
+    assert ran == ["harvest"]
+
+
+def test_a_failed_stage_is_reported_by_kind_and_the_next_stage_runs() -> None:
+    def broken(ctx: TickContext) -> Mapping[str, int]:
+        raise BobContractError("bob.md had secret text")
+
+    def harvest(ctx: TickContext) -> Mapping[str, int]:
+        return {"forgotten": 1}
+
+    result = _tick(
+        FakeVault(),
+        _config(),
+        stages=(Stage("intake", broken, True), Stage("harvest", harvest, False)),
+    )
+    assert result.outcome == "failed"
+    assert result.reason == "stage_failed"
+    assert result.errors == ("intake: BobContractError",)
+    assert result.job_status == "check_error"
+    assert "secret" not in json.dumps(result.to_json())
+
+
+def test_a_quiet_tick_is_a_no_op() -> None:
+    vault = FakeVault()
+    _tick(vault, _config())
+    result = _tick(vault, _config())
+    assert result.outcome == "no_op"
+    assert result.reason == "quiet"
+
+
+def test_a_ledger_too_new_fails_the_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+    def too_new(*args: Any, **kwargs: Any) -> Ledger:
+        raise LedgerSchemaError("newer")
+
+    monkeypatch.setattr(Ledger, "connect", too_new)
+    result = _tick(FakeVault(), _config())
+    assert result.outcome == "failed"
+    assert result.errors == ("ledger: LedgerSchemaError",)
+
+
+def test_summary_fields_are_counts_only() -> None:
+    result = TickResult(outcome="ok", intake="on", counts={"reserved": 2})
+    fields = result.summary_fields()
+    assert fields["outcome"] == "ok"
+    assert fields["reserved"] == 2
+    assert fields["tagged"] == 0
+    assert fields["errors"] == 0
+    assert TickResult(outcome="busy").summary_fields()["intake"] == "-"
+
+
+def test_default_directory_reads_the_sase_cli_lazily(
+    fake_sase: Any, fake_gh: Any
+) -> None:
+    from fakes.sase_data import REPOS
+
+    fake_sase.respond(["project", "list", "--json"], json_data=PROJECTS)
+    fake_sase.respond(["repo", "list", "--all", "--json"], json_data=REPOS)
+    directory = default_directory()
+    assert isinstance(directory, SaseDirectory)
+    assert not fake_sase.log_path.exists() or fake_sase.log_path.read_text() == ""
+    projects = directory.projects()
+    assert projects
+    directory.visibility(projects[0])
+
+
+# --------------------------------------------------------------------------- #
+# The job script
+# --------------------------------------------------------------------------- #
+
+
+def _context(tmp_path: Path, *, dry_run: bool = False) -> Path:
+    result = tmp_path / "result.json"
+    context = {
+        "max_hook_runners": 1,
+        "max_agent_runners": 1,
+        "zombie_timeout_seconds": 60,
+        "query": "",
+        "lumberjack_name": ROUTINE_NAME,
+        "state_dir": str(tmp_path / "state"),
+        "all_patches_file": str(tmp_path / "all.json"),
+        "filtered_patches_file": str(tmp_path / "filtered.json"),
+        "dry_run": dry_run,
+        "result_file": str(result),
+    }
+    path = tmp_path / "context.json"
+    path.write_text(json.dumps(context), encoding="utf-8")
+    return path
+
+
+@pytest.mark.contract
+def test_the_job_runs_one_tick_and_writes_a_counts_only_result(
+    tmp_path: Path,
+    use_config: Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    use_config({"dispatch": {"enabled": False}})
+    context = _context(tmp_path)
+    assert dispatch_tick.main(["--context", str(context)]) == 0
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["status"] == "no_op"
+    assert result["reason"] == "intake_off"
+    assert result["counters"]["reserved"] == 0
+    assert result["summary"].startswith(f"{JOB_NAME}: outcome=no_op intake=off")
+    assert JOB_NAME in capsys.readouterr().out
+
+
+@pytest.mark.contract
+def test_a_dry_run_job_touches_nothing(tmp_path: Path, use_config: Any) -> None:
+    use_config({"dispatch": {"enabled": True}})
+    context = _context(tmp_path, dry_run=True)
+    assert dispatch_tick.main(["--context", str(context)]) == 0
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["reason"] == "dry_run"
+    assert not ledger_path().exists()
+
+
+@pytest.mark.contract
+def test_the_job_reports_stage_problems_by_kind(
+    tmp_path: Path,
+    use_config: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from bob_sase import tick
+
+    use_config(None)
+    failed = TickResult(outcome="failed", reason="stage_failed", errors=("x: E",))
+    monkeypatch.setattr(tick, "run_tick", lambda config: failed)
+    assert dispatch_tick.main(["--context", str(_context(tmp_path))]) == 0
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["status"] == "check_error"
+    assert "stage problem x: E" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+# The routine declaration
+# --------------------------------------------------------------------------- #
+
+
+def test_the_routine_ships_disabled_in_the_plugin_defaults() -> None:
+    text = (ROOT / "src" / "bob_sase" / "default_config.yml").read_text()
+    routine = yaml.safe_load(text)["axe"]["routines"][ROUTINE_NAME]
+    assert routine["interval"] == 60
+    job = routine["jobs"][JOB_NAME]
+    assert job["enabled"] is False
+    assert job["script"] == "bob-sase-dispatch-tick"
+    for description in (routine["description"], job["description"]):
+        summary, *rest = description.split("\n")
+        assert 0 < len(summary) <= 100
+        assert not rest or rest[0] == ""
+        assert len(description) <= 2000
+
+
+def test_the_console_script_is_declared_and_installed() -> None:
+    import tomllib
+    from importlib.metadata import entry_points
+
+    with (ROOT / "pyproject.toml").open("rb") as handle:
+        scripts = tomllib.load(handle)["project"]["scripts"]
+    assert scripts == {"bob-sase-dispatch-tick": "bob_sase.dispatch_tick:main"}
+    (ep,) = [
+        ep
+        for ep in entry_points(group="console_scripts")
+        if ep.name == "bob-sase-dispatch-tick"
+    ]
+    assert ep.load() is dispatch_tick.main
+
+
+@pytest.mark.contract
+def test_installed_axe_accepts_the_routine(tmp_path: Path) -> None:
+    # A fresh HOME keeps the developer's own ~/.config/sase/sase.yml out.
+    code = (
+        "import json\n"
+        "from sase.axe.config import load_axe_config\n"
+        "routine = load_axe_config().lumberjacks['bob_dispatch']\n"
+        "jobs = [[j.name, j.script, j.enabled] for j in routine.chops]\n"
+        "print(json.dumps({'interval': routine.interval, 'jobs': jobs}))\n"
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        check=True,
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "SASE_HOME": str(tmp_path / "sase-home"),
+        },
+    )
+    assert json.loads(proc.stdout.strip().splitlines()[-1]) == {
+        "interval": 60,
+        "jobs": [["dispatch_tick", "bob-sase-dispatch-tick", False]],
+    }

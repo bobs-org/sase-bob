@@ -14,10 +14,13 @@
         "prj_line": false,
         "recurring": false
       },
+      "intent_digest": "c0271fa42141",
       "lane": "ready",
       "line": 10,
       "locator": "bob.md#^gkeep-images",
       "mode": "agent",
+      "note_revision": "d1230be6d9f7fa4f",
+      "occurrence": 0,
       "parent_chain": [
         {
           "kind": "project",
@@ -86,10 +89,13 @@
         "prj_line": false,
         "recurring": false
       },
+      "intent_digest": "7365047d61db",
       "lane": "blocked",
       "line": 16,
       "locator": "bob.md#^bridge",
       "mode": "agent_plan",
+      "note_revision": "d1230be6d9f7fa4f",
+      "occurrence": 0,
       "parent_chain": [
         {
           "kind": "project",
@@ -134,10 +140,13 @@
         "prj_line": false,
         "recurring": false
       },
+      "intent_digest": "cbffafe191b8",
       "lane": "ready",
       "line": 17,
       "locator": "bob.md@370b9c67",
       "mode": "agent",
+      "note_revision": "d1230be6d9f7fa4f",
+      "occurrence": 0,
       "parent_chain": [
         {
           "kind": "project",
@@ -191,10 +200,13 @@
         "prj_line": false,
         "recurring": false
       },
+      "intent_digest": "8772bc4f06a0",
       "lane": "ready",
       "line": 20,
       "locator": "bob.md#^apps",
       "mode": "agent_research",
+      "note_revision": "d1230be6d9f7fa4f",
+      "occurrence": 0,
       "parent_chain": [
         {
           "kind": "project",

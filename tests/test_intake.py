@@ -1,0 +1,821 @@
+"""Dispatch intake: observe, settle, baseline, qualify, rows, anchor, reserve."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bob_sase.config import BobSaseConfig, parse_config
+from bob_sase.errors import BobContractError
+from bob_sase.intake import (
+    CHANGED,
+    IntakeReport,
+    NotWriterError,
+    SaseDirectory,
+    daily_cap_refusal,
+    refusal_row,
+    retag_refusal,
+    row_text,
+    run_intake,
+    unreviewed_refusal,
+)
+from bob_sase.ledger import Ledger, LedgerState, ObservedLine, new_york_day
+from bob_sase.models import AgentRequest
+from bob_sase.sase_client import SaseProject
+from bob_sase.scan import Destination, Refusal
+from bob_sase.visibility import StoreVisibility
+from fakes.fake_vault import FakeVault, Task, calls_of, strip_tag, tagged
+from fakes.sase_data import PROJECTS
+
+S = LedgerState
+#: 2026-12-15 12:00 New York (EST).
+NOON = datetime(2026, 12, 15, 17, 0, tzinfo=UTC)
+PRIVATE = StoreVisibility("o/r", "private", "gh")
+UNKNOWN = StoreVisibility(None, "unknown", "none", "`gh` is not installed")
+NOT_OPEN = "not open for dispatch · add bob-cli to dispatch_ok, or remove the tag"
+
+
+class Clock:
+    def __init__(self, now: datetime = NOON) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, **delta: float) -> None:
+        self.now += timedelta(**delta)
+
+
+class Directory:
+    """Every fixture project, each with a 🔒 store unless told otherwise."""
+
+    def __init__(self) -> None:
+        self.projects_list = [
+            SaseProject.from_json(row, f"p[{i}]") for i, row in enumerate(PROJECTS)
+        ]
+        self.stores: dict[str, StoreVisibility] = {}
+
+    def projects(self) -> list[SaseProject]:
+        return self.projects_list
+
+    def visibility(self, project: SaseProject) -> StoreVisibility:
+        return self.stores.get(project.name, PRIVATE)
+
+
+class Harness:
+    """A ledger, a fake vault, and a settable config, ticked by hand."""
+
+    def __init__(self, path: Path, clock: Clock) -> None:
+        self.path = path
+        self.clock = clock
+        self.vault = FakeVault()
+        self.directory = Directory()
+        self.block: dict[str, Any] = {
+            "dispatch_ok": ["bob-cli"],
+            "dispatch": {"enabled": True, "settle_seconds": 60},
+        }
+        self.ledger = self.open()
+        self.baselined = False
+
+    def open(self) -> Ledger:
+        return Ledger.connect(self.path, clock=self.clock, synchronous="OFF")
+
+    def restart(self) -> None:
+        self.ledger.close()
+        self.ledger = self.open()
+
+    @property
+    def config(self) -> BobSaseConfig:
+        return parse_config(self.block, source="test")
+
+    def tick(self, *, advance: float = 60) -> IntakeReport:
+        """Advance the clock, then run one intake pass."""
+        self.clock.advance(seconds=advance)
+        return run_intake(
+            ledger=self.ledger,
+            bob=self.vault,
+            directory=self.directory,
+            config=self.config,
+        )
+
+    def start(self) -> IntakeReport:
+        """The first intake ever: takes the baseline."""
+        report = self.tick(advance=0)
+        assert report.baseline_taken
+        return report
+
+    def settle(self) -> IntakeReport:
+        """Two ticks: a first sighting, then the settling one."""
+        self.tick()
+        return self.tick()
+
+    def obs(self, state: LedgerState | None = None) -> list[Any]:
+        found = self.ledger.observations(*(() if state is None else (state,)))
+        return list(found)
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+@pytest.fixture
+def h(tmp_path: Path, clock: Clock) -> Iterator[Harness]:
+    harness = Harness(tmp_path / "dispatch.sqlite", clock)
+    yield harness
+    harness.ledger.close()
+
+
+# --------------------------------------------------------------------------- #
+# Observe, settle, baseline
+# --------------------------------------------------------------------------- #
+
+
+def test_first_enable_baselines_every_tag_and_fires_none(h: Harness) -> None:
+    h.vault.add("bob.md", tagged("Old one"), tagged("Old two"))
+    report = h.start()
+    assert report.as_counts()["baselined"] == 2
+    assert h.ledger.baseline_taken_at() is not None
+    for _ in range(3):
+        later = h.tick()
+        assert later.as_counts()["tagged"] == 2
+    assert h.vault.writes() == []
+    assert h.obs() == []
+    assert h.ledger.requests() == ()
+
+
+def test_a_baselined_tag_fires_only_after_it_goes_away_and_returns(
+    h: Harness,
+) -> None:
+    (task,) = h.vault.add("bob.md", tagged("Old one"))
+    h.start()
+    h.tick()
+    assert h.obs() == []
+    task.mode = None  # untagged for one tick
+    h.tick()
+    assert h.ledger.baseline() == ()
+    task.mode = "agent"  # tagged again
+    h.tick()
+    assert [o.state for o in h.obs()] == [S.OBSERVED]
+    report = h.tick()
+    assert report.as_counts()["reserved"] == 1
+    assert task.block_id == "old-one"
+
+
+def test_a_new_tag_settles_on_its_second_sighting(h: Harness) -> None:
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Water the plants"))
+    first = h.tick()
+    assert first.as_counts()["settled"] == 0
+    assert [o.state for o in h.obs()] == [S.OBSERVED]
+    assert h.vault.writes() == []
+    second = h.tick()
+    counts = second.as_counts()
+    assert counts["settled"] == 1
+    assert counts["anchored"] == 1
+    assert counts["reserved"] == 1
+    (request,) = h.ledger.requests()
+    assert request.state is S.RESERVED
+    assert request.anchor == "bob.md#^water-the-plants"
+    assert request.destination.name == "bob-cli"
+    assert request.generation == 1
+    assert task.row is None
+    # Later sightings keep the line handed to its request: no new writes.
+    writes = len(h.vault.writes())
+    h.tick()
+    assert len(h.vault.writes()) == writes
+    assert [o.state for o in h.obs()] == [S.RESERVED]
+
+
+def test_settle_needs_settle_seconds_between_sightings(h: Harness) -> None:
+    h.block["dispatch"]["settle_seconds"] = 120
+    h.start()
+    h.vault.add("bob.md", tagged("Slow"))
+    h.tick()
+    assert h.tick().as_counts()["settled"] == 0  # 60 s after the first
+    assert h.tick().as_counts()["settled"] == 1  # 120 s after the first
+
+
+def test_an_edit_restarts_the_settle_clock(h: Harness) -> None:
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Draft"))
+    h.tick()
+    task.title = "Draft, edited"
+    assert h.tick().as_counts()["settled"] == 0
+    assert h.tick().as_counts()["reserved"] == 1
+
+
+def test_an_old_bob_without_identity_fields_refuses_intake(h: Harness) -> None:
+    h.start()
+    h.vault.add("bob.md", tagged("Water"))
+    original = h.vault.requests
+
+    def old_requests() -> Any:
+        report = original()
+        stripped = [
+            AgentRequest.from_json(
+                {
+                    k: v
+                    for k, v in r.raw.items()
+                    if k not in ("occurrence", "note_revision", "intent_digest")
+                }
+            )
+            for r in report.requests
+        ]
+        return type(report)(1, tuple(stripped))
+
+    h.vault.requests = old_requests  # type: ignore[method-assign]
+    with pytest.raises(BobContractError, match="intent_digest"):
+        h.tick()
+
+
+# --------------------------------------------------------------------------- #
+# Refusal rows
+# --------------------------------------------------------------------------- #
+
+
+def test_a_refused_tag_is_anchored_then_gets_one_row_without_churn(
+    h: Harness,
+) -> None:
+    h.block["dispatch_ok"] = []
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Water"))
+    report = h.settle()
+    assert report.as_counts()["rows_written"] == 1
+    assert task.block_id == "water"
+    assert task.row == f"⚠️ AGENT: {NOT_OPEN}"
+    (obs,) = h.obs()
+    assert obs.state is S.REFUSED and obs.reason == NOT_OPEN
+    writes = len(h.vault.writes())
+    for _ in range(3):
+        h.tick()
+    assert len(h.vault.writes()) == writes  # nothing changed, nothing written
+    assert h.ledger.requests() == ()
+
+
+def test_a_refusal_row_is_rewritten_only_when_its_reason_changes(
+    h: Harness,
+) -> None:
+    h.block["dispatch_ok"] = []
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Water"))
+    h.settle()
+    h.directory.stores["bob-cli"] = UNKNOWN
+    h.block["dispatch_ok"] = ["bob-cli"]
+    report = h.tick()
+    assert report.as_counts()["rows_written"] == 1
+    assert task.row is not None and task.row.startswith(
+        "⚠️ AGENT: bead store visibility unknown"
+    )
+    (obs,) = h.obs()
+    assert obs.reason is not None and obs.reason.startswith("bead store visibility")
+    assert len(calls_of(h.vault, "anchor")) == 1  # anchored once, ever
+
+
+def test_a_refusal_row_clears_once_the_cause_is_gone(h: Harness) -> None:
+    h.block["dispatch_ok"] = []
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Water"))
+    h.settle()
+    h.block["dispatch_ok"] = ["bob-cli"]
+    report = h.tick()
+    counts = report.as_counts()
+    assert counts["rows_cleared"] == 1
+    assert counts["reserved"] == 1
+    assert task.row is None
+    assert [o.state for o in h.obs()] == [S.RESERVED]
+
+
+def test_a_refusal_row_clears_when_the_tag_is_removed(h: Harness) -> None:
+    h.block["dispatch_ok"] = []
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Water"))
+    h.settle()
+    task.mode = None
+    report = h.tick()
+    counts = report.as_counts()
+    assert counts["rows_cleared"] == 1
+    assert counts["forgotten"] == 1
+    assert task.row is None
+    assert h.obs() == []
+
+
+def test_a_removed_block_id_is_re_anchored_without_a_collision(h: Harness) -> None:
+    h.block["dispatch_ok"] = []
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Water"))
+    h.settle()
+    task.block_id = None  # Bryan deletes the block ID; the row stays
+    h.tick()
+    report = h.tick()
+    assert task.block_id == "water"
+    assert report.as_counts()["rows_written"] == 0  # the same row, unchanged
+    (obs,) = h.obs()
+    assert obs.state is S.REFUSED and obs.locator == "bob.md#^water"
+
+
+def test_a_closed_task_keeps_its_row_and_is_forgotten(h: Harness) -> None:
+    h.block["dispatch_ok"] = []
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Water"))
+    h.settle()
+    task.closed = True
+    report = h.tick()
+    assert report.as_counts()["forgotten"] == 1
+    assert task.row is not None  # bob refuses to touch a closed task
+    assert h.obs() == []
+
+
+def test_a_row_clear_that_bob_cannot_do_now_is_retried(h: Harness) -> None:
+    h.block["dispatch_ok"] = []
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Water"))
+    h.settle()
+    task.mode = None
+    h.vault.fail_next["refuse"] = "stale_note"
+    assert h.tick().as_counts()["deferred"] == 1
+    assert [o.state for o in h.obs()] == [S.REFUSED]
+    assert h.tick().as_counts()["forgotten"] == 1
+    assert task.row is None
+
+
+@pytest.mark.parametrize(
+    ("task", "row"),
+    [
+        (
+            Task("Blocked", lane="blocked", blocked_reason="dep"),
+            "the task is blocked (dep) · unblock it, or remove the tag",
+        ),
+        (
+            Task("Odd", lane="other"),
+            "its checkbox is not open for dispatch · use an open checkbox, or "
+            "remove the tag",
+        ),
+        (
+            Task("Plan it", mode="agent_plan"),
+            "plan and research requests come in a later epic · use the plain "
+            "agent tag, or remove the tag",
+        ),
+        (
+            Task("Mail", flags={"gmail": True}),
+            "mail tasks never dispatch · remove the tag",
+        ),
+        (
+            Task("Again", flags={"recurring": True}),
+            "recurring tasks never dispatch · remove the tag",
+        ),
+        (
+            Task("Project", flags={"prj_line": True}),
+            "project lines never dispatch · tag one of its tasks instead",
+        ),
+    ],
+)
+def test_task_refusals_write_their_rows(h: Harness, task: Task, row: str) -> None:
+    h.start()
+    h.vault.add("bob.md", task)
+    h.settle()
+    assert task.row == f"⚠️ AGENT: {row}"
+
+
+def test_route_refusals_write_their_rows(h: Harness) -> None:
+    h.start()
+    (nowhere,) = h.vault.add("x/nowhere.md", tagged("Lost"), project="no-such")
+    h.settle()
+    assert nowhere.row == (
+        "⚠️ AGENT: its sase_project is not an enabled SASE project · fix "
+        "sase_project in the note, or remove the tag"
+    )
+
+
+def test_refusal_row_copy() -> None:
+    assert refusal_row(Refusal("no_route", "no SASE project for x · add aliases")) == (
+        "no SASE project for x",
+        "add aliases",
+    )
+    assert refusal_row(Refusal("mystery", "something odd")) == (
+        "something odd",
+        "remove the tag",
+    )
+    assert refusal_row(
+        Refusal("route_unknown_project", "bob_sase.routes sends a to b")
+    ) == (
+        "its bob_sase.routes target is not an enabled SASE project",
+        "fix the route in sase.yml, or remove the tag",
+    )
+    assert refusal_row(Refusal("blocked", "derived Blocked (unknown)")) == (
+        "the task is blocked (unknown)",
+        "unblock it, or remove the tag",
+    )
+    assert row_text(*refusal_row(daily_cap_refusal(12))) == (
+        "daily cap of 12 reached · runs after midnight"
+    )
+    assert row_text(*refusal_row(unreviewed_refusal(8))) == (
+        "8 returns await review · review one to resume"
+    )
+    assert row_text(*refusal_row(unreviewed_refusal(1))) == (
+        "1 return awaits review · review one to resume"
+    )
+    reason, fix = refusal_row(retag_refusal())
+    assert "error" not in f"{reason} {fix}".lower()
+    assert "#" not in f"{reason} {fix}"
+
+
+# --------------------------------------------------------------------------- #
+# Anchor
+# --------------------------------------------------------------------------- #
+
+
+def test_a_digest_race_at_anchor_drops_back_and_resettles(h: Harness) -> None:
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Water"))
+    h.tick()
+    h.vault.fail_next["anchor"] = "digest_mismatch"
+    report = h.tick()
+    assert report.as_counts()["raced"] == 1
+    assert [o.state for o in h.obs()] == [S.OBSERVED]
+    assert task.block_id is None
+    assert h.ledger.requests() == ()
+    assert h.tick().as_counts()["reserved"] == 1  # re-settled 60 s later
+    assert len(h.ledger.requests()) == 1
+
+
+def test_identical_twins_anchor_by_occurrence(h: Harness) -> None:
+    h.start()
+    first, second = h.vault.add("bob.md", tagged("Twin"), tagged("Twin"))
+    report = h.settle()
+    assert report.as_counts()["reserved"] == 2
+    anchors = calls_of(h.vault, "anchor")
+    assert [call[4] for call in anchors] == ["0", "1"]
+    assert anchors[1][1].endswith("~2")
+    assert (first.block_id, second.block_id) == ("twin", "twin-2")
+    requests = h.ledger.requests()
+    assert {r.anchor for r in requests} == {"bob.md#^twin", "bob.md#^twin-2"}
+    assert len({r.request_id for r in requests}) == 2
+
+
+def test_transient_anchor_failures_defer_to_the_next_tick(h: Harness) -> None:
+    h.start()
+    h.vault.add("bob.md", tagged("Water"))
+    h.tick()
+    h.vault.fail_next["anchor"] = "stale_note"
+    assert h.tick().as_counts()["deferred"] == 1
+    assert [o.state for o in h.obs()] == [S.SETTLED]
+    assert h.tick().as_counts()["reserved"] == 1
+
+
+def test_not_writer_stops_intake_and_writes_nothing(h: Harness) -> None:
+    h.start()
+    h.vault.add("bob.md", tagged("Water"))
+    h.vault.writer_ok = False
+    h.tick()
+    with pytest.raises(NotWriterError):
+        h.tick()
+    (task,) = h.vault.notes["bob.md"]
+    assert task.block_id is None and task.row is None
+    assert calls_of(h.vault, "refuse") == []
+    assert h.ledger.requests() == ()
+
+
+def test_not_writer_while_clearing_a_vanished_row_stops_intake(h: Harness) -> None:
+    h.block["dispatch_ok"] = []
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Water"))
+    h.settle()
+    task.mode = None
+    h.vault.writer_ok = False
+    with pytest.raises(NotWriterError):
+        h.tick()
+    assert [o.state for o in h.obs()] == [S.REFUSED]
+
+
+# --------------------------------------------------------------------------- #
+# Caps
+# --------------------------------------------------------------------------- #
+
+
+def test_the_daily_cap_holds_a_second_tag_and_a_restart_after_midnight_runs_it(
+    h: Harness, clock: Clock
+) -> None:
+    h.block["dispatch"]["daily_cap"] = 1
+    clock.now = datetime(2026, 12, 16, 3, 0, tzinfo=UTC)  # 22:00 New York
+    h.start()
+    (one, two) = h.vault.add("bob.md", tagged("One"), tagged("Two"))
+    h.settle()
+    assert len(h.ledger.requests()) == 1
+    assert two.row == "⚠️ AGENT: daily cap of 1 reached · runs after midnight"
+    day1 = new_york_day(clock.now)
+    # Restart across New York midnight (01:00 UTC-5 next day).
+    clock.advance(hours=3)
+    h.restart()
+    report = h.tick()
+    counts = report.as_counts()
+    assert counts["rows_cleared"] == 1
+    assert counts["reserved"] == 1
+    assert two.row is None
+    day2 = new_york_day(clock.now)
+    assert day2 != day1
+    assert h.ledger.budget_used(day1) == 1
+    assert h.ledger.budget_used(day2) == 1
+    requests = h.ledger.requests()
+    assert sorted(r.anchor for r in requests) == ["bob.md#^one", "bob.md#^two"]
+    assert all(r.generation == 1 for r in requests)
+    # More ticks never re-debit nor resurrect anything.
+    h.restart()
+    h.tick()
+    h.tick()
+    assert h.ledger.budget_used(day2) == 1
+    assert len(h.ledger.requests()) == 2
+    assert one.row is None
+
+
+def test_unreviewed_returns_hold_new_requests(h: Harness) -> None:
+    h.block["dispatch"]["unreviewed_hold"] = 2
+    h.vault.agent_states = ["review", "review_thin", "running"]
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Water"))
+    h.settle()
+    assert task.row == "⚠️ AGENT: 2 returns await review · review one to resume"
+    assert len(calls_of(h.vault, "list")) == 1
+    h.vault.agent_states = ["review"]
+    h.tick()
+    assert task.row is None
+    assert len(h.ledger.requests()) == 1
+
+
+# --------------------------------------------------------------------------- #
+# Identity: joins, holds, restored tags, re-tags
+# --------------------------------------------------------------------------- #
+
+
+def _reserve_one(h: Harness, title: str = "Water") -> Task:
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged(title))
+    h.settle()
+    assert len(h.ledger.requests()) == 1
+    return task
+
+
+def _finish(h: Harness, request_id: str, to: LedgerState = S.REVIEW) -> None:
+    path = [
+        (S.RESERVED, S.DRAFTED),
+        (S.DRAFTED, S.CLAIMED),
+        (S.CLAIMED, S.GATED),
+        (S.GATED, S.LAUNCHING),
+        (S.LAUNCHING, S.LAUNCHED),
+        (S.LAUNCHED, to),
+    ]
+    for expect, target in path:
+        h.ledger.transition(
+            request_id,
+            expect=expect,
+            to=target,
+            bead_id="sase-77" if target is S.DRAFTED else None,
+            gate_request_id="bob-launch-sase-77" if target is S.GATED else None,
+        )
+
+
+def test_an_edit_to_a_reserved_line_holds_its_request_as_changed(h: Harness) -> None:
+    task = _reserve_one(h)
+    task.title = "Water the ferns too"
+    report = h.tick()
+    assert report.as_counts()["held"] == 1
+    (request,) = h.ledger.requests()
+    assert request.state is S.HELD and request.reason == CHANGED
+    assert h.tick().as_counts()["held"] == 0  # already held: no churn
+
+
+def test_a_line_that_returns_joins_its_live_generation_without_a_debit(
+    h: Harness,
+) -> None:
+    task = _reserve_one(h)
+    day = new_york_day(h.clock.now)
+    task.mode = None
+    assert h.tick().as_counts()["forgotten"] == 1
+    task.mode = "agent"
+    h.tick()
+    report = h.tick()
+    assert report.as_counts()["joined"] == 1
+    assert report.as_counts()["reserved"] == 0
+    assert h.ledger.budget_used(day) == 1
+    assert len(h.ledger.requests()) == 1
+    assert [o.state for o in h.obs()] == [S.RESERVED]
+
+
+def test_a_refused_line_with_a_live_generation_joins_it(h: Harness) -> None:
+    task = _reserve_one(h)
+    task.mode = None
+    h.tick()
+    task.mode = "agent"
+    task.row = "⚠️ AGENT: stale"  # a row left from an older pass
+    h.block["dispatch_ok"] = []  # would refuse a new generation
+    h.tick()
+    report = h.tick()
+    assert report.as_counts()["joined"] == 1
+    assert task.row == "⚠️ AGENT: stale"  # joining never writes a row
+
+
+def test_a_line_that_returns_edited_joins_and_holds_its_generation(
+    h: Harness,
+) -> None:
+    task = _reserve_one(h)
+    task.mode = None
+    h.tick()
+    task.mode = "agent"
+    task.title = "Water the ferns"
+    h.tick()
+    report = h.tick()
+    assert report.as_counts()["joined"] == 1
+    assert report.as_counts()["held"] == 1
+    (request,) = h.ledger.requests()
+    assert request.state is S.HELD and request.reason == CHANGED
+
+
+def test_a_refused_line_whose_block_gains_a_live_generation_joins_it(
+    h: Harness,
+) -> None:
+    h.block["dispatch_ok"] = []
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Water"))
+    h.settle()
+    (refused,) = h.obs()
+    assert refused.state is S.REFUSED
+    # Another observation of the same block reserved it (a crash, say).
+    other = h.ledger.observe(
+        ObservedLine("bob.md#^water", 9, "bob.md", refused.intent_digest)
+    )
+    h.ledger.transition_observation(other.id, expect=S.OBSERVED, to=S.SETTLED)
+    h.ledger.transition_observation(
+        other.id, expect=S.SETTLED, to=S.ANCHORED, block_id="water"
+    )
+    h.ledger.reserve(
+        other.id,
+        destination=Destination("gh_bobs-org__bob-cli", "bob-cli"),
+        visibility="private",
+        fingerprint="f" * 16,
+        daily_cap=12,
+    )
+    report = h.tick()
+    assert report.as_counts()["joined"] == 1
+    assert report.as_counts()["rows_cleared"] == 1
+    assert task.row is None
+
+
+def test_a_new_twin_of_a_still_tagged_reserved_line_needs_no_probe(
+    h: Harness,
+) -> None:
+    _reserve_one(h, "Twin")
+    h.vault.add("bob.md", tagged("Twin"))
+    h.tick()
+    report = h.tick()
+    assert report.as_counts()["reserved"] == 1
+    assert calls_of(h.vault, "requests")[-1] == ("requests",)
+    assert all(len(call) == 1 for call in calls_of(h.vault, "requests"))
+
+
+def test_a_digest_race_while_anchoring_a_refused_line(h: Harness) -> None:
+    h.block["dispatch_ok"] = []
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Water"))
+    h.tick()
+    h.vault.fail_next["anchor"] = "digest_mismatch"
+    assert h.tick().as_counts()["raced"] == 1
+    assert task.row is None
+    assert [o.state for o in h.obs()] == [S.OBSERVED]
+
+
+def test_a_restored_older_copy_holds_the_live_request(h: Harness) -> None:
+    task = _reserve_one(h)
+    (request,) = h.ledger.requests()
+    # A sync restores the line as it was before anchoring: no block ID.
+    task.block_id = None
+    h.tick()
+    report = h.tick()
+    assert report.as_counts()["held"] == 1
+    assert report.as_counts()["reserved"] == 0
+    held = h.ledger.request(request.request_id)
+    assert held is not None and held.state is S.HELD and held.reason == CHANGED
+    assert len(h.ledger.requests()) == 1
+    assert task.block_id is None  # never re-anchored into a new generation
+
+
+def test_an_identical_twin_of_a_claimed_task_is_its_own_request(h: Harness) -> None:
+    task = _reserve_one(h, "Twin")
+    strip_tag(task, link="agents/2026/sase-77")  # claimed: tag consumed
+    h.vault.add("bob.md", tagged("Twin"))
+    h.tick()
+    report = h.tick()
+    assert report.as_counts()["reserved"] == 1
+    assert len(h.ledger.requests()) == 2
+    assert ("requests", "--task", "bob.md#^twin") in h.vault.calls
+
+
+def test_an_unreadable_owner_probe_defers(h: Harness) -> None:
+    task = _reserve_one(h, "Twin")
+    strip_tag(task)
+    h.vault.add("bob.md", tagged("Twin"))
+    original = h.vault.request_for_task
+
+    def flaky(locator: str) -> AgentRequest:
+        raise h.vault._error("requests", "lock_busy", "busy", exit=1)
+
+    h.vault.request_for_task = flaky  # type: ignore[method-assign]
+    h.tick()
+    assert h.tick().as_counts()["deferred"] == 1
+    h.vault.request_for_task = original  # type: ignore[method-assign]
+    assert h.tick().as_counts()["reserved"] == 1
+
+
+def test_an_explicit_retag_with_the_link_starts_the_next_generation(
+    h: Harness,
+) -> None:
+    task = _reserve_one(h)
+    (first,) = h.ledger.requests()
+    _finish(h, first.request_id)
+    strip_tag(task, link="agents/2026/sase-77")
+    h.tick()  # the tag is consumed: the line is forgotten
+    task.mode = "agent"  # Bryan re-tags, keeping the 🤖 link
+    h.tick()
+    report = h.tick()
+    assert report.as_counts()["reserved"] == 1
+    current = h.ledger.current_request("bob.md#^water")
+    assert current is not None
+    assert current.generation == 2
+    assert current.request_id != first.request_id
+
+
+def test_a_retag_without_the_link_is_refused_not_a_new_generation(
+    h: Harness,
+) -> None:
+    task = _reserve_one(h)
+    (first,) = h.ledger.requests()
+    _finish(h, first.request_id, S.FAILED)
+    strip_tag(task)
+    h.tick()
+    task.mode = "agent"
+    h.tick()
+    h.tick()
+    assert len(h.ledger.requests()) == 1
+    assert task.row is not None and "already ran" in task.row
+
+
+def test_a_digest_collision_defers_the_reservation(
+    tmp_path: Path, clock: Clock
+) -> None:
+    h = Harness(tmp_path / "d.sqlite", clock)
+    h.ledger.close()
+    ids = iter(["same-id", "same-id", "fresh-id"])
+    h.ledger = Ledger.connect(
+        h.path, clock=clock, new_request_id=lambda: next(ids), synchronous="OFF"
+    )
+    h.start()
+    h.vault.add("bob.md", tagged("One"), tagged("Two"))
+    report = h.settle()
+    assert report.as_counts()["reserved"] == 1
+    assert report.as_counts()["deferred"] == 1
+    assert h.tick().as_counts()["reserved"] == 1
+    h.ledger.close()
+
+
+def test_budget_exhausted_at_reserve_writes_the_cap_row(h: Harness) -> None:
+    h.block["dispatch"]["daily_cap"] = 1
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Water"))
+    h.tick()
+    # Another writer took the last slot between qualify and reserve.
+    h.ledger.budget_used = lambda day: 0  # type: ignore[method-assign]
+    h.ledger._conn.execute(
+        "INSERT INTO budget (ny_date, reservations) VALUES (?, 1)",
+        (new_york_day(h.clock.now + timedelta(seconds=60)).isoformat(),),
+    )
+    report = h.tick()
+    assert report.as_counts()["reserved"] == 0
+    assert task.row == "⚠️ AGENT: daily cap of 1 reached · runs after midnight"
+
+
+# --------------------------------------------------------------------------- #
+# The real directory
+# --------------------------------------------------------------------------- #
+
+
+def test_sase_directory_reads_each_source_once() -> None:
+    loads: list[str] = []
+    project = SaseProject.from_json(PROJECTS[0], "p")
+
+    def projects() -> list[SaseProject]:
+        loads.append("projects")
+        return [project]
+
+    def visibility() -> Any:
+        loads.append("visibility")
+        return lambda p: PRIVATE
+
+    directory = SaseDirectory(projects, visibility)
+    assert directory.projects() == (project,)
+    assert directory.projects() == (project,)
+    assert directory.visibility(project) is PRIVATE
+    assert directory.visibility(project) is PRIVATE
+    assert loads == ["projects", "visibility"]

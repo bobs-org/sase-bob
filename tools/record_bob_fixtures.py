@@ -12,6 +12,10 @@ answer, pretty-printed, into ``tests/fixtures/bob/``. Clocks are pinned with
 ``BOB_NOW`` and ``TZ=UTC`` and the host with ``HOSTNAME=athena``, so two runs
 against the same bob produce identical files.
 
+The dispatch verbs (``anchor``, ``refuse``) need bob's ``agents.writer``
+pin: the recorder's Bob config names ``athena``, and ``error_not_writer``
+runs as ``apollo``.
+
 ``agents_list_unknown_state.json`` and ``agents_requests_v2.json`` are
 hand-derived variants (an unknown state, a future schema_version) and are not
 written here.
@@ -59,6 +63,24 @@ sase_project: bob-cli
 - [x] #task Already done #agent ^finished
 """  # noqa: E501
 
+#: A second note for the dispatch verbs: identical twin tasks.
+GARDEN_NOTE = """---
+type: "[[project]]"
+parent: "[[dev]]"
+sase_project: bob-cli
+---
+
+## Tasks
+
+- [ ] #task Water the plants #agent
+- [ ] #task Water the plants #agent
+"""
+
+#: Bob config for the recorder: this host (athena) is the dispatch writer.
+BOB_CONFIG = """agents:
+  writer: athena
+"""
+
 
 class Recorder:
     def __init__(self, bob: str, root: Path, out: Path) -> None:
@@ -76,9 +98,16 @@ class Recorder:
         (self.vault / "mail" / "2026" / "lease.md").write_text("# lease thread\n")
         (self.vault / "dev.md").write_text(DEV_NOTE)
         (self.vault / "bob.md").write_text(BOB_NOTE)
+        (self.root / "bob-config.yml").write_text(BOB_CONFIG)
 
     def run(
-        self, name: str | None, now: str, args: Sequence[str], *, keep: bool = True
+        self,
+        name: str | None,
+        now: str,
+        args: Sequence[str],
+        *,
+        keep: bool = True,
+        host: str = "athena",
     ) -> dict[str, object]:
         env = {
             "PATH": "/usr/bin:/bin",
@@ -87,7 +116,8 @@ class Recorder:
             "BOB_NOW": now,
             "TZ": "UTC",
             "NO_COLOR": "1",
-            "HOSTNAME": "athena",
+            "HOSTNAME": host,
+            "BOB_CONFIG_FILE": str(self.root / "bob-config.yml"),
             "BOB_VAULT_SYNC_LOCK_FILE": str(self.root / "vault.lock"),
             "BOB_VAULT_SYNC_STATE_FILE": str(self.root / "sync.json"),
             "XDG_STATE_HOME": str(self.root / "state"),
@@ -207,6 +237,37 @@ class Recorder:
             "2026-12-14 19:10",
             ["update", "-a", "bob-cli-k3", *run_k3, "-s", "running"],
         )
+
+        self.record_dispatch()
+
+    def record_dispatch(self) -> None:
+        """The dispatch verbs, anchoring the second of two identical twins."""
+        t0 = "2026-12-14 20:00"
+        (self.vault / "garden.md").write_text(GARDEN_NOTE)
+        report = self.run(None, t0, ["requests"])
+        items = report["requests"]
+        assert isinstance(items, list)
+        second = [item for item in items if item["residence"] == "garden.md"][1]
+        anchor = [
+            "anchor",
+            *("-t", str(second["locator"])),
+            *("-e", str(second["intent_digest"])),
+            *("-R", str(second["note_revision"])),
+            *("-n", str(second["occurrence"])),
+            *("-o", "dispatch"),
+        ]
+        self.run("error_not_writer", t0, anchor, host="apollo")
+        wrong = list(anchor)
+        wrong[wrong.index("-e") + 1] = "0" * 12
+        self.run("error_anchor_digest_mismatch", t0, wrong)
+        anchored = self.run("agents_anchor", t0, anchor)
+        self.run("agents_anchor_replay", t0, anchor)
+        self.run("agents_requests_twins", t0, ["requests"])
+        refuse = ["refuse", "-t", str(anchored["locator"]), "-o", "dispatch"]
+        why = ["-r", "not open for dispatch", "-F", "add bob-cli to dispatch_ok"]
+        self.run("agents_refuse", t0, [*refuse, *why])
+        self.run("agents_refuse_replay", t0, [*refuse, *why])
+        self.run("agents_refuse_clear", t0, [*refuse, "-c"])
 
     def _evidence(self, name: str, items: list[str]) -> Path:
         path = self.root / name

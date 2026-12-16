@@ -50,7 +50,10 @@ def test_packaged_dispatch_defaults_are_inert() -> None:
 def test_default_config_declares_exactly_the_known_keys() -> None:
     text = resources.files("bob_sase").joinpath("default_config.yml").read_text()
     raw = yaml.safe_load(text)
-    assert list(raw) == ["bob_sase"]
+    # `bob_sase:` plus the disabled dispatch routine (tests/test_tick.py).
+    assert list(raw) == ["bob_sase", "axe"]
+    assert list(raw["axe"]) == ["routines"]
+    assert list(raw["axe"]["routines"]) == ["bob_dispatch"]
     assert tuple(raw["bob_sase"]) == KNOWN_KEYS
     assert tuple(raw["bob_sase"]["dispatch"]) == DISPATCH_KEYS
 

@@ -1,0 +1,243 @@
+"""The dispatch tick: one single-instance pass of the ``#agent`` loop.
+
+The ``bob_dispatch`` axe routine runs :func:`run_tick` about once a minute on
+the one host bob's ``agents.writer`` names (athena). Each tick:
+
+1. takes the dispatch ledger's writer lock; a tick that finds it held exits
+   at once with outcome ``busy``, so two ticks never overlap;
+2. runs the **intake** stages only while ``bob_sase.dispatch.enabled`` is true
+   and no trip is set (the kill switch);
+3. then runs the stages that do not depend on intake, whatever the switch
+   says (launch gates, then harvest, as later releases register them).
+
+A stage that fails is reported by its name and error class, and the next
+stage still runs. A ``not_writer`` refusal from bob makes the tick's outcome
+``refused`` and posts nothing: harvest owns notifications. The result is
+counts only, never vault text.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Final, Literal
+
+from bob_sase.bob_client import BobClient
+from bob_sase.config import BobSaseConfig
+from bob_sase.errors import BobSaseError
+from bob_sase.intake import (
+    COUNT_KEYS,
+    Directory,
+    IntakeBob,
+    NotWriterError,
+    SaseDirectory,
+    run_intake,
+)
+from bob_sase.ledger import Clock, Ledger, LedgerBusyError, LedgerError, open_ledger
+from bob_sase.sase_client import SaseClient, SaseProject
+from bob_sase.visibility import StoreVisibility, VisibilityResolver
+
+#: The axe routine and job that run the tick (``default_config.yml``).
+ROUTINE_NAME: Final = "bob_dispatch"
+JOB_NAME: Final = "dispatch_tick"
+
+Outcome = Literal["ok", "no_op", "busy", "refused", "failed"]
+IntakeMode = Literal["on", "off", "tripped"]
+#: Counts that mean the tick changed something.
+ACTION_KEYS: Final = frozenset(
+    {
+        "baselined",
+        "settled",
+        "anchored",
+        "rows_written",
+        "rows_cleared",
+        "reserved",
+        "joined",
+        "held",
+        "raced",
+        "forgotten",
+    }
+)
+
+
+@dataclass
+class TickContext:
+    """What every stage of one tick shares (the writer lock is held)."""
+
+    ledger: Ledger
+    bob: IntakeBob
+    directory: Directory
+    config: BobSaseConfig
+
+
+StageRun = Callable[[TickContext], Mapping[str, int]]
+
+
+@dataclass(frozen=True)
+class Stage:
+    """One named step of the tick.
+
+    ``intake`` stages run only while intake is on (``dispatch.enabled`` and no
+    trip); the others run on every tick.
+    """
+
+    name: str
+    run: StageRun
+    intake: bool
+
+
+def _intake_stage(ctx: TickContext) -> Mapping[str, int]:
+    report = run_intake(
+        ledger=ctx.ledger, bob=ctx.bob, directory=ctx.directory, config=ctx.config
+    )
+    return report.as_counts()
+
+
+#: The tick's stages, in order. Later releases add draft and claim after
+#: intake (intake-gated), then launch gates and harvest (every tick).
+INTAKE: Final = Stage("intake", _intake_stage, intake=True)
+
+
+def default_stages() -> tuple[Stage, ...]:
+    return (INTAKE,)
+
+
+@dataclass(frozen=True)
+class TickResult:
+    """What one tick did: an outcome and counts, never vault text."""
+
+    outcome: Outcome
+    intake: IntakeMode | None = None
+    counts: Mapping[str, int] = field(default_factory=dict)
+    reason: str | None = None
+    stages: tuple[str, ...] = ()
+    errors: tuple[str, ...] = ()
+
+    @property
+    def job_status(self) -> Literal["ok", "no_op", "check_error"]:
+        """The axe job result status for this outcome."""
+        if self.outcome == "failed":
+            return "check_error"
+        return "ok" if self.outcome == "ok" else "no_op"
+
+    def summary_fields(self) -> dict[str, str | int]:
+        """The compact ``name: key=value …`` summary fields, counts only."""
+        fields: dict[str, str | int] = {
+            "outcome": self.outcome,
+            "intake": self.intake or "-",
+        }
+        for key in COUNT_KEYS:
+            fields[key] = int(self.counts.get(key, 0))
+        fields["errors"] = len(self.errors)
+        return fields
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "outcome": self.outcome,
+            "intake": self.intake,
+            "counts": dict(self.counts),
+            "reason": self.reason,
+            "stages": list(self.stages),
+            "errors": list(self.errors),
+        }
+
+
+def run_tick(
+    config: BobSaseConfig,
+    *,
+    env: Mapping[str, str] | None = None,
+    clock: Clock | None = None,
+    bob: IntakeBob | None = None,
+    directory: Directory | None = None,
+    stages: Sequence[Stage] | None = None,
+) -> TickResult:
+    """Run one tick under the ledger's writer lock (or report ``busy``)."""
+    try:
+        with open_ledger(env, clock=clock) as ledger:
+            ctx = TickContext(
+                ledger=ledger,
+                bob=bob or BobClient(config.bob_bin, env=env),
+                directory=directory or default_directory(env),
+                config=config,
+            )
+            return _run_stages(ctx, default_stages() if stages is None else stages)
+    except LedgerBusyError:
+        return TickResult(outcome="busy", reason="busy")
+    except LedgerError as exc:
+        return TickResult(
+            outcome="failed", reason="ledger", errors=(f"ledger: {_kind(exc)}",)
+        )
+
+
+def _run_stages(ctx: TickContext, stages: Sequence[Stage]) -> TickResult:
+    trip = ctx.ledger.active_trip()
+    if trip is not None:
+        intake: IntakeMode = "tripped"
+    else:
+        intake = "on" if ctx.config.dispatch.enabled else "off"
+    counts: Counter[str] = Counter()
+    ran: list[str] = []
+    errors: list[str] = []
+    refused = False
+    for stage in stages:
+        if stage.intake and (intake != "on" or refused):
+            continue
+        ran.append(stage.name)
+        try:
+            counts.update(stage.run(ctx))
+        except NotWriterError:
+            refused = True
+        except (BobSaseError, LedgerError) as exc:
+            errors.append(f"{stage.name}: {_kind(exc)}")
+    acted = any(counts[key] for key in ACTION_KEYS)
+    outcome: Outcome
+    reason: str | None = None
+    if refused:
+        outcome, reason = "refused", "not_writer"
+    elif errors:
+        outcome, reason = "failed", "stage_failed"
+    elif acted:
+        outcome = "ok"
+    else:
+        outcome = "no_op"
+        reason = {"off": "intake_off", "tripped": "tripped"}.get(intake, "quiet")
+    return TickResult(
+        outcome=outcome,
+        intake=intake,
+        counts=dict(counts),
+        reason=reason,
+        stages=tuple(ran),
+        errors=tuple(errors),
+    )
+
+
+def default_directory(env: Mapping[str, str] | None = None) -> SaseDirectory:
+    """Projects and store visibility from the ``sase`` CLI, read lazily."""
+    sase = SaseClient(env=env)
+
+    def visibility() -> Callable[[SaseProject], StoreVisibility]:
+        return VisibilityResolver(sase.repos(), env=env).for_project
+
+    return SaseDirectory(sase.projects, visibility)
+
+
+def _kind(exc: BaseException) -> str:
+    """An error's class and bob code only: messages can carry vault paths."""
+    code = getattr(exc, "error_code", None) or getattr(exc, "code", None)
+    name = type(exc).__name__
+    return f"{name}({code})" if isinstance(code, str) and code else name
+
+
+__all__ = [
+    "ACTION_KEYS",
+    "INTAKE",
+    "JOB_NAME",
+    "ROUTINE_NAME",
+    "Stage",
+    "TickContext",
+    "TickResult",
+    "default_directory",
+    "default_stages",
+    "run_tick",
+]

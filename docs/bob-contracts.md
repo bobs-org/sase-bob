@@ -32,12 +32,22 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 | `bob agents show`      | 1       | no     | `agent_note`                           | `AgentNote`      |
 | `bob agents bind`      | 1       | yes    | top level + `agent_note`               | `BindResult`     |
 | `bob agents update`    | 1       | yes    | top level + `agent_note`               | `UpdateResult`   |
+| `bob agents anchor`    | 1       | yes    | top level                              | `AnchorResult`   |
+| `bob agents refuse`    | 1       | yes    | top level                              | `RefuseResult`   |
+
+`anchor` and `refuse` are the dispatch writes. sase-bob always passes
+`--origin dispatch`, so bob checks its `agents.writer` pin first and refuses with
+`not_writer` (exit 2) on any other host, or while the pin is unset. They live in
+`bob_client.DISPATCH_CONTRACTS`, apart from `CONTRACTS`, so `status` and `doctor` keep
+judging a bob by the verbs every host needs.
 
 `sase bob status` and `sase bob doctor` never call a write verb. The `#bob` macro
 ([macro.md](macro.md)) calls `requests --task`, `bind`, and `update`. Of the bridge
 commands ([commands.md](commands.md)), `sase bob bind` calls `bind` (and `update` for
 an agent that already finished), `sase bob refresh` calls `list` and `update`, and
-`sase bob scan --dry-run` calls only `requests`.
+`sase bob scan --dry-run` calls only `requests`. The dispatch tick's intake
+([dispatch.md](dispatch.md#intake)) calls `requests` (and `requests --task` to tell a
+restored line from a twin), `list` (for the review hold), `anchor`, and `refuse`.
 
 ## Request records (`requests`)
 
@@ -58,7 +68,13 @@ takes (`note:block-id`, `[[note#^block-id]]`, `note#^block-id`, or a stable key)
   - `snapshot.notes[]`: `{stamp, signer, depth, text}` (bare strings also accepted);
   - `snapshot.images[]` (vault-relative paths);
   - `flags`: `gmail`, `recurring`, `prj_line`;
-  - `agent_links[]`: objects with `target` (also `stem` and `alias`).
+  - `agent_links[]`: objects with `target` (also `stem` and `alias`);
+  - the dispatch identity fields, which intake requires (a bob without them is too old
+    for dispatch, and intake refuses to run):
+    - `occurrence`: the 0-based index among the note's identical task lines (twins);
+    - `note_revision`: 16 hex of SHA-256 over the residence note's bytes;
+    - `intent_digest`: `digest` without managed `⚠️ AGENT:` rows, the line's own block
+      ID, and agent links, so anchoring, binding, and refusal rows never change it.
 
 ## Agent notes (`list`, `show`, and `agent_note` in bind and update results)
 
@@ -94,6 +110,28 @@ The macro passes `--agent`, `--run`, `--state`, and, when the return block has t
 `--outcome`, `--summary`, `--verify`, `--evidence-json @file` (a list of strings or
 `{"no_evidence": "<reason>"}`), and `--event`. bob allows a terminal state to move to
 another terminal state, and refuses a move back to an active one (`state_regression`).
+
+## Anchor results
+
+- **Required:** `locator` (`path#^block-id` after the write) and `block_id`.
+- **Optional:** `changed`, `block_id_minted`, `path`, `digest`, `intent_digest`, and
+  `note_revision`.
+
+Intake passes `--task` (the record's locator), `--expect` (its `intent_digest`),
+`--revision` (its `note_revision`), `--occurrence`, and `--origin dispatch`. A changed
+intent exits 3 (`digest_mismatch`) and writes nothing; a replay is byte-identical with
+`changed: false`.
+
+## Refuse results
+
+- **Required:** `action` (`added`, `replaced`, `cleared`, or `unchanged`) and
+  `locator`.
+- **Optional:** `changed`, `row` (the row's text after the write, or null), and
+  `intent_digest` (unchanged by the write).
+
+Intake passes `--task`, `--origin dispatch`, and either `--reason` and `--fix` or
+`--clear`. bob writes exactly one `⚠️ AGENT: <reason> · <fix>` child row, replaces it in
+place, or deletes it; a closed task refuses (`task_closed`), even with `--clear`.
 
 ## Fixtures
 

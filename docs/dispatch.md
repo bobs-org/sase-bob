@@ -1,13 +1,15 @@
-# `#agent` dispatch: config, the ledger, and the `bob` task type
+# `#agent` dispatch: config, the tick, intake, the ledger, and the `bob` task type
 
 The `#agent` dispatch loop turns one tag on an open Bob task into one request, one
 `bob` bead, one claimed agent note, and one "Launch <bead>?" gate. This page covers
-the parts that hold its state and policy: the config keys, the athena-local ledger,
-the `bob` task type, and the routing and exposure rules it shares with
+the parts that hold its state and policy: the config keys, the routine and tick that
+run it, intake, the athena-local ledger, the `bob` task type, and the routing and
+exposure rules it shares with
 [`sase bob scan --dry-run`](commands.md#sase-bob-scan---dry-run--f-json).
 
-**Everything here is inert by default.** Intake is off, no project is open for
-dispatch, and nothing yet runs the loop. Turning it on is a deliberate rollout step.
+**Everything here is inert by default.** The routine's job is disabled, intake is off,
+no project is open for dispatch, and bob's `agents.writer` pin is unset (which refuses
+every dispatch write). Turning it on is a deliberate rollout step.
 
 ## Config
 
@@ -69,6 +71,120 @@ ledger stores it at reserve, and every later write and launch re-checks it
    chain is in `private_sources`. The note's whole subtree is covered, whichever note
    supplied the route, and `public_ok` cannot lift it.
 4. `public_store`: the store is 🌐 and the destination is not in `public_ok`.
+
+## The tick
+
+The `bob_dispatch` axe routine runs one **tick** every 60 seconds, through the
+`bob-sase-dispatch-tick` console script (built on the `sase.jobs` SDK). sase-bob's
+plugin defaults declare it with the job **disabled**:
+
+```yaml
+axe:
+  routines:
+    bob_dispatch:
+      interval: 60
+      job_timeout: "3m"
+      jobs:
+        dispatch_tick:
+          script: bob-sase-dispatch-tick
+          enabled: false # rollout enables it on athena only
+```
+
+Each tick:
+
+1. Takes the ledger's writer lock. A tick that finds it held exits at once with outcome
+   `busy`, so two ticks never overlap.
+2. Runs **intake** only while `dispatch.enabled` is true and no trip is set. This is the
+   kill switch: with intake off, no stage before claim runs, and intake makes no bob
+   call at all.
+3. Runs the stages that do not depend on intake on every tick (launch gates, then
+   harvest, as later releases register them).
+
+A stage that fails is reported by its name and error class, never its message, and the
+next stage still runs. The tick prints one summary line and writes the job result,
+both **counts only**:
+
+```text
+dispatch_tick: outcome=ok intake=on tagged=3 baselined=0 settled=1 anchored=1 rows_written=0 rows_cleared=0 reserved=1 joined=0 held=0 raced=0 deferred=0 forgotten=0 errors=0
+```
+
+| Outcome   | Job status    | When                                                                |
+| --------- | ------------- | ------------------------------------------------------------------- |
+| `ok`      | `ok`          | the tick changed something                                          |
+| `no_op`   | `no_op`       | nothing to do (`quiet`), intake off (`intake_off`), or `tripped`    |
+| `busy`    | `no_op`       | another tick holds the ledger lock                                  |
+| `refused` | `no_op`       | bob answered `not_writer`; intake stops and nothing is posted       |
+| `failed`  | `check_error` | a stage (or the ledger) failed                                      |
+
+A dry run (`dry_run` in the job context) touches nothing: no ledger, no vault, no bob.
+
+## Intake
+
+Intake turns a settled tag into a reserved request, or into one inline refusal row. It
+calls only bob verbs, and every vault write is a dispatch write pinned to bob's
+`agents.writer` host.
+
+1. **Observe.** One `bob agents requests` call. Every family-tagged line (`#agent`,
+   `#agent_plan`, `#agent_research`) is recorded by its locator, occurrence, and
+   `intent_digest`. A bob whose records lack those fields is too old, and intake
+   refuses to run.
+2. **Settle.** A line settles after two sightings at least `settle_seconds` apart with
+   one `intent_digest`. Any edit restarts the clock. A `%o:agent` capture settles the
+   same way.
+   - **First enable.** The first intake run ever records a **baseline** of every tag
+     present and fires none of them. A baselined tag fires only after it disappears
+     for one tick and then returns.
+3. **Qualify.** In order: epic 1's task refusals (derived Blocked, a later-epic mode,
+   Gmail, recurring, a project line), the route and exposure checks below, then the
+   caps: `daily_cap` new generations per New York day, and a hold while
+   `unreviewed_hold` `review` or `review_thin` notes wait (from `bob agents list`).
+4. **Anchor.** `bob agents anchor --expect <intent_digest> --revision <note_revision>
+   --occurrence <n>` gives the line a block ID, so every later write names it as
+   `path#^id`. Identical twins are told apart by occurrence. A changed line exits 3
+   (`digest_mismatch`): the line drops back to observed and settles again. A refused
+   line is anchored too, because its refusal row must be clearable after the tag is
+   removed, and an id-less locator stops resolving once the line changes.
+5. **Refuse or reserve.**
+   - A refused line gets one row, `⚠️ AGENT: <reason> · <fix>`, through
+     `bob agents refuse`. The row is rewritten only when the reason changes, and
+     cleared (`--clear`) once the cause is gone or the tag is removed. A row edit never
+     looks like new intent, because settling reads `intent_digest`.
+   - A qualified line is reserved: one ledger transaction draws the request ID,
+     records the generation, destination, visibility and fingerprint, and debits the
+     New York-day budget.
+
+Refusal rows read, for example:
+
+| Cause                | Row                                                                             |
+| -------------------- | ------------------------------------------------------------------------------- |
+| not in `dispatch_ok` | `⚠️ AGENT: not open for dispatch · add bob-cli to dispatch_ok, or remove the tag` |
+| the daily cap        | `⚠️ AGENT: daily cap of 12 reached · runs after midnight`                       |
+| the review hold      | `⚠️ AGENT: 8 returns await review · review one to resume`                       |
+| derived Blocked      | `⚠️ AGENT: the task is blocked (dep) · unblock it, or remove the tag`            |
+| a later-epic mode    | `⚠️ AGENT: plan and research requests come in a later epic · use the plain agent tag, or remove the tag` |
+| a re-tag without its link | `⚠️ AGENT: this request already ran · keep its 🤖 link and tag again, or remove the tag` |
+
+A Done or Cancelled task keeps its row: bob never edits a closed task.
+
+**Identity at intake.** These follow the ledger's rules
+([identity and generations](#identity-and-generations)):
+
+- A line whose block already has a **live** generation joins it, with no routing, no
+  refusal row, and no new debit. If its intent changed, the request is held as
+  `changed`.
+- A line whose block's generation is **terminal** starts the next generation only when
+  it still links that generation's agent (Bryan's explicit re-tag). Otherwise it gets
+  the re-tag refusal row.
+- An id-less line whose residence and intent match a live request whose anchored line
+  has vanished (`bob agents requests --task` answers `task_not_found`) is an older
+  copy a sync restored. It holds that request as `changed` and never reserves a new
+  generation. A twin whose anchored sibling still exists is its own request.
+- Intake holds only from `reserved`, `drafted`, `claimed`, or `gated`, and records the
+  hold in the ledger.
+
+**Writer pin.** A `not_writer` refusal from bob stops intake for the tick: the tick's
+outcome is `refused`, and nothing is posted. Harvest owns notifications. Any other bob
+refusal (`stale_note`, `lock_busy`, a closed task) defers that line to the next tick.
 
 ## The ledger
 

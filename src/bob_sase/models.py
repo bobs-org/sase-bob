@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Any, Final, Literal, cast
 
 from bob_sase.errors import BobContractError
@@ -277,6 +278,27 @@ class AgentRequest:
     flags: RequestFlags
     agent_links: tuple[str, ...]
     raw: Json = field(repr=False, compare=False)
+    #: Zero-based index among the note's identical task lines (twins).
+    occurrence: int | None = None
+    #: 16 hex of SHA-256 over the residence note's bytes.
+    note_revision: str | None = None
+    #: ``digest`` without managed refusal rows, the block ID, and agent links.
+    intent_digest: str | None = None
+
+    @property
+    def dispatch_ready(self) -> bool:
+        """True when bob sent the identity fields the dispatch loop needs."""
+        return (
+            self.occurrence is not None
+            and self.note_revision is not None
+            and self.intent_digest is not None
+        )
+
+    @property
+    def link_stems(self) -> tuple[str, ...]:
+        """The agent note stems linked on the task line (``sase-x7``)."""
+        stems = (PurePosixPath(link.split("|", 1)[0]).name for link in self.agent_links)
+        return tuple(stem.removesuffix(".md") for stem in stems)
 
     @classmethod
     def from_json(cls, value: object, context: str = "request") -> AgentRequest:
@@ -315,6 +337,9 @@ class AgentRequest:
             flags=RequestFlags.from_json(data.get("flags"), f"{context}.flags"),
             agent_links=links,
             raw=data,
+            occurrence=_opt_int(data, "occurrence", context),
+            note_revision=_opt_str(data, "note_revision", context),
+            intent_digest=_opt_str(data, "intent_digest", context),
         )
 
 
@@ -520,15 +545,90 @@ class BindResult:
         )
 
 
+# --------------------------------------------------------------------------- #
+# bob agents anchor / refuse (dispatch writes, pinned to agents.writer)
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class AnchorResult:
+    """``bob agents anchor -f json``: the task's block ID, minted or found."""
+
+    schema_version: int
+    changed: bool
+    locator: str
+    block_id: str
+    block_id_minted: bool
+    path: str | None
+    digest: str | None
+    intent_digest: str | None
+    note_revision: str | None
+    raw: Json = field(default_factory=dict, repr=False, compare=False)
+
+    @classmethod
+    def from_json(cls, data: Json, schema_version: int) -> AnchorResult:
+        return cls(
+            schema_version=schema_version,
+            changed=_opt_bool(data, "changed", "", False),
+            locator=_req_str(data, "locator", ""),
+            block_id=_req_str(data, "block_id", ""),
+            block_id_minted=_opt_bool(data, "block_id_minted", "", False),
+            path=_opt_str(data, "path", ""),
+            digest=_opt_str(data, "digest", ""),
+            intent_digest=_opt_str(data, "intent_digest", ""),
+            note_revision=_opt_str(data, "note_revision", ""),
+            raw=data,
+        )
+
+
+#: What ``bob agents refuse`` did to the refusal row.
+REFUSE_ACTIONS: Final[frozenset[str]] = frozenset(
+    {"added", "replaced", "cleared", "unchanged"}
+)
+
+
+@dataclass(frozen=True)
+class RefuseResult:
+    """``bob agents refuse -f json``: the task's one managed refusal row."""
+
+    schema_version: int
+    changed: bool
+    action: str
+    locator: str
+    row: str | None
+    intent_digest: str | None
+    raw: Json = field(default_factory=dict, repr=False, compare=False)
+
+    @classmethod
+    def from_json(cls, data: Json, schema_version: int) -> RefuseResult:
+        action = _req_str(data, "action", "")
+        if action not in REFUSE_ACTIONS:
+            raise BobContractError(
+                f"action: expected one of {sorted(REFUSE_ACTIONS)}, got {action!r}"
+            )
+        return cls(
+            schema_version=schema_version,
+            changed=_opt_bool(data, "changed", "", False),
+            action=action,
+            locator=_req_str(data, "locator", ""),
+            row=_opt_str(data, "row", ""),
+            intent_digest=_opt_str(data, "intent_digest", ""),
+            raw=data,
+        )
+
+
 __all__ = [
     "ACTIVE_AGENT_STATES",
     "AGENT_STATES",
+    "REFUSE_ACTIONS",
     "REQUEST_MODES",
     "AgentList",
     "AgentNote",
     "AgentRequest",
+    "AnchorResult",
     "BindResult",
     "ParentChainEntry",
+    "RefuseResult",
     "RequestFlags",
     "RequestMode",
     "RequestsReport",
