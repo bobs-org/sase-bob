@@ -1,10 +1,10 @@
-# `#agent` dispatch: config, the tick, intake, the ledger, and the `bob` task type
+# `#agent` dispatch: config, the tick, intake, the launch gate, the ledger, and the `bob` task type
 
 The `#agent` dispatch loop turns one tag on an open Bob task into one request, one
 `bob` bead, one claimed agent note, and one "Launch <bead>?" gate. This page covers
 the parts that hold its state and policy: the config keys, the routine and tick that
-run it, intake, draft and claim, the athena-local ledger, the `bob` task type, and the
-routing and exposure rules it shares with
+run it, intake, draft and claim, the launch gate, the athena-local ledger, the `bob`
+task type, and the routing and exposure rules it shares with
 [`sase bob scan --dry-run`](commands.md#sase-bob-scan---dry-run--f-json).
 
 **Everything here is inert by default.** The routine's job is disabled, intake is off,
@@ -98,15 +98,15 @@ Each tick:
    is set: [intake](#intake), then [draft, then claim](#draft-and-claim). This is the
    kill switch: with intake off, no stage up to and including claim runs, so the tick
    makes no bob call and drafts no bead.
-3. Runs the stages that do not depend on intake on every tick (launch gates, then
-   harvest, as later releases register them).
+3. Runs the stages that do not depend on intake on every tick: the
+   [launch gates](#the-launch-gate), then harvest (a later release registers it).
 
 A stage that fails is reported by its name and error class, never its message, and the
 next stage still runs. The tick prints one summary line and writes the job result,
 both **counts only**:
 
 ```text
-dispatch_tick: outcome=ok intake=on tagged=3 baselined=0 settled=1 anchored=1 rows_written=0 rows_cleared=0 reserved=1 joined=0 held=0 raced=0 deferred=0 forgotten=0 drafted=1 adopted=0 claimed=1 reclaimed=0 unpublished=0 errors=0
+dispatch_tick: outcome=ok intake=on tagged=3 baselined=0 settled=1 anchored=1 rows_written=0 rows_cleared=0 reserved=1 joined=0 held=0 raced=0 deferred=0 forgotten=0 drafted=1 adopted=0 claimed=1 reclaimed=0 unpublished=0 gated=1 restaged=0 launched=0 unacked=0 dropped=0 revoked=0 notes=1 errors=0
 ```
 
 | Outcome   | Job status    | When                                                                |
@@ -269,7 +269,122 @@ heals it with one link and one pickup (`reclaimed`). Any other reappearance no l
 matches the request, and intake holds it as `changed`.
 
 Holds from draft and claim are ledger-only: a request held before its claim has no
-agent note yet.
+agent note yet. Once a request is claimed, the [launch gate](#notes) keeps its note in
+step with every later hold, including intake's.
+
+## The launch gate
+
+A human gate is the only launch authority. The `gates` stage runs on **every** tick,
+whatever the intake switch says, and the gate's own commands do the launching.
+
+### Staging
+
+Each `claimed` request gets one `custom` gate:
+
+| Part            | Value                                                                  |
+| --------------- | ---------------------------------------------------------------------- |
+| request ID      | `bob-launch-<bead>`, so creating it again is a no-op                   |
+| title           | `Launch <bead>?`                                                       |
+| body            | the task title as stored in the bead, then `→ <project> 🔒\|🌐 · <size>` |
+| options         | **Launch** and **Drop** (no input, no feedback)                        |
+| timeout         | none                                                                   |
+
+When one tick finds more than `dispatch.batch_gate_over` new claims, they share one
+**batch gate**, `Launch <n> agent requests?`, whose body lists each bead
+(`<bead> · <title> → <project> 🔒 · <size>`); its request ID is
+`bob-launch-batch-<12 hex of its bead IDs>`.
+
+The ledger records the gate **before** creating it (`claimed -> gated`), so a crash in
+between leaves a `gated` request whose gate is missing, and the next tick creates it.
+The agent note moves to `needs_you` with reason `launch` (the chip's **Needs you**).
+A claimed request whose bead is gone or closed is held `changed` instead.
+
+### Launch
+
+The Launch command runs in whichever process answers the gate (it is a
+`python_gate_command_script` that runs `bob_sase.launch_gate.gate_command`). It exits 0
+on every path and prints one JSON line, bead IDs and counts only:
+
+```json
+{ "status": "ok", "detail": "launched 1" }
+```
+
+| `status`  | When                                                                                 |
+| --------- | ------------------------------------------------------------------------------------ |
+| `ok`      | every request launched, or is approved and queued for the next ticks                 |
+| `partial` | some launched or queued, some held or unconfirmed                                    |
+| `refused` | nothing changed (already answered, unknown option, no ledger on this host), or every request held |
+| `busy`    | the ledger stayed locked for 90 s; nothing changed, and a fresh gate follows         |
+| `failed`  | the launch was handed to sase but not confirmed, or an unexpected error              |
+
+Under the ledger lock (it waits up to 90 s for a running tick) the command
+compare-and-sets each of the gate's requests `gated -> launching`, so a second answer is
+a no-op. Then, for each, it **re-checks at execution**, cheap checks first:
+
+| Check                                                                                  | Hold reason       |
+| -------------------------------------------------------------------------------------- | ----------------- |
+| `dispatch.enabled` is on and no trip is set                                            | `dispatch paused` |
+| the request ID still maps to its `digest12`                                            | `changed`         |
+| the request's New York day is still within `daily_cap`                                 | `daily cap`       |
+| fewer than `unreviewed_hold` notes await review                                        | `review backlog`  |
+| `bob agents requests --task` still finds the task, and its lane is not done or cancelled | `changed` / `task closed` |
+| the line still carries this request's own agent link                                   | `changed`         |
+| it still routes to the persisted destination, which still passes exposure (`dispatch_ok`, `public_ok`, `private_sources`, a readable store) with the visibility it was reserved with | `changed` |
+| this host is bob's `agents.writer` (a no-op `bob agents anchor` replay)                | `not writer`      |
+| the bead is still open, `bob`, and this generation's (`external_ref`, `request_digest`, `generation`) | `changed` |
+
+Any failed check holds the request (`launching -> held`) and nothing launches. A check
+that bob or the bead store could not answer decides nothing: the request stays approved
+and the next tick re-checks it. Otherwise the command records that a launch is being
+handed off, calls `submit_task_launch_for_project(project, bead, origin="api")` (which
+runs `sase bead work <bead>`), and records the returned proc as the acknowledgement. The
+note moves to `queued`.
+
+At most `dispatch.tick_launch_cap` launches start at once. The rest stay `launching`
+(approved, note `queued`), and each later tick starts up to that many after the same
+re-check. An exception after the hand-off leaves the request `launching` with no
+acknowledgement: harvest proves whether it started, and nothing relaunches it blindly.
+
+### Drop
+
+Drop moves each of the gate's requests `gated -> dropped`, closes its bead `canceled`
+("dropped from the launch gate"), and sets its note to `dropped`. The task line is
+never touched again, and its tag stays consumed. A bead close that fails is retried by
+the next tick.
+
+### Revoke
+
+A request `held` for `dispatch.held_revoke_hours`, or `gated` or `held` with
+`dispatch.max_failed_launches` failed launches, loses bridge authority: it becomes
+`revoked` (reason `handed to triage`), its pending gate is cancelled, its note reads
+`Held · handed to triage`, and an `open` bead moves to `ready`, so TaskTriage raises
+its normal gate. This is the only path that sets `ready`, and the bridge never acts on
+that bead again. A request held before it was drafted has no bead or note to hand over.
+
+### Gates that close without effect
+
+A gate answered while its requests stay `gated` (its command stayed busy or failed) is
+noted on the next tick, and replaced five minutes later by `bob-launch-<bead>-2` (then
+`-3`). A request whose third gate also closes without effect is held `gate closed`. A
+request that leaves `gated` any other way (an intake hold, a revoke) has its pending
+gate cancelled once no other request shares it.
+
+### Notes
+
+The gates stage keeps every claimed note in step with the ledger through
+`bob agents update --origin dispatch` ([contract](bob-contracts.md#dispatch-updates)),
+writing only when the state or reason changed:
+
+| Ledger state | Note state, reason      | Chip                   |
+| ------------ | ----------------------- | ---------------------- |
+| `gated`      | `needs_you`, `launch`   | Needs you              |
+| `launching`  | `queued`                | Queued                 |
+| `held`       | `held`, its reason      | Held · reason          |
+| `revoked`    | `held`, `handed to triage` | Held · handed to triage |
+| `dropped`    | `dropped`, its reason   | Dropped                |
+
+`not_writer` stops the stage (outcome `refused`) and the write is retried later; a note
+that no longer exists is left alone.
 
 ## The ledger
 
@@ -278,8 +393,9 @@ One sqlite database per host, `$SASE_HOME/bob_sase/dispatch.sqlite` (else
 digests, and destination identities, but never vault text.
 
 **One writer.** A writer holds an exclusive `flock` on `dispatch.lock` in the same
-directory. A second writer never waits: it gets `LedgerBusyError` (`code: busy`) at
-once, so a second tick process exits cleanly.
+directory. A second tick never waits: it gets `LedgerBusyError` (`code: busy`) at once,
+so a second tick process exits cleanly. A launch-gate command waits up to 90 s for a
+running tick instead.
 
 **Schema.** The version lives in `PRAGMA user_version`. Opening the ledger applies
 every newer migration in one transaction. A ledger newer than the installed sase-bob
@@ -289,7 +405,7 @@ refuses to open rather than be written by code that does not know its shape.
 | --------------- | --------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state     |
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
-| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps |
+| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts) |
 | `budget`        | New York day                                  | reservations debited that day                                                         |
 | `notifications` | failure notification posted                   | its dedupe key                                                                        |
 | `trips`         | automatic intake trip                         | reason, tripped and cleared times                                                     |
@@ -355,6 +471,21 @@ The rules the moves enforce:
 - A new sighting with a different `intent_digest` restarts the settle clock (back to
   `observed`), unless the line is already reserved. A reserved line keeps its request
   and records the new digest, so the request can be held as changed.
+
+### Follow-through facts
+
+Schema v2 adds the facts the launch gate records about effects outside the ledger, so
+each one converges after a crash. They are written only through `annotate`, which never
+changes a state, a reason, or an identity:
+
+| Column                                | Meaning                                                              |
+| ------------------------------------- | -------------------------------------------------------------------- |
+| `gates_staged`                        | launch gates staged for the request                                  |
+| `gate_state`                          | `pending`, `answered` (closed with the request still gated), `closed` |
+| `launch_submitted_at`                 | the launch was handed to sase; with no acknowledgement it is unproven |
+| `launch_proc_id`, `launch_acked_at`   | the acknowledgement                                                  |
+| `note_state`, `note_reason`           | the agent note's last-written state (a claim writes `claimed`)       |
+| `bead_settled`                        | `closed` after Drop, `ready` after a revoke                          |
 
 ### Identity and generations
 

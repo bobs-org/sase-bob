@@ -51,6 +51,26 @@ def _no_real_bead_store(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(background_store, "writable_bead_store_for_machine", refuse)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never submit a real ``sase bead work`` launch from a test.
+
+    The launch gate defaults to :class:`bob_sase.sase_api.SaseLauncher`; a test
+    that forgot a fake launcher must fail closed instead of starting a worker.
+    """
+    import functools
+
+    import sase.bead.task_launch as task_launch
+
+    real = task_launch.submit_task_launch_for_project
+
+    @functools.wraps(real)  # keeps the real signature for contract tests
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("tests never submit a real task launch")
+
+    monkeypatch.setattr(task_launch, "submit_task_launch_for_project", refuse)
+
+
 @pytest.fixture
 def vault() -> Path:
     import os

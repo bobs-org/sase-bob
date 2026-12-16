@@ -2,11 +2,12 @@
 
 The dispatch bridge talks to SASE two ways. Read-only facts come from SASE's
 machine-readable CLI (:mod:`bob_sase.sase_client`). Everything that needs
-sase's Python surface lives **here and only here**: drafting and looking up
-``bob`` beads today, and the launch gate, launch, named-agent lookup, and
-notifications as later stages add them. Each function has a ``contract``
-test that runs against the installed sase, so a sase change breaks exactly
-this file.
+sase's Python surface lives **here and only here**: drafting, looking up,
+closing, and handing ``bob`` beads to triage; creating, polling, and
+cancelling launch gates; and submitting a launch (named-agent lookup and
+notifications follow as later stages add them). Each function has a
+``contract`` test that runs against the installed sase, so a sase change
+breaks exactly this file.
 
 sase is imported lazily inside each function, so importing this module stays
 cheap and never needs sase. Every sase failure is re-raised as
@@ -29,7 +30,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Any, Final, Literal, Protocol
 
 from bob_sase.errors import BobSaseError
 from bob_sase.task_types import BOB_DEFAULT_SIZE, BOB_TASK_TYPE, task_type_spec
@@ -39,6 +40,15 @@ DRAFT_WORKFLOW: Final = "bob_dispatch:draft"
 DRAFT_AUTHOR: Final = "bob-dispatch"
 #: Why a drafted bead exists (its ``creation_reason``).
 CREATION_REASON: Final = "Bob #agent request"
+#: The resolution a dropped or cancelled ``bob`` bead closes with. sase's
+#: resolutions are ``done``, ``canceled``, and ``superseded``.
+CANCELED_RESOLUTION: Final = "canceled"
+#: The bead status that hands a bead to TaskTriage.
+READY_STATUS: Final = "ready"
+#: Who a launch gate says created it, and who cancels it.
+GATE_SOURCE: Final = "bob_dispatch"
+#: The launch origin sase records for a gate-approved bridge launch.
+LAUNCH_ORIGIN: Final = "api"
 
 
 class SaseApiError(BobSaseError):
@@ -74,6 +84,9 @@ class BeadRecord:
     task_type: str
     external_ref: str
     fields: Mapping[str, str] = field(default_factory=dict)
+    #: The bead title (a ``bob`` bead's is the snapshot title) and size.
+    title: str = ""
+    size: str = ""
 
     @property
     def is_closed(self) -> bool:
@@ -82,12 +95,16 @@ class BeadRecord:
     @classmethod
     def of(cls, issue: Any) -> BeadRecord:
         status = getattr(issue.status, "value", issue.status)
+        size = getattr(issue, "size", None)
+        size = getattr(size, "value", size)
         return cls(
             id=str(issue.id),
             status=str(status),
             task_type=str(issue.task_type or ""),
             external_ref=str(issue.external_ref or ""),
             fields=dict(issue.task_type_fields or {}),
+            title=str(getattr(issue, "title", "") or ""),
+            size=str(size or ""),
         )
 
 
@@ -119,11 +136,55 @@ class DraftResult:
 
 
 class Beads(Protocol):
-    """The bead calls the draft and claim stages make (:class:`SaseBeads`)."""
+    """The bead calls the dispatch stages make (:class:`SaseBeads`)."""
 
     def draft(
         self, project: str, external_ref: str, draft: BeadDraft | None
     ) -> DraftResult: ...
+
+    def bead(self, project: str, bead_id: str) -> BeadRecord | None: ...
+
+    def close(self, project: str, bead_id: str, *, reason: str) -> BeadRecord: ...
+
+    def hand_to_triage(self, project: str, bead_id: str) -> BeadRecord: ...
+
+
+#: A launch gate's lifecycle as the bridge reads it.
+GateState = Literal["missing", "pending", "answered", "cancelled"]
+
+
+@dataclass(frozen=True)
+class GateRef:
+    """A launch gate sase created (or already had) for one request ID."""
+
+    request_id: str
+    notification_id: str | None
+
+
+class Gates(Protocol):
+    """The gate calls the launch-gate stage makes (:class:`SaseGates`)."""
+
+    def create(self, spec: Mapping[str, Any]) -> GateRef: ...
+
+    def state(self, request_id: str) -> GateState: ...
+
+    def cancel(self, request_id: str, *, reason: str) -> bool: ...
+
+    def command_script(self, body: str) -> str: ...
+
+
+@dataclass(frozen=True)
+class LaunchAck:
+    """sase's acknowledgement of a submitted launch: its proc."""
+
+    proc_id: str
+    status: str
+
+
+class Launcher(Protocol):
+    """The launch call a Launch answer makes (:class:`SaseLauncher`)."""
+
+    def submit(self, project: str, bead_id: str) -> LaunchAck: ...
 
 
 # --------------------------------------------------------------------------- #
@@ -266,6 +327,78 @@ def draft_in_store(
     return DraftResult(created=record, published=published)
 
 
+def bead_in_store(checkout: Path, bead_id: str) -> BeadRecord | None:
+    """One bead by ID in the store ``checkout`` resolves to; never writes."""
+    from sase.bead.cli_common import bead_store_mutation
+
+    with bead_store_mutation(
+        cwd=checkout, no_push=True, mutation_origin="machine"
+    ) as mutation:
+        try:
+            issue = mutation.project.show(bead_id)
+        except KeyError:
+            return None
+        return BeadRecord.of(issue)
+
+
+def close_in_store(checkout: Path, bead_id: str, *, reason: str) -> BeadRecord:
+    """Close one bead ``canceled`` with ``reason``; a closed bead is left as is."""
+    from sase.bead.cli_common import bead_store_mutation
+
+    with bead_store_mutation(
+        cwd=checkout, no_push=True, mutation_origin="machine"
+    ) as mutation:
+        project = mutation.project
+        record = BeadRecord.of(project.show(bead_id))
+        if record.is_closed:
+            return record
+        (closed,) = project.close(
+            [bead_id],
+            reason=reason,
+            resolution=CANCELED_RESOLUTION,
+            author=DRAFT_AUTHOR,
+        )
+        record = BeadRecord.of(closed)
+        mutation.commit(f"chore(beads): close bob bead {bead_id}")
+        beads_dir = Path(project.beads_dir)
+    _publish(beads_dir, bead_id)
+    return record
+
+
+def ready_in_store(checkout: Path, bead_id: str) -> BeadRecord:
+    """Move an ``open`` bead to ``ready`` (TaskTriage); any other is left as is."""
+    from sase.bead.cli_common import bead_store_mutation
+
+    with bead_store_mutation(
+        cwd=checkout, no_push=True, mutation_origin="machine"
+    ) as mutation:
+        project = mutation.project
+        record = BeadRecord.of(project.show(bead_id))
+        if record.status != "open":
+            return record
+        record = BeadRecord.of(project.update(bead_id, status=READY_STATUS))
+        mutation.commit(f"chore(beads): hand bob bead {bead_id} to triage")
+        beads_dir = Path(project.beads_dir)
+    _publish(beads_dir, bead_id)
+    return record
+
+
+def _in_project_store(
+    operation: str,
+    project: str,
+    act: Callable[[Path], Any],
+    *,
+    open_store: StoreOpener,
+) -> Any:
+    try:
+        with open_store(project) as (checkout, _beads_dir, _context):
+            return act(checkout)
+    except SaseApiError:
+        raise
+    except Exception as exc:
+        raise SaseApiError(operation, exc) from exc
+
+
 def _publish(beads_dir: Path, bead_id: str) -> tuple[bool, str]:
     """Push the just-committed draft; the bead's ID after any relocation."""
     from sase.bead.relocation import resolve_created_bead_id
@@ -293,26 +426,170 @@ def _field_problems(fields: Mapping[str, str]) -> list[tuple[str, str]]:
 class SaseBeads:
     """:class:`Beads` over the installed sase."""
 
+    def __init__(self, *, open_store: StoreOpener = machine_store) -> None:
+        self._open_store = open_store
+
     def draft(
         self, project: str, external_ref: str, draft: BeadDraft | None
     ) -> DraftResult:
-        return draft_bead(project, external_ref, draft)
+        return draft_bead(project, external_ref, draft, open_store=self._open_store)
+
+    def bead(self, project: str, bead_id: str) -> BeadRecord | None:
+        found: BeadRecord | None = _in_project_store(
+            "bead_show",
+            project,
+            lambda checkout: bead_in_store(checkout, bead_id),
+            open_store=self._open_store,
+        )
+        return found
+
+    def close(self, project: str, bead_id: str, *, reason: str) -> BeadRecord:
+        closed: BeadRecord = _in_project_store(
+            "bead_close",
+            project,
+            lambda checkout: close_in_store(checkout, bead_id, reason=reason),
+            open_store=self._open_store,
+        )
+        _schedule_convergence(project)
+        return closed
+
+    def hand_to_triage(self, project: str, bead_id: str) -> BeadRecord:
+        """Move the bead to ``ready``; the hint lets TaskTriage's checkout see it."""
+        ready: BeadRecord = _in_project_store(
+            "bead_ready",
+            project,
+            lambda checkout: ready_in_store(checkout, bead_id),
+            open_store=self._open_store,
+        )
+        _schedule_convergence(project)
+        return ready
+
+
+# --------------------------------------------------------------------------- #
+# Launch gates
+# --------------------------------------------------------------------------- #
+
+#: The gate kind every launch gate uses: author-defined options and commands.
+GATE_KIND: Final = "custom"
+
+
+def validate_gate_spec(spec: Mapping[str, Any]) -> None:
+    """Validate a launch-gate spec the way ``create_gate`` will, writing nothing."""
+    from sase.notification_gates.adapter_registry import adapter_for_kind
+    from sase.notification_gates.models import GateSpec
+    from sase.notification_gates.validation import validate_gate_spec as validate
+
+    parsed = GateSpec.from_mapping(dict(spec))
+    validate(parsed, adapter_for_kind(parsed.kind))
+
+
+def gate_state(request_id: str) -> GateState:
+    """Where one launch gate is: missing, pending, answered, or cancelled."""
+    from sase.notification_gates.paths import bundle_paths
+    from sase.notification_gates.poller import poll_gate
+
+    paths = bundle_paths(GATE_KIND, request_id)
+    if not paths.request.is_file():
+        return "missing"
+    polled = poll_gate(paths.root)
+    if polled is None:
+        return "pending"
+    return "answered" if polled.status in ("responded", "failed") else "cancelled"
+
+
+class SaseGates:
+    """:class:`Gates` over the installed sase's durable gate service."""
+
+    def create(self, spec: Mapping[str, Any]) -> GateRef:
+        from sase.notification_gates.service import create_gate
+
+        try:
+            result = create_gate(dict(spec))
+        except Exception as exc:
+            raise SaseApiError("gate_create", exc) from exc
+        return GateRef(
+            request_id=result.request_id, notification_id=result.notification_id
+        )
+
+    def state(self, request_id: str) -> GateState:
+        try:
+            return gate_state(request_id)
+        except Exception as exc:
+            raise SaseApiError("gate_state", exc) from exc
+
+    def cancel(self, request_id: str, *, reason: str) -> bool:
+        """Cancel a pending gate; ``False`` when it is missing or already closed."""
+        from sase.notification_gates.executor import cancel_gate
+        from sase.notification_gates.models import GateError
+        from sase.notification_gates.paths import bundle_paths
+
+        try:
+            paths = bundle_paths(GATE_KIND, request_id)
+            if not paths.request.is_file() or paths.cancellation.exists():
+                return False
+            cancel_gate(paths.root, reason=reason, source=GATE_SOURCE)
+        except GateError as exc:
+            if exc.code == "already_answered":
+                return False
+            raise SaseApiError("gate_cancel", exc) from exc
+        except Exception as exc:
+            raise SaseApiError("gate_cancel", exc) from exc
+        return True
+
+    def command_script(self, body: str) -> str:
+        """An option command script that runs ``body`` in this Python."""
+        from sase.notification_gates.entrypoints import python_gate_command_script
+
+        script: str = python_gate_command_script(body)
+        return script
+
+
+# --------------------------------------------------------------------------- #
+# Launch
+# --------------------------------------------------------------------------- #
+
+
+class SaseLauncher:
+    """:class:`Launcher` over ``sase.bead.task_launch``."""
+
+    def submit(self, project: str, bead_id: str) -> LaunchAck:
+        from sase.bead.task_launch import submit_task_launch_for_project
+
+        proc = submit_task_launch_for_project(project, bead_id, origin=LAUNCH_ORIGIN)
+        return LaunchAck(proc_id=str(proc.proc_id), status=str(proc.status))
 
 
 __all__ = [
+    "CANCELED_RESOLUTION",
     "CREATION_REASON",
     "DRAFT_AUTHOR",
     "DRAFT_WORKFLOW",
+    "GATE_KIND",
+    "GATE_SOURCE",
+    "LAUNCH_ORIGIN",
+    "READY_STATUS",
     "BeadDraft",
     "BeadRecord",
     "Beads",
     "DraftResult",
     "FieldProblemError",
+    "GateRef",
+    "GateState",
+    "Gates",
+    "LaunchAck",
+    "Launcher",
     "SaseApiError",
     "SaseBeads",
+    "SaseGates",
+    "SaseLauncher",
     "StoreOpener",
+    "bead_in_store",
     "bob_field_problems",
+    "close_in_store",
     "draft_bead",
     "draft_in_store",
+    "gate_state",
     "machine_store",
+    "ready_in_store",
+    "validate_gate_spec",
 ]

@@ -1,0 +1,887 @@
+"""The launch gate: one human gate per request, the re-check, Drop, and revoke."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bob_sase import launch_gate
+from bob_sase.config import BobSaseConfig, parse_config
+from bob_sase.draft import run_claim, run_draft
+from bob_sase.intake import CHANGED, NotWriterError, run_intake
+from bob_sase.launch_gate import (
+    DAILY_CAP,
+    DROP_CLOSE_REASON,
+    GATE_CLOSED,
+    MAX_GATES,
+    NOT_WRITER,
+    PAUSED,
+    RESTAGE_GRACE,
+    REVIEW_BACKLOG,
+    TASK_CLOSED,
+    TRIAGE_REASON,
+    GateMember,
+    GateOutcome,
+    LaunchDesk,
+    answer_gate,
+    batch_gate_id,
+    command_body,
+    desired_note,
+    gate_command,
+    gate_id_for,
+    gate_spec,
+    run_gates,
+)
+from bob_sase.ledger import Ledger, LedgerState, Request, ledger_path, writer_lock
+from bob_sase.sase_client import SaseProject
+from bob_sase.visibility import StoreVisibility
+from fakes.fake_beads import FakeBeads
+from fakes.fake_gates import FakeGates, FakeLauncher
+from fakes.fake_vault import FakeVault, Task, tagged
+from fakes.sase_data import PROJECTS
+
+S = LedgerState
+#: 2026-12-15 12:00 New York (EST).
+NOON = datetime(2026, 12, 15, 17, 0, tzinfo=UTC)
+PRIVATE = StoreVisibility("o/r", "private", "gh")
+PUBLIC = StoreVisibility("o/r", "public", "gh")
+BOB_CLI = "gh_bobs-org__bob-cli"
+GATE = "bob-launch-bob-cli-1"
+
+
+class Clock:
+    def __init__(self, now: datetime = NOON) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, **delta: float) -> None:
+        self.now += timedelta(**delta)
+
+
+class Directory:
+    """Every fixture project, each with a 🔒 store unless told otherwise."""
+
+    def __init__(self) -> None:
+        self.projects_list = [
+            SaseProject.from_json(row, f"p[{i}]") for i, row in enumerate(PROJECTS)
+        ]
+        self.stores: dict[str, StoreVisibility] = {}
+
+    def projects(self) -> list[SaseProject]:
+        return self.projects_list
+
+    def visibility(self, project: SaseProject) -> StoreVisibility:
+        return self.stores.get(project.name, PRIVATE)
+
+
+class Harness:
+    """A ledger, fake vault, beads, gates, and launcher, ticked stage by stage."""
+
+    def __init__(self, path: Path, clock: Clock) -> None:
+        self.clock = clock
+        self.vault = FakeVault()
+        self.beads = FakeBeads()
+        self.gates = FakeGates()
+        self.launcher = FakeLauncher()
+        self.directory = Directory()
+        self.block: dict[str, Any] = {
+            "dispatch_ok": ["bob-cli", "sase"],
+            "dispatch": {"enabled": True, "settle_seconds": 60},
+        }
+        self.ledger = Ledger.connect(path, clock=clock, synchronous="OFF")
+
+    @property
+    def config(self) -> BobSaseConfig:
+        return parse_config(self.block, source="test")
+
+    def desk(self) -> LaunchDesk:
+        return LaunchDesk(
+            ledger=self.ledger,
+            bob=self.vault,
+            directory=self.directory,
+            config=self.config,
+            beads=self.beads,
+            gates=self.gates,
+            launcher=self.launcher,
+        )
+
+    def intake(self, *, advance: float = 60) -> None:
+        self.clock.advance(seconds=advance)
+        run_intake(
+            ledger=self.ledger,
+            bob=self.vault,
+            directory=self.directory,
+            config=self.config,
+        )
+
+    def draft_and_claim(self) -> None:
+        kw: dict[str, Any] = {
+            "ledger": self.ledger,
+            "bob": self.vault,
+            "directory": self.directory,
+            "config": self.config,
+            "beads": self.beads,
+        }
+        run_draft(**kw)
+        run_claim(**kw)
+
+    def claim(self, *titles: str, path: str = "bob.md") -> list[Request]:
+        """Settle, reserve, draft, and claim one request per title."""
+        self.intake(advance=0)
+        self.vault.add(path, *(tagged(title) for title in titles))
+        self.intake()
+        self.intake()
+        self.draft_and_claim()
+        claimed = self.ledger.requests(S.CLAIMED)
+        assert len(claimed) == len(titles)
+        return list(claimed)
+
+    def gates_stage(self, *, advance: float = 60) -> Counter[str]:
+        self.clock.advance(seconds=advance)
+        return Counter(
+            run_gates(
+                ledger=self.ledger,
+                bob=self.vault,
+                directory=self.directory,
+                config=self.config,
+                beads=self.beads,
+                gates=self.gates,
+                launcher=self.launcher,
+            )
+        )
+
+    def gated(self, *titles: str) -> list[Request]:
+        self.claim(*titles)
+        self.gates_stage()
+        return list(self.ledger.requests(S.GATED))
+
+    def answer(self, option: str, gate_id: str = GATE) -> GateOutcome:
+        if self.gates.state(gate_id) == "pending":
+            self.gates.answer(gate_id)
+        return self.desk().answer(option, gate_id)
+
+    def request(self, bead_id: str = "bob-cli-1") -> Request:
+        found = self.ledger.request_for_bead(bead_id)
+        assert found is not None
+        return found
+
+    def task(self, index: int = 0) -> Task:
+        return self.vault.task("bob.md", index)
+
+
+@pytest.fixture
+def h(tmp_path: Path) -> Iterator[Harness]:
+    harness = Harness(tmp_path / "dispatch.sqlite", Clock())
+    yield harness
+    harness.ledger.close()
+
+
+# --------------------------------------------------------------------------- #
+# The gate spec
+# --------------------------------------------------------------------------- #
+
+
+def _member(bead: str = "sase-x7", **changes: Any) -> GateMember:
+    values: dict[str, Any] = {
+        "bead_id": bead,
+        "title": "Water the plants",
+        "project": "Bob CLI",
+        "visibility": "private",
+        "size": "medium",
+    }
+    values.update(changes)
+    return GateMember(**values)
+
+
+def test_a_single_gate_names_its_bead_title_and_destination() -> None:
+    spec = gate_spec("bob-launch-sase-x7", [_member()], command_script=str)
+    assert spec["kind"] == "custom"
+    assert spec["request_id"] == "bob-launch-sase-x7"
+    assert "gate_timeout_seconds" not in spec
+    presentation = spec["presentation"]
+    assert presentation["title"] == "Launch sase-x7?"
+    assert presentation["notes"] == ["Water the plants", "→ Bob CLI 🔒 · medium"]
+    assert [option["id"] for option in spec["options"]] == ["launch", "drop"]
+    assert [option["label"] for option in spec["options"]] == ["Launch", "Drop"]
+    assert spec["query"] == "launch OR drop"
+    assert spec["primary_branch"] == ["launch"]
+    scripts = {r["path"]: r["content"] for r in spec["resources"]}
+    assert scripts == {
+        "commands/launch": command_body("launch", "bob-launch-sase-x7"),
+        "commands/drop": command_body("drop", "bob-launch-sase-x7"),
+    }
+    assert spec["payload"] == {"source": "bob_dispatch", "beads": ["sase-x7"]}
+
+
+def test_a_public_destination_shows_the_globe() -> None:
+    assert _member(visibility="public").destination == "→ Bob CLI 🌐 · medium"
+    assert _member(visibility="unknown").destination == "→ Bob CLI · medium"
+
+
+def test_a_batch_gate_lists_each_bead() -> None:
+    members = [_member("sase-a"), _member("sase-b", title="Fix the fence")]
+    spec = gate_spec(batch_gate_id(["sase-b", "sase-a"]), members, command_script=str)
+    assert spec["presentation"]["title"] == "Launch 2 agent requests?"
+    assert spec["presentation"]["notes"] == [
+        "sase-a · Water the plants → Bob CLI 🔒 · medium",
+        "sase-b · Fix the fence → Bob CLI 🔒 · medium",
+    ]
+    assert batch_gate_id(["sase-a", "sase-b"]) == batch_gate_id(["sase-b", "sase-a"])
+    assert batch_gate_id(["sase-a"]) != batch_gate_id(["sase-a", "sase-b"])
+
+
+def test_gate_ids_number_restages() -> None:
+    assert gate_id_for("sase-x7") == "bob-launch-sase-x7"
+    assert gate_id_for("sase-x7", 1) == "bob-launch-sase-x7-2"
+    assert gate_id_for("sase-x7", 2) == "bob-launch-sase-x7-3"
+
+
+def test_a_gate_needs_a_member() -> None:
+    with pytest.raises(ValueError, match="at least one"):
+        gate_spec("bob-launch-x", [], command_script=str)
+
+
+# --------------------------------------------------------------------------- #
+# Staging
+# --------------------------------------------------------------------------- #
+
+
+def test_one_gate_per_claimed_request_and_restaging_is_a_no_op(h: Harness) -> None:
+    h.claim("Water the plants", "Fix the fence")
+    counts = h.gates_stage()
+    assert counts["gated"] == 2 and counts["notes"] == 2
+    assert sorted(h.gates.pending()) == [GATE, "bob-launch-bob-cli-2"]
+    assert h.gates.title(GATE) == "Launch bob-cli-1?"
+    title = h.beads.get("bob-cli-1").title
+    assert title in ("Water the plants", "Fix the fence")
+    assert h.gates.notes(GATE) == [title, "→ bob-cli 🔒 · medium"]
+    request = h.request()
+    assert request.state is S.GATED and request.gate_request_id == GATE
+    assert request.gates_staged == 1 and request.gate_state == "pending"
+    assert (request.note_state, request.note_reason) == ("needs_you", "launch")
+    assert h.vault.note("bob-cli-1") == ("needs_you", "launch")
+    # Later ticks change nothing: no second gate, no note rewrite.
+    before = list(h.gates.creates)
+    h.vault.calls.clear()
+    assert h.gates_stage() == Counter()
+    assert h.gates.creates == before
+    assert h.vault.calls == []
+    assert h.launcher.submits == []
+
+
+def test_more_new_claims_than_the_threshold_share_one_batch_gate(h: Harness) -> None:
+    h.block["dispatch"]["batch_gate_over"] = 2
+    h.claim("One", "Two", "Three")
+    counts = h.gates_stage()
+    assert counts["gated"] == 3
+    (gate_id,) = h.gates.pending()
+    assert gate_id == batch_gate_id(["bob-cli-1", "bob-cli-2", "bob-cli-3"])
+    assert h.gates.title(gate_id) == "Launch 3 agent requests?"
+    assert {r.gate_request_id for r in h.ledger.requests(S.GATED)} == {gate_id}
+
+
+def test_a_failed_gate_create_is_retried_by_the_next_tick(h: Harness) -> None:
+    h.claim("Water the plants")
+    h.gates.fail_create = True
+    counts = h.gates_stage()
+    # Staging failed, and so did the same tick's repair of the missing gate.
+    assert counts["deferred"] == 2
+    # Recorded first: the request is gated, its gate is missing.
+    assert h.request().state is S.GATED and h.gates.state(GATE) == "missing"
+    h.gates.fail_create = False
+    h.gates_stage()
+    assert h.gates.pending() == [GATE]
+    assert h.request().gates_staged == 1
+
+
+def test_a_claimed_request_whose_bead_vanished_is_held(h: Harness) -> None:
+    h.claim("Water the plants")
+    h.beads.get("bob-cli-1").status = "closed"
+    counts = h.gates_stage()
+    assert counts["held"] == 1 and counts["gated"] == 0
+    assert h.request().reason == CHANGED
+    assert h.vault.note("bob-cli-1") == ("held", CHANGED)
+
+
+def test_a_bead_store_outage_defers_staging(h: Harness) -> None:
+    h.claim("Water the plants")
+    h.beads.fail_ops = True
+    assert h.gates_stage()["deferred"] == 1
+    assert h.request().state is S.CLAIMED
+    h.beads.fail_ops = False
+    assert h.gates_stage()["gated"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# Launch
+# --------------------------------------------------------------------------- #
+
+
+def test_launch_rechecks_then_submits_and_queues_the_note(h: Harness) -> None:
+    h.gated("Water the plants")
+    h.vault.calls.clear()
+    outcome = h.answer("launch")
+    assert outcome == GateOutcome("ok", "launched 1")
+    assert h.launcher.submits == [(BOB_CLI, "bob-cli-1")]
+    request = h.request()
+    assert request.state is S.LAUNCHING and not request.approved
+    assert request.launch_proc_id == "proc-1" and request.acknowledged
+    assert request.launch_attempts == 1 and request.gate_state == "closed"
+    assert h.vault.note("bob-cli-1") == ("queued", "")
+    # The writer probe replays the anchor: a no-op write on the claimed line.
+    anchors = [call for call in h.vault.calls if call[0] == "anchor"]
+    assert len(anchors) == 1
+    assert h.task().pickups == 1 and h.task().mode is None
+
+
+def test_a_double_submit_launches_once(h: Harness) -> None:
+    h.gated("Water the plants")
+    assert h.answer("launch").status == "ok"
+    again = h.desk().answer("launch", GATE)
+    assert again.status == "refused"
+    assert "nothing changed" in again.detail
+    assert h.launcher.submits == [(BOB_CLI, "bob-cli-1")]
+    # Drop after Launch changes nothing either.
+    assert h.desk().answer("drop", GATE).status == "refused"
+    assert h.request().state is S.LAUNCHING
+
+
+def test_later_ticks_never_relaunch_an_acknowledged_launch(h: Harness) -> None:
+    h.gated("Water the plants")
+    h.answer("launch")
+    for _ in range(3):
+        h.gates_stage()
+    assert len(h.launcher.submits) == 1
+
+
+def test_a_crash_after_the_submit_leaves_it_unacknowledged(h: Harness) -> None:
+    h.gated("Water the plants")
+    h.launcher.fail_next = True
+    outcome = h.answer("launch")
+    assert outcome.status == "failed"
+    assert "nothing relaunches" in outcome.detail
+    request = h.request()
+    assert request.state is S.LAUNCHING
+    assert request.launch_submitted_at is not None and not request.acknowledged
+    # Harvest's to resolve: no tick relaunches it blindly.
+    for _ in range(3):
+        h.gates_stage()
+    assert len(h.launcher.submits) == 1
+    assert h.request().state is S.LAUNCHING
+
+
+def test_a_crash_before_the_ack_is_recorded_never_relaunches(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h.gated("Water the plants")
+    real = h.ledger.annotate
+
+    def crash_on_ack(request_id: str, **values: Any) -> Request:
+        if "launch_proc_id" in values:
+            raise RuntimeError("crashed before the acknowledgement")
+        return real(request_id, **values)
+
+    monkeypatch.setattr(h.ledger, "annotate", crash_on_ack)
+    with pytest.raises(RuntimeError):
+        h.answer("launch")
+    monkeypatch.undo()
+    request = h.request()
+    assert request.state is S.LAUNCHING
+    assert request.launch_submitted_at is not None and not request.acknowledged
+    h.gates_stage()
+    assert len(h.launcher.submits) == 1
+
+
+def _drift(h: Harness, kind: str) -> None:
+    task = h.task()
+    if kind == "paused":
+        h.block["dispatch"]["enabled"] = False
+    elif kind == "tripped":
+        h.ledger.trip("duplicate launch")
+    elif kind == "cap":
+        h.block["dispatch"]["daily_cap"] = 0
+    elif kind == "backlog":
+        h.vault.agent_states = ["review"] * 8
+    elif kind == "closed":
+        task.closed = True
+    elif kind == "unlinked":
+        task.links.clear()
+    elif kind == "vanished":
+        h.vault.notes["bob.md"].remove(task)
+    elif kind == "rerouted":
+        h.vault.chains["bob.md"][0]["sase_project"] = "sase"
+    elif kind == "not_dispatchable":
+        h.block["dispatch_ok"] = ["sase"]
+    elif kind == "went_public":
+        h.directory.stores["bob-cli"] = PUBLIC
+    elif kind == "blocked":
+        task.lane = "blocked"
+    elif kind == "not_writer":
+        h.vault.writer_ok = False
+    elif kind == "bead_closed":
+        h.beads.get("bob-cli-1").status = "closed"
+    elif kind == "bead_running":
+        h.beads.get("bob-cli-1").status = "in_progress"
+    elif kind == "bead_fields":
+        h.beads.get("bob-cli-1").fields["generation"] = "2"
+    else:  # pragma: no cover - a typo in the parametrize list
+        raise AssertionError(kind)
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason"),
+    [
+        ("paused", PAUSED),
+        ("tripped", PAUSED),
+        ("cap", DAILY_CAP),
+        ("backlog", REVIEW_BACKLOG),
+        ("closed", TASK_CLOSED),
+        ("unlinked", CHANGED),
+        ("vanished", CHANGED),
+        ("rerouted", CHANGED),
+        ("not_dispatchable", CHANGED),
+        ("went_public", CHANGED),
+        ("blocked", CHANGED),
+        ("not_writer", NOT_WRITER),
+        ("bead_closed", CHANGED),
+        ("bead_running", CHANGED),
+        ("bead_fields", CHANGED),
+    ],
+)
+def test_each_drift_class_holds_and_launches_nothing(
+    h: Harness, kind: str, reason: str
+) -> None:
+    h.gated("Water the plants")
+    _drift(h, kind)
+    outcome = h.answer("launch")
+    assert outcome.status == "refused"
+    assert outcome.detail == f"nothing launched: bob-cli-1 held ({reason})"
+    assert h.launcher.submits == []
+    request = h.request()
+    assert request.state is S.HELD and request.reason == reason
+    assert request.launch_submitted_at is None
+    if kind != "not_writer":
+        assert h.vault.note("bob-cli-1") == ("held", reason)
+
+
+def test_a_tampered_request_digest_holds(h: Harness) -> None:
+    h.gated("Water the plants")
+    conn = h.ledger._conn  # test-only: corrupt the stored digest
+    conn.execute("UPDATE requests SET digest12 = 'ffffffffffff'")
+    assert h.answer("launch").detail == "nothing launched: bob-cli-1 held (changed)"
+    assert h.launcher.submits == []
+
+
+def test_a_writer_probe_race_holds_as_changed(h: Harness) -> None:
+    h.gated("Water the plants")
+    h.vault.fail_next["anchor"] = "digest_mismatch"
+    assert h.answer("launch").detail == "nothing launched: bob-cli-1 held (changed)"
+
+
+def test_a_busy_vault_at_the_recheck_leaves_the_launch_for_the_tick(
+    h: Harness,
+) -> None:
+    h.gated("Water the plants")
+    h.vault.fail_next["anchor"] = "lock_busy"
+    outcome = h.answer("launch")
+    assert outcome == GateOutcome("ok", "launched 0; queued 1 for the next ticks")
+    assert h.request().approved
+    counts = h.gates_stage()
+    assert counts["launched"] == 1
+    assert h.launcher.submits == [(BOB_CLI, "bob-cli-1")]
+
+
+def test_the_launch_cap_starts_some_now_and_the_rest_next_ticks(h: Harness) -> None:
+    h.block["dispatch"].update(batch_gate_over=2, tick_launch_cap=2)
+    h.gated("One", "Two", "Three", "Four", "Five")
+    (gate_id,) = h.gates.pending()
+    outcome = h.answer("launch", gate_id)
+    assert outcome == GateOutcome("ok", "launched 2; queued 3 for the next ticks")
+    assert len(h.launcher.submits) == 2
+    approved = [r for r in h.ledger.requests(S.LAUNCHING) if r.approved]
+    assert len(approved) == 3
+    # Approved and waiting reads as Queued.
+    assert {h.vault.note(r.bead_id or "")[0] for r in approved} == {"queued"}
+    assert h.gates_stage()["launched"] == 2
+    assert h.gates_stage()["launched"] == 1
+    assert h.gates_stage()["launched"] == 0
+    assert sorted(bead for _, bead in h.launcher.submits) == [
+        f"bob-cli-{n}" for n in range(1, 6)
+    ]
+
+
+def test_an_approved_launch_that_drifts_before_its_tick_is_held(h: Harness) -> None:
+    h.block["dispatch"].update(batch_gate_over=1, tick_launch_cap=1)
+    h.gated("One", "Two")
+    (gate_id,) = h.gates.pending()
+    assert h.answer("launch", gate_id).detail == (
+        "launched 1; queued 1 for the next ticks"
+    )
+    h.vault.task("bob.md", 1).closed = True
+    counts = h.gates_stage()
+    assert counts["held"] == 1 and counts["launched"] == 0
+    assert h.request("bob-cli-2").reason == TASK_CLOSED
+
+
+def test_a_partial_batch_launch_reports_what_held(h: Harness) -> None:
+    h.block["dispatch"]["batch_gate_over"] = 1
+    h.gated("One", "Two")
+    (gate_id,) = h.gates.pending()
+    h.vault.task("bob.md", 1).closed = True
+    outcome = h.answer("launch", gate_id)
+    assert outcome == GateOutcome("partial", "launched 1; held bob-cli-2")
+
+
+# --------------------------------------------------------------------------- #
+# Drop
+# --------------------------------------------------------------------------- #
+
+
+def test_drop_closes_the_bead_and_never_touches_the_task_line(h: Harness) -> None:
+    h.gated("Water the plants")
+    line_before = h.vault.record("bob.md", h.task())
+    h.vault.calls.clear()
+    outcome = h.answer("drop")
+    assert outcome == GateOutcome("ok", "dropped bob-cli-1")
+    bead = h.beads.get("bob-cli-1")
+    assert bead.status == "closed" and bead.resolution == "canceled"
+    assert bead.close_reason == DROP_CLOSE_REASON
+    request = h.request()
+    assert request.state is S.DROPPED and request.bead_settled == "closed"
+    assert request.gate_state == "closed"
+    assert h.vault.note("bob-cli-1") == ("dropped", "")
+    # Only the note changed: the tag stays consumed and the line is untouched.
+    assert [call[0] for call in h.vault.writes()] == ["update"]
+    assert h.vault.record("bob.md", h.task()) == line_before
+    assert h.launcher.submits == []
+    h.gates_stage()
+    assert h.launcher.submits == [] and h.vault.writes() == [h.vault.calls[0]]
+
+
+def test_a_failed_bead_close_on_drop_is_retried_by_the_tick(h: Harness) -> None:
+    h.gated("Water the plants")
+    h.beads.fail_ops = True
+    outcome = h.answer("drop")
+    assert outcome.status == "partial"
+    assert h.request().bead_settled is None
+    h.beads.fail_ops = False
+    h.gates_stage()
+    assert h.beads.get("bob-cli-1").status == "closed"
+    assert h.request().bead_settled == "closed"
+
+
+# --------------------------------------------------------------------------- #
+# Revoke
+# --------------------------------------------------------------------------- #
+
+
+def test_a_request_held_a_day_is_handed_to_triage(h: Harness) -> None:
+    h.gated("Water the plants")
+    _drift(h, "unlinked")
+    h.answer("launch")
+    assert h.request().state is S.HELD
+    h.gates_stage(advance=23 * 3600)
+    assert h.request().state is S.HELD
+    counts = h.gates_stage(advance=3600)
+    assert counts["revoked"] == 1
+    request = h.request()
+    assert request.state is S.REVOKED and request.reason == TRIAGE_REASON
+    assert request.bead_settled == "ready"
+    assert h.beads.get("bob-cli-1").status == "ready"
+    assert h.vault.note("bob-cli-1") == ("held", TRIAGE_REASON)
+    # The bridge never acts on it again.
+    h.beads.get("bob-cli-1").status = "open"
+    for _ in range(3):
+        h.gates_stage(advance=3600)
+    assert h.beads.get("bob-cli-1").status == "open"
+    assert h.launcher.submits == []
+
+
+def test_revoking_a_gated_request_cancels_its_gate(h: Harness) -> None:
+    h.gated("Water the plants")
+    h.ledger.trip("x")
+    # An intake hold leaves the gate pending: cleanup cancels it.
+    request = h.request()
+    h.ledger.transition(request.request_id, expect=S.GATED, to=S.HELD, reason=CHANGED)
+    counts = h.gates_stage()
+    assert h.gates.state(GATE) == "cancelled"
+    assert h.request().gate_state == "closed"
+    assert h.vault.note("bob-cli-1") == ("held", CHANGED)
+    assert counts["notes"] == 1
+
+
+def test_two_failed_launches_revoke_the_request(h: Harness) -> None:
+    h.gated("Water the plants")
+    request = h.request()
+    for _ in range(2):
+        h.ledger.transition(request.request_id, expect=S.GATED, to=S.LAUNCHING)
+        h.ledger.transition(request.request_id, expect=S.LAUNCHING, to=S.GATED)
+    assert h.request().failure_count == 2
+    counts = h.gates_stage()
+    assert counts["revoked"] == 1
+    assert h.request().state is S.REVOKED
+    assert h.gates.state(GATE) == "cancelled"
+    assert h.beads.get("bob-cli-1").status == "ready"
+
+
+def test_a_revoked_bead_already_taken_is_left_alone(h: Harness) -> None:
+    h.gated("Water the plants")
+    _drift(h, "unlinked")
+    h.answer("launch")
+    h.beads.get("bob-cli-1").status = "in_progress"
+    h.gates_stage(advance=25 * 3600)
+    assert h.beads.get("bob-cli-1").status == "in_progress"
+    assert h.request().bead_settled == "ready"
+
+
+def test_a_held_pre_claim_request_revokes_without_note_or_bead(h: Harness) -> None:
+    h.intake(advance=0)
+    h.vault.add("bob.md", tagged("Water the plants"))
+    h.intake()
+    h.intake()
+    (request,) = h.ledger.requests(S.RESERVED)
+    h.ledger.transition(
+        request.request_id, expect=S.RESERVED, to=S.HELD, reason=CHANGED
+    )
+    h.gates_stage(advance=25 * 3600)
+    revoked = h.ledger.request(request.request_id)
+    assert revoked is not None and revoked.state is S.REVOKED
+    assert h.beads.ops == [] and [c for c in h.vault.calls if c[0] == "update"] == []
+
+
+# --------------------------------------------------------------------------- #
+# Gates that close without effect
+# --------------------------------------------------------------------------- #
+
+
+def test_an_answered_gate_that_took_no_effect_is_restaged(h: Harness) -> None:
+    h.gated("Water the plants")
+    h.gates.answer(GATE)  # its command never got the ledger
+    h.gates_stage()
+    assert h.request().gate_state == "answered"
+    h.gates_stage(advance=RESTAGE_GRACE.total_seconds() - 120)
+    assert h.request().gate_request_id == GATE
+    counts = h.gates_stage(advance=120)
+    assert counts["restaged"] == 1
+    request = h.request()
+    assert request.gate_request_id == "bob-launch-bob-cli-1-2"
+    assert request.gates_staged == 2 and request.gate_state == "pending"
+    assert h.gates.pending() == ["bob-launch-bob-cli-1-2"]
+    assert h.answer("launch", "bob-launch-bob-cli-1-2").status == "ok"
+
+
+def test_a_request_out_of_gates_is_held(h: Harness) -> None:
+    h.gated("Water the plants")
+    for n in range(MAX_GATES):
+        gate_id = h.request().gate_request_id or ""
+        h.gates.answer(gate_id)
+        h.gates_stage()
+        h.gates_stage(advance=RESTAGE_GRACE.total_seconds())
+        if n < MAX_GATES - 1:
+            assert h.request().gates_staged == n + 2
+    request = h.request()
+    assert request.state is S.HELD and request.reason == GATE_CLOSED
+    assert h.vault.note("bob-cli-1") == ("held", GATE_CLOSED)
+
+
+def test_a_command_waiting_for_the_tick_still_lands(h: Harness) -> None:
+    """A gate answered while the tick holds the lock: no restage, then launch."""
+    h.gated("Water the plants")
+    h.gates.answer(GATE)
+    h.gates_stage()
+    assert h.request().gate_state == "answered"
+    outcome = h.desk().answer("launch", GATE)
+    assert outcome.status == "ok"
+    h.gates_stage(advance=RESTAGE_GRACE.total_seconds())
+    assert h.gates.creates.count("bob-launch-bob-cli-1-2") == 0
+
+
+# --------------------------------------------------------------------------- #
+# Notes
+# --------------------------------------------------------------------------- #
+
+
+def test_desired_note_states() -> None:
+    def req(state: LedgerState, reason: str | None = None) -> Any:
+        class R:
+            pass
+
+        r = R()
+        r.state, r.reason = state, reason  # type: ignore[attr-defined]
+        return r
+
+    assert desired_note(req(S.GATED)) == ("needs_you", "launch")
+    assert desired_note(req(S.LAUNCHING)) == ("queued", None)
+    assert desired_note(req(S.HELD, "changed")) == ("held", "changed")
+    assert desired_note(req(S.REVOKED, TRIAGE_REASON)) == ("held", TRIAGE_REASON)
+    assert desired_note(req(S.DROPPED)) == ("dropped", None)
+    assert desired_note(req(S.CLAIMED)) is None
+    assert desired_note(req(S.LAUNCHED)) is None
+
+
+def test_not_writer_at_the_note_write_stops_the_stage(h: Harness) -> None:
+    h.claim("Water the plants")
+    h.vault.writer_ok = False
+    with pytest.raises(NotWriterError):
+        h.gates_stage()
+    # The gate was staged; the note write is retried once the pin is back.
+    assert h.request().note_state == "claimed"
+    h.vault.writer_ok = True
+    assert h.gates_stage()["notes"] == 1
+
+
+def test_a_missing_agent_note_stops_note_writes(h: Harness) -> None:
+    h.claim("Water the plants")
+    del h.vault.claims["bob-cli-1"]
+    h.gates_stage()
+    assert h.request().note_state is None
+    h.vault.calls.clear()
+    h.gates_stage()
+    assert [c for c in h.vault.calls if c[0] == "update"] == []
+
+
+def test_a_busy_note_write_is_retried(h: Harness) -> None:
+    h.claim("Water the plants")
+    h.vault.fail_next["update"] = "lock_busy"
+    assert h.gates_stage()["deferred"] == 1
+    assert h.request().note_state == "claimed"
+    assert h.gates_stage()["notes"] == 1
+
+
+def test_a_failed_gate_cancel_is_retried(h: Harness) -> None:
+    h.gated("Water the plants")
+    request = h.request()
+    h.ledger.transition(request.request_id, expect=S.GATED, to=S.HELD, reason=CHANGED)
+
+    def broken(request_id: str, *, reason: str) -> bool:
+        raise launch_gate.SaseApiError("gate_cancel")
+
+    real = h.gates.cancel
+    h.gates.cancel = broken  # type: ignore[method-assign]
+    assert h.gates_stage()["deferred"] == 1
+    assert h.request().gate_state == "pending"
+    h.gates.cancel = real  # type: ignore[method-assign]
+    h.gates_stage()
+    assert h.request().gate_state == "closed"
+
+
+def test_a_gate_state_outage_defers_repair(h: Harness) -> None:
+    h.gated("Water the plants")
+
+    def broken(request_id: str) -> Any:
+        raise launch_gate.SaseApiError("gate_state")
+
+    h.gates.state = broken  # type: ignore[method-assign]
+    assert h.gates_stage()["deferred"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# The gate command
+# --------------------------------------------------------------------------- #
+
+
+def _answer(h: Harness, option: str, **kwargs: Any) -> GateOutcome:
+    return answer_gate(
+        option,
+        GATE,
+        config=h.config,
+        bob=h.vault,
+        directory=h.directory,
+        beads=h.beads,
+        gates=h.gates,
+        launcher=h.launcher,
+        clock=h.clock,
+        **kwargs,
+    )
+
+
+@pytest.fixture
+def hosted(monkeypatch: pytest.MonkeyPatch) -> Iterator[Harness]:
+    """A harness on this host's own ledger path (what a gate command opens)."""
+    path = ledger_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    harness = Harness(path, Clock())
+    yield harness
+    harness.ledger.close()
+
+
+def test_answer_gate_launches_under_the_lock(hosted: Harness) -> None:
+    hosted.gated("Water the plants")
+    hosted.gates.answer(GATE)
+    assert _answer(hosted, "launch") == GateOutcome("ok", "launched 1")
+    assert hosted.launcher.submits == [(BOB_CLI, "bob-cli-1")]
+
+
+def test_answer_gate_reports_busy_when_the_tick_keeps_the_lock(
+    hosted: Harness,
+) -> None:
+    hosted.gated("Water the plants")
+    with writer_lock():
+        outcome = _answer(hosted, "launch", wait_seconds=0.3)
+    assert outcome.status == "busy" and "nothing changed" in outcome.detail
+    assert hosted.request().state is S.GATED
+    assert hosted.launcher.submits == []
+
+
+def test_answer_gate_on_a_host_without_a_ledger_refuses() -> None:
+    outcome = answer_gate("launch", GATE, config=parse_config(None, source="t"))
+    assert outcome.status == "refused"
+    assert "no dispatch ledger" in outcome.detail
+    assert not ledger_path().exists()
+
+
+def test_answer_gate_refuses_an_unknown_option() -> None:
+    outcome = answer_gate("explode", GATE)
+    assert outcome == GateOutcome("refused", "nothing changed: unknown gate option")
+
+
+def test_answer_gate_reports_a_ledger_error(hosted: Harness) -> None:
+    hosted.ledger._conn.execute("PRAGMA user_version = 99")
+    outcome = _answer(hosted, "launch")
+    assert outcome == GateOutcome(
+        "failed", "the dispatch ledger refused (LedgerSchemaError)"
+    )
+
+
+def test_gate_command_prints_one_json_line_and_exits_zero(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("sys.stdin", _Stdin("{}"))
+    assert gate_command("launch", GATE) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "refused" and set(out) == {"status", "detail"}
+
+    def boom(*args: Any, **kwargs: Any) -> GateOutcome:
+        raise RuntimeError("secret vault text")
+
+    monkeypatch.setattr(launch_gate, "answer_gate", boom)
+    assert gate_command("launch", GATE) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "failed"
+    assert "secret" not in out["detail"] and "RuntimeError" in out["detail"]
+
+
+class _Stdin:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def read(self) -> str:
+        return self.text
+
+
+def test_outputs_carry_no_vault_text(h: Harness) -> None:
+    """Gate details, counts, and the ledger name beads, never task text."""
+    h.gated("Water the SECRET plants")
+    _drift(h, "unlinked")
+    outcome = h.answer("launch")
+    assert "SECRET" not in json.dumps(outcome.to_json())
+    dump = "\n".join(str(tuple(row)) for row in h.ledger._conn.iterdump())
+    assert "SECRET" not in dump

@@ -191,10 +191,40 @@ class Request:
     created_at: datetime
     state_since: datetime
     updated_at: datetime
+    #: Launch gates staged so far (schema v2 and later).
+    gates_staged: int = 0
+    #: ``pending``, ``answered``, or ``closed``; ``None`` before any gate.
+    gate_state: str | None = None
+    #: When a launch was handed to sase; set before the call returns.
+    launch_submitted_at: datetime | None = None
+    #: The launch acknowledgement: sase's proc ID, and when it was recorded.
+    launch_proc_id: str | None = None
+    launch_acked_at: datetime | None = None
+    #: The agent-note state and reason last written; ``None``: no note yet.
+    note_state: str | None = None
+    note_reason: str | None = None
+    #: What the bridge last did to the bead: ``closed`` or ``ready``.
+    bead_settled: str | None = None
 
     @property
     def is_terminal(self) -> bool:
         return self.state in TERMINAL_STATES
+
+    @property
+    def has_note(self) -> bool:
+        """A claim wrote this request's agent note."""
+        return self.note_state is not None
+
+    @property
+    def approved(self) -> bool:
+        """Launch approved at its gate, but not yet handed to sase."""
+        return self.state is LedgerState.LAUNCHING and (
+            self.launch_submitted_at is None
+        )
+
+    @property
+    def acknowledged(self) -> bool:
+        return self.launch_acked_at is not None
 
     @property
     def external_ref(self) -> str:
@@ -231,6 +261,14 @@ class Request:
             created_at=when(row["created_at"]),
             state_since=when(row["state_since"]),
             updated_at=when(row["updated_at"]),
+            gates_staged=row["gates_staged"],
+            gate_state=row["gate_state"],
+            launch_submitted_at=maybe_when(row["launch_submitted_at"]),
+            launch_proc_id=row["launch_proc_id"],
+            launch_acked_at=maybe_when(row["launch_acked_at"]),
+            note_state=row["note_state"],
+            note_reason=row["note_reason"],
+            bead_settled=row["bead_settled"],
         )
 
 

@@ -139,6 +139,28 @@ The macro passes `--agent`, `--run`, `--state`, and, when the return block has t
 `{"no_evidence": "<reason>"}`), and `--event`. bob allows a terminal state to move to
 another terminal state, and refuses a move back to an active one (`state_regression`).
 
+### Dispatch updates
+
+The launch gate (`BobClient.dispatch_update`) keeps a claimed note's dispatch state in
+step with the ledger:
+
+```bash
+bob agents update --agent <bead> --run <request-id> --state <state> \
+  --reason <reason or ""> --request <request-id> --origin dispatch -f json
+```
+
+- `--state` is `needs_you`, `queued`, `held`, or `dropped`. Only `--origin dispatch`
+  may write them, and it is pinned to `agents.writer` (`not_writer` elsewhere).
+- `--reason` is always passed: an empty one clears the reason (at most 60 characters).
+- `--request` orders generations: an update for another request is an older
+  generation, answered with `stale_run: true` and no state change.
+- A note that does not exist exits 2 (`agent_note_missing`); the launch gate then stops
+  writing it.
+
+The launch gate also probes the writer pin with a no-op `bob agents anchor` replay of
+the claimed line, passing the line's current `intent_digest`, `note_revision`, and
+`occurrence`: an anchored line answers `changed: false` and writes nothing.
+
 ## Anchor results
 
 - **Required:** `locator` (`path#^block-id` after the write) and `block_id`.

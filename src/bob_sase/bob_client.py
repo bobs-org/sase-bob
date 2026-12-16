@@ -358,6 +358,28 @@ class BobClient:
         data, version = self._run_json("agents anchor", args)
         return AnchorResult.from_json(data, version)
 
+    def dispatch_update(
+        self,
+        *,
+        agent: str,
+        request: str,
+        state: str,
+        reason: str | None = None,
+    ) -> UpdateResult:
+        """``bob agents update --origin dispatch``: one dispatch-state write.
+
+        Writes the claimed note's reserved state (``needs_you``, ``queued``,
+        ``held``, ``dropped``) and its reason, for the request the note was
+        claimed for (whose ID is also the note's run). ``reason=None`` clears
+        the reason. Pinned to bob's ``agents.writer`` host; an update for
+        another request is an older generation and never regresses the note.
+        """
+        args = ["--agent", agent, "--run", request, "--state", state]
+        args += ["--reason", reason or "", "--request", request]
+        args += ["--origin", DISPATCH_ORIGIN]
+        data, version = self._run_json("agents update", args)
+        return UpdateResult.from_json(data, version)
+
     def refuse(
         self,
         *,

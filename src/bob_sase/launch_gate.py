@@ -1,0 +1,917 @@
+"""The launch gate: a human "Launch <bead>?" gate is the only launch authority.
+
+This is the dispatch tick's fourth stage (:mod:`bob_sase.tick`). It runs on
+every tick, whatever the intake switch says, and it is the only place a
+dispatch request becomes a running worker:
+
+1. **Stage.** Each ``claimed`` request gets one ``custom`` gate whose request
+   ID is ``bob-launch-<bead>`` (so creating it again is a no-op), titled
+   ``Launch <bead>?``, whose body is the task title as stored in the bead and
+   ``→ <project> 🔒|🌐 · <size>``. Its options are **Launch** and **Drop**,
+   and it has no timeout. When one tick finds more than
+   ``dispatch.batch_gate_over`` new claims, they share one batch gate
+   (``Launch <n> agent requests?``) instead. The ledger records the gate
+   *before* it is created (``gated``), so a crash leaves a missing gate the
+   next tick creates; the agent note moves to ``needs_you`` (reason
+   ``launch``).
+2. **Launch** (the gate's command, :func:`gate_command`). It runs in whichever
+   process answers the gate, exits 0 on every path, and prints one JSON
+   ``{"status": "ok|refused|busy|partial|failed", "detail": …}``. Under the
+   ledger lock it compare-and-sets ``gated -> launching`` (a second answer is
+   a no-op), then re-checks every request at execution: its generation and
+   bead, its route and destination, store visibility and ``dispatch_ok``, the
+   caps, that the task is still open, and that this host is bob's writer (a
+   no-op ``anchor`` replay). Drift holds it (``Held · changed``) and nothing
+   launches; otherwise it calls ``submit_task_launch_for_project`` and
+   records the proc as the acknowledgement. At most
+   ``dispatch.tick_launch_cap`` start at once; the rest stay approved
+   (``launching``) and the next ticks start them after the same re-check. An
+   exception after the launch was handed to sase leaves it unacknowledged;
+   harvest resolves it and nothing ever relaunches blindly.
+3. **Drop.** The bead closes (``canceled``, "dropped from the launch gate"),
+   the request and its note become ``dropped``, and the task line is never
+   touched again.
+4. **Revoke.** A request held ``dispatch.held_revoke_hours``, or with
+   ``dispatch.max_failed_launches`` failed launches, loses bridge authority:
+   its gate is cancelled, it becomes ``revoked``, its note ``Held · handed to
+   triage``, and its bead moves to ``ready`` so TaskTriage raises its normal
+   gate. This is the only path that sets ``ready``; the bridge never acts on
+   that bead again.
+
+Every effect outside the ledger (a gate, a bead close, a bead hand-off, a note
+state) is recorded in the ledger after it happens and retried by the next
+tick until it is, so a crash at any point converges.
+
+Nothing here puts vault text in the ledger, the counts, or a command's
+output; the gate body carries only the bead's title (the snapshot title).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Any, Final, Literal, Protocol
+
+from bob_sase.config import BobSaseConfig
+from bob_sase.draft import GONE_CODES, DispatchBob
+from bob_sase.errors import BobCommandError
+from bob_sase.intake import (
+    CHANGED,
+    UNREVIEWED_STATES,
+    Directory,
+    NotWriterError,
+)
+from bob_sase.ledger import (
+    Clock,
+    Ledger,
+    LedgerBusyError,
+    LedgerError,
+    LedgerState,
+    Request,
+    ledger_path,
+    open_ledger,
+)
+from bob_sase.models import AgentRequest, UpdateResult
+from bob_sase.sase_api import (
+    BeadRecord,
+    Beads,
+    Gates,
+    Launcher,
+    SaseApiError,
+)
+from bob_sase.scan import recheck_destination
+from bob_sase.task_types import BOB_TASK_TYPE
+
+S = LedgerState
+
+#: Launch gate request IDs: ``bob-launch-<bead>``, then ``-2``, ``-3`` …
+GATE_PREFIX: Final = "bob-launch-"
+BATCH_PREFIX: Final = "bob-launch-batch-"
+LAUNCH: Final = "launch"
+DROP: Final = "drop"
+OPTIONS: Final = (LAUNCH, DROP)
+GATE_QUERY: Final = "launch OR drop"
+COMMAND_PATHS: Final[Mapping[str, str]] = {
+    option: f"commands/{option}" for option in OPTIONS
+}
+GATE_SENDER: Final = "bob-dispatch"
+GATE_ICON: Final = "🤖"
+LOCK_ICON: Final[Mapping[str, str]] = {"private": "🔒", "public": "🌐"}
+
+#: Agent-note states and reasons this stage writes.
+NEEDS_YOU: Final = "needs_you"
+QUEUED: Final = "queued"
+HELD_NOTE: Final = "held"
+DROPPED_NOTE: Final = "dropped"
+LAUNCH_REASON: Final = "launch"
+TRIAGE_REASON: Final = "handed to triage"
+DROP_CLOSE_REASON: Final = "dropped from the launch gate"
+#: Hold reasons the launch re-check writes (``changed`` is drift).
+TASK_CLOSED: Final = "task closed"
+REVIEW_BACKLOG: Final = "review backlog"
+DAILY_CAP: Final = "daily cap"
+PAUSED: Final = "dispatch paused"
+NOT_WRITER: Final = "not writer"
+GATE_CLOSED: Final = "gate closed"
+
+#: bob lanes that mean the task is no longer open.
+CLOSED_LANES: Final = frozenset({"done", "cancelled"})
+#: A request gets at most this many gates; a last one that closes with no
+#: effect holds it instead.
+MAX_GATES: Final = 3
+#: An answered gate whose request is still ``gated`` (its command stayed busy
+#: or failed) is replaced after this long.
+RESTAGE_GRACE: Final = timedelta(minutes=5)
+#: How long a gate command waits for a running tick to release the ledger.
+LOCK_WAIT_SECONDS: Final = 90.0
+
+Status = Literal["ok", "refused", "busy", "partial", "failed"]
+STATUSES: Final[tuple[Status, ...]] = ("ok", "refused", "busy", "partial", "failed")
+#: Every count this stage adds to the tick's (``held`` and ``deferred`` are
+#: shared with intake).
+GATE_COUNT_KEYS: Final = (
+    "gated",
+    "restaged",
+    "launched",
+    "unacked",
+    "dropped",
+    "revoked",
+    "notes",
+)
+
+
+class GateBob(DispatchBob, Protocol):
+    """The ``bob`` verbs the launch gate calls."""
+
+    def dispatch_update(
+        self, *, agent: str, request: str, state: str, reason: str | None = None
+    ) -> UpdateResult: ...
+
+
+# --------------------------------------------------------------------------- #
+# The gate spec
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class GateMember:
+    """What a launch gate shows for one request: bead ID, title, destination."""
+
+    bead_id: str
+    title: str
+    project: str
+    visibility: str
+    size: str
+
+    @property
+    def destination(self) -> str:
+        lock = LOCK_ICON.get(self.visibility, "")
+        where = f"{self.project} {lock}".rstrip()
+        return f"→ {where} · {self.size}"
+
+    @classmethod
+    def of(cls, request: Request, bead: BeadRecord) -> GateMember:
+        assert request.bead_id is not None
+        return cls(
+            bead_id=request.bead_id,
+            title=bead.title or request.bead_id,
+            project=request.destination.name,
+            visibility=request.visibility,
+            size=bead.size or "medium",
+        )
+
+
+def gate_id_for(bead_id: str, staged: int = 0) -> str:
+    """The request ID of a request's next per-request gate."""
+    base = f"{GATE_PREFIX}{bead_id}"
+    return base if staged == 0 else f"{base}-{staged + 1}"
+
+
+def batch_gate_id(bead_ids: Iterable[str]) -> str:
+    """One batch gate's request ID, a function of its members."""
+    key = "\n".join(sorted(bead_ids)).encode("utf-8")
+    return f"{BATCH_PREFIX}{hashlib.sha256(key).hexdigest()[:12]}"
+
+
+def gate_title(members: Sequence[GateMember]) -> str:
+    if len(members) == 1:
+        return f"Launch {members[0].bead_id}?"
+    return f"Launch {len(members)} agent requests?"
+
+
+def gate_notes(members: Sequence[GateMember]) -> list[str]:
+    if len(members) == 1:
+        (member,) = members
+        return [member.title, member.destination]
+    return [f"{m.bead_id} · {m.title} {m.destination}" for m in members]
+
+
+def command_body(option: str, gate_id: str) -> str:
+    """The Python a gate option's command runs: :func:`gate_command`."""
+    return (
+        "from bob_sase.launch_gate import gate_command\n"
+        f"raise SystemExit(gate_command({option!r}, {gate_id!r}))\n"
+    )
+
+
+RESULT_SCHEMA: Final[Mapping[str, Any]] = {
+    "type": "object",
+    "required": ["status", "detail"],
+    "properties": {
+        "status": {"enum": list(STATUSES)},
+        "detail": {"type": "string"},
+    },
+    "additionalProperties": False,
+}
+_OPTION_COPY: Final[Mapping[str, tuple[str, str]]] = {
+    LAUNCH: ("Launch", "🚀"),
+    DROP: ("Drop", "✕"),
+}
+
+
+def gate_spec(
+    gate_id: str,
+    members: Sequence[GateMember],
+    *,
+    command_script: Callable[[str], str],
+) -> dict[str, Any]:
+    """The schema-v3 ``custom`` gate request for one launch gate."""
+    if not members:
+        raise ValueError("a launch gate needs at least one request")
+    options = [
+        {
+            "id": option,
+            "label": _OPTION_COPY[option][0],
+            "icon": _OPTION_COPY[option][1],
+            "feedback": "disabled",
+            "command": {"argv": [COMMAND_PATHS[option]]},
+            "result_schema": dict(RESULT_SCHEMA),
+        }
+        for option in OPTIONS
+    ]
+    resources = [
+        {
+            "path": COMMAND_PATHS[option],
+            "role": "command",
+            "content": command_script(command_body(option, gate_id)),
+        }
+        for option in OPTIONS
+    ]
+    return {
+        "schema_version": 3,
+        "kind": "custom",
+        "request_id": gate_id,
+        "producer": {"agent": GATE_SENDER},
+        "payload": {
+            "source": "bob_dispatch",
+            "beads": [member.bead_id for member in members],
+        },
+        "presentation": {
+            "sender": GATE_SENDER,
+            "icon": GATE_ICON,
+            "title": gate_title(members),
+            "notes": gate_notes(members),
+            "tags": ["bob", "dispatch"],
+        },
+        "query": GATE_QUERY,
+        "primary_branch": [LAUNCH],
+        "options": options,
+        "resources": resources,
+        "auto": False,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# What one gate answer did
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class GateOutcome:
+    """A gate command's one JSON line: a status and bead-ID-only detail."""
+
+    status: Status
+    detail: str
+
+    def to_json(self) -> dict[str, str]:
+        return {"status": self.status, "detail": self.detail}
+
+
+def _ids(requests: Iterable[Request]) -> str:
+    return ", ".join(str(r.bead_id) for r in requests)
+
+
+# --------------------------------------------------------------------------- #
+# The desk: the stage and the gate commands over one locked ledger
+# --------------------------------------------------------------------------- #
+
+LaunchResult = Literal["launched", "unacked", "held", "deferred"]
+
+
+class LaunchDesk:
+    """Gates, launches, drops, and revokes over one ledger (lock held)."""
+
+    def __init__(
+        self,
+        *,
+        ledger: Ledger,
+        bob: GateBob,
+        directory: Directory,
+        config: BobSaseConfig,
+        beads: Beads,
+        gates: Gates,
+        launcher: Launcher,
+    ) -> None:
+        self.ledger = ledger
+        self.bob = bob
+        self.directory = directory
+        self.config = config
+        self.beads = beads
+        self.gates = gates
+        self.launcher = launcher
+        self.counts: Counter[str] = Counter()
+        self._unreviewed: int | None = None
+
+    # ------------------------------------------------------------------ #
+    # The tick stage
+    # ------------------------------------------------------------------ #
+
+    def run_stage(self) -> Counter[str]:
+        """One tick's pass; raises :class:`NotWriterError` on bob's pin."""
+        self._revoke_due()
+        self._launch_approved()
+        self._stage_new()
+        self._repair_gated()
+        self._cleanup_gates()
+        self._follow_through(self.ledger.requests(S.DROPPED, S.REVOKED))
+        self._sync_notes(self.ledger.requests())
+        return self.counts
+
+    def _revoke_due(self) -> None:
+        dispatch = self.config.dispatch
+        overdue = timedelta(hours=dispatch.held_revoke_hours)
+        now = self.ledger.now()
+        for request in self.ledger.requests(S.GATED, S.HELD):
+            held_long = (
+                request.state is S.HELD
+                and request.held_since is not None
+                and now - request.held_since >= overdue
+            )
+            if held_long or request.failure_count >= dispatch.max_failed_launches:
+                self.ledger.transition(
+                    request.request_id,
+                    expect=request.state,
+                    to=S.REVOKED,
+                    reason=TRIAGE_REASON,
+                )
+                self.counts["revoked"] += 1
+
+    def _launch_approved(self) -> None:
+        """Start approved launches, at most ``tick_launch_cap`` this tick."""
+        cap = self.config.dispatch.tick_launch_cap
+        started = 0
+        for request in self.ledger.requests(S.LAUNCHING):
+            if started >= cap:
+                break
+            if request.approved and self.launch(request) in ("launched", "unacked"):
+                started += 1
+
+    def _stage_new(self) -> None:
+        members: list[tuple[Request, GateMember]] = []
+        for request in self.ledger.requests(S.CLAIMED):
+            member = self._member(request)
+            if member is not None:
+                members.append((request, member))
+        if not members:
+            return
+        if len(members) > self.config.dispatch.batch_gate_over:
+            gate_id = batch_gate_id(member.bead_id for _, member in members)
+            self._stage(gate_id, members)
+            return
+        for request, member in members:
+            self._stage(gate_id_for(member.bead_id), [(request, member)])
+
+    def _stage(
+        self, gate_id: str, members: Sequence[tuple[Request, GateMember]]
+    ) -> None:
+        for request, _ in members:
+            self.ledger.stage_gate(
+                request.request_id, expect=request.state, gate_request_id=gate_id
+            )
+            if request.state is S.CLAIMED:
+                self.counts["gated"] += 1
+            else:
+                self.counts["restaged"] += 1
+        self._create(gate_id, [member for _, member in members])
+
+    def _create(self, gate_id: str, members: Sequence[GateMember]) -> None:
+        try:
+            spec = gate_spec(gate_id, members, command_script=self.gates.command_script)
+            self.gates.create(spec)
+        except SaseApiError:
+            # Recorded as gated already: the next tick creates the missing gate.
+            self.counts["deferred"] += 1
+
+    def _member(self, request: Request) -> GateMember | None:
+        """The gate's view of a request, from its bead; holds a lost bead."""
+        assert request.bead_id is not None
+        try:
+            bead = self.beads.bead(request.destination.key, request.bead_id)
+        except SaseApiError:
+            self.counts["deferred"] += 1
+            return None
+        if bead is None or bead.is_closed:
+            self._hold(request, CHANGED)
+            return None
+        return GateMember.of(request, bead)
+
+    def _repair_gated(self) -> None:
+        """Create missing gates; replace answered ones that took no effect."""
+        groups: dict[str, list[Request]] = defaultdict(list)
+        for request in self.ledger.requests(S.GATED):
+            groups[str(request.gate_request_id)].append(request)
+        now = self.ledger.now()
+        for gate_id, requests in groups.items():
+            try:
+                state = self.gates.state(gate_id)
+            except SaseApiError:
+                self.counts["deferred"] += 1
+                continue
+            if state == "pending":
+                continue
+            if state == "missing":
+                members = [self._member(request) for request in requests]
+                found = [member for member in members if member is not None]
+                if found:
+                    self._create(gate_id, found)
+                continue
+            for request in requests:
+                if request.gate_state != "answered":
+                    # Start the grace: its command may still be waiting for us.
+                    self.ledger.annotate(
+                        request.request_id, expect=S.GATED, gate_state="answered"
+                    )
+                elif now - request.updated_at >= RESTAGE_GRACE:
+                    self._restage(request)
+
+    def _restage(self, request: Request) -> None:
+        if request.gates_staged >= MAX_GATES:
+            self._hold(request, GATE_CLOSED)
+            return
+        member = self._member(request)
+        if member is not None:
+            gate_id = gate_id_for(member.bead_id, request.gates_staged)
+            self._stage(gate_id, [(request, member)])
+
+    def _cleanup_gates(self) -> None:
+        """Cancel the pending gate of every request that left ``gated``."""
+        open_gates: dict[str, list[Request]] = defaultdict(list)
+        for request in self.ledger.requests():
+            if request.gate_state == "pending" and request.state is not S.GATED:
+                open_gates[str(request.gate_request_id)].append(request)
+        for gate_id, requests in open_gates.items():
+            members = self.ledger.requests_for_gate(gate_id)
+            if any(member.state is S.GATED for member in members):
+                continue
+            try:
+                self.gates.cancel(gate_id, reason="request_left_gate")
+            except SaseApiError:
+                self.counts["deferred"] += 1
+                continue
+            for request in requests:
+                self.ledger.annotate(
+                    request.request_id, expect=request.state, gate_state="closed"
+                )
+
+    def _follow_through(self, requests: Iterable[Request]) -> None:
+        """Close dropped requests' beads; hand revoked requests' to triage."""
+        for request in requests:
+            if request.bead_id is None or request.bead_settled is not None:
+                continue
+            project = request.destination.key
+            try:
+                if request.state is S.DROPPED:
+                    reason = request.reason or DROP_CLOSE_REASON
+                    self.beads.close(project, request.bead_id, reason=reason)
+                    settled = "closed"
+                elif request.state is S.REVOKED:
+                    self.beads.hand_to_triage(project, request.bead_id)
+                    settled = "ready"
+                else:  # pragma: no cover - callers pass dropped or revoked
+                    continue
+            except SaseApiError:
+                self.counts["deferred"] += 1
+                continue
+            self.ledger.annotate(
+                request.request_id, expect=request.state, bead_settled=settled
+            )
+
+    def _sync_notes(self, requests: Iterable[Request]) -> None:
+        """Write each claimed note's dispatch state where the ledger moved on."""
+        for request in requests:
+            desired = desired_note(request)
+            if desired is None or not request.has_note:
+                continue
+            if desired == (request.note_state, request.note_reason):
+                continue
+            self._write_note(request, *desired)
+
+    def _write_note(self, request: Request, state: str, reason: str | None) -> None:
+        assert request.bead_id is not None
+        try:
+            self.bob.dispatch_update(
+                agent=request.bead_id,
+                request=request.request_id,
+                state=state,
+                reason=reason,
+            )
+        except BobCommandError as exc:
+            code = exc.error_code
+            if code == "not_writer":
+                raise NotWriterError(exc.message, hint=exc.hint) from exc
+            if code == "agent_note_missing":
+                # Nothing to keep in step: stop trying.
+                self.ledger.annotate(
+                    request.request_id,
+                    expect=request.state,
+                    note_state=None,
+                    note_reason=None,
+                )
+            else:
+                self.counts["deferred"] += 1
+            return
+        self.ledger.annotate(
+            request.request_id,
+            expect=request.state,
+            note_state=state,
+            note_reason=reason,
+        )
+        self.counts["notes"] += 1
+
+    def _hold(self, request: Request, reason: str) -> None:
+        if request.state in (S.CLAIMED, S.GATED, S.LAUNCHING):
+            self.ledger.transition(
+                request.request_id, expect=request.state, to=S.HELD, reason=reason
+            )
+            self.counts["held"] += 1
+
+    # ------------------------------------------------------------------ #
+    # Launch: the re-check at execution, then the submit
+    # ------------------------------------------------------------------ #
+
+    def launch(self, request: Request) -> LaunchResult:
+        """Re-check one approved request, then hand it to sase (or hold it)."""
+        assert request.bead_id is not None
+        try:
+            reason = self.recheck(request)
+        except (BobCommandError, SaseApiError):
+            # A busy vault or bead store: the next tick re-checks it.
+            self.counts["deferred"] += 1
+            return "deferred"
+        if reason is not None:
+            self._hold(request, reason)
+            return "held"
+        self.ledger.annotate(
+            request.request_id,
+            expect=S.LAUNCHING,
+            launch_submitted_at=self.ledger.now(),
+        )
+        try:
+            ack = self.launcher.submit(request.destination.key, request.bead_id)
+        except Exception:
+            # Maybe started, maybe not: harvest proves it; never relaunch here.
+            self.counts["unacked"] += 1
+            return "unacked"
+        self.ledger.annotate(
+            request.request_id,
+            expect=S.LAUNCHING,
+            launch_proc_id=ack.proc_id,
+            launch_acked_at=self.ledger.now(),
+        )
+        self.counts["launched"] += 1
+        return "launched"
+
+    def recheck(self, request: Request) -> str | None:
+        """Why ``request`` must not launch now, or ``None`` (cheap checks first).
+
+        Raises :class:`BobCommandError` or :class:`SaseApiError` when bob or
+        the bead store could not answer: nothing is decided then.
+        """
+        dispatch = self.config.dispatch
+        if not dispatch.enabled or self.ledger.active_trip() is not None:
+            return PAUSED
+        if not request.digest_ok or request.bead_id is None:
+            return CHANGED
+        if self.ledger.budget_used(request.budget_day) > dispatch.daily_cap:
+            return DAILY_CAP
+        if self._unreviewed_count() >= dispatch.unreviewed_hold:
+            return REVIEW_BACKLOG
+        try:
+            line = self.bob.request_for_task(request.anchor)
+        except BobCommandError as exc:
+            if exc.error_code in GONE_CODES:
+                return CHANGED
+            raise
+        if line.lane in CLOSED_LANES:
+            return TASK_CLOSED
+        if request.bead_id not in line.link_stems or self._route_drifted(request, line):
+            return CHANGED
+        writer = self._writer_check(request, line)
+        if writer is not None:
+            return writer
+        bead = self.beads.bead(request.destination.key, request.bead_id)
+        return None if self._bead_matches(request, bead) else CHANGED
+
+    def _route_drifted(self, request: Request, line: AgentRequest) -> bool:
+        projects = self.directory.projects()
+        if recheck_destination(
+            line,
+            request.destination,
+            projects=projects,
+            config=self.config,
+            visibility=self.directory.visibility,
+        ):
+            return True
+        key = request.destination.key
+        project = next((p for p in projects if p.key == key), None)
+        if project is None:  # pragma: no cover - recheck refuses a lost route
+            return True
+        return self.directory.visibility(project).visibility != request.visibility
+
+    def _writer_check(self, request: Request, line: AgentRequest) -> str | None:
+        """bob's writer pin, probed by replaying the anchor (a no-op write)."""
+        if not line.dispatch_ready:
+            return CHANGED
+        assert line.intent_digest is not None and line.note_revision is not None
+        assert line.occurrence is not None
+        try:
+            self.bob.anchor(
+                task=request.anchor,
+                intent_digest=line.intent_digest,
+                note_revision=line.note_revision,
+                occurrence=line.occurrence,
+            )
+        except BobCommandError as exc:
+            code = exc.error_code
+            if code == "not_writer":
+                return NOT_WRITER
+            if code == "task_closed":
+                return TASK_CLOSED
+            if code == "digest_mismatch" or code in GONE_CODES:
+                return CHANGED
+            raise
+        return None
+
+    @staticmethod
+    def _bead_matches(request: Request, bead: BeadRecord | None) -> bool:
+        """The bead is still this generation's, open, and nobody's worker yet."""
+        return (
+            bead is not None
+            and bead.status == "open"
+            and bead.task_type == BOB_TASK_TYPE
+            and bead.external_ref == request.external_ref
+            and bead.fields.get("request_digest") == request.digest12
+            and bead.fields.get("generation") == str(request.generation)
+        )
+
+    def _unreviewed_count(self) -> int:
+        if self._unreviewed is None:
+            agents = self.bob.list_agents().agents
+            self._unreviewed = sum(1 for a in agents if a.state in UNREVIEWED_STATES)
+        return self._unreviewed
+
+    # ------------------------------------------------------------------ #
+    # The gate commands
+    # ------------------------------------------------------------------ #
+
+    def answer(self, option: str, gate_id: str) -> GateOutcome:
+        """What a Launch or Drop answer to ``gate_id`` does."""
+        members = self.ledger.requests_for_gate(gate_id)
+        gated = [request for request in members if request.state is S.GATED]
+        if not gated:
+            return GateOutcome(
+                "refused", "nothing changed: this gate was already answered"
+            )
+        if option == DROP:
+            return self._drop(gated)
+        return self._approve(gated)
+
+    def _approve(self, gated: Sequence[Request]) -> GateOutcome:
+        approved = [self._close_gate(request, S.LAUNCHING) for request in gated]
+        cap = self.config.dispatch.tick_launch_cap
+        results: Counter[str] = Counter()
+        held: list[Request] = []
+        for request in approved:
+            if results["launched"] + results["unacked"] >= cap:
+                results["queued"] += 1
+                continue
+            result = self.launch(request)
+            results["queued" if result == "deferred" else result] += 1
+            if result == "held":
+                held.append(self._fresh(request))
+        self._settle_notes(approved)
+        return _approve_outcome(results, held, len(approved))
+
+    def _fresh(self, request: Request) -> Request:
+        found = self.ledger.request(request.request_id)
+        assert found is not None
+        return found
+
+    def _drop(self, gated: Sequence[Request]) -> GateOutcome:
+        dropped = [self._close_gate(request, S.DROPPED) for request in gated]
+        self.counts["dropped"] += len(dropped)
+        before = self.counts["deferred"]
+        self._follow_through(dropped)
+        self._settle_notes(dropped)
+        pending = self.counts["deferred"] - before
+        detail = f"dropped {_ids(dropped)}"
+        if pending:
+            return GateOutcome("partial", f"{detail}; closing a bead retries")
+        return GateOutcome("ok", detail)
+
+    def _close_gate(self, request: Request, to: LedgerState) -> Request:
+        moved = self.ledger.transition(request.request_id, expect=S.GATED, to=to)
+        return self.ledger.annotate(moved.request_id, expect=to, gate_state="closed")
+
+    def _settle_notes(self, requests: Iterable[Request]) -> None:
+        """Best-effort note writes from a gate command; the tick retries."""
+        with suppress(NotWriterError):
+            self._sync_notes(self._fresh(request) for request in requests)
+
+
+def desired_note(request: Request) -> tuple[str, str | None] | None:
+    """The agent-note state and reason this stage keeps in step, if any."""
+    if request.state is S.GATED:
+        return NEEDS_YOU, LAUNCH_REASON
+    if request.state is S.LAUNCHING:
+        return QUEUED, None
+    if request.state in (S.HELD, S.REVOKED):
+        return HELD_NOTE, request.reason
+    if request.state is S.DROPPED:
+        return DROPPED_NOTE, request.reason
+    return None
+
+
+def _approve_outcome(
+    results: Counter[str], held: Sequence[Request], total: int
+) -> GateOutcome:
+    launched, unacked = results["launched"], results["unacked"]
+    queued = results["queued"]
+    if len(held) == total:
+        reasons = sorted({str(request.reason) for request in held})
+        return GateOutcome(
+            "refused",
+            f"nothing launched: {_ids(held)} held ({', '.join(reasons)})",
+        )
+    if unacked == total:
+        return GateOutcome(
+            "failed", "launch not confirmed; harvest checks it, nothing relaunches"
+        )
+    parts = [f"launched {launched}"]
+    if queued:
+        parts.append(f"queued {queued} for the next ticks")
+    if held:
+        parts.append(f"held {_ids(held)}")
+    if unacked:
+        parts.append(f"{unacked} not confirmed")
+    status: Status = "ok" if not held and not unacked else "partial"
+    return GateOutcome(status, "; ".join(parts))
+
+
+# --------------------------------------------------------------------------- #
+# Entry points
+# --------------------------------------------------------------------------- #
+
+
+def run_gates(
+    *,
+    ledger: Ledger,
+    bob: GateBob,
+    directory: Directory,
+    config: BobSaseConfig,
+    beads: Beads,
+    gates: Gates,
+    launcher: Launcher,
+) -> dict[str, int]:
+    """One tick's launch-gate pass; counts only."""
+    desk = LaunchDesk(
+        ledger=ledger,
+        bob=bob,
+        directory=directory,
+        config=config,
+        beads=beads,
+        gates=gates,
+        launcher=launcher,
+    )
+    return dict(desk.run_stage())
+
+
+def answer_gate(
+    option: str,
+    gate_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    config: BobSaseConfig | None = None,
+    bob: GateBob | None = None,
+    directory: Directory | None = None,
+    beads: Beads | None = None,
+    gates: Gates | None = None,
+    launcher: Launcher | None = None,
+    clock: Clock | None = None,
+    wait_seconds: float = LOCK_WAIT_SECONDS,
+) -> GateOutcome:
+    """Answer one launch gate on this host, under the ledger's writer lock."""
+    if option not in OPTIONS:
+        return GateOutcome("refused", "nothing changed: unknown gate option")
+    if not ledger_path(env).is_file():
+        return GateOutcome(
+            "refused",
+            "nothing changed: this host has no dispatch ledger; answer on the writer",
+        )
+    from bob_sase.bob_client import BobClient
+    from bob_sase.config import load_config
+    from bob_sase.sase_api import SaseBeads, SaseGates, SaseLauncher
+    from bob_sase.tick import default_directory
+
+    config = config or load_config()
+    try:
+        with open_ledger(env, clock=clock, wait_seconds=wait_seconds) as ledger:
+            desk = LaunchDesk(
+                ledger=ledger,
+                bob=bob or BobClient(config.bob_bin, env=env),
+                directory=directory or default_directory(env),
+                config=config,
+                beads=beads or SaseBeads(),
+                gates=gates or SaseGates(),
+                launcher=launcher or SaseLauncher(),
+            )
+            return desk.answer(option, gate_id)
+    except LedgerBusyError:
+        return GateOutcome(
+            "busy",
+            "nothing changed: the dispatch ledger stayed busy; a new gate follows",
+        )
+    except LedgerError as exc:
+        return GateOutcome(
+            "failed", f"the dispatch ledger refused ({type(exc).__name__})"
+        )
+
+
+def gate_command(option: str, gate_id: str) -> int:
+    """A launch gate option's command: one JSON line, exit 0 on every path."""
+    with suppress(Exception):
+        sys.stdin.read()  # the (empty) option input
+    try:
+        outcome = answer_gate(option, gate_id)
+    except Exception as exc:
+        outcome = GateOutcome(
+            "failed",
+            f"unexpected {type(exc).__name__}; harvest checks any launch, "
+            "nothing relaunches",
+        )
+    print(json.dumps(outcome.to_json(), sort_keys=True))
+    return 0
+
+
+__all__ = [
+    "BATCH_PREFIX",
+    "CLOSED_LANES",
+    "DAILY_CAP",
+    "DROP",
+    "DROP_CLOSE_REASON",
+    "GATE_CLOSED",
+    "GATE_COUNT_KEYS",
+    "GATE_PREFIX",
+    "LAUNCH",
+    "LAUNCH_REASON",
+    "LOCK_WAIT_SECONDS",
+    "MAX_GATES",
+    "NOT_WRITER",
+    "OPTIONS",
+    "PAUSED",
+    "RESTAGE_GRACE",
+    "RESULT_SCHEMA",
+    "REVIEW_BACKLOG",
+    "TASK_CLOSED",
+    "TRIAGE_REASON",
+    "GateBob",
+    "GateMember",
+    "GateOutcome",
+    "LaunchDesk",
+    "answer_gate",
+    "batch_gate_id",
+    "command_body",
+    "desired_note",
+    "gate_command",
+    "gate_id_for",
+    "gate_notes",
+    "gate_spec",
+    "gate_title",
+    "run_gates",
+]

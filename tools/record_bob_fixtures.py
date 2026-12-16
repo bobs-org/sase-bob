@@ -12,8 +12,8 @@ answer, pretty-printed, into ``tests/fixtures/bob/``. Clocks are pinned with
 ``BOB_NOW`` and ``TZ=UTC`` and the host with ``HOSTNAME=athena``, so two runs
 against the same bob produce identical files.
 
-The dispatch verbs (``anchor``, ``refuse``, and ``bind`` in claim mode)
-need bob's ``agents.writer`` pin: the recorder's Bob config names
+The dispatch verbs (``anchor``, ``refuse``, ``bind`` in claim mode, and
+``update --origin dispatch``) need bob's ``agents.writer`` pin: the recorder's Bob config names
 ``athena``, and ``error_not_writer`` runs as ``apollo``.
 
 ``agents_list_unknown_state.json`` and ``agents_requests_v2.json`` are
@@ -291,6 +291,16 @@ class Recorder:
         other += ["-s", "claimed", "-o", "dispatch", "-q", OTHER_REQUEST]
         other += ["-B", CLAIM_BEAD]
         self.run("error_request_conflict", t0, other)
+        self.record_dispatch_update()
+
+    def record_dispatch_update(self) -> None:
+        """The launch gate's note writes: needs_you, then an older request."""
+        t0 = "2026-12-14 20:06"
+        update = ["update", "-a", CLAIM_BEAD, "-r", CLAIM_REQUEST]
+        needs_you = ["-s", "needs_you", "-R", "launch", "-q", CLAIM_REQUEST]
+        self.run("agents_update_dispatch", t0, [*update, *needs_you, "-O", "dispatch"])
+        older = ["-s", "held", "-R", "changed", "-q", OTHER_REQUEST, "-O", "dispatch"]
+        self.run("agents_update_dispatch_older", t0, [*update, *older])
 
     def _evidence(self, name: str, items: list[str]) -> Path:
         path = self.root / name

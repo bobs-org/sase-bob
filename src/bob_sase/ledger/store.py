@@ -8,6 +8,7 @@ from __future__ import annotations
 import fcntl
 import os
 import sqlite3
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -54,6 +55,21 @@ SYNCHRONOUS_MODES: Final = ("FULL", "NORMAL", "OFF")
 Clock = Callable[[], datetime]
 S = LedgerState
 _BASELINE_KEY: Final = "baseline_taken_at"
+#: Follow-through facts :meth:`Ledger.annotate` may record. Never a state,
+#: a reason, or an identity: those move only by compare-and-set transitions.
+ANNOTATIONS: Final = frozenset(
+    {
+        "gate_state",
+        "launch_submitted_at",
+        "launch_proc_id",
+        "launch_acked_at",
+        "note_state",
+        "note_reason",
+        "bead_settled",
+    }
+)
+#: The agent-note state a claim writes (``bob agents bind --state claimed``).
+CLAIMED_NOTE: Final = "claimed"
 
 
 class LedgerBusyError(LedgerError):
@@ -495,7 +511,8 @@ class Ledger:
         (given now or recorded earlier); a request's bead never changes.
         Entering ``held`` remembers where it was held from, and only that
         state resumes it. Entering ``launching`` counts an attempt; leaving it
-        for ``gated``, ``revoked``, or ``failed`` counts a failure.
+        for ``gated``, ``revoked``, or ``failed`` counts a failure. Entering
+        ``claimed`` records that the claim wrote the agent note.
         """
         at = iso(self.now())
         with self._write() as conn:
@@ -536,7 +553,73 @@ class Ledger:
                 values["launch_attempts"] = req.launch_attempts + 1
             if req.state is S.LAUNCHING and to in LAUNCH_FAILURES:
                 values["failure_count"] = req.failure_count + 1
+            if to is S.CLAIMED and req.note_state is None:
+                values["note_state"] = CLAIMED_NOTE
             self._update(conn, "requests", "request_id", request_id, req.state, values)
+        found = self.request(request_id)
+        assert found is not None
+        return found
+
+    def stage_gate(
+        self, request_id: str, *, expect: LedgerState, gate_request_id: str
+    ) -> Request:
+        """Record a new launch gate for a request, before the gate is created.
+
+        ``claimed -> gated``, or a re-stage of a request already ``gated``
+        whose earlier gate closed without effect. Either way the gate count
+        rises and the gate is ``pending`` until the bridge sees it close.
+        Recording first means a crash before the gate exists leaves a
+        ``gated`` request whose gate is missing, which the next tick creates.
+        """
+        at = iso(self.now())
+        with self._write() as conn:
+            row = self._one("SELECT * FROM requests WHERE request_id = ?", request_id)
+            if row is None:
+                raise LedgerError(f"no request {request_id}")
+            req = Request.from_row(row)
+            if req.state is not expect:
+                raise StaleStateError(
+                    f"request {request_id} is {req.state}, not {expect}"
+                )
+            if expect is S.CLAIMED:
+                check_transition(REQUEST_FLOW, req.state, S.GATED)
+            elif expect is not S.GATED:
+                raise IllegalTransitionError(
+                    f"a {expect} request cannot be given a launch gate"
+                )
+            values: dict[str, Any] = {
+                "state": S.GATED,
+                "reason": None,
+                "gate_request_id": gate_request_id,
+                "gates_staged": req.gates_staged + 1,
+                "gate_state": "pending",
+                "updated_at": at,
+            }
+            if req.state is not S.GATED:
+                values["state_since"] = at
+            self._update(conn, "requests", "request_id", request_id, req.state, values)
+        found = self.request(request_id)
+        assert found is not None
+        return found
+
+    def annotate(
+        self, request_id: str, *, expect: LedgerState, **values: object
+    ) -> Request:
+        """Record follow-through facts on a request still in ``expect``.
+
+        Only :data:`ANNOTATIONS` columns; times are stored as UTC ISO 8601.
+        A request that moved on raises :class:`StaleStateError`.
+        """
+        unknown = sorted(set(values) - ANNOTATIONS)
+        if unknown:
+            raise LedgerError(f"annotate cannot write {', '.join(unknown)}")
+        stored: dict[str, Any] = {
+            key: iso(value) if isinstance(value, datetime) else value
+            for key, value in values.items()
+        }
+        stored["updated_at"] = iso(self.now())
+        with self._write() as conn:
+            self._update(conn, "requests", "request_id", request_id, expect, stored)
         found = self.request(request_id)
         assert found is not None
         return found
@@ -548,6 +631,15 @@ class Ledger:
     def request_for_digest(self, digest12: str) -> Request | None:
         row = self._one("SELECT * FROM requests WHERE digest12 = ?", digest12)
         return None if row is None else Request.from_row(row)
+
+    def requests_for_gate(self, gate_request_id: str) -> tuple[Request, ...]:
+        """Every request whose current launch gate is ``gate_request_id``."""
+        rows = self._conn.execute(
+            "SELECT * FROM requests WHERE gate_request_id = ? "
+            "ORDER BY created_at, anchor, generation",
+            (gate_request_id,),
+        )
+        return tuple(Request.from_row(row) for row in rows)
 
     def request_for_bead(self, bead_id: str) -> Request | None:
         row = self._one("SELECT * FROM requests WHERE bead_id = ?", bead_id)
@@ -675,20 +767,38 @@ class Ledger:
 # --------------------------------------------------------------------------- #
 
 
+#: How often a waiting writer retries the lock.
+LOCK_POLL_SECONDS: Final = 0.25
+
+
 @contextmanager
-def writer_lock(env: Mapping[str, str] | None = None) -> Iterator[Path]:
-    """Hold the ledger's exclusive writer ``flock``, or raise busy at once."""
+def writer_lock(
+    env: Mapping[str, str] | None = None,
+    *,
+    wait_seconds: float = 0.0,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Iterator[Path]:
+    """Hold the ledger's exclusive writer ``flock``, or raise busy.
+
+    A tick never waits (``wait_seconds=0``): a second tick exits at once. A
+    launch-gate command waits up to ``wait_seconds`` for a running tick.
+    """
     path = lock_path(env)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise LedgerBusyError(
-                "another process holds the dispatch ledger lock",
-                hint="a dispatch tick is already running; this one exits",
-            ) from exc
+        deadline = time.monotonic() + max(wait_seconds, 0.0)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise LedgerBusyError(
+                        "another process holds the dispatch ledger lock",
+                        hint="a dispatch tick is already running; this one exits",
+                    ) from exc
+                sleep(LOCK_POLL_SECONDS)
         yield path
     finally:
         os.close(fd)
@@ -700,9 +810,10 @@ def open_ledger(
     *,
     clock: Clock | None = None,
     new_request_id: Callable[[], str] | None = None,
+    wait_seconds: float = 0.0,
 ) -> Iterator[Ledger]:
     """Take the writer lock, then open (and migrate) this host's ledger."""
-    with writer_lock(env):
+    with writer_lock(env, wait_seconds=wait_seconds):
         ledger = Ledger.connect(
             ledger_path(env), clock=clock, new_request_id=new_request_id
         )
@@ -713,7 +824,10 @@ def open_ledger(
 
 
 __all__ = [
+    "ANNOTATIONS",
     "BUSY_TIMEOUT_SECONDS",
+    "CLAIMED_NOTE",
+    "LOCK_POLL_SECONDS",
     "SYNCHRONOUS_MODES",
     "BudgetExhaustedError",
     "Clock",

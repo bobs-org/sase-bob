@@ -72,6 +72,8 @@ from bob_sase.ledger.states import (
     check_transition,
 )
 from bob_sase.ledger.store import (
+    ANNOTATIONS,
+    CLAIMED_NOTE,
     BudgetExhaustedError,
     Clock,
     DigestCollisionError,
@@ -82,6 +84,8 @@ from bob_sase.ledger.store import (
 )
 
 __all__ = [
+    "ANNOTATIONS",
+    "CLAIMED_NOTE",
     "DB_FILE",
     "EXTERNAL_REF_PREFIX",
     "LOCK_FILE",

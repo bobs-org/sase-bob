@@ -2,8 +2,8 @@
 
 :class:`FakeVault` keeps task lines per note and answers the ``bob agents``
 verbs the dispatch tick calls (``requests``, ``requests --task``, ``list``,
-``anchor``, ``refuse``, and ``bind`` in claim mode) with the same identity
-rules bob-cli documents:
+``anchor``, ``refuse``, ``bind`` in claim mode, and ``update --origin
+dispatch``) with the same identity rules bob-cli documents:
 
 - ``intent_digest`` reads the task's own text, tag, lane, and Work Log, so a
   block ID, an agent link, or a refusal row never changes it (a claim does:
@@ -16,7 +16,9 @@ rules bob-cli documents:
 - a claim is keyed by its request: an exact retry writes nothing (and, like
   bob, never re-consumes a tag restored next to its link), another request
   for the same agent or the same request with another bead refuses with
-  ``request_conflict``, and a stale ``expect`` digest exits 3.
+  ``request_conflict``, and a stale ``expect`` digest exits 3;
+- a dispatch update rewrites a claimed note's state and reason; one for
+  another request is an older generation and changes nothing.
 
 Every call is appended to :attr:`FakeVault.calls`, so tests can count vault
 writes exactly.
@@ -38,9 +40,10 @@ from bob_sase.models import (
     BindResult,
     RefuseResult,
     RequestsReport,
+    UpdateResult,
 )
 
-WRITE_VERBS = frozenset({"anchor", "refuse", "claim"})
+WRITE_VERBS = frozenset({"anchor", "refuse", "claim", "update"})
 #: The agents folder and year every fake agent link lives under.
 AGENTS_DIR = "agents/2026"
 
@@ -320,6 +323,42 @@ class FakeVault:
             },
         }
         return BindResult.from_json(data, 1)
+
+    def dispatch_update(
+        self, *, agent: str, request: str, state: str, reason: str | None = None
+    ) -> UpdateResult:
+        """``bob agents update --origin dispatch`` on a claimed note."""
+        self.calls.append(("update", agent, request, state, reason or ""))
+        self._writer("update")
+        self._injected("update")
+        note = self.claims.get(agent)
+        if note is None:
+            raise self._error("update", "agent_note_missing", "no agent note")
+        before = (note.get("state", "claimed"), note.get("reason", ""))
+        older = note["request"] != request
+        changed = not older and before != (state, reason or "")
+        if not older:
+            note["state"], note["reason"] = state, reason or ""
+        data = {
+            "changed": changed,
+            "state": note.get("state", "claimed"),
+            "state_before": before[0],
+            "stale_run": older,
+            "agent_note": {
+                "stem": agent,
+                "state": note.get("state", "claimed"),
+                "origin": "dispatch",
+                "request": note["request"],
+                "bead": agent,
+                "run": note["request"],
+            },
+        }
+        return UpdateResult.from_json(data, 1)
+
+    def note(self, agent: str) -> tuple[str, str]:
+        """A claimed note's (state, reason)."""
+        note = self.claims[agent]
+        return note.get("state", "claimed"), note.get("reason", "")
 
     def pickups(self) -> int:
         """Every Work Log pickup line in the vault."""

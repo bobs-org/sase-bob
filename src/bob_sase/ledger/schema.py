@@ -115,7 +115,35 @@ _V1: Final = (
     """,
 )
 
-MIGRATIONS: Final[tuple[Migration, ...]] = ((1, _V1),)
+#: v2 (the launch gate): what the bridge staged, launched, and wrote outside
+#: the ledger, so every follow-through converges after a crash.
+_V2: Final = (
+    # Launch gates staged for this request; the first is ``bob-launch-<bead>``.
+    "ALTER TABLE requests ADD COLUMN gates_staged INTEGER NOT NULL DEFAULT 0",
+    # ``pending`` while the bridge may still cancel or repair its gate,
+    # ``answered`` once seen answered with members still gated, ``closed``.
+    "ALTER TABLE requests ADD COLUMN gate_state TEXT",
+    # Set just before ``submit_task_launch_for_project`` is called: a launch
+    # may have started. With no acknowledgement it is unproven (harvest).
+    "ALTER TABLE requests ADD COLUMN launch_submitted_at TEXT",
+    # The acknowledgement: the launch proc and when it was recorded.
+    "ALTER TABLE requests ADD COLUMN launch_proc_id TEXT",
+    "ALTER TABLE requests ADD COLUMN launch_acked_at TEXT",
+    # The agent-note state and reason the bridge last wrote (or the claim
+    # wrote); NULL while no note exists.
+    "ALTER TABLE requests ADD COLUMN note_state TEXT",
+    "ALTER TABLE requests ADD COLUMN note_reason TEXT",
+    # What the bridge last did to the bead after the gate: closed, or ready.
+    "ALTER TABLE requests ADD COLUMN bead_settled TEXT",
+    """
+    UPDATE requests SET note_state = 'claimed'
+    WHERE state IN ('claimed', 'gated', 'launching', 'launched')
+       OR held_from IN ('claimed', 'gated', 'launching')
+    """,
+    "CREATE INDEX requests_by_gate ON requests (gate_request_id)",
+)
+
+MIGRATIONS: Final[tuple[Migration, ...]] = ((1, _V1), (2, _V2))
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 
 

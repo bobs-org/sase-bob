@@ -643,3 +643,61 @@ def test_a_claim_for_another_request_is_a_request_conflict(
         _client().claim(task="t", bead="sase-q1", request="other")
     assert excinfo.value.returncode == 2
     assert excinfo.value.error_code == "request_conflict"
+
+
+def test_dispatch_update_writes_the_state_reason_and_request(
+    fake_bob: FakeBob,
+) -> None:
+    fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
+    result = _client().dispatch_update(
+        agent="sase-q1", request=CLAIM_REQUEST, state="needs_you", reason="launch"
+    )
+    assert result.changed is True and result.stale_run is False
+    assert result.state == "needs_you" and result.state_before == "claimed"
+    assert result.agent.request == CLAIM_REQUEST and result.agent.bead == "sase-q1"
+    assert result.agent.raw["reason"] == "launch"
+    assert fake_bob.argvs() == [
+        [
+            "agents",
+            "update",
+            "--agent",
+            "sase-q1",
+            "--run",
+            CLAIM_REQUEST,
+            "--state",
+            "needs_you",
+            "--reason",
+            "launch",
+            "--request",
+            CLAIM_REQUEST,
+            "--origin",
+            "dispatch",
+            "-f",
+            "json",
+        ]
+    ]
+
+
+def test_dispatch_update_without_a_reason_clears_it(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
+    _client().dispatch_update(agent="sase-q1", request=CLAIM_REQUEST, state="queued")
+    (argv,) = fake_bob.argvs()
+    assert argv[argv.index("--reason") + 1] == ""
+
+
+def test_dispatch_update_for_an_older_request_changes_no_state(
+    fake_bob: FakeBob,
+) -> None:
+    fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch_older.json")
+    result = _client().dispatch_update(
+        agent="sase-q1", request="another", state="held", reason="changed"
+    )
+    assert result.stale_run is True
+    assert result.state == result.state_before == "needs_you"
+
+
+def test_dispatch_update_on_another_host_is_not_writer(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "update"], fixture="error_not_writer.json", exit=2)
+    with pytest.raises(BobCommandError) as excinfo:
+        _client().dispatch_update(agent="sase-q1", request=CLAIM_REQUEST, state="held")
+    assert excinfo.value.error_code == "not_writer"

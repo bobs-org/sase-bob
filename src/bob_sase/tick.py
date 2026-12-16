@@ -9,7 +9,8 @@ the one host bob's ``agents.writer`` names (athena). Each tick:
    and no trip is set (the kill switch): intake, then draft, then claim
    (:mod:`bob_sase.draft`);
 3. then runs the stages that do not depend on intake, whatever the switch
-   says (launch gates, then harvest, as later releases register them).
+   says: the launch gates (:mod:`bob_sase.launch_gate`), then harvest, as a
+   later release registers it.
 
 A stage that fails is reported by its name and error class, and the next
 stage still runs. A ``not_writer`` refusal from bob makes the tick's outcome
@@ -26,7 +27,7 @@ from typing import Final, Literal
 
 from bob_sase.bob_client import BobClient
 from bob_sase.config import BobSaseConfig
-from bob_sase.draft import DRAFT_COUNT_KEYS, DispatchBob, run_claim, run_draft
+from bob_sase.draft import DRAFT_COUNT_KEYS, run_claim, run_draft
 from bob_sase.errors import BobSaseError
 from bob_sase.intake import (
     COUNT_KEYS,
@@ -35,8 +36,16 @@ from bob_sase.intake import (
     SaseDirectory,
     run_intake,
 )
+from bob_sase.launch_gate import GATE_COUNT_KEYS, GateBob, run_gates
 from bob_sase.ledger import Clock, Ledger, LedgerBusyError, LedgerError, open_ledger
-from bob_sase.sase_api import Beads, SaseBeads
+from bob_sase.sase_api import (
+    Beads,
+    Gates,
+    Launcher,
+    SaseBeads,
+    SaseGates,
+    SaseLauncher,
+)
 from bob_sase.sase_client import SaseClient, SaseProject
 from bob_sase.visibility import StoreVisibility, VisibilityResolver
 
@@ -63,12 +72,20 @@ ACTION_KEYS: Final = frozenset(
         "adopted",
         "claimed",
         "reclaimed",
+        "gated",
+        "restaged",
+        "launched",
+        "unacked",
+        "dropped",
+        "revoked",
+        "notes",
     }
 )
 #: Every count a tick reports, in summary order.
 TICK_COUNT_KEYS: Final = (
     *COUNT_KEYS,
     *(key for key in DRAFT_COUNT_KEYS if key not in COUNT_KEYS),
+    *(key for key in GATE_COUNT_KEYS if key not in COUNT_KEYS),
 )
 
 
@@ -77,10 +94,12 @@ class TickContext:
     """What every stage of one tick shares (the writer lock is held)."""
 
     ledger: Ledger
-    bob: DispatchBob
+    bob: GateBob
     directory: Directory
     config: BobSaseConfig
     beads: Beads
+    gates: Gates
+    launcher: Launcher
 
 
 StageRun = Callable[[TickContext], Mapping[str, int]]
@@ -126,15 +145,28 @@ def _claim_stage(ctx: TickContext) -> Mapping[str, int]:
     )
 
 
-#: The tick's stages, in order: intake, draft, and claim (intake-gated).
-#: Later releases add launch gates and harvest (every tick).
+def _gates_stage(ctx: TickContext) -> Mapping[str, int]:
+    return run_gates(
+        ledger=ctx.ledger,
+        bob=ctx.bob,
+        directory=ctx.directory,
+        config=ctx.config,
+        beads=ctx.beads,
+        gates=ctx.gates,
+        launcher=ctx.launcher,
+    )
+
+
+#: The tick's stages, in order: intake, draft, and claim (intake-gated), then
+#: the launch gates (every tick). A later release adds harvest (every tick).
 INTAKE: Final = Stage("intake", _intake_stage, intake=True)
 DRAFT: Final = Stage("draft", _draft_stage, intake=True)
 CLAIM: Final = Stage("claim", _claim_stage, intake=True)
+GATES: Final = Stage("gates", _gates_stage, intake=False)
 
 
 def default_stages() -> tuple[Stage, ...]:
-    return (INTAKE, DRAFT, CLAIM)
+    return (INTAKE, DRAFT, CLAIM, GATES)
 
 
 @dataclass(frozen=True)
@@ -182,9 +214,11 @@ def run_tick(
     *,
     env: Mapping[str, str] | None = None,
     clock: Clock | None = None,
-    bob: DispatchBob | None = None,
+    bob: GateBob | None = None,
     directory: Directory | None = None,
     beads: Beads | None = None,
+    gates: Gates | None = None,
+    launcher: Launcher | None = None,
     stages: Sequence[Stage] | None = None,
 ) -> TickResult:
     """Run one tick under the ledger's writer lock (or report ``busy``)."""
@@ -196,6 +230,8 @@ def run_tick(
                 directory=directory or default_directory(env),
                 config=config,
                 beads=beads or SaseBeads(),
+                gates=gates or SaseGates(),
+                launcher=launcher or SaseLauncher(),
             )
             return _run_stages(ctx, default_stages() if stages is None else stages)
     except LedgerBusyError:
@@ -269,6 +305,7 @@ __all__ = [
     "ACTION_KEYS",
     "CLAIM",
     "DRAFT",
+    "GATES",
     "INTAKE",
     "JOB_NAME",
     "ROUTINE_NAME",

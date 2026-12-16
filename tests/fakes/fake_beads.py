@@ -10,7 +10,11 @@ Knobs model what the real store can do: ``crash_after_create`` stores the
 bead and then fails (a crash between the bead commit and the ledger write),
 ``published`` reports whether the commit reached the remote, ``relocate``
 renames the bead at publication, and ``fail_next`` fails the next call.
-Every call is appended to :attr:`FakeBeads.calls`.
+Every draft call is appended to :attr:`FakeBeads.calls`.
+
+The launch gate's calls (``bead``, ``close``, ``hand_to_triage``) act on the
+same stores and are appended to :attr:`FakeBeads.ops`; ``fail_ops`` fails
+every one of them while set.
 """
 
 from __future__ import annotations
@@ -34,6 +38,9 @@ class StoredBead:
     status: str = "open"
     creation_reason: str = ""
 
+    close_reason: str = ""
+    resolution: str = ""
+
     def record(self) -> BeadRecord:
         return BeadRecord(
             id=self.id,
@@ -41,6 +48,8 @@ class StoredBead:
             task_type=self.task_type,
             external_ref=self.external_ref,
             fields=dict(self.fields),
+            title=self.title,
+            size=self.size,
         )
 
 
@@ -54,6 +63,8 @@ class FakeBeads:
     crash_after_create: bool = False
     relocate: str | None = None
     fail_next: bool = False
+    ops: list[tuple[str, str, str]] = field(default_factory=list)
+    fail_ops: bool = False
 
     def draft(
         self, project: str, external_ref: str, draft: BeadDraft | None
@@ -84,6 +95,37 @@ class FakeBeads:
         if self.relocate is not None:
             bead.id, self.relocate = self.relocate, None
         return DraftResult(created=bead.record(), published=self.published)
+
+    def bead(self, project: str, bead_id: str) -> BeadRecord | None:
+        found = self._op("bead", project, bead_id)
+        return None if found is None else found.record()
+
+    def close(self, project: str, bead_id: str, *, reason: str) -> BeadRecord:
+        found = self._op("close", project, bead_id)
+        if found is None:
+            raise SaseApiError("bead_close", KeyError(bead_id))
+        if found.status != "closed":
+            found.status, found.close_reason = "closed", reason
+            found.resolution = "canceled"
+        return found.record()
+
+    def hand_to_triage(self, project: str, bead_id: str) -> BeadRecord:
+        found = self._op("ready", project, bead_id)
+        if found is None:
+            raise SaseApiError("bead_ready", KeyError(bead_id))
+        if found.status == "open":
+            found.status = "ready"
+        return found.record()
+
+    def _op(self, op: str, project: str, bead_id: str) -> StoredBead | None:
+        self.ops.append((op, project, bead_id))
+        if self.fail_ops:
+            raise SaseApiError(f"bead_{op}", RuntimeError("injected"))
+        store = self.stores.get(project, [])
+        return next((bead for bead in store if bead.id == bead_id), None)
+
+    def get(self, bead_id: str) -> StoredBead:
+        return next(bead for bead in self.all() if bead.id == bead_id)
 
     def seed(self, project: str, bead: StoredBead) -> StoredBead:
         self.stores.setdefault(project, []).append(bead)

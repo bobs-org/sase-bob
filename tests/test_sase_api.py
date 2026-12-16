@@ -8,6 +8,7 @@ sase change that moves one of these calls fails here and nowhere else.
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import re
 import subprocess
@@ -22,6 +23,12 @@ import pytest
 
 from bob_sase import sase_api
 from bob_sase.draft import VAULT_INSTRUCTIONS, WorkerSnapshot, bead_description
+from bob_sase.launch_gate import (
+    DROP_CLOSE_REASON,
+    GateMember,
+    command_body,
+    gate_spec,
+)
 from bob_sase.ledger import request_digest
 from bob_sase.returns import FENCE_INFO
 from bob_sase.sase_api import (
@@ -30,10 +37,17 @@ from bob_sase.sase_api import (
     BeadDraft,
     DraftResult,
     FieldProblemError,
+    LaunchAck,
     SaseApiError,
     SaseBeads,
+    SaseGates,
+    SaseLauncher,
+    bead_in_store,
+    close_in_store,
     draft_bead,
     draft_in_store,
+    ready_in_store,
+    validate_gate_spec,
 )
 from bob_sase.task_types import bob_task_fields
 
@@ -321,3 +335,177 @@ def test_tests_never_lease_a_real_store() -> None:
     with pytest.raises(SaseApiError) as excinfo:
         SaseBeads().draft("gh_o__p", REF, None)
     assert excinfo.value.code == "bead_draft:AssertionError"
+
+
+# --------------------------------------------------------------------------- #
+# Bead follow-through (Drop and revoke) against the installed sase
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.contract
+def test_bead_lookup_close_and_ready_in_a_real_store(store: Path) -> None:
+    created = draft_in_store(store, REF, _draft()).created
+    assert created is not None
+    found = bead_in_store(store, created.id)
+    assert found is not None
+    assert (found.title, found.size, found.status) == (
+        "Water the plants",
+        "medium",
+        "open",
+    )
+    assert bead_in_store(store, "nope-404") is None
+    ready = ready_in_store(store, created.id)
+    assert ready.status == "ready"
+    # Idempotent: a bead that is no longer open is left as it is.
+    assert ready_in_store(store, created.id).status == "ready"
+    closed = close_in_store(store, created.id, reason=DROP_CLOSE_REASON)
+    assert closed.status == "closed"
+    again = close_in_store(store, created.id, reason="another reason")
+    assert again.status == "closed"
+    assert ready_in_store(store, created.id).status == "closed"
+    from sase.bead.cli_common import bead_store_mutation
+
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        issue = mutation.project.show(created.id)
+    assert issue.resolution is not None and issue.resolution.value == "canceled"
+    assert issue.close_reason == DROP_CLOSE_REASON
+
+
+@pytest.mark.contract
+def test_sase_beads_follow_through_goes_through_its_store(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sase.bead.background_store as background_store
+
+    hinted: list[str] = []
+    monkeypatch.setattr(
+        background_store, "schedule_beads_sidecar_convergence", hinted.append
+    )
+    created = draft_in_store(store, REF, _draft()).created
+    assert created is not None
+    with _opener_for(store) as (opener, calls):
+        beads = SaseBeads(open_store=opener)
+        record = beads.bead("gh_o__p", created.id)
+        assert record is not None and record.id == created.id
+        assert beads.hand_to_triage("gh_o__p", created.id).status == "ready"
+        closed = beads.close("gh_o__p", created.id, reason=DROP_CLOSE_REASON)
+        assert closed.status == "closed"
+    assert calls == ["gh_o__p"] * 3
+    # Each write hints the primary sidecar to converge; the lookup does not.
+    assert hinted == ["gh_o__p"] * 2
+
+
+def test_a_bead_op_failure_is_wrapped_without_its_message() -> None:
+    @contextmanager
+    def broken(project: str) -> Iterator[Any]:
+        raise RuntimeError("Water the plants: secret title")
+        yield  # pragma: no cover
+
+    beads = SaseBeads(open_store=broken)
+    for call, code in (
+        (lambda: beads.bead("p", "b-1"), "bead_show:RuntimeError"),
+        (lambda: beads.close("p", "b-1", reason="r"), "bead_close:RuntimeError"),
+        (lambda: beads.hand_to_triage("p", "b-1"), "bead_ready:RuntimeError"),
+    ):
+        with pytest.raises(SaseApiError) as excinfo:
+            call()
+        assert excinfo.value.code == code
+        assert "secret" not in str(excinfo.value)
+
+
+# --------------------------------------------------------------------------- #
+# Launch gates and launch against the installed sase
+# --------------------------------------------------------------------------- #
+
+
+def _spec(gate_id: str = "bob-launch-sase-x7") -> dict[str, Any]:
+    member = GateMember("sase-x7", "Water the plants", "Bob CLI", "private", "medium")
+    return gate_spec(gate_id, [member], command_script=SaseGates().command_script)
+
+
+@pytest.mark.contract
+def test_the_launch_gate_spec_validates_against_the_installed_sase() -> None:
+    validate_gate_spec(_spec())
+    batch = [
+        GateMember(f"sase-{n}", f"Task {n}", "Bob CLI", "public", "medium")
+        for n in range(7)
+    ]
+    gates = SaseGates()
+    validate_gate_spec(
+        gate_spec(
+            "bob-launch-batch-0123456789ab", batch, command_script=gates.command_script
+        )
+    )
+
+
+@pytest.mark.contract
+def test_a_real_gate_is_created_once_polled_and_cancelled() -> None:
+    gates = SaseGates()
+    assert gates.state("bob-launch-sase-x7") == "missing"
+    assert gates.cancel("bob-launch-sase-x7", reason="test") is False
+    first = gates.create(_spec())
+    assert first.request_id == "bob-launch-sase-x7"
+    # Idempotent by request ID.
+    assert gates.create(_spec()) == first
+    assert gates.state("bob-launch-sase-x7") == "pending"
+    assert gates.cancel("bob-launch-sase-x7", reason="request_left_gate") is True
+    assert gates.state("bob-launch-sase-x7") == "cancelled"
+    assert gates.cancel("bob-launch-sase-x7", reason="again") is False
+
+
+@pytest.mark.contract
+def test_a_bad_gate_spec_is_wrapped() -> None:
+    spec = _spec()
+    spec["kind"] = "no-such-kind"
+    with pytest.raises(SaseApiError) as excinfo:
+        SaseGates().create(spec)
+    assert excinfo.value.code.startswith("gate_create:")
+
+
+@pytest.mark.contract
+def test_the_generated_command_runs_gate_command(tmp_path: Path) -> None:
+    """The script sase stores runs this Python and prints one JSON line."""
+    script = tmp_path / "launch"
+    script.write_text(
+        SaseGates().command_script(command_body("launch", "bob-launch-sase-x7"))
+    )
+    script.chmod(0o755)
+    proc = subprocess.run(
+        [str(script)],
+        input="{}",
+        capture_output=True,
+        text=True,
+        env={**os.environ, "SASE_HOME": str(tmp_path / "other-host")},
+        check=False,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["status"] == "refused"
+    assert "no dispatch ledger" in out["detail"]
+
+
+@pytest.mark.contract
+def test_the_launcher_calls_submit_task_launch_for_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sase.bead.task_launch as task_launch
+
+    params = inspect.signature(task_launch.submit_task_launch_for_project).parameters
+    assert list(params)[:2] == ["project", "bead_id"]
+    assert params["origin"].kind is inspect.Parameter.KEYWORD_ONLY
+    seen: list[tuple[str, str, str | None]] = []
+
+    def fake(project: str, bead_id: str, **kwargs: Any) -> Any:
+        seen.append((project, bead_id, kwargs.get("origin")))
+        return SimpleNamespace(proc_id="p-1", status="running")
+
+    monkeypatch.setattr(task_launch, "submit_task_launch_for_project", fake)
+    ack = SaseLauncher().submit("gh_o__p", "sase-x7")
+    assert ack == LaunchAck(proc_id="p-1", status="running")
+    assert seen == [("gh_o__p", "sase-x7", "api")]
+
+
+def test_tests_never_submit_a_real_launch() -> None:
+    with pytest.raises(AssertionError, match="never submit a real task launch"):
+        SaseLauncher().submit("gh_o__p", "sase-x7")

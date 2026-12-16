@@ -14,7 +14,7 @@ The recorder never touches a live vault: `BOB_DIR`, `HOME`, and every bob state
 path point into a temp dir, and `BOB_NOW`, `TZ=UTC`, and `HOSTNAME=athena` pin the
 clock and host, so re-recording against the same bob is byte-identical. The
 recorder's Bob config sets `agents.writer: athena`, so the dispatch writes
-(`anchor`, `refuse`, and claims) pass bob's writer pin; `error_not_writer.json` runs as `apollo`. Re-record
+(`anchor`, `refuse`, claims, and `update -O dispatch`) pass bob's writer pin; `error_not_writer.json` runs as `apollo`. Re-record
 whenever bob-cli changes a `bob agents` contract, then reconcile
 `bob_sase/models.py` and `docs/bob-contracts.md`.
 
@@ -47,6 +47,8 @@ whenever bob-cli changes a `bob agents` contract, then reconcile
 | `agents_bind_claim.json`     | `bind … -s claimed -o dispatch -q … -B sase-q1` of that twin | 0 |
 | `agents_bind_claim_replay.json` | the same claim again (`changed: false`)   | 0    |
 | `error_request_conflict.json` | a claim of that twin by another request     | 2    |
+| `agents_update_dispatch.json` | `update -a sase-q1 … -s needs_you -R launch -q … -O dispatch` | 0 |
+| `agents_update_dispatch_older.json` | the same note updated for another request (`stale_run`) | 0 |
 
 Hand-derived variants (edit by hand, keep the real envelope):
 

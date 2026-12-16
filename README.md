@@ -106,7 +106,8 @@ bob_sase:
   (fail closed). Lists in your `sase.yml` replace the default; they do not append.
 - The `#agent` dispatch keys ship inert: intake is off and no project is open. See
   [docs/dispatch.md](docs/dispatch.md) for every key, the athena-local dispatch
-  ledger, and the `bob` task type sase-bob registers with sase.
+  ledger, the "Launch <bead>?" gate that is the only launch authority, and the `bob`
+  task type sase-bob registers with sase.
 - Unknown keys and bad values never crash a command: the key falls back to its default
   and `sase bob doctor` reports the problem, with a did-you-mean for typos.
 

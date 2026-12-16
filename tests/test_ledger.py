@@ -150,7 +150,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 1
+    assert ledger.schema_version == SCHEMA_VERSION == 2
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -173,7 +173,7 @@ def test_reopening_is_idempotent(clock: Clock, tmp_path: Path) -> None:
     first.trip("crash loop")
     first.close()
     again = Ledger.connect(path, clock=clock)
-    assert again.schema_version == 1
+    assert again.schema_version == SCHEMA_VERSION
     trip = again.active_trip()
     assert trip is not None and trip.reason == "crash loop"
     again.close()
@@ -184,16 +184,58 @@ def test_a_later_migration_applies_on_top_and_keeps_rows(tmp_path: Path) -> None
     first = Ledger.connect(path)
     first.claim_notification("launch-failed:abc")
     first.close()
-    v2 = (2, ("ALTER TABLE trips ADD COLUMN source TEXT",))
+    v3 = (3, ("ALTER TABLE trips ADD COLUMN source TEXT",))
     conn = sqlite3.connect(path, isolation_level=None)
-    assert migrate(conn, (*MIGRATIONS, v2)) == 2
-    assert schema_version(conn) == 2
+    assert migrate(conn, (*MIGRATIONS, v3)) == 3
+    assert schema_version(conn) == 3
     assert conn.execute("SELECT key FROM notifications").fetchall() == [
         ("launch-failed:abc",)
     ]
     # Already current: nothing to do.
-    assert migrate(conn, (*MIGRATIONS, v2)) == 2
+    assert migrate(conn, (*MIGRATIONS, v3)) == 3
     conn.close()
+
+
+def test_v2_upgrades_a_v1_ledger_and_marks_claimed_notes(tmp_path: Path) -> None:
+    """A v1 ledger gains the launch-gate columns; claimed requests have notes."""
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:1])
+    assert schema_version(conn) == 1
+    columns = (
+        "request_id, digest12, anchor, generation, block_id, residence, "
+        "intent_digest, project_key, project_name, visibility, fingerprint, "
+        "budget_day, state, held_from, created_at, state_since, updated_at"
+    )
+    at = "2026-12-15T17:00:00.000000+00:00"
+    rows = [
+        ("r-claimed", "d1", "a#^1", "claimed", None),
+        ("r-drafted", "d2", "a#^2", "drafted", None),
+        ("r-held", "d3", "a#^3", "held", "gated"),
+        ("r-held-early", "d4", "a#^4", "held", "reserved"),
+    ]
+    for request_id, digest, anchor, state, held_from in rows:
+        conn.execute(
+            f"INSERT INTO requests ({columns}) VALUES "
+            "(?, ?, ?, 1, 'b', 'n.md', 'i', 'k', 'K', 'private', 'f', "
+            "'2026-12-15', ?, ?, ?, ?, ?)",
+            (request_id, digest, anchor, state, held_from, at, at, at),
+        )
+    conn.close()
+    ledger = Ledger.connect(path)
+    assert ledger.schema_version == 2
+    notes = {r.request_id: r.note_state for r in ledger.requests()}
+    assert notes == {
+        "r-claimed": "claimed",
+        "r-drafted": None,
+        "r-held": "claimed",
+        "r-held-early": None,
+    }
+    claimed = ledger.request("r-claimed")
+    assert claimed is not None
+    assert claimed.gates_staged == 0 and claimed.gate_state is None
+    assert claimed.launch_submitted_at is None and claimed.bead_settled is None
+    ledger.close()
 
 
 def test_a_newer_ledger_refuses(tmp_path: Path) -> None:
@@ -209,11 +251,11 @@ def test_a_newer_ledger_refuses(tmp_path: Path) -> None:
 def test_a_failed_migration_leaves_the_old_schema(tmp_path: Path) -> None:
     path = tmp_path / "dispatch.sqlite"
     Ledger.connect(path).close()
-    broken = (2, ("CREATE TABLE extra (x TEXT)", "THIS IS NOT SQL"))
+    broken = (3, ("CREATE TABLE extra (x TEXT)", "THIS IS NOT SQL"))
     conn = sqlite3.connect(path, isolation_level=None)
     with pytest.raises(LedgerSchemaError, match="migrating the dispatch ledger"):
         migrate(conn, (*MIGRATIONS, broken))
-    assert schema_version(conn) == 1
+    assert schema_version(conn) == SCHEMA_VERSION
     names = conn.execute("SELECT name FROM sqlite_master WHERE name = 'extra'")
     assert names.fetchall() == []
     conn.close()
@@ -242,7 +284,7 @@ def test_an_unknown_stored_state_is_a_ledger_error(ledger: Ledger) -> None:
 
 def test_open_ledger_lives_in_the_state_dir() -> None:
     with open_ledger() as ledger:
-        assert ledger.schema_version == 1
+        assert ledger.schema_version == SCHEMA_VERSION
     assert ledger_path() == state_dir() / "dispatch.sqlite"
     assert lock_path() == state_dir() / "dispatch.lock"
     assert ledger_path().is_file() and lock_path().is_file()
@@ -254,7 +296,7 @@ def test_a_second_writer_in_this_process_is_busy() -> None:
     assert excinfo.value.code == "busy"
     # Released on exit: the next writer gets in.
     with open_ledger() as ledger:
-        assert ledger.schema_version == 1
+        assert ledger.schema_version == SCHEMA_VERSION
 
 
 def test_a_concurrent_second_process_gets_busy(tmp_path: Path) -> None:
@@ -286,7 +328,7 @@ def test_a_concurrent_second_process_gets_busy(tmp_path: Path) -> None:
     finally:
         proc.kill()
     with open_ledger(env) as ledger:
-        assert ledger.schema_version == 1
+        assert ledger.schema_version == SCHEMA_VERSION
 
 
 def test_the_lock_alone_does_not_create_a_ledger(tmp_path: Path) -> None:
@@ -958,3 +1000,97 @@ def test_request_ids_are_random_uuid4s_by_default(tmp_path: Path) -> None:
 def test_a_state_from_the_other_table_is_never_a_legal_source() -> None:
     with pytest.raises(IllegalTransitionError, match="not a state of this row"):
         check_transition(OBSERVATION_FLOW, S.DRAFTED, S.HELD, reason="why")
+
+
+# --------------------------------------------------------------------------- #
+# Launch-gate bookkeeping (schema v2)
+# --------------------------------------------------------------------------- #
+
+
+def _claimed(ledger: Ledger, block: str = "fix") -> Request:
+    request = _reserved(ledger, block)
+    rid = request.request_id
+    ledger.transition(rid, expect=S.RESERVED, to=S.DRAFTED, bead_id=f"sase-{block}")
+    return ledger.transition(rid, expect=S.DRAFTED, to=S.CLAIMED)
+
+
+def test_a_claim_records_that_the_note_exists(ledger: Ledger) -> None:
+    request = _reserved(ledger)
+    assert request.note_state is None and not request.has_note
+    claimed = _claimed(ledger, "other")
+    assert claimed.note_state == "claimed" and claimed.has_note
+
+
+def test_stage_gate_records_the_gate_before_it_exists(
+    ledger: Ledger, clock: Clock
+) -> None:
+    request = _claimed(ledger)
+    gated = ledger.stage_gate(
+        request.request_id, expect=S.CLAIMED, gate_request_id="bob-launch-sase-fix"
+    )
+    assert gated.state is S.GATED and gated.reason is None
+    assert gated.gate_request_id == "bob-launch-sase-fix"
+    assert gated.gates_staged == 1 and gated.gate_state == "pending"
+    clock.advance(minutes=5)
+    again = ledger.stage_gate(
+        request.request_id, expect=S.GATED, gate_request_id="bob-launch-sase-fix-2"
+    )
+    assert again.gates_staged == 2 and again.state_since == gated.state_since
+    assert ledger.requests_for_gate("bob-launch-sase-fix") == ()
+    assert [
+        r.request_id for r in ledger.requests_for_gate("bob-launch-sase-fix-2")
+    ] == [request.request_id]
+
+
+def test_stage_gate_refuses_other_states(ledger: Ledger) -> None:
+    request = _reserved(ledger)
+    with pytest.raises(StaleStateError):
+        ledger.stage_gate(request.request_id, expect=S.CLAIMED, gate_request_id="g")
+    with pytest.raises(IllegalTransitionError, match="cannot be given a launch gate"):
+        ledger.stage_gate(request.request_id, expect=S.RESERVED, gate_request_id="g")
+    with pytest.raises(LedgerError, match="no request"):
+        ledger.stage_gate("nope", expect=S.CLAIMED, gate_request_id="g")
+
+
+def test_annotate_records_follow_through_facts_only(
+    ledger: Ledger, clock: Clock
+) -> None:
+    request = _reserved(ledger)
+    clock.advance(minutes=1)
+    noted = ledger.annotate(
+        request.request_id,
+        expect=S.RESERVED,
+        launch_submitted_at=clock.now,
+        bead_settled="closed",
+    )
+    assert noted.launch_submitted_at == clock.now
+    assert noted.bead_settled == "closed" and noted.updated_at == clock.now
+    assert noted.state is S.RESERVED and noted.state_since == request.state_since
+    with pytest.raises(LedgerError, match="annotate cannot write reason, state"):
+        ledger.annotate(request.request_id, expect=S.RESERVED, state="x", reason="y")
+    with pytest.raises(StaleStateError):
+        ledger.annotate(request.request_id, expect=S.DRAFTED, bead_settled="x")
+
+
+def test_approved_and_acknowledged_launches(ledger: Ledger, clock: Clock) -> None:
+    request = _claimed(ledger)
+    rid = request.request_id
+    ledger.stage_gate(rid, expect=S.CLAIMED, gate_request_id="g")
+    launching = ledger.transition(rid, expect=S.GATED, to=S.LAUNCHING)
+    assert launching.approved and not launching.acknowledged
+    submitted = ledger.annotate(rid, expect=S.LAUNCHING, launch_submitted_at=clock.now)
+    assert not submitted.approved
+    acked = ledger.annotate(
+        rid, expect=S.LAUNCHING, launch_proc_id="p-1", launch_acked_at=clock.now
+    )
+    assert acked.acknowledged and acked.launch_proc_id == "p-1"
+
+
+def test_a_waiting_writer_gets_the_lock_once_it_is_free() -> None:
+    sleeps: list[float] = []
+    waiting = writer_lock(wait_seconds=0.05, sleep=sleeps.append)
+    with writer_lock(), pytest.raises(LedgerBusyError), waiting:
+        pass  # pragma: no cover - never reached
+    assert sleeps  # it polled before giving up
+    with open_ledger(wait_seconds=5) as ledger:
+        assert ledger.schema_version == SCHEMA_VERSION
