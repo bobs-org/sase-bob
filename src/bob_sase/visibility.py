@@ -3,7 +3,7 @@
 A dispatched Bob task would become a bead, and a bead's text lands in the
 project's bead store. ``sase bob scan`` refuses to route a task to a public
 store unless the project is in ``bob_sase.public_ok``, and it **fails
-closed**: an unknown visibility counts as public.
+closed**: an unknown visibility holds every task, ``public_ok`` or not.
 
 Where the answer comes from, in order:
 
@@ -14,7 +14,8 @@ Where the answer comes from, in order:
    (never the vault), fresh for :data:`CACHE_TTL`.
 3. **``gh repo view <owner/repo> --json visibility``**, whose answer is cached.
 
-Anything else (no GitHub remote, no ``gh``, a ``gh`` error) is ``unknown``.
+Anything else (no GitHub remote, no ``gh``, a ``gh`` error) is ``unknown``,
+including an expired cached answer whose refresh failed.
 """
 
 from __future__ import annotations
@@ -60,7 +61,7 @@ class StoreVisibility:
 
     @property
     def treated_public(self) -> bool:
-        """Fail closed: unknown counts as public."""
+        """Fail closed: unknown might be public (🌐), so it is never private."""
         return self.visibility != "private"
 
     @property
@@ -102,6 +103,7 @@ class VisibilityResolver:
         self.now = now or datetime.now(UTC)
         self.ttl = ttl
         self.cache_path = state_dir(self.env) / CACHE_FILE
+        self._expired: set[str] = set()
         self._cache = self._load_cache()
         self._resolved: dict[str, StoreVisibility] = {}
 
@@ -166,7 +168,10 @@ class VisibilityResolver:
         if visibility is None:
             lines = [line for line in proc.stderr.splitlines() if line.strip()]
             detail = lines[-1].strip() if lines else "no visibility in its answer"
-            return StoreVisibility(slug, "unknown", "gh", f"`gh repo view`: {detail}")
+            why = "`gh repo view`"
+            if slug in self._expired:
+                why = "the cached answer expired and `gh repo view` failed"
+            return StoreVisibility(slug, "unknown", "gh", f"{why}: {detail}")
         self._remember(slug, visibility)
         return StoreVisibility(slug, visibility, "gh")
 
@@ -192,6 +197,8 @@ class VisibilityResolver:
                 continue
             if self.now - checked <= self.ttl:
                 fresh[str(slug)] = visibility
+            else:
+                self._expired.add(str(slug))
         return fresh
 
     def _remember(self, slug: str, visibility: Visibility) -> None:

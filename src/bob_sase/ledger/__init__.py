@@ -1,0 +1,122 @@
+"""The dispatch ledger: athena-local, durable state for the ``#agent`` loop.
+
+One sqlite database, ``state_dir()/dispatch.sqlite`` (WAL mode), holds every
+fact the bridge must not forget across ticks, crashes, and restarts:
+
+- ``observations``: each ``#agent``-tagged task line intake is working on,
+  with its ``intent_digest``, sightings, and intake state;
+- ``baseline``: every tag present when dispatch was first enabled;
+- ``requests``: one row per request generation, from reserve to terminal;
+- ``budget``: New York day (``America/New_York``) -> reservations debited;
+- ``notifications``: the dedupe key of each failure notification posted;
+- ``trips``: the automatic intake kill switch and its reason.
+
+**One writer.** Every writer holds an exclusive ``flock`` on
+``state_dir()/dispatch.lock`` (:func:`open_ledger` takes it). A second writer
+never waits: it gets :class:`LedgerBusyError` (``code: busy``) at once.
+
+**Compare-and-set.** Every state change names the state it expects and runs
+inside one ``BEGIN IMMEDIATE`` transaction: a row that moved on raises
+:class:`~bob_sase.ledger_states.StaleStateError`, and a move the state machine
+does not allow raises :class:`~bob_sase.ledger_states.IllegalTransitionError`.
+A crash between two stages therefore leaves the earlier state, and the next
+tick resumes from it.
+
+**Identity.** :meth:`Ledger.reserve` draws a random request ID (UUID4) per
+generation. ``digest12`` (12 hex of SHA-256 over that ID) is a lookup key
+only, the bead's ``external_ref`` ``bob:req:<digest12>``. A new generation of
+an anchored block is created only when the caller names the terminal
+generation an explicit re-tag supersedes; every other reappearance belongs to
+the current generation.
+
+The ledger never stores vault text: only locators, block IDs, digests, and
+the project identity a request routes to.
+"""
+
+from __future__ import annotations
+
+from bob_sase.ledger.rows import (
+    DB_FILE,
+    EXTERNAL_REF_PREFIX,
+    LOCK_FILE,
+    NEW_YORK,
+    BaselineEntry,
+    Observation,
+    ObservedLine,
+    Request,
+    Reservation,
+    Trip,
+    ledger_path,
+    lock_path,
+    new_york_day,
+    request_digest,
+    request_fingerprint,
+)
+from bob_sase.ledger.schema import (
+    MIGRATIONS,
+    SCHEMA_VERSION,
+    LedgerSchemaError,
+    migrate,
+    schema_version,
+)
+from bob_sase.ledger.states import (
+    OBSERVATION_FLOW,
+    OBSERVATION_STATES,
+    REQUEST_FLOW,
+    REQUEST_STATES,
+    TERMINAL_STATES,
+    IllegalTransitionError,
+    LedgerError,
+    LedgerState,
+    StaleStateError,
+    check_transition,
+)
+from bob_sase.ledger.store import (
+    BudgetExhaustedError,
+    Clock,
+    DigestCollisionError,
+    Ledger,
+    LedgerBusyError,
+    open_ledger,
+    writer_lock,
+)
+
+__all__ = [
+    "DB_FILE",
+    "EXTERNAL_REF_PREFIX",
+    "LOCK_FILE",
+    "MIGRATIONS",
+    "NEW_YORK",
+    "OBSERVATION_FLOW",
+    "OBSERVATION_STATES",
+    "REQUEST_FLOW",
+    "REQUEST_STATES",
+    "SCHEMA_VERSION",
+    "TERMINAL_STATES",
+    "BaselineEntry",
+    "BudgetExhaustedError",
+    "Clock",
+    "DigestCollisionError",
+    "IllegalTransitionError",
+    "Ledger",
+    "LedgerBusyError",
+    "LedgerError",
+    "LedgerSchemaError",
+    "LedgerState",
+    "Observation",
+    "ObservedLine",
+    "Request",
+    "Reservation",
+    "StaleStateError",
+    "Trip",
+    "check_transition",
+    "ledger_path",
+    "lock_path",
+    "migrate",
+    "new_york_day",
+    "open_ledger",
+    "request_digest",
+    "request_fingerprint",
+    "schema_version",
+    "writer_lock",
+]

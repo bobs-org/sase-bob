@@ -3,8 +3,9 @@
 Each task from ``bob agents requests`` gets a **route** (which enabled SASE
 project it would run in), its project's **bead store visibility**
 (:mod:`bob_sase.visibility`), and every **refusal** that would stop a
-dispatch. This epic only previews: nothing is written to the vault or to a
-bead store, and nothing launches.
+dispatch. The scan only previews: nothing is written to the vault or to a
+bead store, and nothing launches. The dispatch loop reuses the same routing
+and exposure checks, so the preview and the loop never disagree.
 
 **Routing.** Walk the task's ``parent_chain`` from its residence note up to
 the root; the first note that names an enabled SASE project wins. On each
@@ -16,15 +17,20 @@ note, in order:
 3. the note's stem;
 4. each of its ``project_name_aliases``.
 
-Names match a project's key, display name, or SASE aliases, ignoring case. An
-override or ``sase_project:`` that names no enabled project refuses instead of
-falling through: an explicit route is never second-guessed. No match at all
-refuses with a hint. sase-bob never guesses.
+Names match a project's key, display name, or SASE aliases, ignoring case. A
+name that matches more than one enabled project refuses (``ambiguous_route``)
+instead of taking the first. An override or ``sase_project:`` that names no
+enabled project refuses instead of falling through: an explicit route is never
+second-guessed. No match at all refuses with a hint. sase-bob never guesses.
+
+A route resolves to a :class:`Destination` (the project key plus its display
+name). The dispatch loop persists it, then re-checks it with
+:func:`recheck_destination` before every write and launch.
 
 **Refusals**, in the order they are reported: derived Blocked,
 ``#agent_plan``/``#agent_research`` (a later epic), Gmail-derived, recurring,
-a ``^prj`` line, no route, and a public (or unknown) bead store whose project
-is not in ``bob_sase.public_ok``.
+a ``^prj`` line, the route's own refusals, then the exposure checks of
+:func:`qualify_exposure`.
 """
 
 from __future__ import annotations
@@ -32,7 +38,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast
 
 from bob_sase.config import BobSaseConfig
 from bob_sase.models import AgentRequest, ParentChainEntry
@@ -60,6 +66,24 @@ class Refusal:
 
 
 @dataclass(frozen=True)
+class Destination:
+    """The persisted identity of a route's project: its key and display name.
+
+    The key is the identity; the display name is the only name Bob ever shows.
+    """
+
+    key: str
+    name: str
+
+    @classmethod
+    def of(cls, project: SaseProject) -> Destination:
+        return cls(project.key, project.name)
+
+    def to_json(self) -> dict[str, str]:
+        return {"key": self.key, "name": self.name}
+
+
+@dataclass(frozen=True)
 class Route:
     """The SASE project a task would run in, and which signal chose it."""
 
@@ -67,6 +91,10 @@ class Route:
     via: RouteVia
     note: str
     value: str
+
+    @property
+    def destination(self) -> Destination:
+        return Destination.of(self.project)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -143,12 +171,23 @@ class ScanReport:
 # --------------------------------------------------------------------------- #
 
 
-def find_project(projects: Iterable[SaseProject], name: str) -> SaseProject | None:
-    """The enabled project answering to ``name`` (key, name, or alias)."""
-    for project in projects:
-        if project.answers_to(name):
-            return project
-    return None
+def find_projects(
+    projects: Iterable[SaseProject], name: str
+) -> tuple[SaseProject, ...]:
+    """Every enabled project answering to ``name`` (key, name, or alias)."""
+    return tuple(project for project in projects if project.answers_to(name))
+
+
+def ambiguous_route(name: str, note: str, candidates: Sequence[SaseProject]) -> Refusal:
+    """``name`` answers to several projects: name them, never by key."""
+    names = ", ".join(
+        sorted({project.name for project in candidates}, key=str.casefold)
+    )
+    return Refusal(
+        "ambiguous_route",
+        f"{name} on {note} matches {len(candidates)} projects ({names}) · "
+        "pick one with sase_project: or bob_sase.routes",
+    )
 
 
 def route_request(
@@ -156,35 +195,41 @@ def route_request(
     projects: Sequence[SaseProject],
     routes: Mapping[str, str],
 ) -> Route | Refusal:
-    """Walk the parent chain; the first note naming an enabled project wins."""
+    """Walk the parent chain; the first note naming one enabled project wins."""
     overrides = {stem.casefold(): target for stem, target in routes.items()}
     for entry in chain_of(request):
         target = overrides.get(entry.stem.casefold())
         if target is not None:
-            project = find_project(projects, target)
-            if project is None:
+            found = find_projects(projects, target)
+            if not found:
                 return Refusal(
                     "route_unknown_project",
                     f"bob_sase.routes sends {entry.stem} to {target}, which is not "
                     "an enabled SASE project",
                 )
-            return Route(project, "override", entry.stem, target)
+            if len(found) > 1:
+                return ambiguous_route(target, entry.stem, found)
+            return Route(found[0], "override", entry.stem, target)
         if entry.sase_project:
-            project = find_project(projects, entry.sase_project)
-            if project is None:
+            found = find_projects(projects, entry.sase_project)
+            if not found:
                 return Refusal(
                     "sase_project_unknown",
                     f"sase_project: {entry.sase_project} on {entry.stem} is not an "
                     "enabled SASE project",
                 )
-            return Route(project, "sase_project", entry.stem, entry.sase_project)
-        project = find_project(projects, entry.stem)
-        if project is not None:
-            return Route(project, "stem", entry.stem, entry.stem)
-        for alias in entry.project_name_aliases:
-            project = find_project(projects, alias)
-            if project is not None:
-                return Route(project, "alias", entry.stem, alias)
+            if len(found) > 1:
+                return ambiguous_route(entry.sase_project, entry.stem, found)
+            return Route(found[0], "sase_project", entry.stem, entry.sase_project)
+        for via, name in (
+            ("stem", entry.stem),
+            *(("alias", alias) for alias in entry.project_name_aliases),
+        ):
+            found = find_projects(projects, name)
+            if len(found) > 1:
+                return ambiguous_route(name, entry.stem, found)
+            if found:
+                return Route(found[0], cast(RouteVia, via), entry.stem, name)
     note = residence_stem(request)
     return Refusal(
         "no_route",
@@ -232,22 +277,71 @@ def task_refusals(request: AgentRequest) -> list[Refusal]:
     return refusals
 
 
-def store_refusal(
-    route: Route, store: StoreVisibility, public_ok: Sequence[str]
-) -> Refusal | None:
-    """A public (or unknown) store refuses unless the project is allowed."""
-    if not store.treated_public:
-        return None
-    if any(route.project.answers_to(name) for name in public_ok):
-        return None
-    allow = f"add {route.project.name} to bob_sase.public_ok"
+def private_source(request: AgentRequest, config: BobSaseConfig) -> str | None:
+    """The first note of the task's chain listed in ``private_sources``."""
+    private = {stem.casefold() for stem in config.private_sources}
+    for entry in chain_of(request):
+        if entry.stem.casefold() in private:
+            return entry.stem
+    return None
+
+
+def qualify_exposure(
+    request: AgentRequest,
+    route: Route,
+    store: StoreVisibility,
+    config: BobSaseConfig,
+) -> tuple[Refusal, ...]:
+    """Every exposure refusal for ``request`` routed to ``route`` (fail closed).
+
+    1. The destination must be in ``bob_sase.dispatch_ok`` (``not_dispatchable``).
+    2. Its bead store must be readable: unknown visibility, including an
+       expired cache whose refresh failed, holds (``store_unknown``). Unknown
+       is never treated as public, so ``public_ok`` cannot open it.
+    3. A 🌐 store never takes a task from the subtree of a note listed in
+       ``bob_sase.private_sources``, even when the route came from a farther
+       ancestor (``private_source``). ``public_ok`` cannot lift this.
+    4. A 🌐 store must also be in ``bob_sase.public_ok`` (``public_store``).
+    """
+    refusals: list[Refusal] = []
+    project = route.project
+    if not any(project.answers_to(name) for name in config.dispatch_ok):
+        refusals.append(
+            Refusal(
+                "not_dispatchable",
+                f"not open for dispatch · add {project.name} to dispatch_ok, or "
+                "remove the tag",
+            )
+        )
     if store.visibility == "unknown":
         why = f": {store.detail}" if store.detail else ""
-        return Refusal(
-            "store_unknown",
-            f"bead store visibility unknown{why} (treated as public) · {allow}",
+        refusals.append(
+            Refusal(
+                "store_unknown",
+                f"bead store visibility unknown{why} · retry once its visibility "
+                "can be read",
+            )
         )
-    return Refusal("public_store", f"public bead store {store.repo} · {allow}")
+    note = private_source(request, config) if store.treated_public else None
+    if note is not None:
+        refusals.append(
+            Refusal(
+                "private_source",
+                f"{note} is a private source · route it to a 🔒 project, or "
+                "remove the tag",
+            )
+        )
+    if store.visibility == "public" and not any(
+        project.answers_to(name) for name in config.public_ok
+    ):
+        refusals.append(
+            Refusal(
+                "public_store",
+                f"public bead store {store.repo} · add {project.name} to "
+                "bob_sase.public_ok",
+            )
+        )
+    return tuple(refusals)
 
 
 def classify(
@@ -266,10 +360,34 @@ def classify(
     else:
         route = routed
         store = visibility(route.project)
-        refused = store_refusal(route, store, config.public_ok)
-        if refused is not None:
-            refusals.append(refused)
+        refusals.extend(qualify_exposure(request, route, store, config))
     return ScanItem(request, route, store, tuple(refusals))
+
+
+def recheck_destination(
+    request: AgentRequest,
+    destination: Destination,
+    *,
+    projects: Sequence[SaseProject],
+    config: BobSaseConfig,
+    visibility: Callable[[SaseProject], StoreVisibility],
+) -> tuple[Refusal, ...]:
+    """Re-route ``request`` and re-qualify it against a persisted destination.
+
+    The dispatch loop calls this before every write and launch. It returns no
+    refusals only when the task still routes to the same project key and that
+    destination still passes every exposure check; a different route refuses
+    with ``destination_changed``.
+    """
+    item = classify(request, projects=projects, config=config, visibility=visibility)
+    if item.route is not None and item.route.project.key != destination.key:
+        moved = Refusal(
+            "destination_changed",
+            f"now routes to {item.route.project.name}, not {destination.name} · "
+            "re-tag it to dispatch there",
+        )
+        return (moved, *item.refusals)
+    return item.refusals
 
 
 def scan(
@@ -291,16 +409,20 @@ def scan(
 __all__ = [
     "DEFAULT_SIZE",
     "SCAN_SCHEMA_VERSION",
+    "Destination",
     "Refusal",
     "Route",
     "ScanItem",
     "ScanReport",
+    "ambiguous_route",
     "chain_of",
     "classify",
-    "find_project",
+    "find_projects",
+    "private_source",
+    "qualify_exposure",
+    "recheck_destination",
     "residence_stem",
     "route_request",
     "scan",
-    "store_refusal",
     "task_refusals",
 ]

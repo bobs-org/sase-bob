@@ -25,7 +25,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Typing :: Typed",
 ]
-dependencies = ["sase>=0.18.0", "PyYAML>=6.0"]
+dependencies = ["sase>=0.18.0", "PyYAML>=6.0", "pluggy>=1.5"]
 
 [project.optional-dependencies]
 dev = [
@@ -56,6 +56,11 @@ bob_sase = "bob_sase"
 
 [project.entry-points."sase_plugin_manifest"]
 bob_sase = "bob_sase"
+
+# The `bob` task type (src/bob_sase/task_types.py): the bead the dispatch
+# bridge drafts per #agent request. Agents never create it.
+[project.entry-points."sase_task_types"]
+bob = "bob_sase.task_types:BOB_TASK_TYPES"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/bob_sase"]

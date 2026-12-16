@@ -1,0 +1,116 @@
+"""The ``bob`` task type: the bead the dispatch bridge drafts per request."""
+
+from __future__ import annotations
+
+from importlib.metadata import entry_points
+
+import pytest
+
+from bob_sase.ledger import request_digest
+from bob_sase.task_types import (
+    BOB_DEFAULT_SIZE,
+    BOB_TASK_TYPE,
+    BOB_TASK_TYPES,
+    bob_task_fields,
+    task_type_spec,
+)
+
+
+def test_the_spec_is_bridge_only_and_medium() -> None:
+    spec = task_type_spec()
+    assert spec["task_type"] == BOB_TASK_TYPE == "bob"
+    assert spec["agent_creatable"] is False
+    assert spec["default_size"] == BOB_DEFAULT_SIZE == "medium"
+    assert spec["triage"] == {"min_plus_ones": 0}
+    for key in ("label", "summary", "when_to_use", "create_refusal"):
+        assert isinstance(spec[key], str) and spec[key]
+
+
+def test_fields_hold_only_bridge_set_data() -> None:
+    fields = {field["name"]: field for field in task_type_spec()["fields"]}
+    assert set(fields) == {"request_digest", "mode", "generation"}
+    assert all(field["required"] for field in fields.values())
+    assert all(field["role"] == ["data"] for field in fields.values())
+    assert fields["mode"]["values"] == ["direct"]
+    assert fields["generation"]["type"] == "integer"
+    # Nothing that could carry a note path, a block ID, or vault text.
+    assert not {"path", "locator", "block_id", "title", "snapshot"} & set(fields)
+
+
+def test_each_call_returns_a_fresh_copy() -> None:
+    spec = task_type_spec()
+    spec["fields"].clear()
+    assert len(task_type_spec()["fields"]) == 3
+
+
+def test_the_hook_returns_the_spec() -> None:
+    assert BOB_TASK_TYPES.task_type_specs() == (task_type_spec(),)
+
+
+def test_bob_task_fields() -> None:
+    digest = request_digest("00000000-0000-4000-8000-000000000000")
+    assert bob_task_fields(request_digest=digest, generation=2) == {
+        "request_digest": digest,
+        "mode": "direct",
+        "generation": "2",
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Contracts with the installed sase
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.contract
+def test_installed_sase_accepts_the_spec() -> None:
+    from sase.task_types import validate_task_type_spec
+
+    digest = validate_task_type_spec(task_type_spec())
+    assert isinstance(digest, str) and len(digest) == 64
+
+
+@pytest.mark.contract
+def test_installed_sase_validates_the_bridge_fields() -> None:
+    from sase.task_types.fields import task_type_field_problems
+
+    spec = task_type_spec()
+    good = bob_task_fields(request_digest="0123456789ab", generation=1)
+    assert task_type_field_problems(spec, good) == []
+    bad = {"request_digest": "XYZ", "mode": "plan", "generation": "two"}
+    assert [name for name, _ in task_type_field_problems(spec, bad)] == [
+        "request_digest",
+        "mode",
+        "generation",
+    ]
+    assert [name for name, _ in task_type_field_problems(spec, {})] == [
+        "request_digest",
+        "mode",
+        "generation",
+    ]
+    extra = {**good, "path": "notes/x.md"}
+    assert [name for name, _ in task_type_field_problems(spec, extra)] == ["path"]
+
+
+@pytest.mark.contract
+def test_installed_sase_discovers_the_bob_type() -> None:
+    from sase.task_types import assemble_task_type_registry
+
+    registry = assemble_task_type_registry(entry_points_fn=entry_points)
+    record = registry.by_slug.get("bob")
+    assert record is not None, [d.message for d in registry.diagnostics]
+    assert record.provenance.package == "sase-bob"
+    assert record.agent_creatable is False
+    assert record not in registry.agent_creatable
+    problems = [d for d in registry.diagnostics if d.task_type == "bob"]
+    assert [d.message for d in problems if d.severity == "error"] == []
+
+
+@pytest.mark.contract
+def test_installed_sase_refuses_an_agent_create() -> None:
+    from sase.task_types import TaskTypeCreateError, resolve_created_task_type
+    from sase.task_types.registry import assemble_task_type_registry
+
+    registry = assemble_task_type_registry(entry_points_fn=entry_points)
+    good = bob_task_fields(request_digest="0123456789ab", generation=1)
+    with pytest.raises(TaskTypeCreateError, match="cannot be created by agents"):
+        resolve_created_task_type("bob", good, registry=registry)

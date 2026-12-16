@@ -14,3 +14,29 @@ bob_sase:
   # On its note, an override beats the stem, project_name_aliases, and
   # sase_project:; a nearer note's own route still beats a farther override.
   routes: {}
+  # SASE projects open for `#agent` dispatch. Empty means none: a tagged task
+  # whose route lands anywhere else gets an `⚠️ AGENT: not open for dispatch`
+  # row instead of an agent.
+  dispatch_ok: []
+  # Bob note stems whose subtree may never route to a 🌐 (public) project,
+  # even one in public_ok.
+  private_sources: []
+  # The `#agent` dispatch loop (athena only). Every default is inert.
+  dispatch:
+    # Intake kill switch: false means no tag is ever claimed. Harvest (keeping
+    # agent notes in step with their agents) ignores it.
+    enabled: false
+    # New request generations reserved per New York (America/New_York) day.
+    daily_cap: 12
+    # Launches executed per tick (the burst breaker).
+    tick_launch_cap: 5
+    # Hold intake while this many review / review_thin notes await review.
+    unreviewed_hold: 8
+    # More new claims than this in one tick get one batch gate.
+    batch_gate_over: 5
+    # A tag settles after two sightings at least this many seconds apart.
+    settle_seconds: 60
+    # A request held this many hours is handed to ordinary triage.
+    held_revoke_hours: 24
+    # Failed launches before a request is handed to ordinary triage.
+    max_failed_launches: 2

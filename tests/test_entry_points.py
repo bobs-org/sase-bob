@@ -29,6 +29,7 @@ def test_pyproject_declares_the_plugin_entry_points() -> None:
         "sase_macros": {"bob_sase": "bob_sase"},
         "sase_config": {"bob_sase": "bob_sase"},
         "sase_plugin_manifest": {"bob_sase": "bob_sase"},
+        "sase_task_types": {"bob": "bob_sase.task_types:BOB_TASK_TYPES"},
     }
 
 
@@ -38,6 +39,7 @@ def test_installed_metadata_matches_pyproject() -> None:
         ("sase_macros", "bob_sase", "bob_sase"),
         ("sase_config", "bob_sase", "bob_sase"),
         ("sase_plugin_manifest", "bob_sase", "bob_sase"),
+        ("sase_task_types", "bob", "bob_sase.task_types:BOB_TASK_TYPES"),
     ):
         (ep,) = [ep for ep in entry_points(group=group) if ep.name == name]
         assert ep.value == value
@@ -119,5 +121,17 @@ def test_installed_sase_merges_the_plugin_defaults(tmp_path: Path) -> None:
         "bob_bin": "bob",
         "public_ok": [],
         "routes": {},
+        "dispatch_ok": [],
+        "private_sources": [],
+        "dispatch": {
+            "enabled": False,
+            "daily_cap": 12,
+            "tick_launch_cap": 5,
+            "unreviewed_hold": 8,
+            "batch_gate_over": 5,
+            "settle_seconds": 60,
+            "held_revoke_hours": 24,
+            "max_failed_launches": 2,
+        },
         "issues": [],
     }

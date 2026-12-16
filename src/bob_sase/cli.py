@@ -235,6 +235,15 @@ def _print_status(report: HealthReport, out: TextIO) -> None:
             f"routes: {_plural(len(config.routes), 'override')}",
         )
     )
+    intake = "on" if config.dispatch.enabled else "off"
+    rows.append(
+        (
+            "dispatch",
+            f"intake {intake} · "
+            f"dispatch_ok: {_plural(len(config.dispatch_ok), 'project')} · "
+            f"private_sources: {_plural(len(config.private_sources), 'note')}",
+        )
+    )
 
     if report.agents is None:
         rows.append(("bound", "unknown (bob agents unavailable)"))

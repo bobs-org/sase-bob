@@ -17,7 +17,15 @@ from bob_sase.config import parse_config
 from bob_sase.journal import state_dir
 from bob_sase.models import AgentRequest
 from bob_sase.sase_client import SaseProject, SaseRepo
-from bob_sase.scan import Refusal, Route, classify, route_request
+from bob_sase.scan import (
+    Destination,
+    Refusal,
+    Route,
+    classify,
+    qualify_exposure,
+    recheck_destination,
+    route_request,
+)
 from bob_sase.visibility import (
     CACHE_FILE,
     StoreVisibility,
@@ -31,6 +39,9 @@ pytestmark = pytest.mark.usefixtures("use_config")
 
 PRIVATE = StoreVisibility("o/r", "private", "gh")
 PUBLIC = StoreVisibility("o/r", "public", "gh")
+UNKNOWN = StoreVisibility(None, "unknown", "none", "`gh` is not installed")
+#: Every fixture project open for dispatch, so a test sees only its own refusal.
+OPEN = {"dispatch_ok": ["bob-cli", "sase", "sase-spotify", "dev"]}
 
 
 def _projects(*rows: dict[str, Any]) -> list[SaseProject]:
@@ -72,6 +83,10 @@ def _refusal(request: AgentRequest, routes: dict[str, str] | None = None) -> Ref
     return routed
 
 
+def _config(config: dict[str, Any] | None = None) -> Any:
+    return parse_config({**OPEN, **(config or {})}, source="test")
+
+
 def _classify(
     request: AgentRequest,
     *,
@@ -81,7 +96,7 @@ def _classify(
     item = classify(
         request,
         projects=_projects(),
-        config=parse_config(config or {}, source="test"),
+        config=_config(config),
         visibility=lambda project: store,
     )
     return [refusal.code for refusal in item.refusals]
@@ -211,7 +226,7 @@ def test_refusal_messages() -> None:
             flags={"gmail": True, "recurring": True, "prj_line": True},
         ),
         projects=_projects(),
-        config=parse_config({}, source="test"),
+        config=_config(),
         visibility=lambda project: PRIVATE,
     )
     assert [refusal.message for refusal in item.refusals] == [
@@ -231,7 +246,7 @@ def test_a_public_store_refuses_unless_the_project_is_allowed() -> None:
     item = classify(
         _request(),
         projects=_projects(),
-        config=parse_config({}, source="test"),
+        config=_config(),
         visibility=lambda project: PUBLIC,
     )
     assert item.refusals[0].message == (
@@ -239,22 +254,231 @@ def test_a_public_store_refuses_unless_the_project_is_allowed() -> None:
     )
 
 
-def test_unknown_visibility_is_treated_as_public() -> None:
-    unknown = StoreVisibility(None, "unknown", "none", "`gh` is not installed")
+def test_unknown_visibility_holds_even_when_public_ok() -> None:
     item = classify(
         _request(),
         projects=_projects(),
-        config=parse_config({}, source="test"),
-        visibility=lambda project: unknown,
+        config=_config(),
+        visibility=lambda project: UNKNOWN,
     )
     assert [refusal.code for refusal in item.refusals] == ["store_unknown"]
     assert item.refusals[0].message == (
-        "bead store visibility unknown: `gh` is not installed (treated as public) "
-        "· add bob-cli to bob_sase.public_ok"
+        "bead store visibility unknown: `gh` is not installed · retry once its "
+        "visibility can be read"
     )
-    assert unknown.glyph == "🌐"
+    assert UNKNOWN.glyph == "🌐"
+    # public_ok never opens a store whose visibility is unknown.
     allowed = {"public_ok": ["gh_bobs-org__bob-cli"]}
-    assert _classify(_request(), store=unknown, config=allowed) == []
+    assert _classify(_request(), store=UNKNOWN, config=allowed) == ["store_unknown"]
+
+
+# --------------------------------------------------------------------------- #
+# Ambiguity
+# --------------------------------------------------------------------------- #
+
+#: ``notes`` is one project's display name and another's SASE alias.
+TWINS = [
+    project_row("gh_alpha__notes", "notes"),
+    project_row("gh_beta__notes-app", "notes-app", ["notes"]),
+    project_row("gh_sase-org__sase", "sase"),
+]
+
+
+def _twin_route(
+    request: AgentRequest, routes: dict[str, str] | None = None
+) -> Route | Refusal:
+    return route_request(request, _projects(*TWINS), routes or {})
+
+
+@pytest.mark.parametrize(
+    ("chain", "routes", "name", "note"),
+    [
+        ([("notes",)], None, "notes", "notes"),
+        ([("home", ["notes"])], None, "notes", "home"),
+        ([("home", [], "notes")], None, "notes", "home"),
+        ([("home",)], {"home": "NOTES"}, "NOTES", "home"),
+    ],
+)
+def test_a_name_matching_two_projects_refuses(
+    chain: list[Any], routes: dict[str, str] | None, name: str, note: str
+) -> None:
+    refusal = _twin_route(_request(chain=chain), routes)
+    assert refusal == Refusal(
+        "ambiguous_route",
+        f"{name} on {note} matches 2 projects (notes, notes-app) · pick one with "
+        "sase_project: or bob_sase.routes",
+    )
+    assert "gh_" not in refusal.message  # display names only, never keys
+
+
+def test_ambiguity_refuses_instead_of_falling_through_to_a_farther_note() -> None:
+    refusal = _twin_route(_request(chain=[("notes",), ("sase",)]))
+    assert isinstance(refusal, Refusal)
+    assert refusal.code == "ambiguous_route"
+
+
+def test_an_unambiguous_name_still_routes_among_twins() -> None:
+    route = _twin_route(_request(chain=[("notes-app",)]))
+    assert isinstance(route, Route)
+    assert route.destination == Destination("gh_beta__notes-app", "notes-app")
+    # A key is always unambiguous, so an override can pick one twin.
+    route = _twin_route(_request(chain=[("home",)]), {"home": "gh_alpha__notes"})
+    assert isinstance(route, Route)
+    assert route.destination.to_json() == {"key": "gh_alpha__notes", "name": "notes"}
+
+
+def test_an_ambiguous_route_is_a_scan_refusal() -> None:
+    item = classify(
+        _request(chain=[("notes",)]),
+        projects=_projects(*TWINS),
+        config=_config(),
+        visibility=lambda project: PRIVATE,
+    )
+    assert item.route is None
+    assert [refusal.code for refusal in item.refusals] == ["ambiguous_route"]
+
+
+# --------------------------------------------------------------------------- #
+# Exposure
+# --------------------------------------------------------------------------- #
+
+
+def _exposure(
+    request: AgentRequest,
+    store: StoreVisibility,
+    config: dict[str, Any],
+) -> list[str]:
+    route = _route(request)
+    refusals = qualify_exposure(
+        request, route, store, parse_config(config, source="test")
+    )
+    return [refusal.code for refusal in refusals]
+
+
+def test_a_destination_must_be_open_for_dispatch() -> None:
+    request = _request()
+    assert _exposure(request, PRIVATE, {}) == ["not_dispatchable"]
+    route = _route(request)
+    (refusal,) = qualify_exposure(
+        request, route, PRIVATE, parse_config({}, source="test")
+    )
+    assert refusal.message == (
+        "not open for dispatch · add bob-cli to dispatch_ok, or remove the tag"
+    )
+    # Any name the project answers to opens it, ignoring case.
+    for name in ("bob-cli", "BOB-CLI", "gh_bobs-org__bob-cli"):
+        assert _exposure(request, PRIVATE, {"dispatch_ok": [name]}) == []
+    assert _exposure(request, PRIVATE, {"dispatch_ok": ["sase"]}) == [
+        "not_dispatchable"
+    ]
+
+
+def test_exposure_lists_every_problem_in_order() -> None:
+    request = _request(chain=[("health",), ("bob", ["bob-cli"])])
+    config = {"private_sources": ["health"]}
+    assert _exposure(request, PUBLIC, config) == [
+        "not_dispatchable",
+        "private_source",
+        "public_store",
+    ]
+    assert _exposure(request, UNKNOWN, config) == [
+        "not_dispatchable",
+        "store_unknown",
+        "private_source",
+    ]
+
+
+def test_a_private_source_never_reaches_a_public_store() -> None:
+    # The route comes from the ancestor `bob`; the nearer `health` is private.
+    request = _request(chain=[("health",), ("bob", ["bob-cli"])])
+    config = {"dispatch_ok": ["bob-cli"], "private_sources": ["Health"]}
+    assert _exposure(request, PUBLIC, config) == ["private_source", "public_store"]
+    # public_ok cannot lift it.
+    allowed = {**config, "public_ok": ["bob-cli"]}
+    assert _exposure(request, PUBLIC, allowed) == ["private_source"]
+    route = _route(request)
+    (refusal,) = qualify_exposure(
+        request, route, PUBLIC, parse_config(allowed, source="test")
+    )
+    assert refusal.message == (
+        "health is a private source · route it to a 🔒 project, or remove the tag"
+    )
+    # A 🔒 store may take it.
+    assert _exposure(request, PRIVATE, config) == []
+
+
+def test_a_private_source_covers_its_whole_subtree() -> None:
+    # `journal` is above the note that routes: the task is still beneath it.
+    request = _request(chain=[("bob", ["bob-cli"]), ("journal",)])
+    config = {
+        "dispatch_ok": ["bob-cli"],
+        "public_ok": ["bob-cli"],
+        "private_sources": ["journal"],
+    }
+    assert _exposure(request, PUBLIC, config) == ["private_source"]
+    # ...and the routing note itself can be the private one.
+    config["private_sources"] = ["bob"]
+    assert _exposure(request, PUBLIC, config) == ["private_source"]
+    config["private_sources"] = ["elsewhere"]
+    assert _exposure(request, PUBLIC, config) == []
+
+
+def test_scan_classify_applies_exposure() -> None:
+    assert _classify(_request(), config={"dispatch_ok": []}) == ["not_dispatchable"]
+    private = {"private_sources": ["bob"], "public_ok": ["bob-cli"]}
+    assert _classify(_request(), store=PUBLIC, config=private) == ["private_source"]
+
+
+# --------------------------------------------------------------------------- #
+# Destination re-check
+# --------------------------------------------------------------------------- #
+
+
+def _recheck(
+    request: AgentRequest,
+    destination: Destination,
+    *,
+    store: StoreVisibility = PRIVATE,
+    config: dict[str, Any] | None = None,
+) -> list[Refusal]:
+    return list(
+        recheck_destination(
+            request,
+            destination,
+            projects=_projects(),
+            config=_config(config),
+            visibility=lambda project: store,
+        )
+    )
+
+
+def test_recheck_passes_while_nothing_drifted() -> None:
+    request = _request()
+    destination = _route(request).destination
+    assert destination == Destination("gh_bobs-org__bob-cli", "bob-cli")
+    assert _recheck(request, destination) == []
+
+
+def test_recheck_refuses_a_moved_route() -> None:
+    destination = Destination("gh_bbugyi200__dev", "dev")
+    refusals = _recheck(_request(), destination)
+    assert refusals == [
+        Refusal(
+            "destination_changed",
+            "now routes to bob-cli, not dev · re-tag it to dispatch there",
+        )
+    ]
+
+
+def test_recheck_refuses_exposure_drift_and_a_lost_route() -> None:
+    request = _request()
+    destination = _route(request).destination
+    closed = _recheck(request, destination, config={"dispatch_ok": []})
+    assert [refusal.code for refusal in closed] == ["not_dispatchable"]
+    gone_public = _recheck(request, destination, store=PUBLIC)
+    assert [refusal.code for refusal in gone_public] == ["public_store"]
+    lost = _recheck(_request(chain=[("inbox",)]), destination)
+    assert [refusal.code for refusal in lost] == ["no_route"]
 
 
 # --------------------------------------------------------------------------- #
@@ -328,6 +552,24 @@ def test_a_broken_cache_is_ignored(fake_gh: FakeCli) -> None:
     for broken in ("not json", '{"repos": []}', '{"repos": {"x": 1, "y": {}}}'):
         path.write_text(broken)
         assert _resolver().for_project(_bob_cli()).visibility == "private"
+
+
+def test_an_expired_cache_with_a_failed_refresh_holds(fake_gh: FakeCli) -> None:
+    _gh_answers(fake_gh, "bobs-org/bob-cli--beads", "PRIVATE")
+    past = datetime.now(UTC) - timedelta(days=3)
+    _resolver(now=past).for_project(_bob_cli())
+    fake_gh.respond(
+        ["repo", "view", "bobs-org/bob-cli--beads", "--json", "visibility"],
+        stderr="HTTP 502: Bad Gateway\n",
+        exit=1,
+    )
+    store = _resolver().for_project(_bob_cli())
+    assert (store.visibility, store.source) == ("unknown", "gh")
+    assert store.detail == (
+        "the cached answer expired and `gh repo view` failed: HTTP 502: Bad Gateway"
+    )
+    # ...and an unknown store holds the task (it is never treated as private).
+    assert _classify(_request(), store=store) == ["store_unknown"]
 
 
 def test_gh_failures_mean_unknown(fake_gh: FakeCli) -> None:
@@ -422,7 +664,9 @@ def test_scan_json(
     fake_bob: FakeBob,
     vault: Path,
     capsys: pytest.CaptureFixture[str],
+    use_config: Callable[[Any], None],
 ) -> None:
+    use_config({"dispatch_ok": ["bob-cli"]})
     code, out, _ = scan_world(capsys, "--dry-run", "-f", "json")
     assert code == 0
     data = json.loads(out)
@@ -475,7 +719,7 @@ def test_scan_text(
     capsys: pytest.CaptureFixture[str],
     use_config: Callable[[Any], None],
 ) -> None:
-    use_config({"public_ok": ["nope"], "routez": {}})
+    use_config({"public_ok": ["nope"], "routez": {}, "dispatch_ok": ["bob-cli"]})
     code, out, _ = scan_world(capsys, "--dry-run")
     assert code == 0
     lines = out.splitlines()
@@ -495,6 +739,31 @@ def test_scan_text(
         "4 tagged · 1 would launch · 3 refused · dry run: nothing was written "
         "or launched"
     )
+
+
+def test_scan_reports_the_dispatch_refusals_by_default(
+    scan_world: Callable[..., tuple[int, str, str]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The packaged defaults open no project: nothing would dispatch.
+    code, out, _ = scan_world(capsys, "--dry-run", "-f", "json")
+    assert code == 0
+    data = json.loads(out)
+    assert data["schema_version"] == 1
+    assert data["counts"] == {"tagged": 4, "launchable": 0, "refused": 4}
+    first = data["tasks"][0]
+    assert first["refusal"] == {
+        "code": "not_dispatchable",
+        "message": (
+            "not open for dispatch · add bob-cli to dispatch_ok, or remove the tag"
+        ),
+    }
+    assert first["route"]["project_key"] == "gh_bobs-org__bob-cli"
+    assert [r["code"] for r in data["tasks"][1]["refusals"]] == [
+        "blocked",
+        "later_epic",
+        "not_dispatchable",
+    ]
 
 
 def test_scan_with_nothing_tagged_skips_sase(

@@ -1,0 +1,960 @@
+"""The dispatch ledger: schema, writer lock, state machine, budgets, identity."""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+import os
+import sqlite3
+import subprocess
+import sys
+import uuid
+from collections.abc import Iterator
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bob_sase.journal import state_dir
+from bob_sase.ledger import (
+    MIGRATIONS,
+    OBSERVATION_FLOW,
+    REQUEST_FLOW,
+    SCHEMA_VERSION,
+    BudgetExhaustedError,
+    DigestCollisionError,
+    IllegalTransitionError,
+    Ledger,
+    LedgerBusyError,
+    LedgerError,
+    LedgerSchemaError,
+    LedgerState,
+    ObservedLine,
+    Request,
+    StaleStateError,
+    check_transition,
+    ledger_path,
+    lock_path,
+    migrate,
+    new_york_day,
+    open_ledger,
+    request_digest,
+    request_fingerprint,
+    schema_version,
+    writer_lock,
+)
+from bob_sase.ledger.states import HOLDABLE, TERMINAL_STATES
+from bob_sase.scan import Destination
+
+S = LedgerState
+ROOT = Path(__file__).resolve().parent.parent
+DEST = Destination("gh_bobs-org__bob-cli", "bob-cli")
+LINE = ObservedLine("bob.md@370b9c67", 0, "bob.md", "aaaaaaaaaaaa")
+#: 2026-12-15 12:00 New York (EST).
+NOON = datetime(2026, 12, 15, 17, 0, tzinfo=UTC)
+
+
+class Clock:
+    """A settable clock the ledger reads."""
+
+    def __init__(self, now: datetime = NOON) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, **delta: float) -> None:
+        self.now += timedelta(**delta)
+
+
+def _ids() -> Iterator[str]:
+    for n in itertools.count(1):
+        yield f"00000000-0000-4000-8000-{n:012d}"
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+@pytest.fixture
+def ledger(clock: Clock, tmp_path: Path) -> Iterator[Ledger]:
+    ids = _ids()
+    opened = Ledger.connect(
+        tmp_path / "dispatch.sqlite",
+        clock=clock,
+        new_request_id=lambda: next(ids),
+        synchronous="OFF",  # fsync per commit is slow and proves nothing here
+    )
+    yield opened
+    opened.close()
+
+
+def _raw(ledger: Ledger) -> sqlite3.Connection:
+    conn: sqlite3.Connection = ledger._conn
+    return conn
+
+
+def _anchored(ledger: Ledger, line: ObservedLine = LINE, block: str = "fix") -> int:
+    """Observe, settle, and anchor one line; returns its observation id."""
+    obs = ledger.observe(line)
+    ledger.transition_observation(obs.id, expect=S.OBSERVED, to=S.SETTLED)
+    anchored = ledger.transition_observation(
+        obs.id,
+        expect=S.SETTLED,
+        to=S.ANCHORED,
+        locator=f"{line.residence}#^{block}",
+        block_id=block,
+    )
+    return anchored.id
+
+
+def _reserve(ledger: Ledger, observation_id: int, **kwargs: Any) -> Request:
+    options: dict[str, Any] = {
+        "destination": DEST,
+        "visibility": "private",
+        "fingerprint": "f" * 16,
+        "daily_cap": 12,
+    }
+    options.update(kwargs)
+    return ledger.reserve(observation_id, **options).request
+
+
+def _reserved(ledger: Ledger, block: str = "fix") -> Request:
+    line = ObservedLine(f"bob.md@{block}", 0, "bob.md", f"digest-{block}")
+    return _reserve(ledger, _anchored(ledger, line, block), daily_cap=100)
+
+
+def _consume_tags(ledger: Ledger, clock: Clock) -> None:
+    """A claim consumed every tag: the next tick sees none of them."""
+    clock.advance(minutes=1)
+    ledger.forget_unseen(clock.now)
+
+
+def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) -> None:
+    """Put a request straight into ``state`` (test setup only)."""
+    bead = f"sase-{request_id[-4:]}"  # one bead per request
+    values = {"state": state, "bead_id": bead, "gate_request_id": "g-1", **extra}
+    columns = ", ".join(f"{column} = ?" for column in values)
+    _raw(ledger).execute(
+        f"UPDATE requests SET {columns} WHERE request_id = ?",
+        (*values.values(), request_id),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Schema and migrations
+# --------------------------------------------------------------------------- #
+
+
+def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
+    conn = _raw(ledger)
+    assert ledger.schema_version == SCHEMA_VERSION == 1
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    assert {
+        "observations",
+        "baseline",
+        "requests",
+        "budget",
+        "notifications",
+        "trips",
+        "meta",
+    } <= tables
+
+
+def test_reopening_is_idempotent(clock: Clock, tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    first = Ledger.connect(path, clock=clock)
+    first.trip("crash loop")
+    first.close()
+    again = Ledger.connect(path, clock=clock)
+    assert again.schema_version == 1
+    trip = again.active_trip()
+    assert trip is not None and trip.reason == "crash loop"
+    again.close()
+
+
+def test_a_later_migration_applies_on_top_and_keeps_rows(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    first = Ledger.connect(path)
+    first.claim_notification("launch-failed:abc")
+    first.close()
+    v2 = (2, ("ALTER TABLE trips ADD COLUMN source TEXT",))
+    conn = sqlite3.connect(path, isolation_level=None)
+    assert migrate(conn, (*MIGRATIONS, v2)) == 2
+    assert schema_version(conn) == 2
+    assert conn.execute("SELECT key FROM notifications").fetchall() == [
+        ("launch-failed:abc",)
+    ]
+    # Already current: nothing to do.
+    assert migrate(conn, (*MIGRATIONS, v2)) == 2
+    conn.close()
+
+
+def test_a_newer_ledger_refuses(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    Ledger.connect(path).close()
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.execute("PRAGMA user_version = 9")
+    conn.close()
+    with pytest.raises(LedgerSchemaError, match="schema v9, newer than"):
+        Ledger.connect(path)
+
+
+def test_a_failed_migration_leaves_the_old_schema(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    Ledger.connect(path).close()
+    broken = (2, ("CREATE TABLE extra (x TEXT)", "THIS IS NOT SQL"))
+    conn = sqlite3.connect(path, isolation_level=None)
+    with pytest.raises(LedgerSchemaError, match="migrating the dispatch ledger"):
+        migrate(conn, (*MIGRATIONS, broken))
+    assert schema_version(conn) == 1
+    names = conn.execute("SELECT name FROM sqlite_master WHERE name = 'extra'")
+    assert names.fetchall() == []
+    conn.close()
+
+
+def test_naive_times_are_refused(tmp_path: Path) -> None:
+    ledger = Ledger.connect(
+        tmp_path / "dispatch.sqlite", clock=lambda: datetime(2026, 12, 15)
+    )
+    with pytest.raises(ValueError, match="timezone-aware"):
+        ledger.observe(LINE)
+    ledger.close()
+
+
+def test_an_unknown_stored_state_is_a_ledger_error(ledger: Ledger) -> None:
+    obs = ledger.observe(LINE)
+    _raw(ledger).execute("UPDATE observations SET state = 'confused'")
+    with pytest.raises(LedgerError, match="unknown state 'confused'"):
+        ledger.observation(obs.id)
+
+
+# --------------------------------------------------------------------------- #
+# The writer lock
+# --------------------------------------------------------------------------- #
+
+
+def test_open_ledger_lives_in_the_state_dir() -> None:
+    with open_ledger() as ledger:
+        assert ledger.schema_version == 1
+    assert ledger_path() == state_dir() / "dispatch.sqlite"
+    assert lock_path() == state_dir() / "dispatch.lock"
+    assert ledger_path().is_file() and lock_path().is_file()
+
+
+def test_a_second_writer_in_this_process_is_busy() -> None:
+    with open_ledger(), pytest.raises(LedgerBusyError) as excinfo, open_ledger():
+        pass  # pragma: no cover - never reached
+    assert excinfo.value.code == "busy"
+    # Released on exit: the next writer gets in.
+    with open_ledger() as ledger:
+        assert ledger.schema_version == 1
+
+
+def test_a_concurrent_second_process_gets_busy(tmp_path: Path) -> None:
+    home = tmp_path / "sase-home"
+    env = {"SASE_HOME": str(home)}
+    holder = (
+        "import sys\n"
+        "from bob_sase.ledger import writer_lock\n"
+        "with writer_lock({'SASE_HOME': sys.argv[1]}):\n"
+        "    print('locked', flush=True)\n"
+        "    sys.stdin.readline()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder, str(home)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+    )
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        assert proc.stdout.readline().strip() == "locked"
+        busy = pytest.raises(LedgerBusyError, match="holds the dispatch ledger lock")
+        with busy, open_ledger(env):
+            pass  # pragma: no cover - never reached
+        proc.stdin.write("\n")
+        proc.stdin.flush()
+        assert proc.wait(timeout=30) == 0
+    finally:
+        proc.kill()
+    with open_ledger(env) as ledger:
+        assert ledger.schema_version == 1
+
+
+def test_the_lock_alone_does_not_create_a_ledger(tmp_path: Path) -> None:
+    env = {"SASE_HOME": str(tmp_path / "home")}
+    with writer_lock(env) as path:
+        assert path == lock_path(env)
+    assert not ledger_path(env).exists()
+
+
+# --------------------------------------------------------------------------- #
+# Observations and settling
+# --------------------------------------------------------------------------- #
+
+
+def test_observe_counts_sightings_and_settles(ledger: Ledger, clock: Clock) -> None:
+    first = ledger.observe(LINE)
+    assert (first.state, first.sightings) == (S.OBSERVED, 1)
+    assert not first.is_steady(60)
+    clock.advance(seconds=30)
+    assert not ledger.observe(LINE).is_steady(60)  # too close together
+    clock.advance(seconds=30)
+    second = ledger.observe(LINE)
+    assert second.sightings == 3
+    assert second.is_steady(60)
+    assert second.first_seen == NOON
+    assert ledger.observation_at(LINE.locator, LINE.occurrence) == second
+    # Two sightings are needed even with no settle time at all.
+    assert not first.is_steady(0)
+
+
+def test_new_intent_restarts_the_settle_clock(ledger: Ledger, clock: Clock) -> None:
+    obs = ledger.observe(LINE)
+    ledger.transition_observation(obs.id, expect=S.OBSERVED, to=S.SETTLED)
+    clock.advance(minutes=5)
+    edited = ledger.observe(
+        ObservedLine(LINE.locator, 0, LINE.residence, "bbbbbbbbbbbb")
+    )
+    assert (edited.state, edited.sightings) == (S.OBSERVED, 1)
+    assert edited.first_seen == clock.now
+    assert edited.intent_digest == "bbbbbbbbbbbb"
+
+
+def test_twins_are_separate_observations(ledger: Ledger) -> None:
+    one = ledger.observe(LINE)
+    two = ledger.observe(ObservedLine(LINE.locator, 1, LINE.residence, "a" * 12))
+    assert one.id != two.id
+    assert [obs.occurrence for obs in ledger.observations()] == [0, 1]
+    assert ledger.observations(S.SETTLED) == ()
+
+
+def test_anchoring_rekeys_the_observation(ledger: Ledger) -> None:
+    obs_id = _anchored(ledger)
+    anchored = ledger.observation(obs_id)
+    assert anchored is not None
+    assert (anchored.locator, anchored.block_id) == ("bob.md#^fix", "fix")
+    # The next tick sees the anchored locator and finds the same row.
+    again = ledger.observe(ObservedLine("bob.md#^fix", 0, "bob.md", LINE.intent_digest))
+    assert (again.id, again.state) == (obs_id, S.ANCHORED)
+    assert ledger.observation_at(LINE.locator, 0) is None
+
+
+def test_anchoring_needs_a_block_id(ledger: Ledger) -> None:
+    obs = ledger.observe(LINE)
+    ledger.transition_observation(obs.id, expect=S.OBSERVED, to=S.SETTLED)
+    with pytest.raises(IllegalTransitionError, match="needs the block ID"):
+        ledger.transition_observation(obs.id, expect=S.SETTLED, to=S.ANCHORED)
+
+
+def test_anchoring_onto_a_taken_locator_refuses(ledger: Ledger) -> None:
+    ledger.observe(ObservedLine("bob.md#^fix", 0, "bob.md", "c" * 12))
+    obs = ledger.observe(LINE)
+    ledger.transition_observation(obs.id, expect=S.OBSERVED, to=S.SETTLED)
+    with pytest.raises(LedgerError, match="refused the observations update"):
+        ledger.transition_observation(
+            obs.id,
+            expect=S.SETTLED,
+            to=S.ANCHORED,
+            locator="bob.md#^fix",
+            block_id="fix",
+        )
+    stays = ledger.observation(obs.id)
+    assert stays is not None and stays.state is S.SETTLED
+
+
+def test_refusals_carry_a_reason_and_can_be_rewritten(
+    ledger: Ledger, clock: Clock
+) -> None:
+    obs = ledger.observe(LINE)
+    ledger.transition_observation(obs.id, expect=S.OBSERVED, to=S.SETTLED)
+    with pytest.raises(IllegalTransitionError, match="refused needs a reason"):
+        ledger.transition_observation(obs.id, expect=S.SETTLED, to=S.REFUSED)
+    refused = ledger.transition_observation(
+        obs.id, expect=S.SETTLED, to=S.REFUSED, reason="not_dispatchable"
+    )
+    since = refused.state_since
+    clock.advance(minutes=1)
+    rewritten = ledger.transition_observation(
+        obs.id, expect=S.REFUSED, to=S.REFUSED, reason="daily_cap"
+    )
+    assert (rewritten.reason, rewritten.state_since) == ("daily_cap", since)
+
+
+def test_back_to_observed_resettles(ledger: Ledger, clock: Clock) -> None:
+    obs_id = _anchored(ledger)
+    clock.advance(minutes=2)
+    back = ledger.transition_observation(obs_id, expect=S.ANCHORED, to=S.OBSERVED)
+    assert (back.state, back.sightings, back.first_seen) == (S.OBSERVED, 1, clock.now)
+
+
+def test_observation_compare_and_set(ledger: Ledger) -> None:
+    obs = ledger.observe(LINE)
+    with pytest.raises(StaleStateError, match="is observed, not settled"):
+        ledger.transition_observation(obs.id, expect=S.SETTLED, to=S.ANCHORED)
+    with pytest.raises(IllegalTransitionError, match="only reserve"):
+        ledger.transition_observation(obs.id, expect=S.ANCHORED, to=S.RESERVED)
+    with pytest.raises(LedgerError, match="no observation 99"):
+        ledger.transition_observation(99, expect=S.OBSERVED, to=S.SETTLED)
+
+
+@pytest.mark.parametrize("current", sorted(set(OBSERVATION_FLOW) - {S.RESERVED}))
+def test_every_observation_move(ledger: Ledger, current: LedgerState) -> None:
+    """Every target from ``current``: legal moves land, the rest raise."""
+    for n, target in enumerate(LedgerState):
+        obs = ledger.observe(ObservedLine(f"n.md@{n}", 0, "n.md", "a" * 12))
+        _raw(ledger).execute(
+            "UPDATE observations SET state = ?, block_id = 'fix' WHERE id = ?",
+            (current, obs.id),
+        )
+        move = {"expect": current, "to": target, "reason": "why"}
+        # Only reserve() reaches reserved, even from anchored.
+        if target in OBSERVATION_FLOW[current] and target is not S.RESERVED:
+            moved = ledger.transition_observation(obs.id, **move)
+            assert moved.state is target
+        else:
+            with pytest.raises(IllegalTransitionError):
+                ledger.transition_observation(obs.id, **move)
+            stays = ledger.observation(obs.id)
+            assert stays is not None and stays.state is current
+
+
+def test_a_reserved_observation_never_moves(ledger: Ledger) -> None:
+    obs_id = _anchored(ledger)
+    _reserve(ledger, obs_id)
+    for target in LedgerState:
+        with pytest.raises(IllegalTransitionError):
+            ledger.transition_observation(
+                obs_id, expect=S.RESERVED, to=target, reason="why"
+            )
+
+
+def test_a_reserved_line_records_new_intent_but_keeps_its_request(
+    ledger: Ledger,
+) -> None:
+    obs_id = _anchored(ledger)
+    request = _reserve(ledger, obs_id)
+    edited = ledger.observe(ObservedLine("bob.md#^fix", 0, "bob.md", "e" * 12))
+    assert (edited.id, edited.state) == (obs_id, S.RESERVED)
+    assert edited.request_id == request.request_id
+    assert edited.intent_digest != request.intent_digest  # the caller holds it
+
+
+def test_forget_unseen_drops_lines_whose_tag_is_gone(
+    ledger: Ledger, clock: Clock
+) -> None:
+    gone = ledger.observe(LINE)
+    clock.advance(minutes=1)
+    tick = clock.now
+    kept = ledger.observe(ObservedLine("bob.md@other", 0, "bob.md", "d" * 12))
+    forgotten = ledger.forget_unseen(tick)
+    assert [obs.id for obs in forgotten] == [gone.id]
+    assert [obs.id for obs in ledger.observations()] == [kept.id]
+
+
+# --------------------------------------------------------------------------- #
+# First-enable baseline
+# --------------------------------------------------------------------------- #
+
+
+def test_the_baseline_is_taken_once(ledger: Ledger, clock: Clock) -> None:
+    assert ledger.baseline_taken_at() is None
+    twin = ObservedLine(LINE.locator, 1, LINE.residence, LINE.intent_digest)
+    assert ledger.take_baseline([LINE, twin]) is True
+    assert ledger.baseline_taken_at() == NOON
+    assert [(e.locator, e.occurrence) for e in ledger.baseline()] == [
+        (LINE.locator, 0),
+        (LINE.locator, 1),
+    ]
+    clock.advance(minutes=1)
+    assert ledger.take_baseline([ObservedLine("x.md@1", 0, "x.md", "f" * 12)]) is False
+    assert len(ledger.baseline()) == 2
+    assert ledger.drop_baseline([(LINE.locator, 1), ("missing", 0)]) == 1
+    assert [(e.locator, e.occurrence) for e in ledger.baseline()] == [(LINE.locator, 0)]
+
+
+def test_an_empty_baseline_still_counts_as_taken(ledger: Ledger) -> None:
+    assert ledger.take_baseline([]) is True
+    assert ledger.baseline_taken_at() == NOON
+    assert ledger.baseline() == ()
+
+
+# --------------------------------------------------------------------------- #
+# Reserve: identity, generations, budget
+# --------------------------------------------------------------------------- #
+
+
+def test_reserve_draws_an_id_and_debits_today(ledger: Ledger) -> None:
+    obs_id = _anchored(ledger)
+    reservation = ledger.reserve(
+        obs_id,
+        destination=DEST,
+        visibility="private",
+        fingerprint="f" * 16,
+        daily_cap=12,
+    )
+    request = reservation.request
+    assert reservation.created
+    assert request.request_id == "00000000-0000-4000-8000-000000000001"
+    assert (
+        request.digest12
+        == (hashlib.sha256(request.request_id.encode()).hexdigest()[:12])
+    )
+    assert request.external_ref == f"bob:req:{request.digest12}"
+    assert request.digest_ok
+    assert (request.generation, request.state) == (1, S.RESERVED)
+    assert (request.anchor, request.block_id) == ("bob.md#^fix", "fix")
+    assert (request.destination, request.visibility) == (DEST, "private")
+    assert request.budget_day == date(2026, 12, 15)
+    assert ledger.budget_used(date(2026, 12, 15)) == 1
+    obs = ledger.observation(obs_id)
+    assert obs is not None
+    assert (obs.state, obs.request_id) == (S.RESERVED, request.request_id)
+
+
+def test_replaying_a_reserve_never_debits_twice(ledger: Ledger) -> None:
+    obs_id = _anchored(ledger)
+    first = _reserve(ledger, obs_id)
+    again = ledger.reserve(
+        obs_id, destination=DEST, visibility="private", fingerprint="x", daily_cap=12
+    )
+    assert not again.created
+    assert again.request == first
+    assert ledger.budget_used(date(2026, 12, 15)) == 1
+    assert len(ledger.requests()) == 1
+
+
+def test_any_other_reappearance_belongs_to_the_current_generation(
+    ledger: Ledger, clock: Clock
+) -> None:
+    first = _reserve(ledger, _anchored(ledger))
+    _consume_tags(ledger, clock)
+    # A sync restores the tag on the same anchored line.
+    copy = ObservedLine("bob.md@restored", 0, "bob.md", LINE.intent_digest)
+    obs_id = _anchored(ledger, copy, block="fix")
+    reservation = ledger.reserve(
+        obs_id, destination=DEST, visibility="private", fingerprint="x", daily_cap=12
+    )
+    assert not reservation.created
+    assert reservation.request.request_id == first.request_id
+    assert ledger.budget_used(date(2026, 12, 15)) == 1
+
+
+def test_a_terminal_generation_without_a_retag_is_not_renewed(
+    ledger: Ledger, clock: Clock
+) -> None:
+    first = _reserve(ledger, _anchored(ledger))
+    _force(ledger, first.request_id, S.REVIEW)
+    _consume_tags(ledger, clock)
+    copy = ObservedLine("bob.md@again", 0, "bob.md", LINE.intent_digest)
+    reservation = ledger.reserve(
+        _anchored(ledger, copy, block="fix"),
+        destination=DEST,
+        visibility="private",
+        fingerprint="x",
+        daily_cap=12,
+    )
+    assert not reservation.created
+    assert reservation.request.state is S.REVIEW  # the caller refuses or holds
+
+
+def test_an_explicit_retag_of_a_terminal_generation_starts_the_next(
+    ledger: Ledger, clock: Clock
+) -> None:
+    first = _reserve(ledger, _anchored(ledger))
+    _force(ledger, first.request_id, S.DECLINED)
+    _consume_tags(ledger, clock)
+    copy = ObservedLine("bob.md@retag", 0, "bob.md", "9" * 12)
+    second = _reserve(
+        ledger, _anchored(ledger, copy, block="fix"), supersedes=first.request_id
+    )
+    assert second.generation == 2
+    assert second.request_id != first.request_id
+    assert second.digest12 != first.digest12
+    current = ledger.current_request("bob.md#^fix")
+    assert current is not None and current.request_id == second.request_id
+    assert ledger.budget_used(date(2026, 12, 15)) == 2
+
+
+def test_supersedes_must_name_a_terminal_current_generation(
+    ledger: Ledger, clock: Clock
+) -> None:
+    first = _reserve(ledger, _anchored(ledger))
+    _consume_tags(ledger, clock)
+    copy = ObservedLine("bob.md@retag", 0, "bob.md", "9" * 12)
+    obs_id = _anchored(ledger, copy, block="fix")
+    with pytest.raises(IllegalTransitionError, match="still reserved"):
+        _reserve(ledger, obs_id, supersedes=first.request_id)
+    with pytest.raises(StaleStateError, match="not the current generation"):
+        _reserve(ledger, obs_id, supersedes="someone-else")
+    fresh = _anchored(ledger, ObservedLine("n.md@1", 0, "n.md", "1" * 12), "new")
+    with pytest.raises(StaleStateError, match="not the current generation"):
+        _reserve(ledger, fresh, supersedes=first.request_id)
+
+
+def test_reserve_needs_an_anchored_observation(ledger: Ledger) -> None:
+    obs = ledger.observe(LINE)
+    with pytest.raises(StaleStateError, match="is observed, not anchored"):
+        _reserve(ledger, obs.id)
+    with pytest.raises(LedgerError, match="no observation 42"):
+        _reserve(ledger, 42)
+
+
+def test_the_daily_cap_refuses_without_writing(ledger: Ledger) -> None:
+    _reserve(ledger, _anchored(ledger), daily_cap=1)
+    second = _anchored(ledger, ObservedLine("n.md@1", 0, "n.md", "1" * 12), "two")
+    with pytest.raises(BudgetExhaustedError, match="daily cap of 1"):
+        _reserve(ledger, second, daily_cap=1)
+    obs = ledger.observation(second)
+    assert obs is not None and obs.state is S.ANCHORED  # untouched
+    assert len(ledger.requests()) == 1
+    assert ledger.budget_used(date(2026, 12, 15)) == 1
+    with pytest.raises(BudgetExhaustedError):
+        _reserve(ledger, second, daily_cap=0)
+
+
+def test_a_digest_collision_refuses_without_writing(tmp_path: Path) -> None:
+    ledger = Ledger.connect(
+        tmp_path / "dispatch.sqlite",
+        clock=Clock(),
+        new_request_id=lambda: "same-id-every-time",
+        synchronous="OFF",
+    )
+    first = _reserve(ledger, _anchored(ledger))
+    second = _anchored(ledger, ObservedLine("n.md@1", 0, "n.md", "1" * 12), "two")
+    with pytest.raises(DigestCollisionError, match=first.digest12):
+        _reserve(ledger, second)
+    obs = ledger.observation(second)
+    assert obs is not None and obs.state is S.ANCHORED
+    assert ledger.budget_used(date(2026, 12, 15)) == 1
+    ledger.close()
+
+
+def test_a_tampered_digest_is_detectable(ledger: Ledger) -> None:
+    request = _reserved(ledger)
+    _raw(ledger).execute("UPDATE requests SET digest12 = '000000000000'")
+    stored = ledger.request(request.request_id)
+    assert stored is not None and not stored.digest_ok
+    assert ledger.request_for_digest("000000000000") == stored
+    assert ledger.request_for_digest(request.digest12) is None
+
+
+# --------------------------------------------------------------------------- #
+# New York days
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("utc", "day"),
+    [
+        # Winter (EST, UTC-5): midnight is 05:00 UTC.
+        (datetime(2026, 12, 16, 4, 59, tzinfo=UTC), date(2026, 12, 15)),
+        (datetime(2026, 12, 16, 5, 0, tzinfo=UTC), date(2026, 12, 16)),
+        # Summer (EDT, UTC-4): midnight is 04:00 UTC.
+        (datetime(2026, 7, 1, 3, 59, tzinfo=UTC), date(2026, 6, 30)),
+        (datetime(2026, 7, 1, 4, 0, tzinfo=UTC), date(2026, 7, 1)),
+        # Spring forward (2026-03-08): the day still starts at local midnight.
+        (datetime(2026, 3, 8, 4, 59, tzinfo=UTC), date(2026, 3, 7)),
+        (datetime(2026, 3, 8, 5, 0, tzinfo=UTC), date(2026, 3, 8)),
+        (datetime(2026, 3, 9, 3, 59, tzinfo=UTC), date(2026, 3, 8)),
+        (datetime(2026, 3, 9, 4, 0, tzinfo=UTC), date(2026, 3, 9)),
+        # Fall back (2026-11-01): a 25-hour day.
+        (datetime(2026, 11, 1, 3, 59, tzinfo=UTC), date(2026, 10, 31)),
+        (datetime(2026, 11, 1, 4, 0, tzinfo=UTC), date(2026, 11, 1)),
+        (datetime(2026, 11, 2, 4, 59, tzinfo=UTC), date(2026, 11, 1)),
+        (datetime(2026, 11, 2, 5, 0, tzinfo=UTC), date(2026, 11, 2)),
+    ],
+)
+def test_new_york_day(utc: datetime, day: date) -> None:
+    assert new_york_day(utc) == day
+
+
+def test_the_budget_rolls_at_new_york_midnight_across_a_restart(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    ids = _ids()
+    # 23:30 EST on Nov 1, the 25-hour fall-back day; UTC is already Nov 2.
+    clock = Clock(datetime(2026, 11, 2, 4, 30, tzinfo=UTC))
+    ledger = Ledger.connect(
+        path, clock=clock, new_request_id=lambda: next(ids), synchronous="OFF"
+    )
+    first = _reserve(ledger, _anchored(ledger), daily_cap=1)
+    assert first.budget_day == date(2026, 11, 1)
+    late = _anchored(ledger, ObservedLine("n.md@1", 0, "n.md", "1" * 12), "two")
+    with pytest.raises(BudgetExhaustedError):
+        _reserve(ledger, late, daily_cap=1)
+    ledger.close()
+
+    # The host restarts after New York midnight.
+    clock.advance(minutes=45)
+    ledger = Ledger.connect(
+        path, clock=clock, new_request_id=lambda: next(ids), synchronous="OFF"
+    )
+    # Replaying the first reserve never debits the new day...
+    replay = ledger.reserve(
+        _first_observation(ledger),
+        destination=DEST,
+        visibility="private",
+        fingerprint="x",
+        daily_cap=1,
+    )
+    assert not replay.created
+    assert replay.request.budget_day == date(2026, 11, 1)
+    assert ledger.budget_used(date(2026, 11, 2)) == 0
+    # ...and the refused one gets the new day's budget.
+    second = _reserve(ledger, late, daily_cap=1)
+    assert second.budget_day == date(2026, 11, 2)
+    assert ledger.budget_used(date(2026, 11, 1)) == 1
+    assert ledger.budget_used(date(2026, 11, 2)) == 1
+    ledger.close()
+
+
+def _first_observation(ledger: Ledger) -> int:
+    return ledger.observations(S.RESERVED)[0].id
+
+
+# --------------------------------------------------------------------------- #
+# Request transitions
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("current", sorted(REQUEST_FLOW))
+def test_every_request_move(ledger: Ledger, current: LedgerState) -> None:
+    """Every target from ``current``: legal moves land, the rest raise."""
+    for target in LedgerState:
+        request = _reserved(ledger, f"{current}-{target}")
+        held_from = target if target in HOLDABLE else S.GATED
+        _force(
+            ledger,
+            request.request_id,
+            current,
+            held_from=held_from if current is S.HELD else None,
+        )
+        move = {"expect": current, "to": target, "reason": "why"}
+        if target in REQUEST_FLOW[current]:
+            moved = ledger.transition(request.request_id, **move)
+            assert moved.state is target
+        else:
+            with pytest.raises(IllegalTransitionError):
+                ledger.transition(request.request_id, **move)
+            stays = ledger.request(request.request_id)
+            assert stays is not None and stays.state is current
+
+
+def test_terminal_states_never_move() -> None:
+    for state in TERMINAL_STATES:
+        assert REQUEST_FLOW[state] == frozenset()
+
+
+def test_the_happy_path(ledger: Ledger, clock: Clock) -> None:
+    request = _reserved(ledger)
+    rid = request.request_id
+    steps: list[tuple[LedgerState, LedgerState, dict[str, Any]]] = [
+        (S.RESERVED, S.DRAFTED, {"bead_id": "sase-7"}),
+        (S.DRAFTED, S.CLAIMED, {}),
+        (S.CLAIMED, S.GATED, {"gate_request_id": "gate-1"}),
+        (S.GATED, S.LAUNCHING, {}),
+        (S.LAUNCHING, S.LAUNCHED, {}),
+        (S.LAUNCHED, S.REVIEW, {}),
+    ]
+    for expect, to, extra in steps:
+        clock.advance(seconds=10)
+        moved = ledger.transition(rid, expect=expect, to=to, **extra)
+        assert (moved.state, moved.state_since) == (to, clock.now)
+    done = ledger.request(rid)
+    assert done is not None
+    assert (done.bead_id, done.gate_request_id) == ("sase-7", "gate-1")
+    assert (done.launch_attempts, done.failure_count) == (1, 0)
+    assert done.is_terminal
+    assert ledger.request_for_bead("sase-7") == done
+
+
+def test_request_compare_and_set(ledger: Ledger) -> None:
+    request = _reserved(ledger)
+    with pytest.raises(StaleStateError, match="is reserved, not drafted"):
+        ledger.transition(request.request_id, expect=S.DRAFTED, to=S.CLAIMED)
+    with pytest.raises(LedgerError, match="no request nope"):
+        ledger.transition("nope", expect=S.RESERVED, to=S.DRAFTED, bead_id="b")
+
+
+def test_drafted_needs_a_bead_and_a_bead_never_changes(ledger: Ledger) -> None:
+    rid = _reserved(ledger).request_id
+    with pytest.raises(IllegalTransitionError, match="drafted needs the bead"):
+        ledger.transition(rid, expect=S.RESERVED, to=S.DRAFTED)
+    ledger.transition(rid, expect=S.RESERVED, to=S.DRAFTED, bead_id="sase-1")
+    with pytest.raises(IllegalTransitionError, match="already has bead sase-1"):
+        ledger.transition(rid, expect=S.DRAFTED, to=S.CLAIMED, bead_id="sase-2")
+    # The same bead again is fine (an idempotent retry).
+    claimed = ledger.transition(rid, expect=S.DRAFTED, to=S.CLAIMED, bead_id="sase-1")
+    assert claimed.bead_id == "sase-1"
+
+
+def test_one_bead_belongs_to_one_request(ledger: Ledger) -> None:
+    one = _reserved(ledger, "one").request_id
+    two = _reserved(ledger, "two").request_id
+    ledger.transition(one, expect=S.RESERVED, to=S.DRAFTED, bead_id="sase-1")
+    with pytest.raises(LedgerError, match="refused the requests update"):
+        ledger.transition(two, expect=S.RESERVED, to=S.DRAFTED, bead_id="sase-1")
+
+
+def test_gated_needs_a_gate_request_id(ledger: Ledger) -> None:
+    rid = _reserved(ledger).request_id
+    _force(ledger, rid, S.CLAIMED, gate_request_id=None)
+    with pytest.raises(IllegalTransitionError, match="gated needs the gate"):
+        ledger.transition(rid, expect=S.CLAIMED, to=S.GATED)
+
+
+def test_held_remembers_where_it_was_and_resumes_only_there(
+    ledger: Ledger, clock: Clock
+) -> None:
+    rid = _reserved(ledger).request_id
+    ledger.transition(rid, expect=S.RESERVED, to=S.DRAFTED, bead_id="sase-1")
+    with pytest.raises(IllegalTransitionError, match="held needs a reason"):
+        ledger.transition(rid, expect=S.DRAFTED, to=S.HELD)
+    held = ledger.transition(rid, expect=S.DRAFTED, to=S.HELD, reason="changed")
+    assert (held.held_from, held.held_since, held.reason) == (
+        S.DRAFTED,
+        clock.now,
+        "changed",
+    )
+    clock.advance(hours=1)
+    rewritten = ledger.transition(rid, expect=S.HELD, to=S.HELD, reason="ID collision")
+    assert (rewritten.held_from, rewritten.held_since) == (S.DRAFTED, NOON)
+    assert rewritten.reason == "ID collision"
+    with pytest.raises(IllegalTransitionError, match="held from drafted"):
+        ledger.transition(rid, expect=S.HELD, to=S.RESERVED)
+    resumed = ledger.transition(rid, expect=S.HELD, to=S.DRAFTED)
+    assert (resumed.held_from, resumed.held_since, resumed.reason) == (
+        None,
+        None,
+        None,
+    )
+
+
+def test_launch_attempts_and_failures_are_counted(ledger: Ledger) -> None:
+    rid = _reserved(ledger).request_id
+    _force(ledger, rid, S.GATED)
+    for _ in range(2):
+        ledger.transition(rid, expect=S.GATED, to=S.LAUNCHING)
+        ledger.transition(rid, expect=S.LAUNCHING, to=S.GATED, reason="launch failed")
+    counted = ledger.request(rid)
+    assert counted is not None
+    assert (counted.launch_attempts, counted.failure_count) == (2, 2)
+    ledger.transition(rid, expect=S.GATED, to=S.REVOKED, reason="handed to triage")
+    revoked = ledger.request(rid)
+    assert revoked is not None and revoked.failure_count == 2  # gated -> revoked
+    # A request handed to triage can still be launched from its bead.
+    launched = ledger.transition(rid, expect=S.REVOKED, to=S.LAUNCHED)
+    assert launched.reason is None
+
+
+def test_a_launch_that_fails_outright_counts(ledger: Ledger) -> None:
+    rid = _reserved(ledger).request_id
+    _force(ledger, rid, S.LAUNCHING)
+    failed = ledger.transition(rid, expect=S.LAUNCHING, to=S.FAILED, reason="no proc")
+    assert failed.failure_count == 1
+
+
+# --------------------------------------------------------------------------- #
+# Lookups, notifications, trips, fingerprints
+# --------------------------------------------------------------------------- #
+
+
+def test_lookups(ledger: Ledger) -> None:
+    one = _reserved(ledger, "one")
+    two = _reserved(ledger, "two")
+    _force(ledger, two.request_id, S.FAILED)
+    assert [r.request_id for r in ledger.requests()] == [
+        one.request_id,
+        two.request_id,
+    ]
+    assert [r.request_id for r in ledger.requests(S.FAILED)] == [two.request_id]
+    assert ledger.request("missing") is None
+    assert ledger.request_for_bead("missing") is None
+    assert ledger.current_request("nowhere#^x") is None
+    assert ledger.live_requests_matching("bob.md", "digest-one") == (
+        ledger.request(one.request_id),
+    )
+    assert ledger.live_requests_matching("bob.md", "digest-two") == ()  # terminal
+    assert ledger.live_requests_matching("other.md", "digest-one") == ()
+
+
+def test_each_notification_posts_once(ledger: Ledger) -> None:
+    assert ledger.claim_notification("failed:abc", request_id="r1") is True
+    assert ledger.claim_notification("failed:abc", request_id="r1") is False
+    assert ledger.claim_notification("failed:def") is True
+
+
+def test_trips(ledger: Ledger, clock: Clock) -> None:
+    assert ledger.active_trip() is None
+    assert ledger.clear_trip() is None
+    with pytest.raises(LedgerError, match="needs a reason"):
+        ledger.trip("  ")
+    first = ledger.trip("2 failed launches in a row")
+    clock.advance(minutes=1)
+    again = ledger.trip("another reason")
+    assert again == first  # the first reason sticks
+    cleared = ledger.clear_trip()
+    assert cleared is not None
+    assert (cleared.id, cleared.cleared_at) == (first.id, clock.now)
+    assert ledger.active_trip() is None
+    assert ledger.trip("again").id != first.id
+
+
+def test_request_fingerprint_tracks_every_part() -> None:
+    base = {
+        "intent_digest": "a" * 12,
+        "destination": DEST,
+        "visibility": "private",
+        "mode": "direct",
+    }
+    fingerprint = request_fingerprint(**base)
+    assert len(fingerprint) == 16
+    assert request_fingerprint(**base) == fingerprint
+    for change in (
+        {"intent_digest": "b" * 12},
+        {"destination": Destination(DEST.key, "renamed")},
+        {"visibility": "public"},
+        {"mode": "plan"},
+    ):
+        assert request_fingerprint(**{**base, **change}) != fingerprint
+
+
+def test_request_digest_is_twelve_hex() -> None:
+    digest = request_digest("anything")
+    assert len(digest) == 12
+    assert int(digest, 16) >= 0
+
+
+def test_an_unknown_synchronous_mode_refuses(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="synchronous mode 'SOMETIMES'"):
+        Ledger.connect(tmp_path / "x.sqlite", synchronous="SOMETIMES")  # type: ignore[arg-type]
+    assert not (tmp_path / "x.sqlite").exists()
+
+
+def test_production_ledgers_sync_fully(tmp_path: Path) -> None:
+    ledger = Ledger.connect(tmp_path / "x.sqlite")
+    assert _raw(ledger).execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
+    ledger.close()
+
+
+def test_request_ids_are_random_uuid4s_by_default(tmp_path: Path) -> None:
+    ledger = Ledger.connect(tmp_path / "x.sqlite", clock=Clock(), synchronous="OFF")
+    request = _reserve(ledger, _anchored(ledger))
+    assert uuid.UUID(request.request_id).version == 4
+    assert request.digest_ok
+    ledger.close()
+
+
+def test_a_state_from_the_other_table_is_never_a_legal_source() -> None:
+    with pytest.raises(IllegalTransitionError, match="not a state of this row"):
+        check_transition(OBSERVATION_FLOW, S.DRAFTED, S.HELD, reason="why")

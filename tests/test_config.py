@@ -10,11 +10,24 @@ import yaml
 
 from bob_sase import config as config_mod
 from bob_sase.config import (
+    DISPATCH_KEYS,
     KNOWN_KEYS,
+    DispatchConfig,
     load_config,
     load_packaged_defaults,
     parse_config,
 )
+
+INERT_DISPATCH = {
+    "enabled": False,
+    "daily_cap": 12,
+    "tick_launch_cap": 5,
+    "unreviewed_hold": 8,
+    "batch_gate_over": 5,
+    "settle_seconds": 60,
+    "held_revoke_hours": 24,
+    "max_failed_launches": 2,
+}
 
 
 def test_packaged_defaults_are_clean_and_fail_closed() -> None:
@@ -25,11 +38,21 @@ def test_packaged_defaults_are_clean_and_fail_closed() -> None:
     assert dict(defaults.routes) == {}
 
 
+def test_packaged_dispatch_defaults_are_inert() -> None:
+    defaults = load_packaged_defaults()
+    assert defaults.dispatch_ok == ()  # no project is open for dispatch
+    assert defaults.private_sources == ()
+    assert defaults.dispatch == DispatchConfig()
+    assert defaults.dispatch.enabled is False
+    assert defaults.dispatch.summary() == INERT_DISPATCH
+
+
 def test_default_config_declares_exactly_the_known_keys() -> None:
     text = resources.files("bob_sase").joinpath("default_config.yml").read_text()
     raw = yaml.safe_load(text)
     assert list(raw) == ["bob_sase"]
     assert tuple(raw["bob_sase"]) == KNOWN_KEYS
+    assert tuple(raw["bob_sase"]["dispatch"]) == DISPATCH_KEYS
 
 
 def test_custom_values() -> None:
@@ -50,8 +73,111 @@ def test_custom_values() -> None:
         "bob_bin": "~/bin/bob",
         "public_ok": ["sase", "bob-cli"],
         "routes": {"gkeep": "bob-cli"},
+        "dispatch_ok": [],
+        "private_sources": [],
+        "dispatch": INERT_DISPATCH,
         "issues": [],
     }
+
+
+def test_custom_dispatch_values() -> None:
+    config = parse_config(
+        {
+            "dispatch_ok": ["sase", " bob-cli ", "sase"],
+            "private_sources": ["health", "journal"],
+            "dispatch": {
+                "enabled": True,
+                "daily_cap": 0,
+                "tick_launch_cap": 1,
+                "unreviewed_hold": 3,
+                "batch_gate_over": 2,
+                "settle_seconds": 0,
+                "held_revoke_hours": 6,
+                "max_failed_launches": 1,
+            },
+        },
+        source="test",
+    )
+    assert config.issues == ()
+    assert config.dispatch_ok == ("sase", "bob-cli")
+    assert config.private_sources == ("health", "journal")
+    assert config.dispatch == DispatchConfig(
+        enabled=True,
+        daily_cap=0,
+        tick_launch_cap=1,
+        unreviewed_hold=3,
+        batch_gate_over=2,
+        settle_seconds=0,
+        held_revoke_hours=6,
+        max_failed_launches=1,
+    )
+    summary = config.summary()
+    assert summary["dispatch_ok"] == ["sase", "bob-cli"]
+    assert summary["private_sources"] == ["health", "journal"]
+    assert summary["dispatch"]["enabled"] is True
+
+
+def test_a_partial_dispatch_block_keeps_the_other_defaults() -> None:
+    config = parse_config({"dispatch": {"daily_cap": 3}}, source="test")
+    assert config.issues == ()
+    assert config.dispatch.daily_cap == 3
+    assert config.dispatch.enabled is False
+    assert config.dispatch.settle_seconds == 60
+
+
+@pytest.mark.parametrize(
+    ("dispatch", "issue"),
+    [
+        ({"enabled": "yes"}, "bob_sase.dispatch.enabled: expected true or false"),
+        ({"enabled": 1}, "bob_sase.dispatch.enabled: expected true or false"),
+        ({"daily_cap": -1}, "bob_sase.dispatch.daily_cap: expected a whole number"),
+        ({"daily_cap": True}, "bob_sase.dispatch.daily_cap: expected a whole number"),
+        ({"daily_cap": 2.5}, "bob_sase.dispatch.daily_cap: expected a whole number"),
+        (
+            {"held_revoke_hours": 0},
+            "bob_sase.dispatch.held_revoke_hours: expected a whole number of at "
+            "least 1",
+        ),
+        (
+            {"max_failed_launches": 0},
+            "bob_sase.dispatch.max_failed_launches: expected a whole number of "
+            "at least 1",
+        ),
+        (
+            {"unreviewed_hold": 0},
+            "bob_sase.dispatch.unreviewed_hold: expected a whole number of at least 1",
+        ),
+    ],
+)
+def test_a_bad_dispatch_value_keeps_its_default(
+    dispatch: dict[str, object], issue: str
+) -> None:
+    config = parse_config({"dispatch": dispatch}, source="test")
+    assert len(config.issues) == 1
+    assert config.issues[0].startswith(issue)
+    assert config.issues[0].endswith("using the default")
+    (key,) = dispatch
+    assert getattr(config.dispatch, key) == getattr(DispatchConfig(), key)
+
+
+def test_dispatch_problems_report_without_breaking_the_rest() -> None:
+    config = parse_config(
+        {"dispatch": {"enabeld": True, "daily_cap": 2}, "dispatch_okk": []},
+        source="test",
+    )
+    assert config.issues == (
+        "bob_sase.dispatch_okk: unknown key (did you mean `dispatch_ok`?); it is "
+        "ignored",
+        "bob_sase.dispatch.enabeld: unknown key (did you mean `enabled`?); it is "
+        "ignored",
+    )
+    assert config.dispatch.enabled is False  # a typo never turns intake on
+    assert config.dispatch.daily_cap == 2
+    flat = parse_config({"dispatch": True}, source="test")
+    assert flat.issues == (
+        "bob_sase.dispatch: expected a mapping, got bool; using the defaults",
+    )
+    assert flat.dispatch == DispatchConfig()
 
 
 def test_unknown_keys_suggest_a_fix() -> None:
@@ -70,6 +196,8 @@ def test_unknown_keys_suggest_a_fix() -> None:
         ({"public_ok": ["sase", 3]}, "bob_sase.public_ok: expected a list"),
         ({"routes": ["sase"]}, "bob_sase.routes: expected a mapping"),
         ({"routes": {"a": ""}}, "bob_sase.routes: expected a mapping"),
+        ({"dispatch_ok": "sase"}, "bob_sase.dispatch_ok: expected a list"),
+        ({"private_sources": [""]}, "bob_sase.private_sources: expected a list"),
     ],
 )
 def test_bad_values_fall_back_with_an_issue(
@@ -84,6 +212,10 @@ def test_bad_values_fall_back_with_an_issue(
         defaults.bob_bin,
         defaults.public_ok,
         dict(defaults.routes),
+    )
+    assert (config.dispatch_ok, config.private_sources) == (
+        defaults.dispatch_ok,
+        defaults.private_sources,
     )
 
 
@@ -130,6 +262,7 @@ def test_load_config_without_sase_uses_packaged_defaults(
     config = load_config()
     assert config.source == "packaged defaults"
     assert config.bob_bin == "bob"
+    assert config.dispatch == DispatchConfig()
     assert len(config.issues) == 1
     assert "could not load the merged sase config" in config.issues[0]
 

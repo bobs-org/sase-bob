@@ -1,0 +1,172 @@
+"""The dispatch ledger's sqlite schema and its migrations.
+
+The schema version lives in sqlite's ``PRAGMA user_version``. :func:`migrate`
+applies every migration newer than the database inside one ``BEGIN
+IMMEDIATE`` transaction, so a crash mid-migration leaves the old schema. A
+database newer than this sase-bob refuses instead of being written by code
+that does not know its shape.
+
+Migrations are append-only: never edit a shipped one, add the next version.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Sequence
+from typing import Final
+
+from bob_sase.ledger.states import LedgerError
+
+#: One migration: its version and the statements that reach it. No
+#: statement may itself contain a ``;`` (so no triggers).
+Migration = tuple[int, tuple[str, ...]]
+
+_V1: Final = (
+    """
+    CREATE TABLE meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
+    # One row per request generation, from reserve on.
+    """
+    CREATE TABLE requests (
+        request_id TEXT PRIMARY KEY,
+        digest12 TEXT NOT NULL UNIQUE,
+        anchor TEXT NOT NULL,
+        generation INTEGER NOT NULL CHECK (generation >= 1),
+        block_id TEXT NOT NULL,
+        residence TEXT NOT NULL,
+        intent_digest TEXT NOT NULL,
+        project_key TEXT NOT NULL,
+        project_name TEXT NOT NULL,
+        visibility TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        budget_day TEXT NOT NULL,
+        state TEXT NOT NULL,
+        reason TEXT,
+        held_from TEXT,
+        held_since TEXT,
+        bead_id TEXT UNIQUE,
+        gate_request_id TEXT,
+        launch_attempts INTEGER NOT NULL DEFAULT 0,
+        failure_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        state_since TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (anchor, generation)
+    )
+    """,
+    "CREATE INDEX requests_by_state ON requests (state)",
+    "CREATE INDEX requests_by_intent ON requests (residence, intent_digest)",
+    # One row per tagged task line intake is working on.
+    """
+    CREATE TABLE observations (
+        id INTEGER PRIMARY KEY,
+        locator TEXT NOT NULL,
+        occurrence INTEGER NOT NULL CHECK (occurrence >= 0),
+        residence TEXT NOT NULL,
+        intent_digest TEXT NOT NULL,
+        state TEXT NOT NULL,
+        reason TEXT,
+        block_id TEXT,
+        request_id TEXT REFERENCES requests (request_id),
+        sightings INTEGER NOT NULL CHECK (sightings >= 1),
+        first_seen TEXT NOT NULL,
+        last_seen TEXT NOT NULL,
+        state_since TEXT NOT NULL,
+        UNIQUE (locator, occurrence)
+    )
+    """,
+    # Every tag present when dispatch was first enabled.
+    """
+    CREATE TABLE baseline (
+        locator TEXT NOT NULL,
+        occurrence INTEGER NOT NULL,
+        residence TEXT NOT NULL,
+        intent_digest TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        PRIMARY KEY (locator, occurrence)
+    )
+    """,
+    # New York date (America/New_York) -> reservations debited that day.
+    """
+    CREATE TABLE budget (
+        ny_date TEXT PRIMARY KEY,
+        reservations INTEGER NOT NULL CHECK (reservations >= 0)
+    )
+    """,
+    # One row per failure notification already posted (its dedupe key).
+    """
+    CREATE TABLE notifications (
+        key TEXT PRIMARY KEY,
+        request_id TEXT,
+        posted_at TEXT NOT NULL
+    )
+    """,
+    # The automatic intake kill switch: the active trip has no cleared_at.
+    """
+    CREATE TABLE trips (
+        id INTEGER PRIMARY KEY,
+        reason TEXT NOT NULL,
+        tripped_at TEXT NOT NULL,
+        cleared_at TEXT
+    )
+    """,
+)
+
+MIGRATIONS: Final[tuple[Migration, ...]] = ((1, _V1),)
+SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
+
+
+class LedgerSchemaError(LedgerError):
+    """The ledger's schema is newer than this sase-bob, or a migration failed."""
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    row = conn.execute("PRAGMA user_version").fetchone()
+    return int(row[0])
+
+
+def migrate(
+    conn: sqlite3.Connection, migrations: Sequence[Migration] = MIGRATIONS
+) -> int:
+    """Bring ``conn`` (in autocommit mode) up to the newest migration."""
+    latest = migrations[-1][0]
+    current = schema_version(conn)
+    if current > latest:
+        raise LedgerSchemaError(
+            f"the dispatch ledger has schema v{current}, newer than this "
+            f"sase-bob understands (v{latest})",
+            hint="upgrade sase-bob on this host; never downgrade it past a ledger",
+        )
+    if current == latest:
+        return current
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        # Re-read under the write lock: another process may have migrated.
+        current = schema_version(conn)
+        for version, statements in migrations:
+            if version <= current:
+                continue
+            for statement in statements:
+                conn.execute(statement)
+            conn.execute(f"PRAGMA user_version = {int(version)}")
+        conn.execute("COMMIT")
+    except sqlite3.Error as exc:
+        conn.execute("ROLLBACK")
+        raise LedgerSchemaError(
+            f"migrating the dispatch ledger failed: {exc}",
+            hint="the ledger is unchanged; report this with the sase-bob version",
+        ) from exc
+    return latest
+
+
+__all__ = [
+    "MIGRATIONS",
+    "SCHEMA_VERSION",
+    "LedgerSchemaError",
+    "Migration",
+    "migrate",
+    "schema_version",
+]

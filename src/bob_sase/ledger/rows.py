@@ -1,0 +1,288 @@
+"""The dispatch ledger's row types and the pure helpers behind them.
+
+Rows are frozen snapshots read back after each write; the ledger never hands
+out live cursors. Times are stored as UTC ISO 8601 with microseconds, so they
+sort as text.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Final, cast
+from zoneinfo import ZoneInfo
+
+from bob_sase.journal import state_dir
+from bob_sase.ledger.states import TERMINAL_STATES, LedgerError, LedgerState
+from bob_sase.scan import Destination
+from bob_sase.visibility import Visibility
+
+DB_FILE: Final = "dispatch.sqlite"
+LOCK_FILE: Final = "dispatch.lock"
+#: The day budgets roll over at midnight here, whatever the host's zone.
+NEW_YORK: Final = ZoneInfo("America/New_York")
+EXTERNAL_REF_PREFIX: Final = "bob:req:"
+
+
+# --------------------------------------------------------------------------- #
+# Pure helpers
+# --------------------------------------------------------------------------- #
+
+
+def ledger_path(env: Mapping[str, str] | None = None) -> Path:
+    return state_dir(env) / DB_FILE
+
+
+def lock_path(env: Mapping[str, str] | None = None) -> Path:
+    return state_dir(env) / LOCK_FILE
+
+
+def new_york_day(at: datetime) -> date:
+    """The ``America/New_York`` calendar day ``at`` falls on (DST-aware)."""
+    return aware(at).astimezone(NEW_YORK).date()
+
+
+def request_digest(request_id: str) -> str:
+    """``digest12``: the first 12 hex of SHA-256 over the request ID."""
+    return hashlib.sha256(request_id.encode("utf-8")).hexdigest()[:12]
+
+
+def request_fingerprint(
+    *, intent_digest: str, destination: Destination, visibility: str, mode: str
+) -> str:
+    """What a request was reserved as; a later mismatch is drift."""
+    parts = (intent_digest, destination.key, destination.name, visibility, mode)
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def aware(at: datetime) -> datetime:
+    if at.tzinfo is None or at.utcoffset() is None:
+        raise ValueError(f"the ledger needs timezone-aware times, got {at!r}")
+    return at
+
+
+def iso(at: datetime) -> str:
+    return aware(at).astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def when(text: str) -> datetime:
+    return datetime.fromisoformat(text)
+
+
+def maybe_when(text: str | None) -> datetime | None:
+    return None if text is None else when(text)
+
+
+def state_of(text: str) -> LedgerState:
+    try:
+        return LedgerState(text)
+    except ValueError as exc:
+        raise LedgerError(f"the ledger holds an unknown state {text!r}") from exc
+
+
+def maybe_state_of(text: str | None) -> LedgerState | None:
+    return None if text is None else state_of(text)
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def default_request_id() -> str:
+    return str(uuid.uuid4())
+
+
+# --------------------------------------------------------------------------- #
+# Rows
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class ObservedLine:
+    """One ``#agent``-tagged task line as ``bob agents requests`` reports it."""
+
+    locator: str
+    occurrence: int
+    residence: str
+    intent_digest: str
+
+
+@dataclass(frozen=True)
+class Observation:
+    """A tagged line intake is working on."""
+
+    id: int
+    locator: str
+    occurrence: int
+    residence: str
+    intent_digest: str
+    state: LedgerState
+    reason: str | None
+    block_id: str | None
+    request_id: str | None
+    sightings: int
+    first_seen: datetime
+    last_seen: datetime
+    state_since: datetime
+
+    def is_steady(self, settle_seconds: int) -> bool:
+        """Seen twice, ``settle_seconds`` apart, with one ``intent_digest``."""
+        spread = (self.last_seen - self.first_seen).total_seconds()
+        return self.sightings >= 2 and spread >= settle_seconds
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> Observation:
+        return cls(
+            id=row["id"],
+            locator=row["locator"],
+            occurrence=row["occurrence"],
+            residence=row["residence"],
+            intent_digest=row["intent_digest"],
+            state=state_of(row["state"]),
+            reason=row["reason"],
+            block_id=row["block_id"],
+            request_id=row["request_id"],
+            sightings=row["sightings"],
+            first_seen=when(row["first_seen"]),
+            last_seen=when(row["last_seen"]),
+            state_since=when(row["state_since"]),
+        )
+
+
+@dataclass(frozen=True)
+class BaselineEntry:
+    """A tag that was already present when dispatch was first enabled."""
+
+    locator: str
+    occurrence: int
+    residence: str
+    intent_digest: str
+    recorded_at: datetime
+
+
+@dataclass(frozen=True)
+class Request:
+    """One request generation."""
+
+    request_id: str
+    digest12: str
+    anchor: str
+    generation: int
+    block_id: str
+    residence: str
+    intent_digest: str
+    destination: Destination
+    visibility: Visibility
+    fingerprint: str
+    budget_day: date
+    state: LedgerState
+    reason: str | None
+    held_from: LedgerState | None
+    held_since: datetime | None
+    bead_id: str | None
+    gate_request_id: str | None
+    launch_attempts: int
+    failure_count: int
+    created_at: datetime
+    state_since: datetime
+    updated_at: datetime
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.state in TERMINAL_STATES
+
+    @property
+    def external_ref(self) -> str:
+        """The drafted bead's ``external_ref``: ``bob:req:<digest12>``."""
+        return f"{EXTERNAL_REF_PREFIX}{self.digest12}"
+
+    @property
+    def digest_ok(self) -> bool:
+        """The stored ``digest12`` still matches the request ID."""
+        return request_digest(self.request_id) == self.digest12
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> Request:
+        return cls(
+            request_id=row["request_id"],
+            digest12=row["digest12"],
+            anchor=row["anchor"],
+            generation=row["generation"],
+            block_id=row["block_id"],
+            residence=row["residence"],
+            intent_digest=row["intent_digest"],
+            destination=Destination(row["project_key"], row["project_name"]),
+            visibility=cast(Visibility, row["visibility"]),
+            fingerprint=row["fingerprint"],
+            budget_day=date.fromisoformat(row["budget_day"]),
+            state=state_of(row["state"]),
+            reason=row["reason"],
+            held_from=maybe_state_of(row["held_from"]),
+            held_since=maybe_when(row["held_since"]),
+            bead_id=row["bead_id"],
+            gate_request_id=row["gate_request_id"],
+            launch_attempts=row["launch_attempts"],
+            failure_count=row["failure_count"],
+            created_at=when(row["created_at"]),
+            state_since=when(row["state_since"]),
+            updated_at=when(row["updated_at"]),
+        )
+
+
+@dataclass(frozen=True)
+class Reservation:
+    """What :meth:`Ledger.reserve` did: a new generation, or the current one."""
+
+    request: Request
+    created: bool
+
+
+@dataclass(frozen=True)
+class Trip:
+    """One automatic intake trip; active while ``cleared_at`` is unset."""
+
+    id: int
+    reason: str
+    tripped_at: datetime
+    cleared_at: datetime | None
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> Trip:
+        return cls(
+            id=row["id"],
+            reason=row["reason"],
+            tripped_at=when(row["tripped_at"]),
+            cleared_at=maybe_when(row["cleared_at"]),
+        )
+
+
+__all__ = [
+    "DB_FILE",
+    "EXTERNAL_REF_PREFIX",
+    "LOCK_FILE",
+    "NEW_YORK",
+    "BaselineEntry",
+    "Observation",
+    "ObservedLine",
+    "Request",
+    "Reservation",
+    "Trip",
+    "aware",
+    "default_request_id",
+    "iso",
+    "ledger_path",
+    "lock_path",
+    "maybe_state_of",
+    "maybe_when",
+    "new_york_day",
+    "request_digest",
+    "request_fingerprint",
+    "state_of",
+    "utc_now",
+    "when",
+]

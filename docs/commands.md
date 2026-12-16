@@ -119,7 +119,10 @@ failed.
 Classifies every task from `bob agents requests`. It writes nothing to the vault or a
 bead store, and launches nothing. This release only previews, so `--dry-run` is
 required. The only file it writes is its visibility cache (below), in sase-bob's
-state dir.
+state dir. Its routing and exposure checks are the ones the `#agent` dispatch loop
+uses ([docs/dispatch.md](dispatch.md)), so with the shipped defaults (no project in
+`bob_sase.dispatch_ok`) every routed task shows `not open for dispatch`. With
+`sase-spotify` and `bob-cli` in `dispatch_ok`:
 
 ```text
 ROUTE            MODE            SIZE    TASK                          REFUSAL
@@ -143,7 +146,10 @@ that names an enabled SASE project wins. On each note, in this order:
 4. each of its `project_name_aliases`.
 
 A name matches a project's key (`gh_bobs-org__bob-cli`), its display name (`bob-cli`),
-or one of its SASE aliases, ignoring case. A nearer note's signal beats a farther note's
+or one of its SASE aliases, ignoring case. A name that matches **more than one**
+enabled project refuses (`ambiguous_route`) instead of taking the first, and names
+the candidates by display name. A project key always matches exactly one, so an
+override or `sase_project:` can always pick. A nearer note's signal beats a farther note's
 override, so an override on a root note routes only the tasks beneath it that have no
 route of their own.
 
@@ -164,8 +170,11 @@ comes from, in order:
 3. `gh repo view <owner/repo> --json visibility`. Its answer is cached; a failure is
    not.
 
-**Unknown means public:** no GitHub remote, no `gh`, or a `gh` error all count as public
-(fail closed). A public store refuses unless its project is in `bob_sase.public_ok`.
+**Unknown holds:** no GitHub remote, no `gh`, a `gh` error, or an expired cached answer
+whose refresh failed all make the visibility unknown, and an unknown store refuses
+every task (`store_unknown`), even for a project in `bob_sase.public_ok` (fail closed).
+A public store refuses unless its project is in `bob_sase.public_ok`. An unknown store
+still shows 🌐, because it might be public.
 
 ### Refusals
 
@@ -181,9 +190,15 @@ JSON lists them all.
 | `prj_line`              | `a ^prj project line`                                          |
 | `route_unknown_project` | an override names no enabled project                           |
 | `sase_project_unknown`  | a `sase_project:` names no enabled project                     |
+| `ambiguous_route`       | `<name> on <note> matches N projects (<names>) · pick one with sase_project: or bob_sase.routes` |
 | `no_route`              | `no SASE project for <note> · add project_name_aliases or sase_project:` |
+| `not_dispatchable`      | `not open for dispatch · add <project> to dispatch_ok, or remove the tag` |
+| `store_unknown`         | `bead store visibility unknown: <why> · retry once its visibility can be read` |
+| `private_source`        | `<note> is a private source · route it to a 🔒 project, or remove the tag` |
 | `public_store`          | `public bead store <repo> · add <project> to bob_sase.public_ok` |
-| `store_unknown`         | `bead store visibility unknown: <why> (treated as public) · …` |
+
+The last four are the exposure checks. They run only for a routed task, and
+[docs/dispatch.md](dispatch.md#routing-and-exposure) explains each.
 
 **Size** is the dispatch default, `medium`, for every task.
 

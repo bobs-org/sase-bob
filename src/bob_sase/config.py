@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import difflib
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from importlib import resources
 from types import MappingProxyType
 from typing import Any
@@ -23,11 +23,59 @@ import yaml
 
 CONFIG_KEY = "bob_sase"
 DEFAULT_BOB_BIN = "bob"
-KNOWN_KEYS = ("bob_bin", "public_ok", "routes")
+#: Top-level ``bob_sase:`` keys, in ``default_config.yml`` order.
+KNOWN_KEYS = (
+    "bob_bin",
+    "public_ok",
+    "routes",
+    "dispatch_ok",
+    "private_sources",
+    "dispatch",
+)
+#: Keys of the ``bob_sase.dispatch:`` block, in ``default_config.yml`` order.
+DISPATCH_KEYS = (
+    "enabled",
+    "daily_cap",
+    "tick_launch_cap",
+    "unreviewed_hold",
+    "batch_gate_over",
+    "settle_seconds",
+    "held_revoke_hours",
+    "max_failed_launches",
+)
 
 
 def _empty_routes() -> Mapping[str, str]:
     return MappingProxyType({})
+
+
+@dataclass(frozen=True)
+class DispatchConfig:
+    """The ``bob_sase.dispatch:`` block: the ``#agent`` dispatch loop's knobs.
+
+    Every default is inert: intake is off until ``enabled`` is set, and even
+    then nothing dispatches until a project is in ``bob_sase.dispatch_ok``.
+    """
+
+    #: The intake kill switch. Harvest ignores it.
+    enabled: bool = False
+    #: New request generations reserved per New York day.
+    daily_cap: int = 12
+    #: Launches executed per tick (the burst breaker).
+    tick_launch_cap: int = 5
+    #: Hold intake while this many ``review``/``review_thin`` notes wait.
+    unreviewed_hold: int = 8
+    #: More new claims than this in one tick get one batch gate.
+    batch_gate_over: int = 5
+    #: A tag settles after two sightings at least this far apart.
+    settle_seconds: int = 60
+    #: A request held this long is handed to ordinary triage.
+    held_revoke_hours: int = 24
+    #: Failed launches before a request is handed to ordinary triage.
+    max_failed_launches: int = 2
+
+    def summary(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -37,6 +85,9 @@ class BobSaseConfig:
     bob_bin: str = DEFAULT_BOB_BIN
     public_ok: tuple[str, ...] = ()
     routes: Mapping[str, str] = field(default_factory=_empty_routes)
+    dispatch_ok: tuple[str, ...] = ()
+    private_sources: tuple[str, ...] = ()
+    dispatch: DispatchConfig = field(default_factory=DispatchConfig)
     source: str = "defaults"
     issues: tuple[str, ...] = ()
 
@@ -47,6 +98,9 @@ class BobSaseConfig:
             "bob_bin": self.bob_bin,
             "public_ok": list(self.public_ok),
             "routes": dict(self.routes),
+            "dispatch_ok": list(self.dispatch_ok),
+            "private_sources": list(self.private_sources),
+            "dispatch": self.dispatch.summary(),
             "issues": list(self.issues),
         }
 
@@ -64,19 +118,47 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
 
     for key in block:
         if key not in KNOWN_KEYS:
-            issues.append(_unknown_key_issue(str(key)))
+            issues.append(_unknown_key_issue(str(key), KNOWN_KEYS, CONFIG_KEY))
 
     bob_bin = _read(block, "bob_bin", DEFAULT_BOB_BIN, _as_bob_bin, issues)
-    no_projects: tuple[str, ...] = ()
-    public_ok = _read(block, "public_ok", no_projects, _as_project_list, issues)
+    no_names: tuple[str, ...] = ()
+    public_ok = _read(block, "public_ok", no_names, _as_project_list, issues)
     routes = _read(block, "routes", _empty_routes(), _as_routes, issues)
+    dispatch_ok = _read(block, "dispatch_ok", no_names, _as_project_list, issues)
+    private_sources = _read(block, "private_sources", no_names, _as_stem_list, issues)
+    dispatch = _read_dispatch(block.get("dispatch"), issues)
     return BobSaseConfig(
         bob_bin=bob_bin,
         public_ok=public_ok,
         routes=routes,
+        dispatch_ok=dispatch_ok,
+        private_sources=private_sources,
+        dispatch=dispatch,
         source=source,
         issues=tuple(issues),
     )
+
+
+def _read_dispatch(block: object, issues: list[str]) -> DispatchConfig:
+    """Validate ``bob_sase.dispatch:`` key by key; a bad key keeps its default."""
+    defaults = DispatchConfig()
+    if block is None:
+        return defaults
+    where = f"{CONFIG_KEY}.dispatch"
+    if not isinstance(block, Mapping):
+        issues.append(
+            f"{where}: expected a mapping, got {_type_name(block)}; using the defaults"
+        )
+        return defaults
+    for key in block:
+        if key not in DISPATCH_KEYS:
+            issues.append(_unknown_key_issue(str(key), DISPATCH_KEYS, where))
+    values: dict[str, Any] = {}
+    for key in DISPATCH_KEYS:
+        default = getattr(defaults, key)
+        coerce = _as_bool if isinstance(default, bool) else _COUNT_COERCERS[key]
+        values[key] = _read(block, key, default, coerce, issues, where=where)
+    return replace(defaults, **values)
 
 
 def load_config(root: Mapping[str, Any] | None = None) -> BobSaseConfig:
@@ -94,10 +176,8 @@ def load_config(root: Mapping[str, Any] | None = None) -> BobSaseConfig:
         merged = load_merged_config()
     except Exception as exc:  # sase missing or its config unreadable
         defaults = load_packaged_defaults()
-        return BobSaseConfig(
-            bob_bin=defaults.bob_bin,
-            public_ok=defaults.public_ok,
-            routes=defaults.routes,
+        return replace(
+            defaults,
             source="packaged defaults",
             issues=(
                 *defaults.issues,
@@ -129,13 +209,15 @@ def _read[T](
     default: T,
     coerce: Callable[[object], T],
     issues: list[str],
+    *,
+    where: str = CONFIG_KEY,
 ) -> T:
     if key not in block or block[key] is None:
         return default
     try:
         return coerce(block[key])
     except ValueError as exc:
-        issues.append(f"{CONFIG_KEY}.{key}: {exc}; using the default")
+        issues.append(f"{where}.{key}: {exc}; using the default")
         return default
 
 
@@ -153,6 +235,45 @@ def _as_project_list(value: object) -> tuple[str, ...]:
     return tuple(dict.fromkeys(item.strip() for item in value))
 
 
+def _as_stem_list(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) and item.strip() for item in value
+    ):
+        raise ValueError("expected a list of Bob note stems")
+    return tuple(dict.fromkeys(item.strip() for item in value))
+
+
+def _as_bool(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError("expected true or false")
+    return value
+
+
+def _as_count(minimum: int) -> Callable[[object], int]:
+    """A coercer for whole numbers no smaller than ``minimum``."""
+
+    def coerce(value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            raise ValueError(f"expected a whole number of at least {minimum}")
+        return value
+
+    return coerce
+
+
+#: A cap of 0 stops that stage; the revoke clocks need at least 1.
+_COUNT_COERCERS: Mapping[str, Callable[[object], int]] = MappingProxyType(
+    {
+        "daily_cap": _as_count(0),
+        "tick_launch_cap": _as_count(0),
+        "unreviewed_hold": _as_count(1),
+        "batch_gate_over": _as_count(0),
+        "settle_seconds": _as_count(0),
+        "held_revoke_hours": _as_count(1),
+        "max_failed_launches": _as_count(1),
+    }
+)
+
+
 def _as_routes(value: object) -> Mapping[str, str]:
     if not isinstance(value, Mapping) or not all(
         isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
@@ -162,10 +283,10 @@ def _as_routes(value: object) -> Mapping[str, str]:
     return MappingProxyType({k.strip(): v.strip() for k, v in value.items()})
 
 
-def _unknown_key_issue(key: str) -> str:
-    close = difflib.get_close_matches(key, KNOWN_KEYS, n=1)
+def _unknown_key_issue(key: str, known: tuple[str, ...], where: str) -> str:
+    close = difflib.get_close_matches(key, known, n=1)
     hint = f" (did you mean `{close[0]}`?)" if close else ""
-    return f"{CONFIG_KEY}.{key}: unknown key{hint}; it is ignored"
+    return f"{where}.{key}: unknown key{hint}; it is ignored"
 
 
 def _type_name(value: object) -> str:
@@ -175,8 +296,10 @@ def _type_name(value: object) -> str:
 __all__ = [
     "CONFIG_KEY",
     "DEFAULT_BOB_BIN",
+    "DISPATCH_KEYS",
     "KNOWN_KEYS",
     "BobSaseConfig",
+    "DispatchConfig",
     "load_config",
     "load_packaged_defaults",
     "parse_config",

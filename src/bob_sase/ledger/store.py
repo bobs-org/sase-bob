@@ -1,0 +1,707 @@
+"""The dispatch ledger store: one sqlite database behind one writer lock.
+
+See :mod:`bob_sase.ledger` for what the ledger holds and the rules it keeps.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import sqlite3
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Final, Literal
+
+from bob_sase.ledger.rows import (
+    BaselineEntry,
+    Observation,
+    ObservedLine,
+    Request,
+    Reservation,
+    Trip,
+    aware,
+    default_request_id,
+    iso,
+    ledger_path,
+    lock_path,
+    new_york_day,
+    request_digest,
+    state_of,
+    utc_now,
+    when,
+)
+from bob_sase.ledger.schema import migrate, schema_version
+from bob_sase.ledger.states import (
+    LAUNCH_FAILURES,
+    OBSERVATION_FLOW,
+    REQUEST_FLOW,
+    IllegalTransitionError,
+    LedgerError,
+    LedgerState,
+    StaleStateError,
+    check_transition,
+)
+from bob_sase.scan import Destination
+from bob_sase.visibility import Visibility
+
+BUSY_TIMEOUT_SECONDS: Final = 5.0
+#: sqlite ``PRAGMA synchronous`` modes :meth:`Ledger.connect` accepts.
+Synchronous = Literal["FULL", "NORMAL", "OFF"]
+SYNCHRONOUS_MODES: Final = ("FULL", "NORMAL", "OFF")
+
+Clock = Callable[[], datetime]
+S = LedgerState
+_BASELINE_KEY: Final = "baseline_taken_at"
+
+
+class LedgerBusyError(LedgerError):
+    """Another process holds the ledger's writer lock."""
+
+    code: Final = "busy"
+
+
+class BudgetExhaustedError(LedgerError):
+    """Today's New York-day budget has no reservation left."""
+
+
+class DigestCollisionError(LedgerError):
+    """A fresh request ID (or its ``digest12``) is already in the ledger."""
+
+
+# --------------------------------------------------------------------------- #
+# The ledger
+# --------------------------------------------------------------------------- #
+
+
+class Ledger:
+    """A migrated ledger connection. Writers must hold :func:`writer_lock`."""
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        clock: Clock | None = None,
+        new_request_id: Callable[[], str] | None = None,
+    ) -> None:
+        self._conn = conn
+        self._clock = clock or utc_now
+        self._new_request_id = new_request_id or default_request_id
+
+    @classmethod
+    def connect(
+        cls,
+        path: Path,
+        *,
+        clock: Clock | None = None,
+        new_request_id: Callable[[], str] | None = None,
+        synchronous: Synchronous = "FULL",
+    ) -> Ledger:
+        """Open (creating and migrating) the ledger at ``path``.
+
+        ``synchronous`` stays ``FULL`` outside tests: a committed reservation
+        must survive a power loss, or the next tick could draw a second
+        request ID (and so draft a second bead) for the same tag.
+        """
+        if synchronous not in SYNCHRONOUS_MODES:
+            raise ValueError(f"unknown sqlite synchronous mode {synchronous!r}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path, isolation_level=None, timeout=BUSY_TIMEOUT_SECONDS)
+        try:
+            conn.row_factory = sqlite3.Row
+            mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            if str(mode).lower() != "wal":
+                raise LedgerError(f"the dispatch ledger could not use WAL ({mode})")
+            conn.execute(f"PRAGMA synchronous = {synchronous}")
+            conn.execute("PRAGMA foreign_keys = ON")
+            migrate(conn)
+        except BaseException:
+            conn.close()
+            raise
+        return cls(conn, clock=clock, new_request_id=new_request_id)
+
+    def close(self) -> None:
+        self._conn.close()
+
+    @property
+    def schema_version(self) -> int:
+        return schema_version(self._conn)
+
+    def now(self) -> datetime:
+        return aware(self._clock())
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        self._conn.execute("COMMIT")
+
+    def _one(self, sql: str, *args: Any) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = self._conn.execute(sql, args).fetchone()
+        return row
+
+    # ------------------------------------------------------------------ #
+    # Observations
+    # ------------------------------------------------------------------ #
+
+    def observe(self, line: ObservedLine) -> Observation:
+        """Record one sighting of a tagged line.
+
+        A new ``intent_digest`` restarts the settle clock (back to
+        ``observed``), except on a line already handed to a request: that row
+        keeps its request and only records the new digest, so the caller can
+        hold the request as changed.
+        """
+        at = iso(self.now())
+        with self._write() as conn:
+            row = self._one(
+                "SELECT * FROM observations WHERE locator = ? AND occurrence = ?",
+                line.locator,
+                line.occurrence,
+            )
+            if row is None:
+                conn.execute(
+                    "INSERT INTO observations (locator, occurrence, residence, "
+                    "intent_digest, state, sightings, first_seen, last_seen, "
+                    "state_since) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)",
+                    (
+                        line.locator,
+                        line.occurrence,
+                        line.residence,
+                        line.intent_digest,
+                        S.OBSERVED,
+                        at,
+                        at,
+                        at,
+                    ),
+                )
+            elif row["intent_digest"] != line.intent_digest and (
+                row["state"] != S.RESERVED
+            ):
+                conn.execute(
+                    "UPDATE observations SET residence = ?, intent_digest = ?, "
+                    "state = ?, reason = NULL, sightings = 1, first_seen = ?, "
+                    "last_seen = ?, state_since = ? WHERE id = ?",
+                    (
+                        line.residence,
+                        line.intent_digest,
+                        S.OBSERVED,
+                        at,
+                        at,
+                        at,
+                        row["id"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE observations SET residence = ?, intent_digest = ?, "
+                    "sightings = sightings + 1, last_seen = ? WHERE id = ?",
+                    (line.residence, line.intent_digest, at, row["id"]),
+                )
+        found = self.observation_at(line.locator, line.occurrence)
+        assert found is not None
+        return found
+
+    def observation(self, observation_id: int) -> Observation | None:
+        row = self._one("SELECT * FROM observations WHERE id = ?", observation_id)
+        return None if row is None else Observation.from_row(row)
+
+    def observation_at(self, locator: str, occurrence: int) -> Observation | None:
+        row = self._one(
+            "SELECT * FROM observations WHERE locator = ? AND occurrence = ?",
+            locator,
+            occurrence,
+        )
+        return None if row is None else Observation.from_row(row)
+
+    def observations(self, *states: LedgerState) -> tuple[Observation, ...]:
+        rows = self._conn.execute("SELECT * FROM observations ORDER BY id")
+        found = (Observation.from_row(row) for row in rows)
+        return tuple(obs for obs in found if not states or obs.state in states)
+
+    def transition_observation(
+        self,
+        observation_id: int,
+        *,
+        expect: LedgerState,
+        to: LedgerState,
+        reason: str | None = None,
+        locator: str | None = None,
+        occurrence: int | None = None,
+        block_id: str | None = None,
+    ) -> Observation:
+        """Compare-and-set one observation's state.
+
+        Moving to ``anchored`` records the block ID and may re-key the row to
+        its anchored ``locator`` and ``occurrence``. Moving back to
+        ``observed`` restarts the settle clock. :meth:`reserve` is the only
+        way to ``reserved``.
+        """
+        if to is S.RESERVED:
+            raise IllegalTransitionError("only reserve() moves an observation there")
+        at = iso(self.now())
+        with self._write() as conn:
+            row = self._one("SELECT * FROM observations WHERE id = ?", observation_id)
+            if row is None:
+                raise LedgerError(f"no observation {observation_id}")
+            current = state_of(row["state"])
+            if current is not expect:
+                raise StaleStateError(
+                    f"observation {observation_id} is {current}, not {expect}"
+                )
+            check_transition(OBSERVATION_FLOW, current, to, reason=reason)
+            values: dict[str, Any] = {"state": to, "reason": reason}
+            if to is not current:
+                values["state_since"] = at
+            if to is S.OBSERVED:
+                values.update(sightings=1, first_seen=at, last_seen=at)
+            if to is S.ANCHORED:
+                if not (block_id or row["block_id"]):
+                    raise IllegalTransitionError("anchored needs the block ID")
+                values["block_id"] = block_id or row["block_id"]
+                values["locator"] = locator or row["locator"]
+                values["occurrence"] = (
+                    row["occurrence"] if occurrence is None else occurrence
+                )
+            self._update(conn, "observations", "id", observation_id, current, values)
+        found = self.observation(observation_id)
+        assert found is not None
+        return found
+
+    def forget_unseen(self, since: datetime) -> tuple[Observation, ...]:
+        """Drop every observation not seen since ``since`` (its tag is gone)."""
+        cutoff = iso(since)
+        with self._write() as conn:
+            rows = conn.execute(
+                "SELECT * FROM observations WHERE last_seen < ? ORDER BY id",
+                (cutoff,),
+            ).fetchall()
+            conn.execute("DELETE FROM observations WHERE last_seen < ?", (cutoff,))
+        return tuple(Observation.from_row(row) for row in rows)
+
+    # ------------------------------------------------------------------ #
+    # First-enable baseline
+    # ------------------------------------------------------------------ #
+
+    def baseline_taken_at(self) -> datetime | None:
+        row = self._one("SELECT value FROM meta WHERE key = ?", _BASELINE_KEY)
+        return None if row is None else when(row["value"])
+
+    def take_baseline(self, lines: Iterable[ObservedLine]) -> bool:
+        """Record every tag present now, once ever; False when already taken."""
+        at = iso(self.now())
+        with self._write() as conn:
+            if self._one("SELECT 1 FROM meta WHERE key = ?", _BASELINE_KEY):
+                return False
+            conn.executemany(
+                "INSERT OR REPLACE INTO baseline (locator, occurrence, residence, "
+                "intent_digest, recorded_at) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        line.locator,
+                        line.occurrence,
+                        line.residence,
+                        line.intent_digest,
+                        at,
+                    )
+                    for line in lines
+                ],
+            )
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?)", (_BASELINE_KEY, at)
+            )
+        return True
+
+    def baseline(self) -> tuple[BaselineEntry, ...]:
+        rows = self._conn.execute("SELECT * FROM baseline ORDER BY locator, occurrence")
+        return tuple(
+            BaselineEntry(
+                locator=row["locator"],
+                occurrence=row["occurrence"],
+                residence=row["residence"],
+                intent_digest=row["intent_digest"],
+                recorded_at=when(row["recorded_at"]),
+            )
+            for row in rows
+        )
+
+    def drop_baseline(self, keys: Iterable[tuple[str, int]]) -> int:
+        """Forget baselined tags (by locator and occurrence) that went away."""
+        with self._write() as conn:
+            dropped = 0
+            for locator, occurrence in keys:
+                cursor = conn.execute(
+                    "DELETE FROM baseline WHERE locator = ? AND occurrence = ?",
+                    (locator, occurrence),
+                )
+                dropped += cursor.rowcount
+        return dropped
+
+    # ------------------------------------------------------------------ #
+    # Requests
+    # ------------------------------------------------------------------ #
+
+    def reserve(
+        self,
+        observation_id: int,
+        *,
+        destination: Destination,
+        visibility: Visibility,
+        fingerprint: str,
+        daily_cap: int,
+        supersedes: str | None = None,
+    ) -> Reservation:
+        """Hand an anchored observation to a request, in one transaction.
+
+        - No generation yet for its anchored block: draw a request ID,
+          record generation 1, and debit today's New York-day budget.
+        - A current generation exists: the line belongs to it (no new ID and
+          no debit), unless ``supersedes`` names that generation, which must
+          then be terminal (Bryan's explicit re-tag): the next generation.
+        - Replaying a reserve returns the request it already made.
+
+        Raises :class:`BudgetExhaustedError` when a new generation would pass
+        ``daily_cap``, and :class:`DigestCollisionError` when the fresh ID or
+        its ``digest12`` is taken; both leave the ledger unchanged.
+        """
+        now = self.now()
+        at, day = iso(now), new_york_day(now)
+        with self._write() as conn:
+            row = self._one("SELECT * FROM observations WHERE id = ?", observation_id)
+            if row is None:
+                raise LedgerError(f"no observation {observation_id}")
+            obs = Observation.from_row(row)
+            if obs.state is S.RESERVED and obs.request_id is not None:
+                prior = self.request(obs.request_id)
+                assert prior is not None
+                return Reservation(prior, created=False)
+            if obs.state is not S.ANCHORED or obs.block_id is None:
+                raise StaleStateError(
+                    f"observation {observation_id} is {obs.state}, not anchored"
+                )
+            current = self.current_request(obs.locator)
+            if current is not None and supersedes is None:
+                self._hand_off(conn, obs, current.request_id, at)
+                return Reservation(current, created=False)
+            generation = 1
+            if supersedes is not None:
+                if current is None or current.request_id != supersedes:
+                    raise StaleStateError(
+                        f"{supersedes} is not the current generation of {obs.locator}"
+                    )
+                if not current.is_terminal:
+                    raise IllegalTransitionError(
+                        f"generation {current.generation} of {obs.locator} is "
+                        f"still {current.state}; only a terminal one is superseded"
+                    )
+                generation = current.generation + 1
+            used = self._budget_used(day)
+            if used >= daily_cap:
+                raise BudgetExhaustedError(
+                    f"the daily cap of {daily_cap} is reached for {day}",
+                    hint="it resets after midnight New York time",
+                )
+            request_id = self._new_request_id()
+            digest12 = request_digest(request_id)
+            if self._one(
+                "SELECT 1 FROM requests WHERE request_id = ? OR digest12 = ?",
+                request_id,
+                digest12,
+            ):
+                raise DigestCollisionError(
+                    f"request digest {digest12} is already taken",
+                    hint="hold the request; never reuse another request's digest",
+                )
+            conn.execute(
+                "INSERT INTO requests (request_id, digest12, anchor, generation, "
+                "block_id, residence, intent_digest, project_key, project_name, "
+                "visibility, fingerprint, budget_day, state, created_at, "
+                "state_since, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    request_id,
+                    digest12,
+                    obs.locator,
+                    generation,
+                    obs.block_id,
+                    obs.residence,
+                    obs.intent_digest,
+                    destination.key,
+                    destination.name,
+                    visibility,
+                    fingerprint,
+                    day.isoformat(),
+                    S.RESERVED,
+                    at,
+                    at,
+                    at,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO budget (ny_date, reservations) VALUES (?, 1) "
+                "ON CONFLICT (ny_date) DO UPDATE SET reservations = reservations + 1",
+                (day.isoformat(),),
+            )
+            self._hand_off(conn, obs, request_id, at)
+        made = self.request(request_id)
+        assert made is not None
+        return Reservation(made, created=True)
+
+    def _hand_off(
+        self, conn: sqlite3.Connection, obs: Observation, request_id: str, at: str
+    ) -> None:
+        values = {"state": S.RESERVED, "reason": None, "request_id": request_id}
+        values["state_since"] = at
+        self._update(conn, "observations", "id", obs.id, S.ANCHORED, values)
+
+    def transition(
+        self,
+        request_id: str,
+        *,
+        expect: LedgerState,
+        to: LedgerState,
+        reason: str | None = None,
+        bead_id: str | None = None,
+        gate_request_id: str | None = None,
+    ) -> Request:
+        """Compare-and-set one request's state.
+
+        ``reason`` replaces the stored reason (``None`` clears it). Entering
+        ``drafted`` needs a bead ID and entering ``gated`` a gate request ID
+        (given now or recorded earlier); a request's bead never changes.
+        Entering ``held`` remembers where it was held from, and only that
+        state resumes it. Entering ``launching`` counts an attempt; leaving it
+        for ``gated``, ``revoked``, or ``failed`` counts a failure.
+        """
+        at = iso(self.now())
+        with self._write() as conn:
+            row = self._one("SELECT * FROM requests WHERE request_id = ?", request_id)
+            if row is None:
+                raise LedgerError(f"no request {request_id}")
+            req = Request.from_row(row)
+            if req.state is not expect:
+                raise StaleStateError(
+                    f"request {request_id} is {req.state}, not {expect}"
+                )
+            check_transition(
+                REQUEST_FLOW, req.state, to, held_from=req.held_from, reason=reason
+            )
+            if bead_id is not None and req.bead_id not in (None, bead_id):
+                raise IllegalTransitionError(
+                    f"request {request_id} already has bead {req.bead_id}"
+                )
+            bead = bead_id or req.bead_id
+            gate = gate_request_id or req.gate_request_id
+            if to is S.DRAFTED and bead is None:
+                raise IllegalTransitionError("drafted needs the bead ID")
+            if to is S.GATED and gate is None:
+                raise IllegalTransitionError("gated needs the gate request ID")
+            values: dict[str, Any] = {
+                "reason": reason,
+                "bead_id": bead,
+                "gate_request_id": gate,
+                "updated_at": at,
+            }
+            if to is not req.state:
+                values.update(state=to, state_since=at)
+            if to is S.HELD and req.state is not S.HELD:
+                values.update(held_from=req.state, held_since=at)
+            elif to is not S.HELD:
+                values.update(held_from=None, held_since=None)
+            if to is S.LAUNCHING:
+                values["launch_attempts"] = req.launch_attempts + 1
+            if req.state is S.LAUNCHING and to in LAUNCH_FAILURES:
+                values["failure_count"] = req.failure_count + 1
+            self._update(conn, "requests", "request_id", request_id, req.state, values)
+        found = self.request(request_id)
+        assert found is not None
+        return found
+
+    def request(self, request_id: str) -> Request | None:
+        row = self._one("SELECT * FROM requests WHERE request_id = ?", request_id)
+        return None if row is None else Request.from_row(row)
+
+    def request_for_digest(self, digest12: str) -> Request | None:
+        row = self._one("SELECT * FROM requests WHERE digest12 = ?", digest12)
+        return None if row is None else Request.from_row(row)
+
+    def request_for_bead(self, bead_id: str) -> Request | None:
+        row = self._one("SELECT * FROM requests WHERE bead_id = ?", bead_id)
+        return None if row is None else Request.from_row(row)
+
+    def current_request(self, anchor: str) -> Request | None:
+        """The newest generation reserved for an anchored block."""
+        row = self._one(
+            "SELECT * FROM requests WHERE anchor = ? ORDER BY generation DESC LIMIT 1",
+            anchor,
+        )
+        return None if row is None else Request.from_row(row)
+
+    def requests(self, *states: LedgerState) -> tuple[Request, ...]:
+        rows = self._conn.execute(
+            "SELECT * FROM requests ORDER BY created_at, anchor, generation"
+        )
+        found = (Request.from_row(row) for row in rows)
+        return tuple(req for req in found if not states or req.state in states)
+
+    def live_requests_matching(
+        self, residence: str, intent_digest: str
+    ) -> tuple[Request, ...]:
+        """Non-terminal requests reserved from this note with this intent.
+
+        A sync can restore an older copy of a line without its block ID or
+        link; such a line **is** the live request it matches.
+        """
+        rows = self._conn.execute(
+            "SELECT * FROM requests WHERE residence = ? AND intent_digest = ? "
+            "ORDER BY created_at",
+            (residence, intent_digest),
+        )
+        found = (Request.from_row(row) for row in rows)
+        return tuple(req for req in found if not req.is_terminal)
+
+    # ------------------------------------------------------------------ #
+    # Budget, notifications, trips
+    # ------------------------------------------------------------------ #
+
+    def budget_used(self, day: date) -> int:
+        """Reservations debited on one New York day."""
+        return self._budget_used(day)
+
+    def _budget_used(self, day: date) -> int:
+        row = self._one(
+            "SELECT reservations FROM budget WHERE ny_date = ?", day.isoformat()
+        )
+        return 0 if row is None else int(row["reservations"])
+
+    def claim_notification(self, key: str, *, request_id: str | None = None) -> bool:
+        """True the first time ``key`` is claimed: post that notification."""
+        with self._write() as conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO notifications (key, request_id, posted_at) "
+                "VALUES (?, ?, ?)",
+                (key, request_id, iso(self.now())),
+            )
+        return cursor.rowcount == 1
+
+    def active_trip(self) -> Trip | None:
+        row = self._one(
+            "SELECT * FROM trips WHERE cleared_at IS NULL ORDER BY id DESC LIMIT 1"
+        )
+        return None if row is None else Trip.from_row(row)
+
+    def trip(self, reason: str) -> Trip:
+        """Turn intake off; an already-active trip keeps its first reason."""
+        if not reason.strip():
+            raise LedgerError("a trip needs a reason")
+        with self._write() as conn:
+            active = self.active_trip()
+            if active is not None:
+                return active
+            conn.execute(
+                "INSERT INTO trips (reason, tripped_at) VALUES (?, ?)",
+                (reason, iso(self.now())),
+            )
+        tripped = self.active_trip()
+        assert tripped is not None
+        return tripped
+
+    def clear_trip(self) -> Trip | None:
+        """Clear the active trip; returns it, or ``None`` when none was set."""
+        with self._write() as conn:
+            active = self.active_trip()
+            if active is None:
+                return None
+            conn.execute(
+                "UPDATE trips SET cleared_at = ? WHERE id = ?",
+                (iso(self.now()), active.id),
+            )
+        row = self._one("SELECT * FROM trips WHERE id = ?", active.id)
+        assert row is not None
+        return Trip.from_row(row)
+
+    # ------------------------------------------------------------------ #
+    # Plumbing
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _update(
+        conn: sqlite3.Connection,
+        table: str,
+        key_column: str,
+        key: object,
+        expect: LedgerState,
+        values: Mapping[str, Any],
+    ) -> None:
+        """One compare-and-set ``UPDATE``; a lost race raises."""
+        columns = ", ".join(f"{column} = ?" for column in values)
+        try:
+            cursor = conn.execute(
+                f"UPDATE {table} SET {columns} WHERE {key_column} = ? AND state = ?",
+                (*values.values(), key, expect),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise LedgerError(f"the ledger refused the {table} update: {exc}") from exc
+        if cursor.rowcount != 1:
+            raise StaleStateError(f"{table} row {key} is no longer {expect}")
+
+
+# --------------------------------------------------------------------------- #
+# Opening
+# --------------------------------------------------------------------------- #
+
+
+@contextmanager
+def writer_lock(env: Mapping[str, str] | None = None) -> Iterator[Path]:
+    """Hold the ledger's exclusive writer ``flock``, or raise busy at once."""
+    path = lock_path(env)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LedgerBusyError(
+                "another process holds the dispatch ledger lock",
+                hint="a dispatch tick is already running; this one exits",
+            ) from exc
+        yield path
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def open_ledger(
+    env: Mapping[str, str] | None = None,
+    *,
+    clock: Clock | None = None,
+    new_request_id: Callable[[], str] | None = None,
+) -> Iterator[Ledger]:
+    """Take the writer lock, then open (and migrate) this host's ledger."""
+    with writer_lock(env):
+        ledger = Ledger.connect(
+            ledger_path(env), clock=clock, new_request_id=new_request_id
+        )
+        try:
+            yield ledger
+        finally:
+            ledger.close()
+
+
+__all__ = [
+    "BUSY_TIMEOUT_SECONDS",
+    "SYNCHRONOUS_MODES",
+    "BudgetExhaustedError",
+    "Clock",
+    "DigestCollisionError",
+    "Ledger",
+    "LedgerBusyError",
+    "Synchronous",
+    "open_ledger",
+    "writer_lock",
+]

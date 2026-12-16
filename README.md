@@ -78,8 +78,9 @@ problems from the last 7 days as a warning.
   host's agents. A finished agent gets its end recorded. One that is no longer running
   and has no recorded end becomes `unknown`. Notes bound on other hosts are skipped.
 - **`scan --dry-run`** routes every `#agent`-family task to an enabled SASE project
-  through its Bob parent chain. It reports the bead store's visibility (🔒/🌐; unknown
-  counts as public) and every reason a dispatch would be refused. It launches nothing.
+  through its Bob parent chain. It reports the bead store's visibility (🔒/🌐; an
+  unknown store holds every task) and every reason a dispatch would be refused. It
+  launches nothing.
 
 See [docs/commands.md](docs/commands.md) for the rules, the SASE fields read, and the
 JSON shapes.
@@ -94,10 +95,18 @@ bob_sase:
   bob_bin: bob # the bob executable; a bare name is looked up on PATH
   public_ok: [] # projects whose public bead stores may receive Bob task text
   routes: {} # Bob note stem -> SASE project, beating every other signal on that note
+  dispatch_ok: [] # projects open for #agent dispatch; empty = none
+  private_sources: [] # note stems whose subtree never routes to a 🌐 project
+  dispatch:
+    enabled: false # the #agent intake kill switch
+    # ...caps and timers; see docs/dispatch.md
 ```
 
 - `public_ok` ships empty, so every public bead store refuses until you allow it
   (fail closed). Lists in your `sase.yml` replace the default; they do not append.
+- The `#agent` dispatch keys ship inert: intake is off and no project is open. See
+  [docs/dispatch.md](docs/dispatch.md) for every key, the athena-local dispatch
+  ledger, and the `bob` task type sase-bob registers with sase.
 - Unknown keys and bad values never crash a command: the key falls back to its default
   and `sase bob doctor` reports the problem, with a did-you-mean for typos.
 

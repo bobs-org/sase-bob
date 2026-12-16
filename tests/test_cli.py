@@ -52,6 +52,7 @@ def test_status_with_a_modern_bob(
     assert (
         "test config · bob_bin=bob · public_ok: 0 projects · routes: 0 overrides" in out
     )
+    assert "intake off · dispatch_ok: 0 projects · private_sources: 0 notes" in out
     assert "1 agent not yet returned (running 1) · 3 agent notes" in out
     assert "✓ no #bob macro problems in 7 days" in out
     assert "sase bob doctor" not in out  # nothing to report
@@ -169,9 +170,18 @@ def test_status_shows_configured_values(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     fake_bob.modern()
-    use_config({"public_ok": ["sase"], "routes": {"gkeep": "bob-cli"}})
+    use_config(
+        {
+            "public_ok": ["sase"],
+            "routes": {"gkeep": "bob-cli"},
+            "dispatch_ok": ["sase"],
+            "private_sources": ["health"],
+            "dispatch": {"enabled": True},
+        }
+    )
     _, out = _run(capsys, "status")
     assert "public_ok: 1 project · routes: 1 override" in out
+    assert "intake on · dispatch_ok: 1 project · private_sources: 1 note" in out
 
 
 # --------------------------------------------------------------------------- #
