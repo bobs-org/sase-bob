@@ -25,11 +25,14 @@ class FakeGates:
     specs: dict[str, dict[str, Any]] = field(default_factory=dict)
     states: dict[str, GateState] = field(default_factory=dict)
     creates: list[str] = field(default_factory=list)
+    #: Every create payload, including idempotent retries, before dedupe.
+    payloads: list[dict[str, Any]] = field(default_factory=list)
     cancels: list[str] = field(default_factory=list)
     fail_create: bool = False
 
     def create(self, spec: Mapping[str, Any]) -> GateRef:
         request_id = str(spec["request_id"])
+        self.payloads.append(dict(spec))
         self.creates.append(request_id)
         if self.fail_create:
             raise SaseApiError("gate_create", RuntimeError("injected"))

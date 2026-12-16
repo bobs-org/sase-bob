@@ -60,6 +60,9 @@ class FakeBeads:
 
     stores: dict[str, list[StoredBead]] = field(default_factory=dict)
     calls: list[tuple[str, str, bool]] = field(default_factory=list)
+    #: Every draft payload, including lookups (``None``) and retries, before
+    #: the store dedupes on ``external_ref``.
+    payloads: list[tuple[str, str, BeadDraft | None]] = field(default_factory=list)
     published: bool = True
     crash_after_create: bool = False
     relocate: str | None = None
@@ -70,6 +73,7 @@ class FakeBeads:
     def draft(
         self, project: str, external_ref: str, draft: BeadDraft | None
     ) -> DraftResult:
+        self.payloads.append((project, external_ref, draft))
         self.calls.append((project, external_ref, draft is not None))
         if self.fail_next:
             self.fail_next = False
@@ -127,6 +131,12 @@ class FakeBeads:
 
     def get(self, bead_id: str) -> StoredBead:
         return next(bead for bead in self.all() if bead.id == bead_id)
+
+    def set_status(self, bead_id: str, status: str) -> StoredBead:
+        """Move a stored bead's status (``in_progress`` after an accepted launch)."""
+        bead = self.get(bead_id)
+        bead.status = status
+        return bead
 
     def seed(self, project: str, bead: StoredBead) -> StoredBead:
         self.stores.setdefault(project, []).append(bead)

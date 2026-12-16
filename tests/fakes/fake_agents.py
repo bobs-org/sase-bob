@@ -15,6 +15,8 @@ class FakeAgents:
 
     by_name: dict[str, AgentLookup] = field(default_factory=dict)
     finds: list[str] = field(default_factory=list)
+    #: Names the suite explicitly started as workers (never a launch submit).
+    started: list[str] = field(default_factory=list)
     unavailable: bool = False
 
     def lookup(self, name: str) -> AgentLookup:

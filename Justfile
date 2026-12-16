@@ -76,6 +76,32 @@ fmt: _setup
 test *args: _setup
     {{ venv_bin }}/pytest --cov --cov-report=term-missing {{ args }}
 
+# Real-binary dispatch crash suite. Never falls back to PATH: BOB_E2E_BIN
+# must be an absolute, executable debug `bob` (so the bind fault points exist).
+[group('check')]
+[doc("End-to-end dispatch suite against BOB_E2E_BIN (a debug bob)")]
+e2e *args: _setup
+    @set -eu; \
+    bin="${BOB_E2E_BIN:-}"; \
+    if [ -z "$bin" ] || [ ! -x "$bin" ]; then \
+        printf '%s\n' \
+            'just e2e needs BOB_E2E_BIN set to an absolute debug bob executable.' \
+            'Build it from the bob-cli checkout (debug profile, so fault points exist):' \
+            '  cargo build --locked --bin bob' \
+            '  BOB_E2E_BIN="$(pwd)/target/debug/bob" just e2e' \
+            '(run `just e2e` from the sase-bob checkout). It never falls back to PATH.' \
+            >&2; \
+        exit 2; \
+    fi; \
+    case "$bin" in \
+        /*) ;; \
+        *) \
+            printf '%s\n' "BOB_E2E_BIN must be an absolute path, got: $bin" >&2; \
+            exit 2; \
+            ;; \
+    esac; \
+    {{ venv_bin }}/pytest -m e2e {{ args }}
+
 # Agents must run guarded tools through `sase tool run` (sase docs/tool.md).
 # The guard is the first dependency, ahead of `_setup`, so a refusal costs
 # milliseconds rather than a dependency sync.

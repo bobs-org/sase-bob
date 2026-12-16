@@ -81,7 +81,7 @@ src = ["src", "tests"]
 select = ["E", "W", "F", "B", "C4", "UP", "I", "SIM", "RUF"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["bob_sase", "fakes"]
+known-first-party = ["bob_sase", "e2e", "fakes"]
 
 [tool.mypy]
 files = ["src"]
@@ -104,6 +104,7 @@ addopts = [
 ]
 markers = [
     "contract: exercises the sase installed in this venv (plugin discovery and config merge)",
+    "e2e: real debug bob binary (skipped unless BOB_E2E_BIN is set)",
 ]
 
 [tool.coverage.run]
