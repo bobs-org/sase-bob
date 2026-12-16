@@ -681,10 +681,15 @@ class SaseAgents:
     """:class:`Agents` over ``find_named_agent(..., include_dead=True)``."""
 
     def lookup(self, name: str) -> AgentLookup:
-        from sase.agent.names._lookup_named import (
-            AgentNamedLookupUnavailable,
-            find_named_agent,
-        )
+        try:
+            from sase.agent.names._lookup_named import (
+                AgentNamedLookupUnavailable,
+                find_named_agent,
+            )
+        except ImportError:
+            # A sase without the indexed lookup cannot prove a hit or a miss:
+            # write nothing, so the note's stale observed_at reads Checking.
+            return AgentLookup(unavailable=True)
 
         try:
             found = find_named_agent(name, include_dead=True)

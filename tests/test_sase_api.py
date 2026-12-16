@@ -585,6 +585,14 @@ def test_sase_agents_lookup_unavailable(monkeypatch: pytest.MonkeyPatch) -> None
     assert SaseAgents().lookup("x").unavailable is True
 
 
+def test_sase_agents_lookup_on_a_sase_without_it_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An older sase (no indexed named lookup) degrades to "write nothing".
+    monkeypatch.setitem(sys.modules, "sase.agent.names._lookup_named", None)
+    assert SaseAgents().lookup("x").unavailable is True
+
+
 def test_sase_notifier_posts_with_sender(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[Any] = []
     monkeypatch.setattr(

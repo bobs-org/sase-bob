@@ -411,8 +411,11 @@ Host-attested facts come from `agent_meta.json` (`host`, `launched_at`, `model`)
 `--observed-at --host --launched-at --ended-at --model --host-outcome --host-commits
 --host-artifacts` on `bob agents update --origin dispatch`.
 
-Manual `origin: bind` notes are refreshed by the same per-name lookup as
-`sase bob refresh`. Dispatch-owned notes are skipped there: harvest already owns them.
+Manual `origin: bind` notes are refreshed with the same rules as `sase bob refresh`,
+but through a per-name lookup instead of the capped `sase agent list -a`. When that
+lookup finds a different run of the same name, the note is skipped, never credited with
+the other run's end; `sase bob refresh` by hand still matches its own run while SASE
+lists it. Dispatch-owned notes are skipped there: harvest already owns them.
 
 **Notifications.** One per failure, deduped in the ledger `notifications` table:
 launch failed, launch unproven, revoked, a refusal held more than a day, and

@@ -490,6 +490,49 @@ def test_bind_refresh_updates_origin_bind_notes(h: Harness, tmp_path: Path) -> N
     assert any(call[0] == "update" and call[1] == "manual" for call in h.vault.calls)
 
 
+def test_bind_refresh_never_credits_another_run_of_the_same_name(
+    h: Harness, tmp_path: Path
+) -> None:
+    # The note records run r1; the per-name lookup finds a newer run r2.
+    arts = _meta(tmp_path / "r2")
+    write_done(arts, response=RETURN)
+    h.vault.listed.append(
+        {
+            "stem": "manual",
+            "agent": "manual",
+            "state": "running",
+            "origin": "bind",
+            "host": "athena",
+            "run": "r1",
+        }
+    )
+    h.agents.seed("manual", is_done=True, outcome="DONE", artifacts_dir=arts)
+    counts = h.harvest()
+    assert counts["refreshed"] == 0
+    assert not any(call[0] == "update" for call in h.vault.calls)
+
+
+def test_bind_refresh_without_a_run_key_takes_the_named_run(
+    h: Harness, tmp_path: Path
+) -> None:
+    # bob defaults the run key to the agent name when the bind gave none.
+    arts = _meta(tmp_path / "r2")
+    write_done(arts, response=RETURN)
+    h.vault.listed.append(
+        {
+            "stem": "manual",
+            "agent": "manual",
+            "state": "running",
+            "origin": "bind",
+            "host": "athena",
+            "run": "manual",
+        }
+    )
+    h.agents.seed("manual", is_done=True, outcome="DONE", artifacts_dir=arts)
+    counts = h.harvest()
+    assert counts["refreshed"] == 1
+
+
 def test_dispatch_notes_are_not_refreshed_here(h: Harness, tmp_path: Path) -> None:
     h.vault.listed.append(
         {

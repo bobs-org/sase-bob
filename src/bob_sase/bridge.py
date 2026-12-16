@@ -8,8 +8,10 @@ makes the update the ``#bob`` macro's post-steps would have made, from the
 response in the run's artifacts.
 
 **refresh.** :func:`refresh` reconciles every agent note that has not yet
-returned (``bob agents list``) against a per-name ``find_named_agent`` lookup
-on this host:
+returned (``bob agents list``) with the agent run it records on this host. By
+hand it matches agent name and run in ``sase agent list -j -a``; the dispatch
+tick's harvest uses a per-name ``find_named_agent`` lookup instead (not capped
+at the list's recent rows) and skips a note whose run is not the one found:
 
 - an agent SASE still runs is left alone;
 - a finished one gets its end facts (the return block, or ``failed``);
@@ -262,6 +264,16 @@ def _reconcile_named(
     if lookup.unavailable:
         return _item(note, "skipped", "agent lookup unavailable")
     agent = lookup.agent
+    if agent is not None and not _same_run(note, agent):
+        # A per-name lookup returns the newest run of that name. Another run
+        # never stands in for the note's own, so write nothing: the
+        # list-based refresh matches the exact run while SASE still lists it.
+        return _item(
+            note,
+            "skipped",
+            f"SASE finds another run of {agent.name}",
+            hint="run `sase bob refresh` to match this note's own run",
+        )
     if agent is None:
         if not note.host:
             return _item(
@@ -301,6 +313,18 @@ def _reconcile_named(
         hint=hint,
         sase_status=agent.outcome,
     )
+
+
+def _same_run(note: AgentNote, agent: NamedAgentRecord) -> bool:
+    """Whether a looked-up agent is the run the note records.
+
+    The run key is the run's artifacts dir name. A note without a real run
+    key (none, or bob's default of the agent name) takes the newest run, as
+    :func:`match_note` does for a note without a run.
+    """
+    if note.run is None or note.run == (note.agent or note.stem):
+        return True
+    return agent.artifacts_dir is not None and agent.artifacts_dir.name == note.run
 
 
 def _lookup_from_sase(agent: SaseAgent | None) -> AgentLookup:
