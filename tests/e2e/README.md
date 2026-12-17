@@ -36,3 +36,12 @@ synthetic private result. The child PATH exposes the venv and a sandbox-local
 `git` shim, with no `gh` client, so project probing cannot reach GitHub. The
 only mocked service is the worker submit boundary; each call is recorded
 durably and receives a unique proc acknowledgement without starting a worker.
+
+Authority cases reuse that isolated driver (`E2E_DRIVER_MODE=authority`) and
+the helpers in `real_sase_authority.py`. They answer a real Launch gate,
+exercise mounted `sase bob dispatch handoff --check/--apply/--revert`,
+persist `approved_launch` only after machine identity and a stopped
+scheduler resolve under the sandbox home, then prove grant journal
+admission, one submit per request, interrupted applies, lost
+acknowledgements, and fenced rollback. Parent pytest never imports SASE;
+the child process is the only place those helpers load.

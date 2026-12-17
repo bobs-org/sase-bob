@@ -42,6 +42,10 @@ class _ProcessEnvironment:
             raise KeyError(key)
         os.environ.pop(key, None)
 
+    @staticmethod
+    def setattr(target: object, name: str, value: object) -> None:
+        setattr(target, name, value)
+
 
 class RealSaseWorld(Suite):
     """One disposable project, vault, source SASE process, and recorded submitter."""
@@ -80,6 +84,7 @@ class RealSaseWorld(Suite):
     def setup(self, *, run_baseline: bool = True) -> None:
         """Initialize through source SASE, then optionally run its real baseline."""
         super().setup(run_baseline=False)
+        self._seed_machine_identity()
         self._write_effective_config()
         self._create_project_checkout()
         self._register_project()
@@ -93,6 +98,11 @@ class RealSaseWorld(Suite):
                     f"source SASE baseline tick failed: {result.errors}"
                 )
 
+    def _seed_machine_identity(self) -> None:
+        """Persist the fixture host name under the sandbox SASE home."""
+        self.sase_home.mkdir(parents=True, exist_ok=True)
+        (self.sase_home / "machine_name").write_text("athena\n", encoding="utf-8")
+
     def reopen(self) -> None:
         """Reopen the existing world and its stores after a driver restart."""
         for path in (self.root, self.vault, self.home, self.sase_home):
@@ -102,6 +112,7 @@ class RealSaseWorld(Suite):
         self._set_source_environment()
         self._load_registered_project()
         self._open_store_context()
+        self._seed_machine_identity()
         self._open_adapters()
 
     def _apply_env(self) -> None:
@@ -262,6 +273,37 @@ class RealSaseWorld(Suite):
 
     def config(self) -> Any:
         return load_config()
+
+    def answer_launch(self, gate_id: str | None = None) -> Any:
+        """Answer Launch through ``answer_gate``; never run an unguarded script."""
+        from bob_sase.launch_gate import LAUNCH, GateOutcome, answer_gate
+
+        if gate_id is None:
+            pending = [
+                request
+                for request in self.requests()
+                if request.gate_request_id
+                and self.gates.state(request.gate_request_id) == "pending"
+            ]
+            if not pending:
+                raise AssertionError("no pending launch gate")
+            gate_id = pending[0].gate_request_id
+        if not gate_id:
+            raise AssertionError("the pending request has no launch gate id")
+        outcome: GateOutcome = answer_gate(
+            LAUNCH,
+            gate_id,
+            env=self.env,
+            config=self.config(),
+            bob=self.bob(),
+            beads=self.beads,
+            gates=self.gates,
+            launcher=self.launcher,
+            clock=self.clock,
+            wait_seconds=0.0,
+        )
+        self.gate_results.append(outcome)
+        return outcome
 
     @contextmanager
     def _open_store(self, project: str) -> Iterator[tuple[Path, Path, Any]]:

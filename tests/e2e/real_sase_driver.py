@@ -13,7 +13,7 @@ from typing import Any
 def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], str]:
     source_env = dict(os.environ)
     mode = source_env.get("E2E_DRIVER_MODE", "gate")
-    if mode not in {"gate", "record", "reopen"}:
+    if mode not in {"gate", "record", "reopen", "authority"}:
         raise ValueError(f"unsupported e2e driver mode: {mode!r}")
     world = Path(source_env["E2E_WORLD_ROOT"]).resolve()
     bob_bin = Path(source_env["E2E_BOB_BIN"]).resolve()
@@ -81,6 +81,9 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "GIT_COMMITTER_NAME": "sase-bob e2e",
         "GIT_COMMITTER_EMAIL": "e2e@example.invalid",
     }
+    scenario = source_env.get("E2E_AUTHORITY_SCENARIO", "").strip()
+    if scenario:
+        env["E2E_AUTHORITY_SCENARIO"] = scenario
     os.environ.clear()
     os.environ.update(env)
     return world, bob_bin, sase_source, core_source, bob_source, dropped, mode
@@ -163,6 +166,16 @@ def main() -> int:
                 "project_key": suite.project.key,
                 "submit_attempts": suite.submit_attempts,
             }
+        elif mode == "authority":
+            scenario = os.environ.get("E2E_AUTHORITY_SCENARIO", "")
+            from e2e.real_sase_authority import run_authority_scenario
+
+            if scenario.endswith("_continue") or scenario.startswith("reopen_"):
+                suite.reopen()
+            else:
+                suite.setup(run_baseline=False)
+            report = run_authority_scenario(suite, scenario)
+            suite.assert_paths_isolated()
         else:
             suite.setup(run_baseline=False)
             if mode == "gate":

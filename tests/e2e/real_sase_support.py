@@ -14,6 +14,8 @@ def run_real_sase_case(
     runtime: dict[str, Path],
     mode: str = "gate",
     hostile_overrides: dict[str, str] | None = None,
+    extra_env: dict[str, str] | None = None,
+    timeout: int = 240,
 ) -> subprocess.CompletedProcess[str]:
     """Run one fixture in a child with a small, explicit environment."""
     script = Path(__file__).with_name("real_sase_driver.py")
@@ -29,6 +31,7 @@ def run_real_sase_case(
         "E2E_DRIVER_MODE": mode,
     }
     env.update(hostile_overrides or {})
+    env.update(extra_env or {})
     return subprocess.run(
         [
             str(runtime["python"]),
@@ -40,7 +43,7 @@ def run_real_sase_case(
         capture_output=True,
         text=True,
         check=False,
-        timeout=180,
+        timeout=timeout,
     )
 
 
