@@ -55,7 +55,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, Protocol
 
 from bob_sase.config import BobSaseConfig
@@ -79,6 +79,9 @@ from bob_sase.ledger import (
 )
 from bob_sase.models import AgentRequest, UpdateResult
 from bob_sase.sase_api import (
+    ADMISSION_VIA,
+    BRIDGE_BY,
+    Admission,
     BeadRecord,
     Beads,
     Gates,
@@ -121,6 +124,14 @@ NOT_WRITER: Final = "not writer"
 GATE_CLOSED: Final = "gate closed"
 #: Hold reason when the ledger's launch authority names no real path.
 AUTHORITY: Final = "launch authority"
+#: Local grant intent recorded before the journal grant call.
+GRANT_INTENT: Final = "intent"
+#: Journal grant states a retry may return and the ledger may store.
+GRANT_STATES: Final = frozenset({"granted", "admitted", "retired", "revoked"})
+#: Exact JSON detail a Launch/Drop replay prints after authority moved.
+APPROVED_REFUSED_DETAIL: Final = (
+    "launch authority moved to approved launch; nothing changed"
+)
 
 #: bob lanes that mean the task is no longer open.
 CLOSED_LANES: Final = frozenset({"done", "cancelled"})
@@ -145,6 +156,7 @@ GATE_COUNT_KEYS: Final = (
     "dropped",
     "revoked",
     "notes",
+    "granted",
 )
 
 
@@ -329,6 +341,8 @@ class LaunchDesk:
         beads: Beads,
         gates: Gates,
         launcher: Launcher,
+        admission: Admission | None = None,
+        skip_grants: bool = False,
     ) -> None:
         self.ledger = ledger
         self.bob = bob
@@ -337,6 +351,8 @@ class LaunchDesk:
         self.beads = beads
         self.gates = gates
         self.launcher = launcher
+        self.admission = admission
+        self.skip_grants = skip_grants
         self.counts: Counter[str] = Counter()
         self._unreviewed: int | None = None
 
@@ -347,10 +363,14 @@ class LaunchDesk:
     def run_stage(self) -> Counter[str]:
         """One tick's pass; raises :class:`NotWriterError` on bob's pin."""
         self._revoke_due()
-        if self.ledger.launch_decisions_enabled():
+        authority = self.ledger.launch_authority()
+        if authority == "approved":
+            if self.admission is not None and not self.skip_grants:
+                self._grant_claimed()
+        elif self.ledger.launch_decisions_enabled():
             self._launch_approved()
             self._stage_new()
-        self._repair_gated()
+            self._repair_gated()
         self._cleanup_gates()
         self._follow_through(self.ledger.requests(S.DROPPED, S.REVOKED))
         self._sync_notes(self.ledger.requests())
@@ -366,6 +386,10 @@ class LaunchDesk:
                 and request.held_since is not None
                 and now - request.held_since >= overdue
             )
+            if request.grant_backed:
+                if held_long:
+                    self._revoke_grant_hold(request)
+                continue
             if held_long or request.failure_count >= dispatch.max_failed_launches:
                 self.ledger.transition(
                     request.request_id,
@@ -374,6 +398,111 @@ class LaunchDesk:
                     reason=TRIAGE_REASON,
                 )
                 self.counts["revoked"] += 1
+
+    def _revoke_grant_hold(self, request: Request) -> None:
+        """Revoke the journal grant, then record ``revoked`` for triage.
+
+        A reservation that won the race refuses revoke: keep checking proof
+        and never hand a possibly running worker to triage.
+        """
+        if request.grant_state in GRANT_STATES and request.grant_state != "revoked":
+            if self.admission is None or request.bead_id is None:
+                self.counts["deferred"] += 1
+                return
+            try:
+                payload = self.admission.revoke(
+                    request.destination.key, request.request_id
+                )
+            except SaseApiError:
+                self.counts["deferred"] += 1
+                return
+            if payload.get("state") != "revoked":
+                self.counts["deferred"] += 1
+                return
+            self.ledger.annotate(
+                request.request_id, expect=request.state, grant_state="revoked"
+            )
+            request = self._fresh(request)
+        self.ledger.transition(
+            request.request_id,
+            expect=request.state,
+            to=S.REVOKED,
+            reason=TRIAGE_REASON,
+        )
+        self.counts["revoked"] += 1
+
+    def _grant_claimed(self) -> None:
+        """Grant eligible claimed generations; never create a gate or submit."""
+        self._resume_grantable_holds()
+        for request in self.ledger.requests(S.CLAIMED):
+            if self._grant_eligible(request):
+                self._grant_one(request)
+
+    def _resume_grantable_holds(self) -> None:
+        """Retry a pause or backlog hold without requiring a new tag."""
+        transient = {PAUSED, REVIEW_BACKLOG, DAILY_CAP, AUTHORITY, NOT_WRITER}
+        for request in self.ledger.requests(S.HELD):
+            if request.held_from is not S.CLAIMED:
+                continue
+            if request.grant_state in GRANT_STATES:
+                continue
+            if request.reason not in transient:
+                continue
+            try:
+                reason = self.recheck(request, caps=False)
+            except (BobCommandError, SaseApiError):
+                self.counts["deferred"] += 1
+                continue
+            if reason is None:
+                self.ledger.transition(request.request_id, expect=S.HELD, to=S.CLAIMED)
+
+    @staticmethod
+    def _grant_eligible(request: Request) -> bool:
+        if request.state is not S.CLAIMED or request.bead_id is None:
+            return False
+        if request.launch_submitted_at is not None:
+            return False
+        if request.gate_state in ("pending", "answered"):
+            return False
+        return request.grant_state not in GRANT_STATES
+
+    def _grant_one(self, request: Request) -> None:
+        assert self.admission is not None
+        bead_id = request.bead_id
+        assert bead_id is not None
+        try:
+            reason = self.recheck(request, caps=False)
+        except (BobCommandError, SaseApiError):
+            self.counts["deferred"] += 1
+            return
+        if reason is not None:
+            self._hold(request, reason)
+            return
+        if request.grant_state != GRANT_INTENT:
+            request = self.ledger.annotate(
+                request.request_id, expect=S.CLAIMED, grant_state=GRANT_INTENT
+            )
+        try:
+            payload = self.admission.grant(
+                project=request.destination.key,
+                bead_id=bead_id,
+                request_id=request.request_id,
+                generation=request.generation,
+            )
+        except SaseApiError:
+            self.counts["deferred"] += 1
+            return
+        if not _grant_matches(payload, request):
+            self.counts["deferred"] += 1
+            return
+        granted_at = _granted_at(payload.get("granted_at"))
+        self.ledger.annotate(
+            request.request_id,
+            expect=S.CLAIMED,
+            grant_state=str(payload["state"]),
+            granted_at=granted_at,
+        )
+        self.counts["granted"] += 1
 
     def _launch_approved(self) -> None:
         """Start approved launches, at most ``tick_launch_cap`` this tick."""
@@ -388,6 +517,8 @@ class LaunchDesk:
     def _stage_new(self) -> None:
         members: list[tuple[Request, GateMember]] = []
         for request in self.ledger.requests(S.CLAIMED):
+            if request.grant_backed:
+                continue
             member = self._member(request)
             if member is not None:
                 members.append((request, member))
@@ -600,11 +731,13 @@ class LaunchDesk:
         self.counts["launched"] += 1
         return "launched"
 
-    def recheck(self, request: Request) -> str | None:
+    def recheck(self, request: Request, *, caps: bool = True) -> str | None:
         """Why ``request`` must not launch now, or ``None`` (cheap checks first).
 
         Raises :class:`BobCommandError` or :class:`SaseApiError` when bob or
-        the bead store could not answer: nothing is decided then.
+        the bead store could not answer: nothing is decided then. ``caps``
+        is the gate-era daily and review-backlog hold; approved grants leave
+        those to core evaluation.
         """
         if not self.ledger.launch_decisions_enabled():
             return AUTHORITY
@@ -613,10 +746,11 @@ class LaunchDesk:
             return PAUSED
         if not request.digest_ok or request.bead_id is None:
             return CHANGED
-        if self.ledger.budget_used(request.budget_day) > dispatch.daily_cap:
-            return DAILY_CAP
-        if self._unreviewed_count() >= dispatch.unreviewed_hold:
-            return REVIEW_BACKLOG
+        if caps:
+            if self.ledger.budget_used(request.budget_day) > dispatch.daily_cap:
+                return DAILY_CAP
+            if self._unreviewed_count() >= dispatch.unreviewed_hold:
+                return REVIEW_BACKLOG
         try:
             line = self.bob.request_for_task(request.anchor)
         except BobCommandError as exc:
@@ -697,6 +831,8 @@ class LaunchDesk:
 
     def answer(self, option: str, gate_id: str) -> GateOutcome:
         """What a Launch or Drop answer to ``gate_id`` does."""
+        if self.ledger.launch_authority() == "approved":
+            return GateOutcome("refused", APPROVED_REFUSED_DETAIL)
         if not self.ledger.launch_decisions_enabled():
             return GateOutcome(
                 "refused",
@@ -757,6 +893,10 @@ class LaunchDesk:
 
 def desired_note(request: Request) -> tuple[str, str | None] | None:
     """The agent-note state and reason this stage keeps in step, if any."""
+    if request.grant_backed and request.state is S.CLAIMED:
+        if request.grant_state in ("granted", "admitted"):
+            return QUEUED, None
+        return None
     if request.state is S.GATED:
         return NEEDS_YOU, LAUNCH_REASON
     if request.state is S.LAUNCHING:
@@ -766,6 +906,31 @@ def desired_note(request: Request) -> tuple[str, str | None] | None:
     if request.state is S.DROPPED:
         return DROPPED_NOTE, request.reason
     return None
+
+
+def _grant_matches(payload: Mapping[str, Any], request: Request) -> bool:
+    """The journal row is this generation, this bridge, and a known state."""
+    try:
+        generation = int(payload.get("generation", 0))
+    except (TypeError, ValueError):
+        return False
+    return (
+        payload.get("project") == request.destination.key
+        and payload.get("bead_id") == request.bead_id
+        and payload.get("request_id") == request.request_id
+        and generation == request.generation
+        and payload.get("via") == ADMISSION_VIA
+        and payload.get("by") == BRIDGE_BY
+        and payload.get("state") in GRANT_STATES
+    )
+
+
+def _granted_at(value: object) -> datetime:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"granted_at is not a timestamp: {type(value).__name__}")
+    return datetime.fromtimestamp(int(value), tz=UTC)
 
 
 def _approve_outcome(
@@ -808,6 +973,8 @@ def run_gates(
     beads: Beads,
     gates: Gates,
     launcher: Launcher,
+    admission: Admission | None = None,
+    skip_grants: bool = False,
 ) -> dict[str, int]:
     """One tick's launch-gate pass; counts only."""
     desk = LaunchDesk(
@@ -818,6 +985,8 @@ def run_gates(
         beads=beads,
         gates=gates,
         launcher=launcher,
+        admission=admission,
+        skip_grants=skip_grants,
     )
     return dict(desk.run_stage())
 
@@ -890,6 +1059,7 @@ def gate_command(option: str, gate_id: str) -> int:
 
 
 __all__ = [
+    "APPROVED_REFUSED_DETAIL",
     "AUTHORITY",
     "BATCH_PREFIX",
     "CLOSED_LANES",
@@ -899,6 +1069,8 @@ __all__ = [
     "GATE_CLOSED",
     "GATE_COUNT_KEYS",
     "GATE_PREFIX",
+    "GRANT_INTENT",
+    "GRANT_STATES",
     "LAUNCH",
     "LAUNCH_REASON",
     "LOCK_WAIT_SECONDS",

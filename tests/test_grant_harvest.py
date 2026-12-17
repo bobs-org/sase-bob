@@ -1,0 +1,720 @@
+"""Approved-launch grants, harvest reconciliation, and unchanged gate harvest."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bob_sase.config import BobSaseConfig, parse_config
+from bob_sase.draft import run_claim, run_draft
+from bob_sase.harvest import UNPROVEN, run_harvest
+from bob_sase.intake import run_intake
+from bob_sase.launch_gate import (
+    APPROVED_REFUSED_DETAIL,
+    GRANT_INTENT,
+    PAUSED,
+    TRIAGE_REASON,
+    GateOutcome,
+    LaunchDesk,
+    desired_note,
+    gate_command,
+    run_gates,
+)
+from bob_sase.ledger import Ledger, LedgerState, Request, ledger_path
+from bob_sase.sase_api import FakeAdmission
+from bob_sase.sase_client import SaseProject
+from bob_sase.tick import run_tick
+from bob_sase.visibility import StoreVisibility
+from fakes.fake_agents import FakeAgents, FakeNotifier
+from fakes.fake_beads import FakeBeads
+from fakes.fake_gates import FakeGates, FakeLauncher
+from fakes.fake_host_completion import FakeHostCompletion
+from fakes.fake_vault import FakeVault, tagged
+from fakes.sase_data import PROJECTS
+
+S = LedgerState
+NOON = datetime(2026, 12, 15, 17, 0, tzinfo=UTC)
+PRIVATE = StoreVisibility("o/r", "private", "gh")
+BOB_CLI = "gh_bobs-org__bob-cli"
+GATE = "bob-launch-bob-cli-1"
+
+
+class Clock:
+    def __init__(self, now: datetime = NOON) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, **delta: float) -> None:
+        self.now += timedelta(**delta)
+
+
+class Directory:
+    def __init__(self) -> None:
+        self.projects_list = [
+            SaseProject.from_json(row, f"p[{i}]") for i, row in enumerate(PROJECTS)
+        ]
+
+    def projects(self) -> list[SaseProject]:
+        return self.projects_list
+
+    def visibility(self, project: SaseProject) -> StoreVisibility:
+        return PRIVATE
+
+
+class Harness:
+    def __init__(self, path: Path, clock: Clock) -> None:
+        self.clock = clock
+        self.vault = FakeVault()
+        self.beads = FakeBeads()
+        self.gates = FakeGates()
+        self.launcher = FakeLauncher()
+        self.agents = FakeAgents()
+        self.notifier = FakeNotifier()
+        self.host_completion = FakeHostCompletion()
+        self.admission = FakeAdmission()
+        self.directory = Directory()
+        self.block: dict[str, Any] = {
+            "dispatch_ok": ["bob-cli", "sase"],
+            "dispatch": {"enabled": True, "settle_seconds": 60},
+        }
+        self.ledger = Ledger.connect(path, clock=clock, synchronous="OFF")
+
+    @property
+    def config(self) -> BobSaseConfig:
+        return parse_config(self.block, source="test")
+
+    def approve(self) -> None:
+        self.ledger._set_launch_authority("approved")
+
+    def desk(self) -> LaunchDesk:
+        return LaunchDesk(
+            ledger=self.ledger,
+            bob=self.vault,
+            directory=self.directory,
+            config=self.config,
+            beads=self.beads,
+            gates=self.gates,
+            launcher=self.launcher,
+            admission=self.admission,
+        )
+
+    def intake(self, *, advance: float = 60) -> None:
+        self.clock.advance(seconds=advance)
+        run_intake(
+            ledger=self.ledger,
+            bob=self.vault,
+            directory=self.directory,
+            config=self.config,
+        )
+
+    def draft_and_claim(self) -> None:
+        kw: dict[str, Any] = {
+            "ledger": self.ledger,
+            "bob": self.vault,
+            "directory": self.directory,
+            "config": self.config,
+            "beads": self.beads,
+        }
+        run_draft(**kw)
+        run_claim(**kw)
+
+    def claim(self, *titles: str, path: str = "bob.md") -> list[Request]:
+        self.intake(advance=0)
+        self.vault.add(path, *(tagged(title) for title in titles))
+        self.intake()
+        self.intake()
+        self.draft_and_claim()
+        claimed = self.ledger.requests(S.CLAIMED)
+        assert len(claimed) == len(titles)
+        return list(claimed)
+
+    def gates_stage(
+        self, *, advance: float = 60, skip_grants: bool = False
+    ) -> Counter[str]:
+        self.clock.advance(seconds=advance)
+        return Counter(
+            run_gates(
+                ledger=self.ledger,
+                bob=self.vault,
+                directory=self.directory,
+                config=self.config,
+                beads=self.beads,
+                gates=self.gates,
+                launcher=self.launcher,
+                admission=self.admission,
+                skip_grants=skip_grants,
+            )
+        )
+
+    def harvest(self) -> Counter[str]:
+        return Counter(
+            run_harvest(
+                ledger=self.ledger,
+                bob=self.vault,
+                config=self.config,
+                beads=self.beads,
+                gates=self.gates,
+                agents=self.agents,
+                notifier=self.notifier,
+                host_completion=self.host_completion,
+                admission=self.admission,
+            )
+        )
+
+    def request(self, bead_id: str = "bob-cli-1") -> Request:
+        found = self.ledger.request_for_bead(bead_id)
+        assert found is not None
+        return found
+
+    def _req(self, request_id: str) -> Request:
+        found = self.ledger.request(request_id)
+        assert found is not None
+        return found
+
+
+@pytest.fixture
+def h(tmp_path: Path) -> Iterator[Harness]:
+    harness = Harness(tmp_path / "dispatch.sqlite", Clock())
+    yield harness
+    harness.ledger.close()
+
+
+def _meta(path: Path, **fields: Any) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "hostname": "athena",
+        "started_at": "2026-12-14T18:33:00+00:00",
+        "model": "opus",
+        **fields,
+    }
+    (path / "agent_meta.json").write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+# --------------------------------------------------------------------------- #
+# Gate refusals and no submit in approved mode
+# --------------------------------------------------------------------------- #
+
+
+def test_approved_authority_refuses_launch_and_drop_without_changing_rows(
+    h: Harness,
+) -> None:
+    h.claim("Water the plants")
+    h.approve()
+    before = h.request()
+    for option in ("launch", "drop"):
+        outcome = h.desk().answer(option, GATE)
+        assert outcome == GateOutcome("refused", APPROVED_REFUSED_DETAIL)
+    after = h.request()
+    assert after.state is S.CLAIMED
+    assert after.updated_at == before.updated_at
+    assert h.launcher.submits == []
+    assert h.gates.creates == []
+    assert h.beads.get("bob-cli-1").status == "open"
+
+
+def test_gate_command_replay_exits_zero_with_the_approved_json(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    h.claim("Water")
+    h.approve()
+    monkeypatch.setattr(
+        "bob_sase.launch_gate.answer_gate",
+        lambda option, gate_id, **kwargs: h.desk().answer(option, gate_id),
+    )
+    monkeypatch.setattr("sys.stdin", type("S", (), {"read": lambda self: ""})())
+    assert gate_command("launch", GATE) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "detail": APPROVED_REFUSED_DETAIL,
+        "status": "refused",
+    }
+    assert gate_command("drop", GATE) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "detail": APPROVED_REFUSED_DETAIL,
+        "status": "refused",
+    }
+
+
+def test_approved_mode_grants_claimed_and_never_creates_a_gate(h: Harness) -> None:
+    h.claim("Water the plants")
+    h.approve()
+    counts = h.gates_stage()
+    request = h.request()
+    assert counts["granted"] == 1
+    assert request.state is S.CLAIMED
+    assert request.grant_state == "granted"
+    assert request.granted_at is not None
+    assert request.note_state == "queued"
+    assert h.vault.note("bob-cli-1") == ("queued", "")
+    assert h.gates.creates == []
+    assert h.launcher.submits == []
+    key = (BOB_CLI, request.request_id)
+    assert key in h.admission.grants
+    assert h.admission.grants[key]["via"] == "bob-tag"
+    assert h.admission.grants[key]["by"] == "bridge:bob_sase"
+    # A later tick is a no-op grant: exact retry, no second gate, no submit.
+    h.vault.calls.clear()
+    again = h.gates_stage()
+    assert again.get("granted", 0) == 0
+    assert h.gates.creates == []
+    assert h.launcher.submits == []
+    assert h.request().grant_state == "granted"
+
+
+def test_gate_mode_is_unchanged_when_authority_stays_gate(h: Harness) -> None:
+    h.claim("Water the plants")
+    counts = h.gates_stage()
+    assert counts["gated"] == 1
+    assert h.request().state is S.GATED
+    assert h.gates.pending() == [GATE]
+    assert ("grant",) not in {call[:1] for call in h.admission.calls}
+    assert h.launcher.submits == []
+
+
+def test_grant_intent_survives_a_lost_journal_reply(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.admission.fail_next["grant"] = True
+    first = h.gates_stage()
+    request = h.request()
+    assert first.get("granted", 0) == 0
+    assert request.grant_state == GRANT_INTENT
+    assert request.state is S.CLAIMED
+    assert h.gates.creates == []
+    second = h.gates_stage()
+    assert second["granted"] == 1
+    granted = h.request()
+    assert granted.grant_state == "granted"
+    assert granted.note_state == "queued"
+    assert len([c for c in h.admission.calls if c[0] == "grant"]) == 2
+
+
+def test_a_queue_note_failure_retries_just_the_note(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.vault.fail_next["update"] = "busy"
+    first = h.gates_stage()
+    request = h.request()
+    assert first["granted"] == 1
+    assert request.grant_state == "granted"
+    assert request.note_state == "claimed"
+    second = h.gates_stage()
+    assert second.get("granted", 0) == 0
+    assert second["notes"] == 1
+    assert h.request().note_state == "queued"
+    grants = [c for c in h.admission.calls if c[0] == "grant"]
+    assert len(grants) == 1
+
+
+def test_a_grant_collision_defers_without_a_second_grant(h: Harness) -> None:
+    req = h.claim("Water")[0]
+    h.approve()
+    h.admission.seed_grant(
+        project=BOB_CLI,
+        bead_id="other-bead",
+        request_id=req.request_id,
+        generation=1,
+    )
+    counts = h.gates_stage()
+    assert counts.get("granted", 0) == 0
+    assert counts["deferred"] == 1
+    assert h.request().grant_state == GRANT_INTENT
+    assert h.gates.creates == []
+    assert h.launcher.submits == []
+
+
+def test_pause_hold_retries_the_same_claim_without_a_new_tag(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.block["dispatch"]["enabled"] = False
+    held = h.gates_stage()
+    assert held["held"] == 1
+    request = h.request()
+    assert request.state is S.HELD and request.reason == PAUSED
+    assert request.grant_state is None
+    h.block["dispatch"]["enabled"] = True
+    granted = h.gates_stage()
+    assert granted["granted"] == 1
+    again = h.request()
+    assert again.state is S.CLAIMED
+    assert again.grant_state == "granted"
+    assert h.gates.creates == []
+
+
+def test_report_failed_skips_new_grants(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    counts = h.gates_stage(skip_grants=True)
+    assert counts.get("granted", 0) == 0
+    assert h.request().grant_state is None
+    assert h.gates.creates == []
+
+
+def test_desired_note_keeps_grant_pending_queued(h: Harness) -> None:
+    req = h.claim("Water")[0]
+    h.ledger.annotate(req.request_id, expect=S.CLAIMED, grant_state="granted")
+    assert desired_note(h.request()) == ("queued", None)
+
+
+# --------------------------------------------------------------------------- #
+# Harvest reconciliation
+# --------------------------------------------------------------------------- #
+
+
+def test_an_admitted_grant_stays_queued_with_no_submit(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    counts = h.harvest()
+    request = h.request()
+    assert request.state is S.CLAIMED
+    assert request.note_state == "queued"
+    assert h.launcher.submits == []
+    assert counts.get("unproven", 0) == 0
+    assert ("evaluate",) in h.admission.calls
+
+
+def test_a_core_hold_preserves_the_first_continuous_hold_time(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    h.admission.decisions = [
+        {
+            "project": BOB_CLI,
+            "bead_id": req.bead_id,
+            "request_id": req.request_id,
+            "verdict": "hold",
+            "reason_code": "paused",
+            "reason_text": "admission paused",
+        }
+    ]
+    first = h.harvest()
+    held = h.request()
+    assert held.state is S.HELD
+    assert held.reason == "admission paused"
+    assert held.held_from is S.CLAIMED
+    assert first["held"] == 1
+    since = held.held_since
+    h.clock.advance(hours=2)
+    h.admission.decisions = [
+        {
+            "project": BOB_CLI,
+            "bead_id": req.bead_id,
+            "request_id": req.request_id,
+            "verdict": "hold",
+            "reason_code": "review_backlog",
+            "reason_text": "review backlog",
+        }
+    ]
+    h.harvest()
+    again = h.request()
+    assert again.state is S.HELD
+    assert again.reason == "review backlog"
+    assert again.held_since == since
+
+
+def test_clearing_a_core_hold_resumes_queued(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    h.admission.decisions = [
+        {
+            "project": BOB_CLI,
+            "bead_id": req.bead_id,
+            "request_id": req.request_id,
+            "verdict": "hold",
+            "reason_code": "paused",
+            "reason_text": "admission paused",
+        }
+    ]
+    h.harvest()
+    h.admission.decisions = None
+    h.harvest()
+    resumed = h.request()
+    assert resumed.state is S.CLAIMED
+    assert resumed.note_state == "queued"
+    assert resumed.held_since is None
+
+
+def test_reserved_without_proof_is_held_unproven(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    h.admission.seed_reservation(
+        project=BOB_CLI, request_id=req.request_id, bead_id=req.bead_id or ""
+    )
+    counts = h.harvest()
+    held = h.request()
+    assert held.state is S.HELD
+    assert held.reason == UNPROVEN
+    assert counts["unproven"] == 1
+    assert h.vault.note("bob-cli-1") == ("held", UNPROVEN)
+    assert h.launcher.submits == []
+    posts = [post["key"] for post in h.notifier.posts]
+    assert f"launch_unproven:{req.request_id}" in posts
+    h.harvest()
+    assert [post["key"] for post in h.notifier.posts].count(
+        f"launch_unproven:{req.request_id}"
+    ) == 1
+
+
+def test_a_live_agent_proves_a_granted_claim(h: Harness, tmp_path: Path) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    arts = _meta(tmp_path / "run")
+    h.agents.seed(req.bead_id or "", is_live=True, artifacts_dir=arts)
+    counts = h.harvest()
+    launched = h.request()
+    assert launched.state is S.LAUNCHED
+    assert launched.acknowledged
+    assert counts["acked"] == 1
+    assert h.vault.note("bob-cli-1") == ("running", "")
+    assert h.launcher.submits == []
+
+
+def test_an_in_progress_bead_proves_the_generation(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.beads.set_status("bob-cli-1", "in_progress")
+    h.harvest()
+    launched = h.request()
+    assert launched.state is S.LAUNCHED
+    assert launched.acknowledged
+    assert h.launcher.submits == []
+
+
+def test_later_proof_clears_an_unproven_reservation(h: Harness, tmp_path: Path) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    h.admission.seed_reservation(
+        project=BOB_CLI, request_id=req.request_id, bead_id=req.bead_id or ""
+    )
+    h.harvest()
+    assert h.request().state is S.HELD
+    h.agents.seed(
+        req.bead_id or "", is_live=True, artifacts_dir=_meta(tmp_path / "run")
+    )
+    h.harvest()
+    launched = h.request()
+    assert launched.state is S.LAUNCHED
+    assert h.vault.note("bob-cli-1") == ("running", "")
+
+
+def test_a_closed_task_withdraws_the_grant_then_drops(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.vault.task("bob.md", 0).closed = True
+    counts = h.harvest()
+    dropped = h.request()
+    assert dropped.state is S.DROPPED
+    assert dropped.grant_state == "revoked"
+    assert counts["closed_tasks"] == 1
+    assert h.admission.grants[(BOB_CLI, dropped.request_id)]["state"] == "revoked"
+    assert h.launcher.submits == []
+
+
+def test_a_reservation_blocks_closed_task_drop(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    h.admission.seed_reservation(
+        project=BOB_CLI, request_id=req.request_id, bead_id=req.bead_id or ""
+    )
+    h.vault.task("bob.md", 0).closed = True
+    h.harvest()
+    held = h.request()
+    assert held.state is S.HELD
+    assert held.reason == UNPROVEN
+    assert held.grant_state == "granted"
+    assert h.launcher.submits == []
+
+
+def test_hold_timeout_revokes_then_hands_to_triage(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    h.admission.decisions = [
+        {
+            "project": BOB_CLI,
+            "bead_id": req.bead_id,
+            "request_id": req.request_id,
+            "verdict": "hold",
+            "reason_code": "paused",
+            "reason_text": "admission paused",
+        }
+    ]
+    h.harvest()
+    h.gates_stage(advance=23 * 3600)
+    assert h.request().state is S.HELD
+    counts = h.gates_stage(advance=3600)
+    assert counts["revoked"] == 1
+    revoked = h.request()
+    assert revoked.state is S.REVOKED
+    assert revoked.reason == TRIAGE_REASON
+    assert revoked.grant_state == "revoked"
+    assert revoked.bead_settled == "ready"
+    assert h.beads.get("bob-cli-1").status == "ready"
+    assert h.vault.note("bob-cli-1") == ("held", TRIAGE_REASON)
+    assert h.launcher.submits == []
+
+
+def test_a_reservation_race_refuses_revoke(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    h.admission.decisions = [
+        {
+            "project": BOB_CLI,
+            "bead_id": req.bead_id,
+            "request_id": req.request_id,
+            "verdict": "hold",
+            "reason_code": "paused",
+            "reason_text": "admission paused",
+        }
+    ]
+    h.harvest()
+    h.admission.seed_reservation(
+        project=BOB_CLI, request_id=req.request_id, bead_id=req.bead_id or ""
+    )
+    counts = h.gates_stage(advance=24 * 3600)
+    assert counts.get("revoked", 0) == 0
+    assert counts["deferred"] >= 1
+    held = h.request()
+    assert held.state is S.HELD
+    assert held.grant_state == "granted"
+    assert h.beads.get("bob-cli-1").status == "open"
+
+
+def test_released_without_proof_does_not_resubmit(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    h.admission.seed_reservation(
+        project=BOB_CLI,
+        request_id=req.request_id,
+        bead_id=req.bead_id or "",
+        state="released",
+    )
+    h.harvest()
+    stayed = h.request()
+    assert stayed.state is S.CLAIMED
+    assert stayed.grant_state == "granted"
+    assert h.launcher.submits == []
+    assert h.gates.creates == []
+
+
+def test_unavailable_evaluate_defers_and_keeps_recovery_state(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.admission.fail_next["evaluate"] = True
+    counts = h.harvest()
+    assert counts["deferred"] >= 1
+    request = h.request()
+    assert request.state is S.CLAIMED
+    assert request.grant_state == "granted"
+    assert h.launcher.submits == []
+
+
+def test_legacy_unproven_launching_is_unchanged(h: Harness) -> None:
+    req = h.claim("Water")[0]
+    h.ledger.transition(
+        req.request_id,
+        expect=S.CLAIMED,
+        to=S.GATED,
+        gate_request_id=GATE,
+    )
+    h.ledger.transition(req.request_id, expect=S.GATED, to=S.LAUNCHING)
+    h.ledger.annotate(
+        req.request_id, expect=S.LAUNCHING, launch_submitted_at=h.clock.now
+    )
+    counts = h.harvest()
+    held = h._req(req.request_id)
+    assert held.state is S.HELD
+    assert held.reason == UNPROVEN
+    assert counts["unproven"] == 1
+    assert h.launcher.submits == []
+
+
+def test_a_proc_ack_alone_does_not_prove_a_reservation(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    row = h.admission.seed_reservation(
+        project=BOB_CLI, request_id=req.request_id, bead_id=req.bead_id or ""
+    )
+    row["proc_id"] = "proc-ack"
+    row["acked_at"] = 1
+    h.admission.reservations[(BOB_CLI, req.request_id)] = row
+    h.harvest()
+    held = h.request()
+    assert held.state is S.HELD
+    assert held.reason == UNPROVEN
+    assert h.launcher.submits == []
+
+
+def test_run_tick_in_approved_mode_grants_instead_of_gating() -> None:
+    config = parse_config(
+        {
+            "dispatch_ok": ["bob-cli", "sase"],
+            "dispatch": {"enabled": True, "settle_seconds": 0},
+        },
+        source="test",
+    )
+    ledger = Ledger.connect(ledger_path(), clock=lambda: NOON, synchronous="OFF")
+    try:
+        ledger._set_launch_authority("approved")
+    finally:
+        ledger.close()
+    vault = FakeVault()
+    vault.add("bob.md", tagged("Old"))
+    beads = FakeBeads()
+    gates = FakeGates()
+    launcher = FakeLauncher()
+    admission = FakeAdmission()
+    directory = Directory()
+    agents = FakeAgents()
+    notifier = FakeNotifier()
+    kwargs: dict[str, Any] = {
+        "bob": vault,
+        "directory": directory,
+        "beads": beads,
+        "gates": gates,
+        "launcher": launcher,
+        "agents": agents,
+        "notifier": notifier,
+        "admission": admission,
+        "clock": lambda: NOON,
+    }
+    run_tick(config, **kwargs)
+    vault.add("bob.md", tagged("New"))
+    run_tick(config, **kwargs)
+    result = run_tick(config, **kwargs)
+    assert result.counts.get("granted", 0) == 1
+    assert result.counts.get("gated", 0) == 0
+    assert gates.creates == []
+    assert launcher.submits == []
+    assert beads.all()
+    assert vault.note(beads.all()[0].id) == ("queued", "")

@@ -39,6 +39,7 @@ from bob_sase.launch_gate import (
     run_gates,
 )
 from bob_sase.ledger import Ledger, LedgerState, Request, ledger_path, writer_lock
+from bob_sase.sase_api import FakeAdmission
 from bob_sase.sase_client import SaseProject
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_beads import FakeBeads
@@ -91,6 +92,7 @@ class Harness:
         self.beads = FakeBeads()
         self.gates = FakeGates()
         self.launcher = FakeLauncher()
+        self.admission = FakeAdmission()
         self.directory = Directory()
         self.block: dict[str, Any] = {
             "dispatch_ok": ["bob-cli", "sase"],
@@ -111,6 +113,7 @@ class Harness:
             beads=self.beads,
             gates=self.gates,
             launcher=self.launcher,
+            admission=self.admission,
         )
 
     def intake(self, *, advance: float = 60) -> None:
@@ -155,6 +158,7 @@ class Harness:
                 beads=self.beads,
                 gates=self.gates,
                 launcher=self.launcher,
+                admission=self.admission,
             )
         )
 
@@ -716,6 +720,7 @@ def test_desired_note_states() -> None:
 
         r = R()
         r.state, r.reason = state, reason  # type: ignore[attr-defined]
+        r.grant_backed = False  # type: ignore[attr-defined]
         return r
 
     assert desired_note(req(S.GATED)) == ("needs_you", "launch")

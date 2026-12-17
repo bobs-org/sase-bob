@@ -590,6 +590,10 @@ class Ledger:
                 raise StaleStateError(
                     f"request {request_id} is {req.state}, not {expect}"
                 )
+            if req.grant_state is not None:
+                raise IllegalTransitionError(
+                    "a grant-backed request cannot be given a launch gate"
+                )
             if expect is S.CLAIMED:
                 check_transition(REQUEST_FLOW, req.state, S.GATED)
             elif expect is not S.GATED:

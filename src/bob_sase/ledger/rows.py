@@ -216,6 +216,11 @@ class Request:
         return self.state in TERMINAL_STATES
 
     @property
+    def grant_backed(self) -> bool:
+        """This generation recorded a grant intent or journal grant fact."""
+        return self.grant_state is not None
+
+    @property
     def has_note(self) -> bool:
         """A claim wrote this request's agent note."""
         return self.note_state is not None

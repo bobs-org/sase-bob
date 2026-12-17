@@ -47,7 +47,13 @@ from bob_sase.enforcement import (
 from bob_sase.errors import BobCommandError, BobSaseError
 from bob_sase.intake import NotWriterError
 from bob_sase.launch import host_slug, read_agent_meta
-from bob_sase.launch_gate import CLOSED_LANES, TASK_CLOSED, GateBob
+from bob_sase.launch_gate import (
+    CLOSED_LANES,
+    GRANT_STATES,
+    QUEUED,
+    TASK_CLOSED,
+    GateBob,
+)
 from bob_sase.ledger import (
     Clock,
     Ledger,
@@ -61,6 +67,7 @@ from bob_sase.ledger.rows import iso
 from bob_sase.models import AgentList, AgentRequest, UpdateResult
 from bob_sase.run_end import DONE_FILE, FAILED_EVENT, end_update, read_run_end
 from bob_sase.sase_api import (
+    Admission,
     AgentLookup,
     Agents,
     BeadRecord,
@@ -91,6 +98,10 @@ LAST_TICK_KEY: Final = "last_tick"
 RESUME_REASON_KEY: Final = "resume_reason"
 #: Default pause trip reason.
 PAUSED: Final = "paused"
+#: Journal grant states harvest reconciles (intent is the grant stage's).
+GRANT_JOURNAL: Final = GRANT_STATES
+#: Reservation states that may still become a running worker.
+RESERVATION_LIVE: Final = frozenset({"reserved", "submitted", "launched"})
 
 HARVEST_COUNT_KEYS: Final = (
     "harvested",
@@ -167,12 +178,15 @@ class Harvest:
     agents: Agents
     notifier: Notifier
     host_completion: HostCompletionLookup | None = None
+    admission: Admission | None = None
     support: EnforcementSupport | None = None
     counts: Counter[str] = field(default_factory=Counter)
     _tripped: bool = False
+    _grant_decisions: dict[tuple[str, str], dict[str, object]] | None = None
 
     def run(self) -> Mapping[str, int]:
         self._notify_stale_refusals()
+        self._grant_decisions = self._evaluate_waiting_grants()
         for request in self.ledger.requests():
             if request.is_terminal:
                 continue
@@ -214,6 +228,12 @@ class Harvest:
             self._trip(TRIP_PRIVACY)
             return
 
+        if request.grant_state in GRANT_JOURNAL:
+            proven = self._reconcile_grant(request, lookup, bead)
+            if proven is None:
+                return
+            request = proven
+
         if _is_unproven(request):
             self._resolve_unproven(request, lookup, bead)
             return
@@ -228,6 +248,229 @@ class Harvest:
             request = self._fresh(request)
 
         self._map_note(request, lookup, bead)
+
+    def _evaluate_waiting_grants(
+        self,
+    ) -> dict[tuple[str, str], dict[str, object]] | None:
+        """Batched read-only evaluation for waiting grants, or None if unavailable."""
+        if self.admission is None:
+            return {}
+        waiting = [
+            request
+            for request in self.ledger.requests()
+            if request.grant_state == "granted"
+            and request.bead_id is not None
+            and not request.is_terminal
+        ]
+        if not waiting:
+            return {}
+        by_project: dict[str, list[dict[str, object]]] = {}
+        proofs: list[dict[str, object]] = []
+        for request in waiting:
+            assert request.bead_id is not None
+            project = request.destination.key
+            try:
+                bead = self.beads.bead(project, request.bead_id)
+            except SaseApiError:
+                return None
+            issues = by_project.setdefault(project, [])
+            if bead is not None:
+                issues.append(
+                    {
+                        "id": bead.id,
+                        "title": bead.title,
+                        "status": bead.status,
+                        "dependencies": [],
+                    }
+                )
+            lookup = self.agents.lookup(request.bead_id)
+            proofs.append(
+                {
+                    "project": project,
+                    "bead_id": request.bead_id,
+                    "live_agent_named_bead": bool(
+                        lookup.agent and lookup.agent.is_live
+                    ),
+                    "done_marker_exists": bool(lookup.agent and lookup.agent.is_done),
+                }
+            )
+        project_beads = [
+            {"project": project, "issues": issues}
+            for project, issues in by_project.items()
+        ]
+        try:
+            snapshot = self.admission.status()
+            decisions = self.admission.evaluate(
+                project_beads=project_beads,
+                launch_proofs=proofs,
+                snapshot=snapshot,
+            )
+        except SaseApiError:
+            return None
+        keyed: dict[tuple[str, str], dict[str, object]] = {}
+        for row in decisions:
+            project = str(row.get("project", ""))
+            request_id = str(row.get("request_id", ""))
+            if project and request_id:
+                keyed[(project, request_id)] = dict(row)
+        return keyed
+
+    def _reconcile_grant(
+        self, request: Request, lookup: AgentLookup, bead: object
+    ) -> Request | None:
+        """Reconcile one grant-backed generation. ``None`` means this tick is done."""
+        if self.admission is None or request.bead_id is None:
+            self.counts["deferred"] += 1
+            return None
+        try:
+            reservation = self.admission.reservation(
+                request.destination.key, request.request_id
+            )
+        except SaseApiError:
+            self.counts["deferred"] += 1
+            return None
+        if reservation is not None and reservation.get("bead_id") not in (
+            None,
+            request.bead_id,
+        ):
+            self.counts["deferred"] += 1
+            return None
+        proof = _grant_proof(lookup, bead)
+        res_state = None if reservation is None else str(reservation.get("state") or "")
+        possibly_running = proof or res_state in RESERVATION_LIVE
+        if not possibly_running and self._closed_before_launch(request, live=False):
+            if not self._withdraw_grant(request):
+                return None
+            self._drop_closed(self._fresh(request))
+            return None
+        if res_state == "launched" or proof:
+            return self._prove_grant_launch(request, reservation)
+        if res_state in ("reserved", "submitted"):
+            self._hold_unproven_grant(request)
+            return None
+        if res_state == "released":
+            self.counts["deferred"] += 1
+            return None
+        if reservation is not None:
+            self.counts["deferred"] += 1
+            return None
+        if request.grant_state in ("retired", "revoked"):
+            self.counts["deferred"] += 1
+            return None
+        if self._grant_decisions is None:
+            self.counts["deferred"] += 1
+            return None
+        decision = self._grant_decisions.get(
+            (request.destination.key, request.request_id)
+        )
+        if decision is None:
+            self.counts["deferred"] += 1
+            return None
+        verdict = str(decision.get("verdict") or "")
+        if verdict in ("admit", "defer"):
+            request = self._clear_grant_hold(request)
+            self._write_note(request, QUEUED, None)
+            return None
+        if verdict == "hold":
+            reason = str(decision.get("reason_text") or "held").strip() or "held"
+            self._reflect_core_hold(request, reason)
+            return None
+        if verdict == "retire":
+            self.counts["deferred"] += 1
+            return None
+        self.counts["deferred"] += 1
+        return None
+
+    def _prove_grant_launch(
+        self, request: Request, reservation: Mapping[str, object] | None
+    ) -> Request:
+        """Persist launch facts once and hand the row to running/completion mapping."""
+        now = self.ledger.now()
+        proc = None
+        if reservation is not None:
+            proc = reservation.get("proc_id")
+        annotations: dict[str, object] = {}
+        if request.launch_submitted_at is None:
+            annotations["launch_submitted_at"] = now
+        if not request.acknowledged:
+            annotations["launch_acked_at"] = now
+            annotations["launch_proc_id"] = str(
+                proc or request.launch_proc_id or "harvest"
+            )
+        if annotations:
+            request = self.ledger.annotate(
+                request.request_id, expect=request.state, **annotations
+            )
+        if request.state in (S.CLAIMED, S.HELD, S.LAUNCHING):
+            self.ledger.transition(
+                request.request_id, expect=request.state, to=S.LAUNCHED
+            )
+            request = self._fresh(request)
+            self.counts["acked"] += 1
+        return request
+
+    def _hold_unproven_grant(self, request: Request) -> None:
+        if request.state is S.CLAIMED:
+            self.ledger.transition(
+                request.request_id, expect=S.CLAIMED, to=S.HELD, reason=UNPROVEN
+            )
+            request = self._fresh(request)
+            self.counts["unproven"] += 1
+        elif request.state is S.HELD and request.reason != UNPROVEN:
+            self.ledger.transition(
+                request.request_id, expect=S.HELD, to=S.HELD, reason=UNPROVEN
+            )
+            request = self._fresh(request)
+        self._notify(
+            f"launch_unproven:{request.request_id}",
+            f"Launch of {request.bead_id} was unproven",
+            f"Held · {UNPROVEN}. Nothing relaunches.",
+            request_id=request.request_id,
+        )
+        self._write_note(request, "held", UNPROVEN)
+
+    def _reflect_core_hold(self, request: Request, reason: str) -> None:
+        if request.state is S.CLAIMED:
+            self.ledger.transition(
+                request.request_id, expect=S.CLAIMED, to=S.HELD, reason=reason
+            )
+            request = self._fresh(request)
+            self.counts["held"] += 1
+        elif request.state is S.HELD and request.reason != reason:
+            self.ledger.transition(
+                request.request_id, expect=S.HELD, to=S.HELD, reason=reason
+            )
+            request = self._fresh(request)
+        self._write_note(request, "held", reason)
+
+    def _clear_grant_hold(self, request: Request) -> Request:
+        if request.state is S.HELD and request.held_from is S.CLAIMED:
+            self.ledger.transition(request.request_id, expect=S.HELD, to=S.CLAIMED)
+            return self._fresh(request)
+        return request
+
+    def _withdraw_grant(self, request: Request) -> bool:
+        """Revoke launch eligibility. False when a reservation blocks revoke."""
+        if self.admission is None:
+            self.counts["deferred"] += 1
+            return False
+        if request.grant_state not in GRANT_JOURNAL or request.grant_state in (
+            "revoked",
+            "retired",
+        ):
+            return True
+        try:
+            payload = self.admission.revoke(request.destination.key, request.request_id)
+        except SaseApiError:
+            self.counts["deferred"] += 1
+            return False
+        if payload.get("state") != "revoked":
+            self.counts["deferred"] += 1
+            return False
+        self.ledger.annotate(
+            request.request_id, expect=request.state, grant_state="revoked"
+        )
+        return True
 
     def _resolve_unproven(
         self, request: Request, lookup: AgentLookup, bead: object
@@ -434,6 +677,13 @@ class Harvest:
         return line.lane in CLOSED_LANES
 
     def _drop_closed(self, request: Request) -> None:
+        if request.grant_state in GRANT_JOURNAL and request.grant_state not in (
+            "revoked",
+            "retired",
+        ):
+            if not self._withdraw_grant(request):
+                return
+            request = self._fresh(request)
         if request.gate_request_id:
             try:
                 self.gates.cancel(request.gate_request_id, reason=TASK_CLOSED)
@@ -633,6 +883,18 @@ def _is_unproven(request: Request) -> bool:
     )
 
 
+def _grant_proof(lookup: AgentLookup, bead: object) -> bool:
+    """Independent proof for this bead: in-progress, live, or a finished worker.
+
+    A closed task by itself is not proof.
+    """
+    in_progress = bool(getattr(bead, "in_progress", False))
+    agent = lookup.agent
+    live = bool(agent is not None and agent.is_live)
+    done = bool(agent is not None and agent.is_done)
+    return in_progress or live or done
+
+
 @dataclass(frozen=True)
 class _ReturnWrite:
     outcome: str | None = None
@@ -767,6 +1029,7 @@ def run_harvest(
     notifier: Notifier,
     host_completion: HostCompletionLookup | None = None,
     support: EnforcementSupport | None = None,
+    admission: Admission | None = None,
 ) -> Mapping[str, int]:
     """One harvest pass; raises :class:`NotWriterError` on bob's writer pin."""
     return Harvest(
@@ -779,6 +1042,7 @@ def run_harvest(
         notifier=notifier,
         host_completion=host_completion,
         support=support,
+        admission=admission,
     ).run()
 
 

@@ -1183,6 +1183,18 @@ def test_stage_gate_refuses_other_states(ledger: Ledger) -> None:
         ledger.stage_gate("nope", expect=S.CLAIMED, gate_request_id="g")
 
 
+def test_stage_gate_refuses_a_grant_backed_request(ledger: Ledger) -> None:
+    request = _claimed(ledger)
+    ledger.annotate(request.request_id, expect=S.CLAIMED, grant_state="intent")
+    with pytest.raises(IllegalTransitionError, match="grant-backed"):
+        ledger.stage_gate(
+            request.request_id, expect=S.CLAIMED, gate_request_id="bob-launch-x"
+        )
+    found = ledger.request(request.request_id)
+    assert found is not None and found.state is S.CLAIMED
+    assert found.grant_state == "intent"
+
+
 def test_annotate_records_follow_through_facts_only(
     ledger: Ledger, clock: Clock
 ) -> None:

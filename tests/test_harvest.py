@@ -31,7 +31,7 @@ from bob_sase.harvest import (
 )
 from bob_sase.intake import NotWriterError, run_intake
 from bob_sase.ledger import Ledger, LedgerState, Request, ledger_path, open_ledger
-from bob_sase.sase_api import BeadReturnFacts
+from bob_sase.sase_api import BeadReturnFacts, FakeAdmission
 from bob_sase.sase_client import SaseProject
 from bob_sase.tick import run_tick
 from bob_sase.visibility import StoreVisibility
@@ -101,6 +101,7 @@ class Harness:
         self.agents = FakeAgents()
         self.notifier = FakeNotifier()
         self.host_completion = FakeHostCompletion()
+        self.admission = FakeAdmission()
         self.support = READY
         self.directory = Directory()
         self.block: dict[str, Any] = {
@@ -182,6 +183,7 @@ class Harness:
                 notifier=self.notifier,
                 host_completion=self.host_completion,
                 support=self.support,
+                admission=self.admission,
             )
         )
 

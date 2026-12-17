@@ -101,6 +101,7 @@ ACTION_KEYS: Final = frozenset(
         "acked",
         "unproven",
         "closed_tasks",
+        "granted",
     }
 )
 #: Every count the admission report adds to the tick's.
@@ -130,6 +131,7 @@ class TickContext:
     notifier: Notifier
     host_completion: HostCompletionLookup | None = None
     admission: Admission | None = None
+    report_failed: bool = False
 
 
 StageRun = Callable[[TickContext], Mapping[str, int]]
@@ -184,6 +186,8 @@ def _gates_stage(ctx: TickContext) -> Mapping[str, int]:
         beads=ctx.beads,
         gates=ctx.gates,
         launcher=ctx.launcher,
+        admission=ctx.admission,
+        skip_grants=ctx.report_failed,
     )
 
 
@@ -197,6 +201,7 @@ def _harvest_stage(ctx: TickContext) -> Mapping[str, int]:
         agents=ctx.agents,
         notifier=ctx.notifier,
         host_completion=ctx.host_completion,
+        admission=ctx.admission,
     )
 
 
@@ -365,9 +370,12 @@ def _run_stages(ctx: TickContext, stages: Sequence[Stage]) -> TickResult:
     # the dry-run job never calls run_tick, so neither reports.
     try:
         mode, inhibiting = _admission_mode(ctx)
-        counts.update(_report_admission(ctx, mode, inhibiting))
+        reported = _report_admission(ctx, mode, inhibiting)
+        counts.update(reported)
+        ctx.report_failed = int(reported.get("report_failed", 0)) > 0
     except Exception:
         counts.update({"report_failed": 1})
+        ctx.report_failed = True
     for stage in stages:
         if stage.intake and (intake != "on" or refused):
             continue

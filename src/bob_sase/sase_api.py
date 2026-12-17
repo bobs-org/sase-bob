@@ -1255,6 +1255,17 @@ class FakeAdmission:
             raise SaseApiError(
                 "admission_revoke", LookupError("grant not found: req-missing")
             )
+        reserved = self.reservations.get(key)
+        if reserved is not None and reserved.get("state") != "released":
+            raise SaseApiError(
+                "admission_revoke",
+                RuntimeError("transition: resolve the reservation before revoking"),
+            )
+        if prior.get("state") == "retired":
+            raise SaseApiError(
+                "admission_revoke",
+                RuntimeError("transition: a retired grant cannot be revoked"),
+            )
         row = dict(prior)
         row["state"] = "revoked"
         self.grants[key] = dict(row)
@@ -1274,7 +1285,42 @@ class FakeAdmission:
             raise SaseApiError("admission_evaluate", RuntimeError("injected"))
         if self.decisions is not None:
             return [dict(row) for row in self.decisions]
-        return []
+        return [
+            {
+                "project": row["project"],
+                "bead_id": row["bead_id"],
+                "request_id": row["request_id"],
+                "verdict": "admit",
+                "reason_code": "approved",
+                "reason_text": "approved",
+            }
+            for row in self.grants.values()
+            if row.get("state") in ("granted", "admitted")
+        ]
+
+    def seed_grant(
+        self,
+        *,
+        project: str,
+        bead_id: str,
+        request_id: str,
+        generation: int = 1,
+        state: str = "granted",
+        via: str = ADMISSION_VIA,
+        by: str = BRIDGE_BY,
+    ) -> dict[str, Any]:
+        row = {
+            "project": project,
+            "bead_id": bead_id,
+            "request_id": request_id,
+            "generation": int(generation),
+            "via": via,
+            "by": by,
+            "granted_at": self._tick_now(),
+            "state": state,
+        }
+        self.grants[(project, request_id)] = dict(row)
+        return dict(row)
 
     def seed_reservation(
         self,
@@ -1295,6 +1341,19 @@ class FakeAdmission:
             "admitted_day": "2026-12-15",
         }
         self.reservations[(project, request_id)] = dict(row)
+        grant = self.grants.get((project, request_id))
+        if (
+            grant is not None
+            and state not in ("released",)
+            and grant.get("state")
+            in (
+                "granted",
+                "admitted",
+            )
+        ):
+            grant = dict(grant)
+            grant["state"] = "admitted"
+            self.grants[(project, request_id)] = grant
         return dict(row)
 
 

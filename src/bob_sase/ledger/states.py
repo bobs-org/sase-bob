@@ -76,13 +76,15 @@ REQUEST_FLOW: Final[Mapping[LedgerState, frozenset[LedgerState]]] = MappingProxy
     {
         S.RESERVED: frozenset({S.DRAFTED, S.HELD, S.DROPPED}),
         S.DRAFTED: frozenset({S.CLAIMED, S.HELD, S.DROPPED}),
-        S.CLAIMED: frozenset({S.GATED, S.HELD, S.DROPPED}),
+        S.CLAIMED: frozenset({S.GATED, S.HELD, S.DROPPED, S.LAUNCHED, S.REVOKED}),
         S.GATED: frozenset({S.LAUNCHING, S.HELD, S.REVOKED, S.DROPPED}),
         S.LAUNCHING: frozenset(
             {S.LAUNCHED, S.GATED, S.HELD, S.REVOKED, S.FAILED, S.DROPPED}
         ),
         S.LAUNCHED: _HARVESTED | {S.DROPPED},
-        S.HELD: HOLDABLE | {S.HELD, S.REVOKED, S.DROPPED},
+        # Grant-backed holds resume at claimed, or become launched once
+        # harvest proves the generation, without passing through launching.
+        S.HELD: HOLDABLE | {S.HELD, S.REVOKED, S.DROPPED, S.LAUNCHED},
         # A request handed to triage can still be launched from its bead.
         S.REVOKED: _HARVESTED | {S.LAUNCHED, S.DROPPED},
         **{state: frozenset() for state in TERMINAL_STATES},
