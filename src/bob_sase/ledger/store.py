@@ -74,6 +74,8 @@ ANNOTATIONS: Final = frozenset(
 #: a switch to ``approved``. Anything else disables launch decisions.
 LAUNCH_AUTHORITY_KEY: Final = "launch_authority"
 LAUNCH_AUTHORITIES: Final = frozenset({"gate", "approved"})
+#: Durable fence while a rollback drains approved-launch grants.
+LAUNCH_ROLLBACK_KEY: Final = "launch_rollback"
 #: The agent-note state a claim writes (``bob agents bind --state claimed``).
 CLAIMED_NOTE: Final = "claimed"
 
@@ -726,6 +728,19 @@ class Ledger:
         if value not in LAUNCH_AUTHORITIES:
             raise LedgerError(f"unknown launch authority {value!r}")
         self.set_meta(LAUNCH_AUTHORITY_KEY, value)
+
+    def _finish_launch_rollback(self) -> None:
+        """Atomically restore gate authority and clear the rollback fence."""
+        with self._write() as conn:
+            authority = self.get_meta(LAUNCH_AUTHORITY_KEY)
+            rollback = self.get_meta(LAUNCH_ROLLBACK_KEY)
+            if authority != "approved" or rollback != "active":
+                raise LedgerError("launch rollback is not active")
+            conn.execute(
+                "UPDATE meta SET value = 'gate' WHERE key = ?",
+                (LAUNCH_AUTHORITY_KEY,),
+            )
+            conn.execute("DELETE FROM meta WHERE key = ?", (LAUNCH_ROLLBACK_KEY,))
 
     def counts_by_state(self) -> dict[str, int]:
         """How many request rows sit in each ledger state (counts only)."""

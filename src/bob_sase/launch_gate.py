@@ -1,8 +1,9 @@
-"""The launch gate: a human "Launch <bead>?" gate is the only launch authority.
+"""The gate-authority path for dispatch requests.
 
-This is the dispatch tick's fourth stage (:mod:`bob_sase.tick`). It runs on
-every tick, whatever the intake switch says, and it is the only place a
-dispatch request becomes a running worker:
+This is the dispatch tick's fourth stage (:mod:`bob_sase.tick`). With ``gate``
+authority it runs on every tick, whatever the intake switch says, and handles
+human Launch/Drop answers. The ledger selects this path or approved launch;
+the two paths never launch the same request:
 
 1. **Stage.** Each ``claimed`` request gets one ``custom`` gate whose request
    ID is ``bob-launch-<bead>`` (so creating it again is a no-op), titled
@@ -68,6 +69,7 @@ from bob_sase.intake import (
     NotWriterError,
 )
 from bob_sase.ledger import (
+    LAUNCH_ROLLBACK_KEY,
     Clock,
     Ledger,
     LedgerBusyError,
@@ -365,7 +367,11 @@ class LaunchDesk:
         self._revoke_due()
         authority = self.ledger.launch_authority()
         if authority == "approved":
-            if self.admission is not None and not self.skip_grants:
+            if (
+                self.admission is not None
+                and not self.skip_grants
+                and self.ledger.get_meta(LAUNCH_ROLLBACK_KEY) != "active"
+            ):
                 self._grant_claimed()
         elif self.ledger.launch_decisions_enabled():
             self._launch_approved()

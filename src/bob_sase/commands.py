@@ -1,8 +1,9 @@
-"""Run and print ``sase bob bind``, ``refresh``, and ``scan --dry-run``.
+"""Run and print ``sase bob`` bridge and dispatch commands.
 
 :mod:`bob_sase.cli` stays cheap to import and hands these commands here.
-Every command prints text by default or one JSON object with ``-f json``
-(``schema_version: 1``; see ``docs/commands.md``). A failure prints
+Commands print text by default or one JSON object with ``-f json``
+(``schema_version: 1``; see ``docs/commands.md``), except dispatch handoff,
+which always prints its counts-only JSON contract. A failure prints
 ``error:``/``hint:`` lines on stderr, or a JSON ``ok: false`` envelope with
 ``-f json``.
 
@@ -29,6 +30,7 @@ from bob_sase.bridge import (
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobCommandError, BobSaseError
 from bob_sase.harvest import DispatchStatus, pause_dispatch, resume_dispatch
+from bob_sase.sase_api import Admission
 from bob_sase.sase_client import SaseClient
 from bob_sase.scan import ScanItem, ScanReport, scan
 from bob_sase.visibility import VisibilityResolver
@@ -318,6 +320,27 @@ def run_dispatch_status(
         _dump(status.to_json(), out)
     else:
         _print_dispatch_status(status, out)
+    return 0
+
+
+def run_dispatch_handoff(
+    action: str,
+    *,
+    out: TextIO,
+    env: Mapping[str, str] | None = None,
+    admission: Admission | None = None,
+) -> int:
+    """Run the authority handoff; outcomes are always one JSON line and exit 0."""
+    import json
+
+    from bob_sase.handoff import dispatch_handoff
+
+    out.write(
+        json.dumps(
+            dispatch_handoff(action, env=env, admission=admission), sort_keys=True
+        )
+        + "\n"
+    )
     return 0
 
 

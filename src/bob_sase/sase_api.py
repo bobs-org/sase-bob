@@ -938,17 +938,21 @@ class SaseAdmission:
         self._is_enabled = _is_enabled
 
     def is_enabled(self) -> bool:
+        return self.flag_status() is True
+
+    def flag_status(self) -> bool | None:
+        """Read the flag, preserving an unavailable state for handoff checks."""
         if self._is_enabled is not None:
             try:
                 return bool(self._is_enabled())
             except Exception:
-                return False
+                return None
         try:
             from sase.feature_flags import FeatureFlag, current_flags
 
             return bool(current_flags().enabled(FeatureFlag.approved_launch))
         except Exception:
-            return False
+            return None
 
     def report(self, *, intake: str, unreviewed: int) -> dict[str, Any]:
         if intake not in ADMISSION_INTAKES:

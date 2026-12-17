@@ -171,6 +171,42 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
         ),
     )
     _add_format(dispatch_status)
+    handoff = dispatch_commands.add_parser(
+        "handoff",
+        help="Check, apply, or revert launch authority (counts-only JSON)",
+        description=(
+            "Check the dispatch authority drain, switch from launch gates to "
+            "approved launch, or roll back to gates. Always prints one "
+            "counts-only JSON line; operational outcomes exit 0. With no "
+            "option, --check runs."
+        ),
+    )
+    action = handoff.add_mutually_exclusive_group()
+    action.add_argument(
+        "-a",
+        "--apply",
+        action="store_const",
+        const="apply",
+        dest="handoff_action",
+        help="switch to approved launch when the drain and core checks pass",
+    )
+    action.add_argument(
+        "-c",
+        "--check",
+        action="store_const",
+        const="check",
+        dest="handoff_action",
+        help="report drain counts and switch readiness (default)",
+    )
+    action.add_argument(
+        "-r",
+        "--revert",
+        action="store_const",
+        const="revert",
+        dest="handoff_action",
+        help="drain this bridge's grants and switch back to launch gates",
+    )
+    handoff.set_defaults(handoff_action="check")
     return parser
 
 
@@ -184,6 +220,8 @@ def main(argv: Sequence[str] | None = None, prog: str = "sase bob") -> int:
     from bob_sase.config import load_config
 
     if command == "dispatch":
+        if args.dispatch_command == "handoff":
+            return _run_dispatch_handoff(args)
         return _run_dispatch(args, fmt, load_config())
 
     if command in ("bind", "refresh", "scan"):
@@ -215,6 +253,15 @@ def _run_dispatch(args: argparse.Namespace, fmt: str, config: BobSaseConfig) -> 
     if sub == "resume":
         return commands.run_dispatch_resume(args.reason, fmt=fmt, out=out, err=err)
     return commands.run_dispatch_status(fmt=fmt, config=config, out=out, err=err)
+
+
+def _run_dispatch_handoff(args: argparse.Namespace) -> int:
+    from bob_sase import commands
+
+    return commands.run_dispatch_handoff(
+        args.handoff_action,
+        out=sys.stdout,
+    )
 
 
 def _run_bridge(

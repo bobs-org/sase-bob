@@ -56,6 +56,11 @@ def test_sase_command_adapter_contract() -> None:
     assert parser.parse_args(["dispatch"]).dispatch_command is None
     assert parser.parse_args(["dispatch", "pause"]).dispatch_command == "pause"
     assert parser.parse_args(["dispatch", "resume", "-r", "ok"]).reason == "ok"
+    assert parser.parse_args(["dispatch", "handoff"]).handoff_action == "check"
+    assert parser.parse_args(["dispatch", "handoff", "-a"]).handoff_action == "apply"
+    assert parser.parse_args(["dispatch", "handoff", "-r"]).handoff_action == "revert"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["dispatch", "handoff", "-a", "-r"])
 
 
 def test_command_module_import_stays_cheap() -> None:

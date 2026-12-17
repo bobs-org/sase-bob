@@ -1,7 +1,9 @@
 # `#agent` dispatch: config, the tick, intake, the launch gate, the ledger, and the `bob` task type
 
 The `#agent` dispatch loop turns one tag on an open Bob task into one request, one
-`bob` bead, one claimed agent note, and one "Launch <bead>?" gate. This page covers
+`bob` bead, one claimed agent note, and a launch authorization. The ledger chooses
+either a human "Launch <bead>?" gate or approved launch for each host-wide rollout
+period. This page covers
 the parts that hold its state and policy: the config keys, the routine and tick that
 run it, intake, draft and claim, the launch gate, the athena-local ledger, the `bob`
 task type, and the routing and exposure rules it shares with
@@ -281,8 +283,12 @@ step with every later hold, including intake's.
 
 ## The launch gate
 
-A human gate is the only launch authority. The `gates` stage runs on **every** tick,
-whatever the intake switch says, and the gate's own commands do the launching.
+When the ledger authority is `gate`, a human gate is the launch authority. The `gates`
+stage runs on **every** tick, whatever the intake switch says, and the gate's own
+commands do the launching. `sase bob dispatch handoff` changes that authority under
+the same writer lock. In `approved` mode no gate is created, repaired, or submitted;
+Launch and Drop replay commands refuse without changing rows. See
+[Authority handoff](#authority-handoff) for rollout and rollback.
 
 ### Staging
 
@@ -465,6 +471,95 @@ counts by ledger state, and that last tick. `sase bob doctor` adds
 enforcement is on but this sase lacks `sase bead return` or
 `sase.agent.host_completion`.
 
+## Approved launch
+
+The approved-launch path is selected only when the local ledger records
+`launch_authority=approved`. With the `approved_launch` feature flag enabled, each
+approved claim receives a durable core grant. TaskTriage remains its only submitter;
+the bridge reconciles grant, reservation, and launch-proof facts during harvest. A flag
+change by itself never switches ledger authority. If the flag is off, grant admission
+pauses while harvest continues.
+
+The bridge keeps a grant-backed claim separate from a gate-approved `launching` row.
+It records grant intent before contacting core and stores the journal timestamp before
+writing the note as `queued`. A reservation without launch proof is held as
+`launch unproven`; only core's launched reservation or independent host evidence proves
+that generation started. Harvest keeps reconciling launched work and its return through
+completion.
+
+## Authority handoff
+
+The ledger starts in `gate` mode. Rollout-3 alone enables approved launch. These
+commands are counts-only and always emit one JSON line with exit status 0 for
+operational outcomes, including a busy writer lock or unavailable core. Read the JSON
+`status` and `detail` fields on every invocation; exit 0 does not mean the requested
+switch completed. Unknown facts are `null`.
+
+`sase bob dispatch handoff --check` is read-only under the ledger writer lock. Its
+`pending_gates` count includes distinct individual and batch gate IDs, including an
+answered gate whose requests are still waiting for repair. `unsubmitted` counts
+`launching` rows that have not recorded `launch_submitted_at`. The result also reports
+the committed `authority`, `flag_enabled`, `core_reachable`, and `core_paused`. Drain
+counts remain visible when the flag is off.
+
+### Rollout-3
+
+In the rollout gate command, use `/sase_monitor` to watch the drain rather than
+blocking the gate command. Repeatedly inspect `handoff --check` until both drain counts
+are zero, then follow this sequence on the writer:
+
+```sh
+sase bob dispatch handoff --check
+sase flag enable approved_launch
+sase bob dispatch handoff --apply
+sase bead approved-launch dry-run
+sase bead approved-launch status --json
+```
+
+Check every JSON result. Apply rechecks the drain while holding the writer lock and
+switches authority only when gates and unsubmitted approvals are zero, the feature flag
+is on, core is reachable, and core is not paused. Apply does no grant or launch work.
+Confirm its response says `status: ok` and `authority: approved` before relying on the
+new path. Then inspect the dry-run decisions and status output. The dry-run currently
+omits daily counts, so cross-check today's New York date and count in the
+`daily_counts` rows from `sase bead approved-launch status --json` before rollout.
+
+TaskTriage runs every five minutes. The Bob source report is fresh for ten minutes by
+default, so it must continue reporting even on quiet or tripped ticks. A source report
+that expires causes admission to hold grants; it does not change ledger authority.
+
+### Rollback
+
+Pause intake first, confirm the next tick reported an inhibiting `tripped` source report,
+then drain approved grants:
+
+```sh
+sase bob dispatch pause
+sase bead approved-launch status --json
+sase bob dispatch handoff --revert
+sase flag disable approved_launch
+```
+
+Verify the status report has `via: bob-tag` and `intake: tripped`. Revert keeps
+authority `approved` and records a durable rollback fence while it checks the journal.
+It revokes only grants whose `via` and `by` identify this bridge, after validating the
+project, bead, request, and generation against the local ledger. A lost revoke reply is
+safe to retry. Grants with a `launched` reservation are consumed launches and remain
+under harvest; unresolved `reserved` or `submitted` reservations keep rollback busy.
+When all eligible grants are revoked and consumed launches are accounted for, the
+command makes revoked, unsubmitted claims eligible for gates and atomically switches
+authority back to `gate`. Verify `status: ok` and `authority: gate`, then disable the
+flag and any related rollout switches.
+
+If revert is busy, preserve the ledger and journal. Use
+`sase bead approved-launch status --json` and the dry-run to inspect the reservation.
+For a proven worker, resolve it with
+`sase bead approved-launch resolve <bead-id> --launched`. Use
+`sase bead approved-launch resolve <bead-id>` only when host evidence confirms no launch
+occurred; that releases the reservation so the fenced handoff can revoke its grant on
+retry. Never release a reservation or delete journal rows just to force the switch. An
+unresolved reservation without evidence must stay fenced until it can be safely resolved.
+
 ## The ledger
 
 One sqlite database per host, `$SASE_HOME/bob_sase/dispatch.sqlite` (else
@@ -484,7 +579,7 @@ refuses to open rather than be written by code that does not know its shape.
 | --------------- | --------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state     |
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
-| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft) |
+| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at` |
 | `budget`        | New York day                                  | reservations debited that day                                                         |
 | `notifications` | failure notification posted                   | its dedupe key                                                                        |
 | `trips`         | automatic intake trip                         | reason, tripped and cleared times                                                     |
