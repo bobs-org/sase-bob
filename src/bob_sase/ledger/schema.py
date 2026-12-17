@@ -148,7 +148,19 @@ _V2: Final = (
 #: epic 2's best-effort Review after the switch flips.
 _V3: Final = ("ALTER TABLE requests ADD COLUMN enforced INTEGER NOT NULL DEFAULT 0",)
 
-MIGRATIONS: Final[tuple[Migration, ...]] = ((1, _V1), (2, _V2), (3, _V3))
+#: v4 (launch authority): which path may launch a request, plus the grant
+#: facts the approved path records. ``meta.launch_authority`` is ``gate``
+#: until the handoff phase commits a switch to ``approved``. ``grant_state``
+#: and ``granted_at`` stay NULL until the grant phase records a grant.
+#: An authority outside ``gate``/``approved`` disables launch decisions.
+_V4: Final = (
+    "ALTER TABLE requests ADD COLUMN grant_state TEXT",
+    "ALTER TABLE requests ADD COLUMN granted_at TEXT",
+    "INSERT INTO meta (key, value) VALUES ('launch_authority', 'gate') "
+    "ON CONFLICT(key) DO NOTHING",
+)
+
+MIGRATIONS: Final[tuple[Migration, ...]] = ((1, _V1), (2, _V2), (3, _V3), (4, _V4))
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 
 

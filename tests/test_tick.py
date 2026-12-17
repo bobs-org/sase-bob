@@ -68,12 +68,19 @@ def _config(enabled: bool = True, **dispatch: Any) -> Any:
 
 
 def _tick(
-    vault: FakeVault, config: Any, beads: FakeBeads | None = None, **kwargs: Any
+    vault: FakeVault,
+    config: Any,
+    beads: FakeBeads | None = None,
+    admission: Any | None = None,
+    **kwargs: Any,
 ) -> TickResult:
+    from bob_sase.sase_api import FakeAdmission
+
     kwargs.setdefault("gates", FakeGates())
     kwargs.setdefault("launcher", FakeLauncher())
     kwargs.setdefault("agents", FakeAgents())
     kwargs.setdefault("notifier", FakeNotifier())
+    kwargs.setdefault("admission", admission or FakeAdmission())
     return run_tick(
         config,
         bob=vault,
@@ -131,7 +138,8 @@ def test_kill_switch_off_runs_no_intake_and_touches_no_vault() -> None:
     assert result.intake == "off"
     assert result.stages == ("gates", "harvest")
     assert vault.writes() == []
-    assert [call[0] for call in vault.calls] == ["list"]
+    # One read for the source report plus the gate/harvest reads.
+    assert vault.calls and {call[0] for call in vault.calls} == {"list"}
     assert beads.calls == [] and beads.ops == []
 
 
@@ -161,7 +169,7 @@ def test_a_trip_turns_intake_off_but_other_stages_still_run() -> None:
     assert result.stages == ("gates", "harvest")
     assert result.counts.get("notified", 0) == 1
     assert vault.writes() == []
-    assert [call[0] for call in vault.calls] == ["list"]
+    assert vault.calls and {call[0] for call in vault.calls} == {"list"}
 
 
 class _ledger:

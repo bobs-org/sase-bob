@@ -207,6 +207,9 @@ class Request:
     bead_settled: str | None = None
     #: Whether this generation was drafted under ``enforcement.enabled``.
     enforced: bool = False
+    #: Approved-launch grant facts (schema v4 and later); NULL until granted.
+    grant_state: str | None = None
+    granted_at: datetime | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -272,6 +275,8 @@ class Request:
             note_reason=row["note_reason"],
             bead_settled=row["bead_settled"],
             enforced=bool(row["enforced"]),
+            grant_state=row["grant_state"],
+            granted_at=maybe_when(row["granted_at"]),
         )
 
 

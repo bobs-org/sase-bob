@@ -74,6 +74,8 @@ from bob_sase.ledger.states import (
 from bob_sase.ledger.store import (
     ANNOTATIONS,
     CLAIMED_NOTE,
+    LAUNCH_AUTHORITIES,
+    LAUNCH_AUTHORITY_KEY,
     BudgetExhaustedError,
     Clock,
     DigestCollisionError,
@@ -88,6 +90,8 @@ __all__ = [
     "CLAIMED_NOTE",
     "DB_FILE",
     "EXTERNAL_REF_PREFIX",
+    "LAUNCH_AUTHORITIES",
+    "LAUNCH_AUTHORITY_KEY",
     "LOCK_FILE",
     "MIGRATIONS",
     "NEW_YORK",

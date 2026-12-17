@@ -91,6 +91,44 @@ def _no_real_launch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(task_launch, "submit_task_launch_for_project", refuse)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_journal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never touch the real approved-launch journal from a test.
+
+    The tick defaults to :class:`bob_sase.sase_api.SaseAdmission`; a test
+    that forgot to pass a fake must fail closed instead of writing the
+    host journal. ``SASE_HOME`` already points at a throwaway dir, so even
+    an unpatched call could only reach a temp journal, but the bridge must
+    still use its fake: legacy tests prove the gate path without SASE.
+    Contract tests for the real adapter restore the real functions.
+    """
+    import functools
+
+    import sase.bead.approved_launch as journal
+
+    for name in (
+        "grant",
+        "revoke",
+        "report_source",
+        "status",
+        "reservation",
+        "retire_grant",
+        "pause",
+        "resume",
+    ):
+        real = getattr(journal, name, None)
+        if real is None:
+            continue
+
+        @functools.wraps(real)  # keeps the real signature for contract tests
+        def refuse(*args: Any, __name: str = name, **kwargs: Any) -> Any:
+            raise AssertionError(
+                f"tests never call real journal {__name}; pass a FakeAdmission"
+            )
+
+        monkeypatch.setattr(journal, name, refuse)
+
+
 @pytest.fixture
 def vault() -> Path:
     import os

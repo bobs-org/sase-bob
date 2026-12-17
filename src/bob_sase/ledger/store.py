@@ -66,8 +66,14 @@ ANNOTATIONS: Final = frozenset(
         "note_state",
         "note_reason",
         "bead_settled",
+        "grant_state",
+        "granted_at",
     }
 )
+#: Which path may launch a request. ``gate`` until the handoff phase commits
+#: a switch to ``approved``. Anything else disables launch decisions.
+LAUNCH_AUTHORITY_KEY: Final = "launch_authority"
+LAUNCH_AUTHORITIES: Final = frozenset({"gate", "approved"})
 #: The agent-note state a claim writes (``bob agents bind --state claimed``).
 CLAIMED_NOTE: Final = "claimed"
 
@@ -697,6 +703,26 @@ class Ledger:
                 (key, value),
             )
 
+    def launch_authority(self) -> str:
+        """Which path may launch: ``gate`` or ``approved``; anything else disables."""
+        value = self.get_meta(LAUNCH_AUTHORITY_KEY)
+        return "gate" if value is None else value
+
+    def launch_decisions_enabled(self) -> bool:
+        """Whether the stored authority names a real launch path."""
+        return self.launch_authority() in LAUNCH_AUTHORITIES
+
+    def _set_launch_authority(self, value: str) -> None:
+        """Commit one authority switch. Internal until the handoff phase.
+
+        Only ``gate`` or ``approved`` may be committed; anything else raises
+        so a corrupted authority can never be written by this setter (inject
+        one via ``set_meta`` in tests to prove fail-closed reads).
+        """
+        if value not in LAUNCH_AUTHORITIES:
+            raise LedgerError(f"unknown launch authority {value!r}")
+        self.set_meta(LAUNCH_AUTHORITY_KEY, value)
+
     def counts_by_state(self) -> dict[str, int]:
         """How many request rows sit in each ledger state (counts only)."""
         rows = self._conn.execute(
@@ -851,6 +877,8 @@ __all__ = [
     "ANNOTATIONS",
     "BUSY_TIMEOUT_SECONDS",
     "CLAIMED_NOTE",
+    "LAUNCH_AUTHORITIES",
+    "LAUNCH_AUTHORITY_KEY",
     "LOCK_POLL_SECONDS",
     "SYNCHRONOUS_MODES",
     "BudgetExhaustedError",

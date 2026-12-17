@@ -866,7 +866,442 @@ class SaseNotifier:
             raise SaseApiError("notify", exc) from exc
 
 
+#: The bridge source key the tick reports under every tick.
+ADMISSION_VIA: Final = "bob-tag"
+#: The ``by`` stamp the bridge records on every grant it owns.
+BRIDGE_BY: Final = "bridge:bob_sase"
+#: Intake modes the journal accepts.
+ADMISSION_INTAKES: Final = frozenset({"on", "off", "tripped"})
+
+
+class Admission(Protocol):
+    """The approved-launch calls the tick makes (:class:`SaseAdmission`)."""
+
+    def is_enabled(self) -> bool: ...
+
+    def report(self, *, intake: str, unreviewed: int) -> dict[str, Any]: ...
+
+    def grant(
+        self,
+        *,
+        project: str,
+        bead_id: str,
+        request_id: str,
+        generation: int,
+        via: str = ADMISSION_VIA,
+        by: str = BRIDGE_BY,
+    ) -> dict[str, Any]: ...
+
+    def status(self) -> dict[str, Any]: ...
+
+    def reservation(self, project: str, request_id: str) -> dict[str, Any] | None: ...
+
+    def revoke(self, project: str, request_id: str) -> dict[str, Any]: ...
+
+    def evaluate(
+        self,
+        *,
+        project_beads: list[dict[str, Any]],
+        launch_proofs: list[dict[str, Any]] | None = None,
+        tick_admitted: int = 0,
+        snapshot: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+
+class SaseAdmission:
+    """:class:`Admission` over ``sase.bead.approved_launch``.
+
+    Every sase import happens inside the call, so importing this module
+    stays cheap. Only the ledger selects the launch path: this adapter
+    reports the flag state but never mutates authority.
+    """
+
+    def __init__(
+        self,
+        *,
+        journal_path: Path | str | None = None,
+        _report_source: Callable[..., Any] | None = None,
+        _grant: Callable[..., Any] | None = None,
+        _status: Callable[..., Any] | None = None,
+        _reservation: Callable[..., Any] | None = None,
+        _revoke: Callable[..., Any] | None = None,
+        _evaluate: Callable[..., Any] | None = None,
+        _is_enabled: Callable[[], bool] | None = None,
+    ) -> None:
+        self._journal_path = journal_path
+        self._report_source = _report_source
+        self._grant = _grant
+        self._status = _status
+        self._reservation = _reservation
+        self._revoke = _revoke
+        self._evaluate = _evaluate
+        self._is_enabled = _is_enabled
+
+    def is_enabled(self) -> bool:
+        if self._is_enabled is not None:
+            try:
+                return bool(self._is_enabled())
+            except Exception:
+                return False
+        try:
+            from sase.feature_flags import FeatureFlag, current_flags
+
+            return bool(current_flags().enabled(FeatureFlag.approved_launch))
+        except Exception:
+            return False
+
+    def report(self, *, intake: str, unreviewed: int) -> dict[str, Any]:
+        if intake not in ADMISSION_INTAKES:
+            raise ValueError(f"intake must be one of on/off/tripped: {intake!r}")
+        if unreviewed < 0:
+            raise ValueError("unreviewed cannot be negative")
+        try:
+            if self._report_source is not None:
+                payload = self._report_source(
+                    ADMISSION_VIA,
+                    intake=intake,
+                    unreviewed=int(unreviewed),
+                    journal_path=self._journal_path,
+                )
+            else:
+                from sase.bead.approved_launch import report_source
+
+                kwargs: dict[str, Any] = {
+                    "intake": intake,
+                    "unreviewed": int(unreviewed),
+                }
+                if self._journal_path is not None:
+                    kwargs["journal_path"] = self._journal_path
+                payload = report_source(ADMISSION_VIA, **kwargs)
+        except SaseApiError:
+            raise
+        except Exception as exc:
+            raise SaseApiError("admission_report", exc) from exc
+        return dict(payload)
+
+    def grant(
+        self,
+        *,
+        project: str,
+        bead_id: str,
+        request_id: str,
+        generation: int,
+        via: str = ADMISSION_VIA,
+        by: str = BRIDGE_BY,
+    ) -> dict[str, Any]:
+        if not project or not bead_id or not request_id:
+            raise ValueError("grant needs project, bead_id, and request_id")
+        if generation < 1:
+            raise ValueError("grant needs generation >= 1")
+        try:
+            if self._grant is not None:
+                payload = self._grant(
+                    project,
+                    bead_id,
+                    request_id=request_id,
+                    generation=int(generation),
+                    via=via,
+                    by=by,
+                    journal_path=self._journal_path,
+                )
+            else:
+                from sase.bead.approved_launch import grant as _grant_call
+
+                kwargs: dict[str, Any] = {
+                    "request_id": request_id,
+                    "generation": int(generation),
+                    "via": via,
+                    "by": by,
+                }
+                if self._journal_path is not None:
+                    kwargs["journal_path"] = self._journal_path
+                payload = _grant_call(project, bead_id, **kwargs)
+        except SaseApiError:
+            raise
+        except Exception as exc:
+            raise SaseApiError("admission_grant", exc) from exc
+        return dict(payload)
+
+    def status(self) -> dict[str, Any]:
+        try:
+            if self._status is not None:
+                payload = self._status(journal_path=self._journal_path)
+            else:
+                from sase.bead.approved_launch import status as _status_call
+
+                if self._journal_path is not None:
+                    payload = _status_call(journal_path=self._journal_path)
+                else:
+                    payload = _status_call()
+        except SaseApiError:
+            raise
+        except Exception as exc:
+            raise SaseApiError("admission_status", exc) from exc
+        return dict(payload)
+
+    def reservation(self, project: str, request_id: str) -> dict[str, Any] | None:
+        try:
+            if self._reservation is not None:
+                found = self._reservation(
+                    project, request_id, journal_path=self._journal_path
+                )
+            else:
+                from sase.bead.approved_launch import reservation as _res_call
+
+                if self._journal_path is not None:
+                    found = _res_call(
+                        project, request_id, journal_path=self._journal_path
+                    )
+                else:
+                    found = _res_call(project, request_id)
+        except SaseApiError:
+            raise
+        except Exception as exc:
+            raise SaseApiError("admission_reservation", exc) from exc
+        return None if found is None else dict(found)
+
+    def revoke(self, project: str, request_id: str) -> dict[str, Any]:
+        try:
+            if self._revoke is not None:
+                payload = self._revoke(
+                    project, request_id, journal_path=self._journal_path
+                )
+            else:
+                from sase.bead.approved_launch import revoke as _revoke_call
+
+                if self._journal_path is not None:
+                    payload = _revoke_call(
+                        project, request_id, journal_path=self._journal_path
+                    )
+                else:
+                    payload = _revoke_call(project, request_id)
+        except SaseApiError:
+            raise
+        except Exception as exc:
+            raise SaseApiError("admission_revoke", exc) from exc
+        return dict(payload)
+
+    def evaluate(
+        self,
+        *,
+        project_beads: list[dict[str, Any]],
+        launch_proofs: list[dict[str, Any]] | None = None,
+        tick_admitted: int = 0,
+        snapshot: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        try:
+            if self._evaluate is not None:
+                decisions = self._evaluate(
+                    project_beads=project_beads,
+                    launch_proofs=launch_proofs,
+                    tick_admitted=tick_admitted,
+                    snapshot=snapshot,
+                    journal_path=self._journal_path,
+                )
+            else:
+                from sase.bead.approved_launch import build_evaluation_input
+                from sase.bead.approved_launch import evaluate as _eval_call
+
+                if snapshot is not None:
+                    call_input = build_evaluation_input(
+                        project_beads=list(project_beads),
+                        launch_proofs=list(launch_proofs or []),
+                        tick_admitted=int(tick_admitted),
+                        snapshot=snapshot,
+                    )
+                elif self._journal_path is not None:
+                    call_input = build_evaluation_input(
+                        project_beads=list(project_beads),
+                        launch_proofs=list(launch_proofs or []),
+                        tick_admitted=int(tick_admitted),
+                        journal_path=self._journal_path,
+                    )
+                else:
+                    call_input = build_evaluation_input(
+                        project_beads=list(project_beads),
+                        launch_proofs=list(launch_proofs or []),
+                        tick_admitted=int(tick_admitted),
+                    )
+                decisions = _eval_call(call_input)
+        except SaseApiError:
+            raise
+        except Exception as exc:
+            raise SaseApiError("admission_evaluate", exc) from exc
+        return [dict(row) for row in decisions]
+
+
+@dataclass
+class FakeAdmission:
+    """:class:`Admission` in memory, with the real return shapes.
+
+    Grants are keyed by ``(project, request_id)``: an exact retry returns
+    the stored row, a different bead or generation refuses as a collision.
+    ``refuse_writers`` makes every writer raise the sanitized refusal the
+    real SASE writers raise inside an agent run. ``fail_next`` fails the
+    next call of one operation with ``SaseApiError``.
+    """
+
+    reports: dict[str, dict[str, Any]] = field(default_factory=dict)
+    grants: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    reservations: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    paused: bool = False
+    enabled: bool = False
+    calls: list[tuple[str, ...]] = field(default_factory=list)
+    refuse_writers: bool = False
+    fail_next: dict[str, bool] = field(default_factory=dict)
+    decisions: list[dict[str, Any]] | None = None
+    _now: int = 0
+
+    def _tick_now(self) -> int:
+        self._now += 1
+        return self._now
+
+    def _refuse(self, operation: str) -> SaseApiError:
+        return SaseApiError(
+            operation, RuntimeError("ApprovedLaunchRefusal: writer refuses")
+        )
+
+    def _maybe_fail(self, operation: str, short: str) -> None:
+        if self.refuse_writers:
+            raise self._refuse(operation)
+        if self.fail_next.pop(short, False):
+            raise SaseApiError(operation, RuntimeError("injected"))
+
+    def is_enabled(self) -> bool:
+        self.calls.append(("is_enabled",))
+        return bool(self.enabled)
+
+    def report(self, *, intake: str, unreviewed: int) -> dict[str, Any]:
+        self.calls.append(("report", intake, str(int(unreviewed))))
+        if intake not in ADMISSION_INTAKES:
+            raise ValueError(f"intake must be one of on/off/tripped: {intake!r}")
+        if unreviewed < 0:
+            raise ValueError("unreviewed cannot be negative")
+        self._maybe_fail("admission_report", "report")
+        row = {
+            "via": ADMISSION_VIA,
+            "intake": intake,
+            "unreviewed": int(unreviewed),
+            "observed_at": self._tick_now(),
+        }
+        self.reports[ADMISSION_VIA] = dict(row)
+        return dict(row)
+
+    def grant(
+        self,
+        *,
+        project: str,
+        bead_id: str,
+        request_id: str,
+        generation: int,
+        via: str = ADMISSION_VIA,
+        by: str = BRIDGE_BY,
+    ) -> dict[str, Any]:
+        self.calls.append(("grant", project, request_id, str(int(generation))))
+        if not project or not bead_id or not request_id:
+            raise ValueError("grant needs project, bead_id, and request_id")
+        if generation < 1:
+            raise ValueError("grant needs generation >= 1")
+        self._maybe_fail("admission_grant", "grant")
+        key = (project, request_id)
+        prior = self.grants.get(key)
+        if prior is not None:
+            if prior["bead_id"] != bead_id or int(prior["generation"]) != int(
+                generation
+            ):
+                raise SaseApiError(
+                    "admission_grant", RuntimeError("collision: grant collision")
+                )
+            return dict(prior)
+        row = {
+            "project": project,
+            "bead_id": bead_id,
+            "request_id": request_id,
+            "generation": int(generation),
+            "via": via,
+            "by": by,
+            "granted_at": self._tick_now(),
+            "state": "granted",
+        }
+        self.grants[key] = dict(row)
+        return dict(row)
+
+    def status(self) -> dict[str, Any]:
+        self.calls.append(("status",))
+        if self.fail_next.pop("status", False):
+            raise SaseApiError("admission_status", RuntimeError("injected"))
+        return {
+            "schema_version": 1,
+            "paused": bool(self.paused),
+            "grants": [dict(row) for row in self.grants.values()],
+            "source_reports": [dict(row) for row in self.reports.values()],
+            "reservations": [dict(row) for row in self.reservations.values()],
+            "daily_counts": [],
+        }
+
+    def reservation(self, project: str, request_id: str) -> dict[str, Any] | None:
+        self.calls.append(("reservation", project, request_id))
+        if self.fail_next.pop("reservation", False):
+            raise SaseApiError("admission_reservation", RuntimeError("injected"))
+        found = self.reservations.get((project, request_id))
+        return None if found is None else dict(found)
+
+    def revoke(self, project: str, request_id: str) -> dict[str, Any]:
+        self.calls.append(("revoke", project, request_id))
+        self._maybe_fail("admission_revoke", "revoke")
+        key = (project, request_id)
+        prior = self.grants.get(key)
+        if prior is None:
+            raise SaseApiError(
+                "admission_revoke", LookupError("grant not found: req-missing")
+            )
+        row = dict(prior)
+        row["state"] = "revoked"
+        self.grants[key] = dict(row)
+        return dict(row)
+
+    def evaluate(
+        self,
+        *,
+        project_beads: list[dict[str, Any]],
+        launch_proofs: list[dict[str, Any]] | None = None,
+        tick_admitted: int = 0,
+        snapshot: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        _ = (project_beads, launch_proofs, tick_admitted, snapshot)
+        self.calls.append(("evaluate",))
+        if self.fail_next.pop("evaluate", False):
+            raise SaseApiError("admission_evaluate", RuntimeError("injected"))
+        if self.decisions is not None:
+            return [dict(row) for row in self.decisions]
+        return []
+
+    def seed_reservation(
+        self,
+        *,
+        project: str,
+        request_id: str,
+        bead_id: str,
+        state: str = "reserved",
+    ) -> dict[str, Any]:
+        row = {
+            "project": project,
+            "request_id": request_id,
+            "bead_id": bead_id,
+            "state": state,
+            "proc_id": None,
+            "acked_at": None,
+            "reserved_at": self._tick_now(),
+            "admitted_day": "2026-12-15",
+        }
+        self.reservations[(project, request_id)] = dict(row)
+        return dict(row)
+
+
 __all__ = [
+    "ADMISSION_INTAKES",
+    "ADMISSION_VIA",
+    "BRIDGE_BY",
     "CANCELED_RESOLUTION",
     "CREATION_REASON",
     "DRAFT_AUTHOR",
@@ -878,6 +1313,7 @@ __all__ = [
     "PENDING_QUESTION_FILE",
     "READY_STATUS",
     "WAITING_FILE",
+    "Admission",
     "AgentLookup",
     "Agents",
     "BeadDraft",
@@ -885,6 +1321,7 @@ __all__ = [
     "BeadReturnFacts",
     "Beads",
     "DraftResult",
+    "FakeAdmission",
     "FieldProblemError",
     "GateRef",
     "GateState",
@@ -896,6 +1333,7 @@ __all__ = [
     "LookupUnavailable",
     "NamedAgentRecord",
     "Notifier",
+    "SaseAdmission",
     "SaseAgents",
     "SaseApiError",
     "SaseBeads",

@@ -150,7 +150,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 3
+    assert ledger.schema_version == SCHEMA_VERSION == 4
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -184,15 +184,15 @@ def test_a_later_migration_applies_on_top_and_keeps_rows(tmp_path: Path) -> None
     first = Ledger.connect(path)
     first.claim_notification("launch-failed:abc")
     first.close()
-    v4 = (4, ("ALTER TABLE trips ADD COLUMN source TEXT",))
+    v5 = (5, ("ALTER TABLE trips ADD COLUMN source TEXT",))
     conn = sqlite3.connect(path, isolation_level=None)
-    assert migrate(conn, (*MIGRATIONS, v4)) == 4
-    assert schema_version(conn) == 4
+    assert migrate(conn, (*MIGRATIONS, v5)) == 5
+    assert schema_version(conn) == 5
     assert conn.execute("SELECT key FROM notifications").fetchall() == [
         ("launch-failed:abc",)
     ]
     # Already current: nothing to do.
-    assert migrate(conn, (*MIGRATIONS, v4)) == 4
+    assert migrate(conn, (*MIGRATIONS, v5)) == 5
     conn.close()
 
 
@@ -248,11 +248,125 @@ def test_v3_adds_enforced_defaulting_to_off(tmp_path: Path) -> None:
     assert "enforced" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == 3
+    assert ledger.schema_version == SCHEMA_VERSION
     conn = _raw(ledger)
     columns = {row[1]: row[4] for row in conn.execute("PRAGMA table_info(requests)")}
     assert "enforced" in columns
     ledger.close()
+
+
+def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:3])
+    assert schema_version(conn) == 3
+    names = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+    assert "grant_state" not in names and "granted_at" not in names
+    conn.close()
+    ledger = Ledger.connect(path)
+    assert ledger.schema_version == SCHEMA_VERSION == 4
+    assert ledger.launch_authority() == "gate"
+    assert ledger.launch_decisions_enabled()
+    conn = _raw(ledger)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+    assert "grant_state" in columns and "granted_at" in columns
+    req = _reserved(ledger)
+    assert req.grant_state is None and req.granted_at is None
+    ledger.close()
+
+
+def test_v4_preserves_populated_v3_rows_and_authority(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:3])
+    at = "2026-12-15T17:00:00.000000+00:00"
+    conn.execute(
+        "INSERT INTO requests (request_id, digest12, anchor, generation, block_id, "
+        "residence, intent_digest, project_key, project_name, visibility, "
+        "fingerprint, budget_day, state, created_at, state_since, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "req-v3",
+            "d" * 12,
+            "bob.md#^fix",
+            1,
+            "fix",
+            "bob.md",
+            "i" * 12,
+            "k",
+            "K",
+            "private",
+            "f" * 16,
+            "2026-12-15",
+            "claimed",
+            at,
+            at,
+            at,
+        ),
+    )
+    conn.execute("INSERT INTO meta (key, value) VALUES ('launch_authority', 'gate')")
+    conn.close()
+    ledger = Ledger.connect(path)
+    assert ledger.launch_authority() == "gate"
+    found = ledger.request("req-v3")
+    assert found is not None and found.grant_state is None
+    ledger.close()
+
+
+def test_reopening_keeps_authority_and_grant_facts(
+    clock: Clock, tmp_path: Path
+) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    first = Ledger.connect(path, clock=clock)
+    assert first.launch_authority() == "gate"
+    first._set_launch_authority("approved")
+    req = _reserved(first)
+    first.annotate(req.request_id, expect=req.state, grant_state="granted")
+    first.close()
+    again = Ledger.connect(path, clock=clock)
+    assert again.launch_authority() == "approved"
+    found = again.request(req.request_id)
+    assert found is not None and found.grant_state == "granted"
+    again.close()
+
+
+def test_invalid_authority_disables_launch_decisions(ledger: Ledger) -> None:
+    assert ledger.launch_decisions_enabled()
+    ledger.set_meta("launch_authority", "bogus")
+    assert ledger.launch_authority() == "bogus"
+    assert not ledger.launch_decisions_enabled()
+    with pytest.raises(LedgerError, match="unknown launch authority"):
+        ledger._set_launch_authority("bogus")
+
+
+def test_grant_annotations_are_compare_and_set(ledger: Ledger) -> None:
+    req = _reserved(ledger)
+    at = ledger.now()
+    moved = ledger.annotate(req.request_id, expect=req.state, grant_state="granted")
+    assert moved.grant_state == "granted"
+    with pytest.raises(StaleStateError):
+        ledger.annotate(req.request_id, expect=S.GATED, grant_state="revoked")
+    timed = ledger.annotate(
+        req.request_id, expect=req.state, granted_at=at, grant_state="granted"
+    )
+    assert timed.granted_at == at
+    with pytest.raises(LedgerError, match="annotate cannot write"):
+        ledger.annotate(req.request_id, expect=req.state, state="claimed")  # type: ignore[arg-type]
+
+
+def test_a_failed_v4_migration_leaves_v3_unchanged(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:3])
+    conn.close()
+    broken = (4, ("ALTER TABLE requests ADD COLUMN grant_state TEXT", "NOPE"))
+    conn = sqlite3.connect(path, isolation_level=None)
+    with pytest.raises(LedgerSchemaError, match="migrating the dispatch ledger"):
+        migrate(conn, (*MIGRATIONS[:3], broken))
+    assert schema_version(conn) == 3
+    names = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+    assert "grant_state" not in names
+    conn.close()
 
 
 def test_a_newer_ledger_refuses(tmp_path: Path) -> None:
@@ -268,7 +382,7 @@ def test_a_newer_ledger_refuses(tmp_path: Path) -> None:
 def test_a_failed_migration_leaves_the_old_schema(tmp_path: Path) -> None:
     path = tmp_path / "dispatch.sqlite"
     Ledger.connect(path).close()
-    broken = (4, ("CREATE TABLE extra (x TEXT)", "THIS IS NOT SQL"))
+    broken = (5, ("CREATE TABLE extra (x TEXT)", "THIS IS NOT SQL"))
     conn = sqlite3.connect(path, isolation_level=None)
     with pytest.raises(LedgerSchemaError, match="migrating the dispatch ledger"):
         migrate(conn, (*MIGRATIONS, broken))

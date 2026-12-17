@@ -119,6 +119,8 @@ DAILY_CAP: Final = "daily cap"
 PAUSED: Final = "dispatch paused"
 NOT_WRITER: Final = "not writer"
 GATE_CLOSED: Final = "gate closed"
+#: Hold reason when the ledger's launch authority names no real path.
+AUTHORITY: Final = "launch authority"
 
 #: bob lanes that mean the task is no longer open.
 CLOSED_LANES: Final = frozenset({"done", "cancelled"})
@@ -345,8 +347,9 @@ class LaunchDesk:
     def run_stage(self) -> Counter[str]:
         """One tick's pass; raises :class:`NotWriterError` on bob's pin."""
         self._revoke_due()
-        self._launch_approved()
-        self._stage_new()
+        if self.ledger.launch_decisions_enabled():
+            self._launch_approved()
+            self._stage_new()
         self._repair_gated()
         self._cleanup_gates()
         self._follow_through(self.ledger.requests(S.DROPPED, S.REVOKED))
@@ -603,6 +606,8 @@ class LaunchDesk:
         Raises :class:`BobCommandError` or :class:`SaseApiError` when bob or
         the bead store could not answer: nothing is decided then.
         """
+        if not self.ledger.launch_decisions_enabled():
+            return AUTHORITY
         dispatch = self.config.dispatch
         if not dispatch.enabled or self.ledger.active_trip() is not None:
             return PAUSED
@@ -692,6 +697,11 @@ class LaunchDesk:
 
     def answer(self, option: str, gate_id: str) -> GateOutcome:
         """What a Launch or Drop answer to ``gate_id`` does."""
+        if not self.ledger.launch_decisions_enabled():
+            return GateOutcome(
+                "refused",
+                "nothing changed: launch authority is invalid; nothing changed",
+            )
         members = self.ledger.requests_for_gate(gate_id)
         gated = [request for request in members if request.state is S.GATED]
         if not gated:
@@ -880,6 +890,7 @@ def gate_command(option: str, gate_id: str) -> int:
 
 
 __all__ = [
+    "AUTHORITY",
     "BATCH_PREFIX",
     "CLOSED_LANES",
     "DAILY_CAP",

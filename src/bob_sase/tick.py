@@ -37,6 +37,7 @@ from bob_sase.harvest import (
 )
 from bob_sase.intake import (
     COUNT_KEYS,
+    UNREVIEWED_STATES,
     Directory,
     NotWriterError,
     SaseDirectory,
@@ -46,12 +47,14 @@ from bob_sase.launch_gate import GATE_COUNT_KEYS, GateBob, run_gates
 from bob_sase.ledger import Clock, Ledger, LedgerBusyError, LedgerError, open_ledger
 from bob_sase.ledger.rows import iso
 from bob_sase.sase_api import (
+    Admission,
     Agents,
     Beads,
     Gates,
     HostCompletionLookup,
     Launcher,
     Notifier,
+    SaseAdmission,
     SaseAgents,
     SaseBeads,
     SaseGates,
@@ -100,12 +103,15 @@ ACTION_KEYS: Final = frozenset(
         "closed_tasks",
     }
 )
+#: Every count the admission report adds to the tick's.
+REPORT_COUNT_KEYS: Final = ("reported", "report_failed")
 #: Every count a tick reports, in summary order.
 TICK_COUNT_KEYS: Final = (
     *COUNT_KEYS,
     *(key for key in DRAFT_COUNT_KEYS if key not in COUNT_KEYS),
     *(key for key in GATE_COUNT_KEYS if key not in COUNT_KEYS),
     *(key for key in HARVEST_COUNT_KEYS if key not in COUNT_KEYS),
+    *REPORT_COUNT_KEYS,
 )
 
 
@@ -123,6 +129,7 @@ class TickContext:
     agents: Agents
     notifier: Notifier
     host_completion: HostCompletionLookup | None = None
+    admission: Admission | None = None
 
 
 StageRun = Callable[[TickContext], Mapping[str, int]]
@@ -259,6 +266,7 @@ def run_tick(
     agents: Agents | None = None,
     notifier: Notifier | None = None,
     host_completion: HostCompletionLookup | None = None,
+    admission: Admission | None = None,
     stages: Sequence[Stage] | None = None,
 ) -> TickResult:
     """Run one tick under the ledger's writer lock (or report ``busy``)."""
@@ -275,6 +283,7 @@ def run_tick(
                 agents=agents or SaseAgents(),
                 notifier=notifier or SaseNotifier(),
                 host_completion=host_completion,
+                admission=admission or SaseAdmission(),
             )
             return _run_stages(ctx, default_stages() if stages is None else stages)
     except LedgerBusyError:
@@ -283,6 +292,62 @@ def run_tick(
         return TickResult(
             outcome="failed", reason="ledger", errors=(f"ledger: {_kind(exc)}",)
         )
+
+
+def _admission_mode(ctx: TickContext) -> tuple[IntakeMode, bool]:
+    """The intake mode the source report uses, and whether it inhibits.
+
+    A ledger trip or a paused journal reports ``tripped``: the pause takes
+    precedence over ``dispatch.enabled``. An unreadable journal status fails
+    closed to an inhibiting mode so the tick never publishes a healthy ``on``.
+    """
+    trip = ctx.ledger.active_trip()
+    if trip is not None:
+        return "tripped", True
+    admission = ctx.admission or SaseAdmission()
+    try:
+        paused = bool(admission.status().get("paused", False))
+    except Exception:
+        return "off", True
+    if paused:
+        return "tripped", True
+    if ctx.config.dispatch.enabled:
+        return "on", False
+    return "off", True
+
+
+def _report_admission(
+    ctx: TickContext, mode: IntakeMode, inhibiting: bool
+) -> Mapping[str, int]:
+    """Report one source line; never raises, never publishes a healthy guess.
+
+    On an unreadable backlog the tick reports an inhibiting mode (``off``,
+    preserving ``tripped``) with no new grants. A failed report surfaces a
+    sanitized failure count and the tick continues to harvest: the previous
+    successful report stays valid in core until its freshness limit.
+    """
+    admission = ctx.admission or SaseAdmission()
+    backlog_ok = True
+    try:
+        agents = ctx.bob.list_agents().agents
+        unreviewed = sum(1 for note in agents if note.state in UNREVIEWED_STATES)
+    except Exception:
+        backlog_ok = False
+        unreviewed = 0
+    report_mode: IntakeMode = mode
+    if not backlog_ok:
+        # Never publish a healthy zero by guessing: inhibit instead.
+        report_mode = "tripped" if mode == "tripped" else "off"
+    try:
+        admission.report(intake=report_mode, unreviewed=int(unreviewed))
+    except Exception:
+        return {"report_failed": 1}
+    if not backlog_ok:
+        return {"reported": 1, "report_failed": 1}
+    if inhibiting and mode in ("off", "tripped"):
+        # Inhibiting reports are still successful reports; count them.
+        return {"reported": 1}
+    return {"reported": 1}
 
 
 def _run_stages(ctx: TickContext, stages: Sequence[Stage]) -> TickResult:
@@ -295,6 +360,14 @@ def _run_stages(ctx: TickContext, stages: Sequence[Stage]) -> TickResult:
     ran: list[str] = []
     errors: list[str] = []
     refused = False
+    # Report before issuing any grant: a trip harvest raises is reported
+    # by the next tick, not this one. A busy tick never reaches here, and
+    # the dry-run job never calls run_tick, so neither reports.
+    try:
+        mode, inhibiting = _admission_mode(ctx)
+        counts.update(_report_admission(ctx, mode, inhibiting))
+    except Exception:
+        counts.update({"report_failed": 1})
     for stage in stages:
         if stage.intake and (intake != "on" or refused):
             continue
@@ -365,6 +438,7 @@ __all__ = [
     "HARVEST",
     "INTAKE",
     "JOB_NAME",
+    "REPORT_COUNT_KEYS",
     "ROUTINE_NAME",
     "TICK_COUNT_KEYS",
     "Stage",
