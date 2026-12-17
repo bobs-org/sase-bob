@@ -219,6 +219,7 @@ class DraftResult:
     matches: tuple[BeadRecord, ...] = ()
     created: BeadRecord | None = None
     published: bool = True
+    repaired: bool = False
 
 
 class Beads(Protocol):
@@ -304,19 +305,56 @@ def bob_field_problems(fields: Mapping[str, str]) -> list[tuple[str, str]]:
 DERIVES_FROM_RELATION: Final = "derives-from"
 
 
-def _verify_derives_from_target(project: Any, target_ref: str) -> None:
-    """Verify ``derives-from`` accepts a bead target before linking it.
+def _verify_derives_from_target(project: Any, target_ref: str) -> str:
+    """Resolve the bead target accepted by ``derives-from``.
 
     The relation is fixed to ``derives-from`` and the target must be a bead
-    the store can show; anything else raises :class:`SaseApiError` so a redo
-    never mints a generation with a dangling lineage link.
+    the store can show; return its resolved ID so the link uses a canonical
+    ``bead:<id>`` reference. Anything else raises :class:`SaseApiError` so a
+    redo never mints a generation with a dangling lineage link.
     """
     if not target_ref or not target_ref.strip():
         raise SaseApiError("bead_link", ValueError("derives-from needs a bead target"))
     try:
-        project.show(target_ref)
+        issue = project.show(target_ref)
     except Exception as exc:
         raise SaseApiError("bead_link", exc) from exc
+    return str(issue.id)
+
+
+def _ensure_derives_from_link(
+    project: Any, issue_id: str, target_id: str, *, generation: str
+) -> bool:
+    """Write one canonical redo lineage edge, or refuse conflicting lineage.
+
+    Returns whether a link mutation was made. A prior interrupted draft can
+    leave its bead in the store before the link write; a retry repairs that
+    one missing edge before the caller is allowed to adopt the bead.
+    """
+    target_ref = f"bead:{target_id}"
+    try:
+        issue = project.show(issue_id)
+    except Exception as exc:
+        raise SaseApiError("bead_link", exc) from exc
+    outgoing = [
+        link
+        for link in issue.links
+        if link.relation == DERIVES_FROM_RELATION and link.direction == "out"
+    ]
+    if len(outgoing) > 1 or any(link.target_ref != target_ref for link in outgoing):
+        raise SaseApiError(
+            "bead_link", ValueError("existing redo lineage points elsewhere")
+        )
+    if outgoing and outgoing[0].origin == "derived":
+        return False
+    project.add_link(
+        str(issue.id),
+        target_ref,
+        DERIVES_FROM_RELATION,
+        f"generation {generation} from requested changes",
+        origin="derived",
+    )
+    return True
 
 
 StoreOpener = Callable[[str], AbstractContextManager[tuple[Path, Path, Any]]]
@@ -350,8 +388,8 @@ def draft_bead(
     """Find the beads carrying ``external_ref`` in ``project``, else create one.
 
     With ``draft=None`` this is a lookup only and never writes. With a draft,
-    a store that already holds a bead with that ``external_ref`` (any status)
-    is never written either: the caller decides whether to adopt it.
+    a matching bead is normally returned unchanged; a redo draft repairs its
+    one missing lineage edge before the caller can adopt it.
     """
     if draft is not None:
         if draft.external_ref != external_ref:
@@ -372,7 +410,7 @@ def draft_bead(
         raise
     except Exception as exc:
         raise SaseApiError("bead_draft", exc) from exc
-    if result.created is not None:
+    if result.created is not None or result.repaired:
         _schedule_convergence(project)
     return result
 
@@ -394,6 +432,8 @@ def draft_in_store(
     from sase.bead.model import IssueType
 
     created_id: str | None = None
+    record: BeadRecord | None = None
+    repaired: BeadRecord | None = None
     with bead_store_mutation(
         cwd=checkout,
         no_push=True,
@@ -409,35 +449,66 @@ def draft_in_store(
             for issue in project.list_issues()
             if issue.external_ref == external_ref
         )
-        if matches or draft is None:
+        if matches:
+            if (
+                draft is not None
+                and draft.derives_from
+                and len(matches) == 1
+                and matches[0].task_type == BOB_TASK_TYPE
+                and dict(matches[0].fields) == dict(draft.fields)
+            ):
+                target_id = _verify_derives_from_target(project, draft.derives_from)
+                if _ensure_derives_from_link(
+                    project,
+                    matches[0].id,
+                    target_id,
+                    generation=draft.fields.get("generation", "?"),
+                ):
+                    repaired = matches[0]
+                    mutation.commit(
+                        f"chore(beads): repair bob redo lineage {repaired.id}"
+                    )
+            if repaired is None:
+                return DraftResult(matches=matches)
+        elif draft is None:
             return DraftResult(matches=matches)
-        issue = project.create(
-            draft.title,
-            IssueType.TASK,
-            description=draft.description,
-            external_ref=external_ref,
-            size=draft.size,
-            task_type=BOB_TASK_TYPE,
-            task_type_fields=dict(draft.fields),
-            creation_reason=draft.creation_reason,
-        )
-        if draft.derives_from:
-            _verify_derives_from_target(project, draft.derives_from)
-            project.add_link(
-                str(issue.id),
-                draft.derives_from,
-                "derives-from",
-                f"generation {draft.fields.get('generation', '?')} "
-                f"from requested changes",
-                origin="machine",
+        else:
+            target_id: str | None = None
+            if draft.derives_from:
+                target_id = _verify_derives_from_target(project, draft.derives_from)
+            issue = project.create(
+                draft.title,
+                IssueType.TASK,
+                description=draft.description,
+                external_ref=external_ref,
+                size=draft.size,
+                task_type=BOB_TASK_TYPE,
+                task_type_fields=dict(draft.fields),
+                creation_reason=draft.creation_reason,
             )
-        created_id = str(issue.id)
-        record = BeadRecord.of(issue)
-        mutation.commit(f"chore(beads): draft bob bead {created_id}")
-    published, final_id = _publish(store_dir, created_id)
-    if final_id != created_id:
-        record = replace(record, id=final_id)
-    return DraftResult(created=record, published=published)
+            if target_id is not None:
+                _ensure_derives_from_link(
+                    project,
+                    str(issue.id),
+                    target_id,
+                    generation=draft.fields.get("generation", "?"),
+                )
+            created_id = str(issue.id)
+            record = BeadRecord.of(issue)
+            mutation.commit(f"chore(beads): draft bob bead {created_id}")
+    if created_id is not None:
+        published, final_id = _publish(store_dir, created_id)
+        if record is None:
+            raise AssertionError("created bead record is missing")
+        if final_id != created_id:
+            record = replace(record, id=final_id)
+        return DraftResult(created=record, published=published)
+    if repaired is not None:
+        published, final_id = _publish(store_dir, repaired.id)
+        if final_id != repaired.id:
+            repaired = replace(repaired, id=final_id)
+        return DraftResult(matches=(repaired,), published=published, repaired=True)
+    raise AssertionError("draft mutation produced neither a result nor a repair")
 
 
 def bead_in_store(checkout: Path, bead_id: str) -> BeadRecord | None:

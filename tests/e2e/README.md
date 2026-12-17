@@ -45,3 +45,16 @@ scheduler resolve under the sandbox home, then prove grant journal
 admission, one submit per request, interrupted applies, lost
 acknowledgements, and fenced rollback. Parent pytest never imports SASE;
 the child process is the only place those helpers load.
+
+The redo proof runs the debug `bob agents redo` command against a completed
+Review, retries the same change request, interrupts the real bead-link write
+after bead creation, reopens the stores, and follows the repaired generation
+through its Launch gate and completion. Run it alone with the same source
+checkouts and debug binary:
+
+```bash
+BOB_E2E_BIN=<bob-cli-checkout>/target/debug/bob \
+SASE_PYTHON_PATH=<sase-source-checkout> \
+SASE_RUST_CORE_PATH=<sase-core-checkout> \
+just e2e tests/e2e/test_real_sase_redo.py
+```

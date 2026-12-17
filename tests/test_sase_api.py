@@ -167,6 +167,84 @@ def test_a_draft_creates_one_open_bob_bead_then_dedupes(store: Path) -> None:
 
 
 @pytest.mark.contract
+def test_a_redo_draft_repairs_an_interrupted_canonical_lineage_link(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Rust-backed store accepts the bridge's canonical derived link."""
+    from sase.bead.cli_common import bead_store_mutation
+    from sase.bead.project import BeadProject
+
+    prior = draft_in_store(store, REF, _draft()).created
+    assert prior is not None
+    redo_digest = request_digest("00000000-0000-4000-8000-000000000002")
+    redo_ref = f"bob:req:{redo_digest}"
+    redo = _draft(
+        "Redo the plants",
+        external_ref=redo_ref,
+        fields=bob_task_fields(request_digest=redo_digest, generation=2),
+        derives_from=prior.id,
+    )
+
+    real_add_link = BeadProject.add_link
+
+    def interrupt_before_link(
+        project: Any,
+        issue_id: str,
+        target_ref: str,
+        relation: str,
+        description: str,
+        *,
+        origin: str = "manual",
+    ) -> Any:
+        if relation == "derives-from":
+            raise RuntimeError("simulated interruption before lineage write")
+        return real_add_link(
+            project,
+            issue_id,
+            target_ref,
+            relation,
+            description,
+            origin=origin,
+        )
+
+    with monkeypatch.context() as fault:
+        fault.setattr(BeadProject, "add_link", interrupt_before_link)
+        with pytest.raises(SaseApiError):
+            draft_in_store(store, redo_ref, redo)
+
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        matches = [
+            issue
+            for issue in mutation.project.list_issues()
+            if issue.external_ref == redo_ref
+        ]
+    assert len(matches) == 1
+    orphan = matches[0]
+    assert not any(link.relation == "derives-from" for link in orphan.links)
+
+    recovered = draft_in_store(store, redo_ref, redo)
+    assert recovered.created is None and recovered.published is True
+    assert recovered.repaired is True
+    assert [match.id for match in recovered.matches] == [orphan.id]
+    retried = draft_in_store(store, redo_ref, redo)
+    assert retried.created is None
+    assert retried.repaired is False
+    assert [match.id for match in retried.matches] == [orphan.id]
+
+    # Reopen the actual store after publication: the edge must be durable and
+    # owned by N+1, with the canonical target and the supported provenance.
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        persisted = mutation.project.show(orphan.id)
+    links = [link for link in persisted.links if link.relation == "derives-from"]
+    assert len(links) == 1
+    assert links[0].target_ref == f"bead:{prior.id}"
+    assert links[0].direction == "out"
+    assert links[0].origin == "derived"
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        assert len(mutation.project.list_issues()) == 2
+
+
+@pytest.mark.contract
 def test_a_closed_bead_with_the_ref_still_matches(store: Path) -> None:
     from sase.bead.cli_common import bead_store_mutation
     from sase.bead.model import Resolution

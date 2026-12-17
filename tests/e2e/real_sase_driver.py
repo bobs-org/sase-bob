@@ -13,7 +13,15 @@ from typing import Any
 def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], str]:
     source_env = dict(os.environ)
     mode = source_env.get("E2E_DRIVER_MODE", "gate")
-    if mode not in {"gate", "record", "reopen", "authority", "close", "completion"}:
+    if mode not in {
+        "gate",
+        "record",
+        "reopen",
+        "authority",
+        "close",
+        "completion",
+        "redo",
+    }:
         raise ValueError(f"unsupported e2e driver mode: {mode!r}")
     world = Path(source_env["E2E_WORLD_ROOT"]).resolve()
     bob_bin = Path(source_env["E2E_BOB_BIN"]).resolve()
@@ -200,6 +208,11 @@ def main() -> int:
             else:
                 raise ValueError(f"unsupported completion scenario: {scenario!r}")
             report["completion_scenario"] = scenario
+        elif mode == "redo":
+            from e2e.real_sase_redo import run_redo_proofs
+
+            suite.setup(run_baseline=False, enforcement=True)
+            report = run_redo_proofs(suite)
         else:
             suite.setup(run_baseline=False)
             if mode == "gate":

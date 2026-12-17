@@ -40,7 +40,7 @@ from bob_sase.sase_api import Admission, Beads, Gates, SaseApiError
 from bob_sase.sase_api import Agents as SaseAgents
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import recheck_destination
-from bob_sase.task_types import BOB_DEFAULT_SIZE
+from bob_sase.task_types import BOB_DEFAULT_SIZE, BOB_TASK_TYPE
 from bob_sase.visibility import StoreVisibility
 
 S = LedgerState
@@ -379,17 +379,18 @@ class Reactor:
             self.counts["deferred"] += 1
             return False
         if found.matches:
-            # Another generation owns this digest: adopt only ours.
-            match = next(
-                (
-                    m
-                    for m in found.matches
-                    if m.fields.get("request_digest") == made.digest12
-                    and m.fields.get("generation") == str(made.generation)
-                ),
-                None,
-            )
-            if match is None:
+            # A retry may find the bead after creation but before its lineage
+            # link. The real bridge repairs that edge before returning a
+            # match; reject ambiguity and collisions before any claim.
+            if len(found.matches) != 1:
+                self.counts["deferred"] += 1
+                return False
+            match = found.matches[0]
+            if (
+                match.task_type != BOB_TASK_TYPE
+                or match.fields.get("request_digest") != made.digest12
+                or match.fields.get("generation") != str(made.generation)
+            ):
                 self.counts["deferred"] += 1
                 return False
             owner = self.ledger.request_for_bead(match.id)
@@ -397,8 +398,13 @@ class Reactor:
                 self.counts["deferred"] += 1
                 return False
             self.ledger.transition(
-                made.request_id, expect=S.RESERVED, to=S.DRAFTED, bead_id=match.id
+                made.request_id,
+                expect=S.RESERVED,
+                to=S.DRAFTED,
+                bead_id=match.id,
+                enforced=self.config.enforcement.enabled,
             )
+            self.counts["redo_drafted"] += 1
             return True
         if found.created is None:
             self.counts["deferred"] += 1
