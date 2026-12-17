@@ -13,7 +13,7 @@ from typing import Any
 def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], str]:
     source_env = dict(os.environ)
     mode = source_env.get("E2E_DRIVER_MODE", "gate")
-    if mode not in {"gate", "record", "reopen", "authority"}:
+    if mode not in {"gate", "record", "reopen", "authority", "close"}:
         raise ValueError(f"unsupported e2e driver mode: {mode!r}")
     world = Path(source_env["E2E_WORLD_ROOT"]).resolve()
     bob_bin = Path(source_env["E2E_BOB_BIN"]).resolve()
@@ -176,6 +176,11 @@ def main() -> int:
                 suite.setup(run_baseline=False)
             report = run_authority_scenario(suite, scenario)
             suite.assert_paths_isolated()
+        elif mode == "close":
+            from e2e.real_sase_close_helpers import run_close_proofs
+
+            suite.setup(run_baseline=False, enforcement=True)
+            report = run_close_proofs(suite)
         else:
             suite.setup(run_baseline=False)
             if mode == "gate":

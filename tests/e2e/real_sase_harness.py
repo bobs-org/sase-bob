@@ -81,11 +81,11 @@ class RealSaseWorld(Suite):
             return []
         return [dict(row) for row in data if isinstance(row, Mapping)]
 
-    def setup(self, *, run_baseline: bool = True) -> None:
+    def setup(self, *, run_baseline: bool = True, enforcement: bool = False) -> None:
         """Initialize through source SASE, then optionally run its real baseline."""
         super().setup(run_baseline=False)
         self._seed_machine_identity()
-        self._write_effective_config()
+        self._write_effective_config(enforcement=enforcement)
         self._create_project_checkout()
         self._register_project()
         self._initialize_bead_store()
@@ -146,7 +146,7 @@ class RealSaseWorld(Suite):
         os.environ["TMP"] = self.env["TMP"]
         os.environ["TEMP"] = self.env["TEMP"]
 
-    def _write_effective_config(self) -> None:
+    def _write_effective_config(self, *, enforcement: bool = False) -> None:
         config_dir = self.home / ".config" / "sase"
         config_dir.mkdir(parents=True, exist_ok=True)
         raw = {
@@ -155,7 +155,7 @@ class RealSaseWorld(Suite):
                 "dispatch_ok": [PROJECT_NAME],
                 "public_ok": [PROJECT_NAME],
                 "dispatch": {"enabled": True, "settle_seconds": SETTLE},
-                "enforcement": {"enabled": False},
+                "enforcement": {"enabled": bool(enforcement)},
             }
         }
         (config_dir / "sase.yml").write_text(json.dumps(raw) + "\n", encoding="utf-8")
