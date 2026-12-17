@@ -13,7 +13,7 @@ from typing import Any
 def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], str]:
     source_env = dict(os.environ)
     mode = source_env.get("E2E_DRIVER_MODE", "gate")
-    if mode not in {"gate", "record", "reopen", "authority", "close"}:
+    if mode not in {"gate", "record", "reopen", "authority", "close", "completion"}:
         raise ValueError(f"unsupported e2e driver mode: {mode!r}")
     world = Path(source_env["E2E_WORLD_ROOT"]).resolve()
     bob_bin = Path(source_env["E2E_BOB_BIN"]).resolve()
@@ -84,6 +84,9 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
     scenario = source_env.get("E2E_AUTHORITY_SCENARIO", "").strip()
     if scenario:
         env["E2E_AUTHORITY_SCENARIO"] = scenario
+    completion_scenario = source_env.get("E2E_COMPLETION_SCENARIO", "").strip()
+    if completion_scenario:
+        env["E2E_COMPLETION_SCENARIO"] = completion_scenario
     os.environ.clear()
     os.environ.update(env)
     return world, bob_bin, sase_source, core_source, bob_source, dropped, mode
@@ -181,6 +184,22 @@ def main() -> int:
 
             suite.setup(run_baseline=False, enforcement=True)
             report = run_close_proofs(suite)
+        elif mode == "completion":
+            scenario = os.environ.get("E2E_COMPLETION_SCENARIO", "")
+            from e2e.real_sase_completion import (
+                run_completion_failure_proofs,
+                run_legacy_compatibility_proofs,
+            )
+
+            if scenario == "failure":
+                suite.setup(run_baseline=False, enforcement=True)
+                report = run_completion_failure_proofs(suite)
+            elif scenario == "legacy":
+                suite.setup(run_baseline=False, enforcement=False)
+                report = run_legacy_compatibility_proofs(suite)
+            else:
+                raise ValueError(f"unsupported completion scenario: {scenario!r}")
+            report["completion_scenario"] = scenario
         else:
             suite.setup(run_baseline=False)
             if mode == "gate":
