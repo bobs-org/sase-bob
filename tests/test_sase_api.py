@@ -209,7 +209,9 @@ def test_a_redo_draft_repairs_an_interrupted_canonical_lineage_link(
 
     with monkeypatch.context() as fault:
         fault.setattr(BeadProject, "add_link", interrupt_before_link)
-        with pytest.raises(SaseApiError):
+        with pytest.raises(
+            RuntimeError, match="simulated interruption before lineage write"
+        ):
             draft_in_store(store, redo_ref, redo)
 
     with bead_store_mutation(cwd=store, no_push=True) as mutation:
