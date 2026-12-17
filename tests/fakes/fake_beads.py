@@ -20,6 +20,7 @@ every one of them while set.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from bob_sase.sase_api import (
     BeadDraft,
@@ -47,6 +48,8 @@ class StoredBead:
     close_reason: str = ""
     resolution: str = ""
     return_record: BeadReturnFacts | None = None
+    #: Evaluator edges ``(issue_id, depends_on_id)``; harvest lists them as-is.
+    dependencies: list[tuple[str, str]] = field(default_factory=list)
 
     def record(self) -> BeadRecord:
         return BeadRecord(
@@ -61,6 +64,17 @@ class StoredBead:
             resolution=self.resolution or None,
             return_record=self.return_record,
         )
+
+    def evaluator_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "status": self.status,
+            "dependencies": [
+                {"issue_id": issue_id, "depends_on_id": depends_on_id}
+                for issue_id, depends_on_id in self.dependencies
+            ],
+        }
 
 
 @dataclass
@@ -78,6 +92,8 @@ class FakeBeads:
     fail_next: bool = False
     ops: list[tuple[str, str, str]] = field(default_factory=list)
     fail_ops: bool = False
+    #: Projects whose ``issues`` listing raises the next time they are read.
+    fail_list: set[str] = field(default_factory=set)
 
     def draft(
         self, project: str, external_ref: str, draft: BeadDraft | None
@@ -113,6 +129,12 @@ class FakeBeads:
     def bead(self, project: str, bead_id: str) -> BeadRecord | None:
         found = self._op("bead", project, bead_id)
         return None if found is None else found.record()
+
+    def issues(self, project: str) -> list[dict[str, Any]]:
+        self.ops.append(("list", project, ""))
+        if self.fail_ops or project in self.fail_list:
+            raise SaseApiError("bead_list", RuntimeError("injected"))
+        return [bead.evaluator_dict() for bead in self.stores.get(project, [])]
 
     def close(self, project: str, bead_id: str, *, reason: str) -> BeadRecord:
         found = self._op("close", project, bead_id)

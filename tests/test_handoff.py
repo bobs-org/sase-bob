@@ -245,6 +245,87 @@ def test_unresolved_reservation_keeps_rollback_fence_and_blocks_new_grants(
     assert h.ledger.request(second.request_id).grant_state is None
 
 
+def test_apply_stays_busy_while_pending_gate_after_leave_gated(
+    setup_handoff: Any,
+) -> None:
+    env, h = setup_handoff
+    request = _claimed(h)[0]
+    h.ledger.stage_gate(request.request_id, expect=S.CLAIMED, gate_request_id="g-1")
+    h.ledger.transition(
+        request.request_id, expect=S.GATED, to=S.REVOKED, reason="handed to triage"
+    )
+    _ready_admission(h)
+
+    result = dispatch_handoff("apply", env=env, admission=h.admission)
+
+    assert result["status"] == "busy"
+    assert result["pending_gates"] == 1
+    assert "launch gates have not drained" in result["detail"]
+    assert result["authority"] == "gate"
+    assert h.ledger.launch_authority() == "gate"
+
+
+def test_two_grant_revert_keeps_local_fields_until_final_commit(
+    setup_handoff: Any,
+) -> None:
+    env, h = setup_handoff
+    first, second = _claimed(h, 2)
+    _grant(h, first)
+    _grant(h, second)
+    h.ledger._set_launch_authority("approved")
+    real = h.admission.revoke
+    calls = {"n": 0}
+
+    def revoke_second_fails(project: str, request_id: str) -> dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise SaseApiError("admission_revoke", RuntimeError("lost"))
+        return real(project, request_id)
+
+    h.admission.revoke = revoke_second_fails  # type: ignore[method-assign]
+
+    interrupted = dispatch_handoff("revert", env=env, admission=h.admission)
+    assert interrupted["status"] == "busy"
+    assert interrupted["rollback_active"] is True
+    assert h.ledger.request(first.request_id).grant_state == "granted"
+    assert h.ledger.request(second.request_id).grant_state == "granted"
+
+    h.admission.revoke = real  # type: ignore[method-assign]
+    finished = dispatch_handoff("revert", env=env, admission=h.admission)
+    assert finished["status"] == "ok" and finished["authority"] == "gate"
+    assert finished["revoked"] == 2
+    assert h.ledger.request(first.request_id).grant_state is None
+    assert h.ledger.request(second.request_id).grant_state is None
+
+
+def test_launched_reservation_restores_lost_grant_facts(
+    setup_handoff: Any,
+) -> None:
+    env, h = setup_handoff
+    request = _claimed(h)[0]
+    grant = _grant(h, request, state="admitted", ledger_state="intent")
+    h.admission.seed_reservation(
+        project=request.destination.key,
+        request_id=request.request_id,
+        bead_id=request.bead_id,
+        state="launched",
+    )
+    h.ledger._set_launch_authority("approved")
+
+    result = dispatch_handoff("revert", env=env, admission=h.admission)
+
+    assert result["status"] == "ok" and result["authority"] == "gate"
+    assert result["consumed"] == 1
+    assert (
+        h.admission.grants[(grant["project"], grant["request_id"])]["state"]
+        == "admitted"
+    )
+    restored = h.ledger.request(request.request_id)
+    assert restored is not None
+    assert restored.grant_state == "admitted"
+    assert restored.granted_at is not None
+
+
 def test_launched_reservation_is_consumed_and_left_for_harvest(
     setup_handoff: Any,
 ) -> None:

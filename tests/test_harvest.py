@@ -184,6 +184,8 @@ class Harness:
                 host_completion=self.host_completion,
                 support=self.support,
                 admission=self.admission,
+                directory=self.directory,
+                launcher=self.launcher,
             )
         )
 

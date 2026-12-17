@@ -14,7 +14,7 @@ import pytest
 from bob_sase.config import BobSaseConfig, parse_config
 from bob_sase.draft import run_claim, run_draft
 from bob_sase.harvest import UNPROVEN, run_harvest
-from bob_sase.intake import run_intake
+from bob_sase.intake import CHANGED, run_intake
 from bob_sase.launch_gate import (
     APPROVED_REFUSED_DETAIL,
     GRANT_INTENT,
@@ -27,12 +27,12 @@ from bob_sase.launch_gate import (
     run_gates,
 )
 from bob_sase.ledger import Ledger, LedgerState, Request, ledger_path
-from bob_sase.sase_api import FakeAdmission
+from bob_sase.sase_api import ADMISSION_VIA, FakeAdmission, SaseAdmission, SaseApiError
 from bob_sase.sase_client import SaseProject
 from bob_sase.tick import run_tick
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_agents import FakeAgents, FakeNotifier
-from fakes.fake_beads import FakeBeads
+from fakes.fake_beads import FakeBeads, StoredBead
 from fakes.fake_gates import FakeGates, FakeLauncher
 from fakes.fake_host_completion import FakeHostCompletion
 from fakes.fake_vault import FakeVault, tagged
@@ -42,6 +42,7 @@ S = LedgerState
 NOON = datetime(2026, 12, 15, 17, 0, tzinfo=UTC)
 PRIVATE = StoreVisibility("o/r", "private", "gh")
 BOB_CLI = "gh_bobs-org__bob-cli"
+SASE = "gh_sase-org__sase"
 GATE = "bob-launch-bob-cli-1"
 
 
@@ -166,6 +167,8 @@ class Harness:
                 notifier=self.notifier,
                 host_completion=self.host_completion,
                 admission=self.admission,
+                directory=self.directory,
+                launcher=self.launcher,
             )
         )
 
@@ -279,6 +282,21 @@ def test_gate_mode_is_unchanged_when_authority_stays_gate(h: Harness) -> None:
     assert h.launcher.submits == []
 
 
+def _store_then_raise_once(admission: FakeAdmission) -> None:
+    original = admission.grant
+    raised = False
+
+    def grant(**kwargs: Any) -> dict[str, Any]:
+        nonlocal raised
+        row = original(**kwargs)
+        if not raised:
+            raised = True
+            raise SaseApiError("admission_grant", RuntimeError("lost reply"))
+        return row
+
+    admission.grant = grant  # type: ignore[method-assign]
+
+
 def test_grant_intent_survives_a_lost_journal_reply(h: Harness) -> None:
     h.claim("Water")
     h.approve()
@@ -295,6 +313,25 @@ def test_grant_intent_survives_a_lost_journal_reply(h: Harness) -> None:
     assert granted.grant_state == "granted"
     assert granted.note_state == "queued"
     assert len([c for c in h.admission.calls if c[0] == "grant"]) == 2
+
+
+def test_lost_grant_reply_recovers_the_owned_journal_row(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    _store_then_raise_once(h.admission)
+    first = h.gates_stage()
+    request = h.request()
+    assert first["granted"] == 1
+    assert request.grant_state == "granted"
+    assert request.state is S.CLAIMED
+    assert h.gates.creates == []
+    grants = [call for call in h.admission.calls if call[0] == "grant"]
+    assert len(grants) == 1
+    second = h.gates_stage()
+    assert second.get("granted", 0) == 0
+    assert len([call for call in h.admission.calls if call[0] == "grant"]) == 1
+    assert h.request().grant_state == "granted"
+    assert h.request().note_state == "queued"
 
 
 def test_a_queue_note_failure_retries_just_the_note(h: Harness) -> None:
@@ -326,7 +363,8 @@ def test_a_grant_collision_defers_without_a_second_grant(h: Harness) -> None:
     counts = h.gates_stage()
     assert counts.get("granted", 0) == 0
     assert counts["deferred"] == 1
-    assert h.request().grant_state == GRANT_INTENT
+    assert h.request().grant_state is None
+    assert [call for call in h.admission.calls if call[0] == "grant"] == []
     assert h.gates.creates == []
     assert h.launcher.submits == []
 
@@ -516,6 +554,26 @@ def test_later_proof_clears_an_unproven_reservation(h: Harness, tmp_path: Path) 
     assert h.vault.note("bob-cli-1") == ("running", "")
 
 
+def test_harvest_recovers_lost_grant_before_closed_task_drop(h: Harness) -> None:
+    req = h.claim("Water")[0]
+    h.approve()
+    h.admission.seed_grant(
+        project=BOB_CLI,
+        bead_id=req.bead_id or "",
+        request_id=req.request_id,
+        generation=req.generation,
+    )
+    h.ledger.annotate(req.request_id, expect=S.CLAIMED, grant_state=GRANT_INTENT)
+    h.vault.task("bob.md", 0).closed = True
+    counts = h.harvest()
+    dropped = h.request()
+    assert dropped.state is S.DROPPED
+    assert dropped.grant_state == "revoked"
+    assert counts["closed_tasks"] == 1
+    assert h.admission.grants[(BOB_CLI, dropped.request_id)]["state"] == "revoked"
+    assert h.launcher.submits == []
+
+
 def test_a_closed_task_withdraws_the_grant_then_drops(h: Harness) -> None:
     h.claim("Water")
     h.approve()
@@ -543,6 +601,139 @@ def test_a_reservation_blocks_closed_task_drop(h: Harness) -> None:
     held = h.request()
     assert held.state is S.HELD
     assert held.reason == UNPROVEN
+    assert held.grant_state == "admitted"
+    assert h.launcher.submits == []
+
+
+def test_lost_grant_reply_hold_timeout_still_hands_to_triage(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    _store_then_raise_once(h.admission)
+    h.gates_stage()
+    req = h.request()
+    assert req.grant_state == "granted"
+    h.admission.decisions = [
+        {
+            "project": BOB_CLI,
+            "bead_id": req.bead_id,
+            "request_id": req.request_id,
+            "verdict": "hold",
+            "reason_code": "paused",
+            "reason_text": "admission paused",
+        }
+    ]
+    h.harvest()
+    h.gates_stage(advance=23 * 3600)
+    assert h.request().state is S.HELD
+    counts = h.gates_stage(advance=3600)
+    assert counts["revoked"] == 1
+    revoked = h.request()
+    assert revoked.state is S.REVOKED
+    assert revoked.reason == TRIAGE_REASON
+    assert revoked.grant_state == "revoked"
+    assert revoked.bead_settled == "ready"
+    assert h.beads.get("bob-cli-1").status == "ready"
+
+
+def test_generation_drift_withdraws_the_waiting_grant(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.beads.get("bob-cli-1").fields["generation"] = "2"
+    h.harvest()
+    held = h.request()
+    assert held.state is S.HELD
+    assert held.reason == CHANGED
+    assert held.grant_state == "revoked"
+    assert h.admission.grants[(BOB_CLI, held.request_id)]["state"] == "revoked"
+    assert h.launcher.submits == []
+
+
+def test_waiting_grants_collect_project_issues_with_dependencies(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.beads.seed(
+        BOB_CLI,
+        StoredBead(
+            id="bob-cli-blocker",
+            title="Blocker",
+            description="",
+            external_ref="other",
+            fields={},
+            size="small",
+        ),
+    )
+    h.beads.get("bob-cli-1").dependencies = [("bob-cli-1", "bob-cli-blocker")]
+    h.harvest()
+    payload = h.admission.last_evaluate
+    assert payload is not None
+    issues = payload["project_beads"][0]["issues"]
+    ids = {issue["id"] for issue in issues}
+    assert ids == {"bob-cli-1", "bob-cli-blocker"}
+    waiting = next(issue for issue in issues if issue["id"] == "bob-cli-1")
+    assert waiting["dependencies"] == [
+        {"issue_id": "bob-cli-1", "depends_on_id": "bob-cli-blocker"}
+    ]
+
+
+def test_unavailable_project_does_not_abort_healthy_grants(h: Harness) -> None:
+    h.intake(advance=0)
+    h.vault.add("bob.md", tagged("Water"))
+    h.vault.add("sase.md", tagged("Sase work"), project="sase")
+    h.intake()
+    h.intake()
+    h.draft_and_claim()
+    assert len(h.ledger.requests(S.CLAIMED)) == 2
+    h.approve()
+    h.gates_stage()
+    h.beads.fail_list.add(SASE)
+    counts = h.harvest()
+    payload = h.admission.last_evaluate
+    assert payload is not None
+    projects = {row["project"] for row in payload["project_beads"]}
+    assert BOB_CLI in projects
+    assert SASE not in projects
+    bob = h.request("bob-cli-1")
+    sase_req = h.request("sase-1")
+    assert bob.state is S.CLAIMED
+    assert bob.grant_state == "granted"
+    assert bob.note_state == "queued"
+    assert sase_req.grant_state == "granted"
+    assert counts["deferred"] >= 1
+    assert h.launcher.submits == []
+
+
+def test_core_evaluator_holds_a_blocked_waiting_grant(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.beads.seed(
+        BOB_CLI,
+        StoredBead(
+            id="bob-cli-blocker",
+            title="Blocker",
+            description="",
+            external_ref="other",
+            fields={},
+            size="small",
+        ),
+    )
+    h.beads.get("bob-cli-1").dependencies = [("bob-cli-1", "bob-cli-blocker")]
+    now = int(h.clock.now.timestamp())
+    for row in h.admission.grants.values():
+        row["granted_at"] = now
+    h.admission.reports[ADMISSION_VIA] = {
+        "via": ADMISSION_VIA,
+        "intake": "on",
+        "unreviewed": 0,
+        "observed_at": now,
+    }
+    h.admission.evaluate = SaseAdmission().evaluate  # type: ignore[method-assign]
+    h.harvest()
+    held = h.request()
+    assert held.state is S.HELD
+    assert held.reason == "waiting on bob-cli-blocker"
     assert held.grant_state == "granted"
     assert h.launcher.submits == []
 
@@ -601,7 +792,7 @@ def test_a_reservation_race_refuses_revoke(h: Harness) -> None:
     assert counts["deferred"] >= 1
     held = h.request()
     assert held.state is S.HELD
-    assert held.grant_state == "granted"
+    assert held.grant_state == "admitted"
     assert h.beads.get("bob-cli-1").status == "open"
 
 

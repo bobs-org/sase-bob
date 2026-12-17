@@ -497,7 +497,8 @@ switch completed. Unknown facts are `null`.
 
 `sase bob dispatch handoff --check` is read-only under the ledger writer lock. Its
 `pending_gates` count includes distinct individual and batch gate IDs, including an
-answered gate whose requests are still waiting for repair. `unsubmitted` counts
+answered gate whose requests are still waiting for repair, and a `pending` gate after
+its request left `gated` until cancel. `unsubmitted` counts
 `launching` rows that have not recorded `launch_submitted_at`. The result also reports
 the committed `authority`, `flag_enabled`, `core_reachable`, and `core_paused`. Drain
 counts remain visible when the flag is off.

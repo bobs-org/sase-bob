@@ -226,6 +226,8 @@ class Beads(Protocol):
 
     def bead(self, project: str, bead_id: str) -> BeadRecord | None: ...
 
+    def issues(self, project: str) -> list[dict[str, Any]]: ...
+
     def close(self, project: str, bead_id: str, *, reason: str) -> BeadRecord: ...
 
     def hand_to_triage(self, project: str, bead_id: str) -> BeadRecord: ...
@@ -419,6 +421,19 @@ def bead_in_store(checkout: Path, bead_id: str) -> BeadRecord | None:
         return BeadRecord.of(issue)
 
 
+def issues_in_store(checkout: Path) -> list[dict[str, Any]]:
+    """Evaluator wire dicts for every issue in the store ``checkout`` resolves to."""
+    from sase.bead.approved_launch import issue_to_evaluator_dict
+    from sase.bead.cli_common import bead_store_mutation
+
+    with bead_store_mutation(
+        cwd=checkout, no_push=True, mutation_origin="machine"
+    ) as mutation:
+        return [
+            issue_to_evaluator_dict(issue) for issue in mutation.project.list_issues()
+        ]
+
+
 def close_in_store(checkout: Path, bead_id: str, *, reason: str) -> BeadRecord:
     """Close one bead ``canceled`` with ``reason``; a closed bead is left as is."""
     from sase.bead.cli_common import bead_store_mutation
@@ -520,6 +535,15 @@ class SaseBeads:
             open_store=self._open_store,
         )
         return found
+
+    def issues(self, project: str) -> list[dict[str, Any]]:
+        listed: list[dict[str, Any]] = _in_project_store(
+            "bead_list",
+            project,
+            issues_in_store,
+            open_store=self._open_store,
+        )
+        return listed
 
     def close(self, project: str, bead_id: str, *, reason: str) -> BeadRecord:
         closed: BeadRecord = _in_project_store(
@@ -1154,6 +1178,7 @@ class FakeAdmission:
     refuse_writers: bool = False
     fail_next: dict[str, bool] = field(default_factory=dict)
     decisions: list[dict[str, Any]] | None = None
+    last_evaluate: dict[str, Any] | None = None
     _now: int = 0
 
     def _tick_now(self) -> int:
@@ -1283,7 +1308,12 @@ class FakeAdmission:
         tick_admitted: int = 0,
         snapshot: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        _ = (project_beads, launch_proofs, tick_admitted, snapshot)
+        self.last_evaluate = {
+            "project_beads": list(project_beads),
+            "launch_proofs": list(launch_proofs or []),
+            "tick_admitted": int(tick_admitted),
+            "snapshot": None if snapshot is None else dict(snapshot),
+        }
         self.calls.append(("evaluate",))
         if self.fail_next.pop("evaluate", False):
             raise SaseApiError("admission_evaluate", RuntimeError("injected"))
@@ -1411,6 +1441,7 @@ __all__ = [
     "draft_bead",
     "draft_in_store",
     "gate_state",
+    "issues_in_store",
     "machine_store",
     "ready_in_store",
     "validate_gate_spec",

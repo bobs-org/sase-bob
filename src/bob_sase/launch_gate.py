@@ -364,6 +364,7 @@ class LaunchDesk:
 
     def run_stage(self) -> Counter[str]:
         """One tick's pass; raises :class:`NotWriterError` on bob's pin."""
+        self._recover_grant_backed()
         self._revoke_due()
         authority = self.ledger.launch_authority()
         if authority == "approved":
@@ -404,6 +405,49 @@ class LaunchDesk:
                     reason=TRIAGE_REASON,
                 )
                 self.counts["revoked"] += 1
+
+    def _recover_grant_backed(self) -> None:
+        """Persist matching journal grants before eligibility, timeout, or close."""
+        if self.admission is None:
+            return
+        pending = [
+            request
+            for request in self.ledger.requests()
+            if request.grant_backed and not request.is_terminal
+        ]
+        if not pending:
+            return
+        snapshot = read_admission_status(self.admission)
+        if snapshot is None:
+            return
+        grants, _reservations, issue = journal_rows(snapshot)
+        if issue:
+            return
+        for request in pending:
+            self._apply_owned_grant(request, grants)
+
+    def _apply_owned_grant(
+        self, request: Request, grants: Sequence[Mapping[str, Any]]
+    ) -> Request | None:
+        """Persist a matching owned grant. ``None`` means this request defers."""
+        lookup = lookup_owned_grant(request, grants)
+        if lookup.conflict:
+            self.counts["deferred"] += 1
+            return None
+        if lookup.row is None:
+            return request
+        if lookup.row.get("state") not in GRANT_STATES:
+            self.counts["deferred"] += 1
+            return None
+        was_intent = request.grant_state == GRANT_INTENT
+        try:
+            updated = persist_owned_grant(self.ledger, request, lookup.row)
+        except (TypeError, LedgerError):
+            self.counts["deferred"] += 1
+            return None
+        if was_intent and updated.grant_state in ("granted", "admitted"):
+            self.counts["granted"] += 1
+        return updated
 
     def _revoke_grant_hold(self, request: Request) -> None:
         """Revoke the journal grant, then record ``revoked`` for triage.
@@ -476,6 +520,20 @@ class LaunchDesk:
         assert self.admission is not None
         bead_id = request.bead_id
         assert bead_id is not None
+        snapshot = read_admission_status(self.admission)
+        if snapshot is None:
+            self.counts["deferred"] += 1
+            return
+        grants, _reservations, issue = journal_rows(snapshot)
+        if issue:
+            self.counts["deferred"] += 1
+            return
+        recovered = self._apply_owned_grant(request, grants)
+        if recovered is None:
+            return
+        request = recovered
+        if request.grant_state in GRANT_STATES:
+            return
         try:
             reason = self.recheck(request, caps=False)
         except (BobCommandError, SaseApiError):
@@ -496,18 +554,19 @@ class LaunchDesk:
                 generation=request.generation,
             )
         except SaseApiError:
+            retry = read_admission_status(self.admission)
+            if retry is not None:
+                grants, _reservations, issue = journal_rows(retry)
+                if not issue:
+                    recovered = self._apply_owned_grant(self._fresh(request), grants)
+                    if recovered is None or recovered.grant_state in GRANT_STATES:
+                        return
             self.counts["deferred"] += 1
             return
-        if not _grant_matches(payload, request):
+        if not grant_matches_request(payload, request):
             self.counts["deferred"] += 1
             return
-        granted_at = _granted_at(payload.get("granted_at"))
-        self.ledger.annotate(
-            request.request_id,
-            expect=S.CLAIMED,
-            grant_state=str(payload["state"]),
-            granted_at=granted_at,
-        )
+        persist_owned_grant(self.ledger, request, payload)
         self.counts["granted"] += 1
 
     def _launch_approved(self) -> None:
@@ -914,8 +973,16 @@ def desired_note(request: Request) -> tuple[str, str | None] | None:
     return None
 
 
-def _grant_matches(payload: Mapping[str, Any], request: Request) -> bool:
-    """The journal row is this generation, this bridge, and a known state."""
+@dataclass(frozen=True)
+class OwnedGrantLookup:
+    """One request's journal grant: matching row, absent, or a conflict."""
+
+    row: Mapping[str, Any] | None = None
+    conflict: bool = False
+
+
+def grant_identity_matches(payload: Mapping[str, Any], request: Request) -> bool:
+    """The journal row names this generation, this bridge, and this request."""
     try:
         generation = int(payload.get("generation", 0))
     except (TypeError, ValueError):
@@ -927,8 +994,69 @@ def _grant_matches(payload: Mapping[str, Any], request: Request) -> bool:
         and generation == request.generation
         and payload.get("via") == ADMISSION_VIA
         and payload.get("by") == BRIDGE_BY
+    )
+
+
+def grant_matches_request(payload: Mapping[str, Any], request: Request) -> bool:
+    """The journal row is this generation, this bridge, and a known state."""
+    return (
+        grant_identity_matches(payload, request)
         and payload.get("state") in GRANT_STATES
     )
+
+
+def lookup_owned_grant(
+    request: Request, grants: Sequence[Mapping[str, Any]]
+) -> OwnedGrantLookup:
+    """Find this request's owned journal grant, or flag a conflicting row."""
+    found: Mapping[str, Any] | None = None
+    for row in grants:
+        if (
+            row.get("project") != request.destination.key
+            or row.get("request_id") != request.request_id
+        ):
+            continue
+        if not grant_identity_matches(row, request):
+            return OwnedGrantLookup(conflict=True)
+        found = row
+    return OwnedGrantLookup(row=found)
+
+
+def persist_owned_grant(
+    ledger: Ledger, request: Request, payload: Mapping[str, Any]
+) -> Request:
+    """Write the journal grant state and timestamp onto the matching local row."""
+    annotations: dict[str, object] = {"grant_state": str(payload["state"])}
+    granted_at = payload.get("granted_at")
+    if granted_at is not None:
+        annotations["granted_at"] = _granted_at(granted_at)
+    return ledger.annotate(request.request_id, expect=request.state, **annotations)
+
+
+def journal_rows(
+    status: Mapping[str, Any] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    """Split a status payload into grant and reservation rows, or a sanitized issue."""
+    if status is None:
+        return [], [], "core journal is unavailable"
+    grants, reservations = status.get("grants"), status.get("reservations")
+    if not isinstance(grants, list) or not isinstance(reservations, list):
+        return [], [], "core journal facts are unavailable"
+    if any(not isinstance(row, Mapping) for row in (*grants, *reservations)):
+        return [], [], "core journal facts are unavailable"
+    return [dict(row) for row in grants], [dict(row) for row in reservations], None
+
+
+def read_admission_status(api: Admission) -> Mapping[str, Any] | None:
+    try:
+        result = api.status()
+    except Exception:
+        return None
+    return result if isinstance(result, Mapping) else None
+
+
+def _grant_matches(payload: Mapping[str, Any], request: Request) -> bool:
+    return grant_matches_request(payload, request)
 
 
 def _granted_at(value: object) -> datetime:
@@ -1093,6 +1221,7 @@ __all__ = [
     "GateMember",
     "GateOutcome",
     "LaunchDesk",
+    "OwnedGrantLookup",
     "answer_gate",
     "batch_gate_id",
     "command_body",
@@ -1102,5 +1231,11 @@ __all__ = [
     "gate_notes",
     "gate_spec",
     "gate_title",
+    "grant_identity_matches",
+    "grant_matches_request",
+    "journal_rows",
+    "lookup_owned_grant",
+    "persist_owned_grant",
+    "read_admission_status",
     "run_gates",
 ]

@@ -45,14 +45,20 @@ from bob_sase.enforcement import (
     map_enforced_note,
 )
 from bob_sase.errors import BobCommandError, BobSaseError
-from bob_sase.intake import NotWriterError
+from bob_sase.intake import CHANGED, Directory, NotWriterError
 from bob_sase.launch import host_slug, read_agent_meta
 from bob_sase.launch_gate import (
     CLOSED_LANES,
     GRANT_STATES,
+    NOT_WRITER,
     QUEUED,
     TASK_CLOSED,
     GateBob,
+    LaunchDesk,
+    journal_rows,
+    lookup_owned_grant,
+    persist_owned_grant,
+    read_admission_status,
 )
 from bob_sase.ledger import (
     Clock,
@@ -76,6 +82,7 @@ from bob_sase.sase_api import (
     Gates,
     HostCompletionLookup,
     HostCompletionRecord,
+    Launcher,
     NamedAgentRecord,
     Notifier,
     SaseApiError,
@@ -179,6 +186,8 @@ class Harvest:
     notifier: Notifier
     host_completion: HostCompletionLookup | None = None
     admission: Admission | None = None
+    directory: Directory | None = None
+    launcher: Launcher | None = None
     support: EnforcementSupport | None = None
     counts: Counter[str] = field(default_factory=Counter)
     _tripped: bool = False
@@ -186,6 +195,7 @@ class Harvest:
 
     def run(self) -> Mapping[str, int]:
         self._notify_stale_refusals()
+        self._recover_owned_grants()
         self._grant_decisions = self._evaluate_waiting_grants()
         for request in self.ledger.requests():
             if request.is_terminal:
@@ -249,6 +259,38 @@ class Harvest:
 
         self._map_note(request, lookup, bead)
 
+    def _recover_owned_grants(self) -> None:
+        """Persist matching journal grants before close, evaluate, or drop."""
+        if self.admission is None:
+            return
+        pending = [
+            request
+            for request in self.ledger.requests()
+            if request.grant_backed and not request.is_terminal
+        ]
+        if not pending:
+            return
+        snapshot = read_admission_status(self.admission)
+        if snapshot is None:
+            return
+        grants, _reservations, issue = journal_rows(snapshot)
+        if issue:
+            return
+        for request in pending:
+            lookup = lookup_owned_grant(request, grants)
+            if lookup.conflict:
+                self.counts["deferred"] += 1
+                continue
+            if lookup.row is None:
+                continue
+            if lookup.row.get("state") not in GRANT_STATES:
+                self.counts["deferred"] += 1
+                continue
+            try:
+                persist_owned_grant(self.ledger, self._fresh(request), lookup.row)
+            except (TypeError, LedgerError):
+                self.counts["deferred"] += 1
+
     def _evaluate_waiting_grants(
         self,
     ) -> dict[tuple[str, str], dict[str, object]] | None:
@@ -265,24 +307,19 @@ class Harvest:
         if not waiting:
             return {}
         by_project: dict[str, list[dict[str, object]]] = {}
+        skipped: set[str] = set()
         proofs: list[dict[str, object]] = []
         for request in waiting:
             assert request.bead_id is not None
             project = request.destination.key
-            try:
-                bead = self.beads.bead(project, request.bead_id)
-            except SaseApiError:
-                return None
-            issues = by_project.setdefault(project, [])
-            if bead is not None:
-                issues.append(
-                    {
-                        "id": bead.id,
-                        "title": bead.title,
-                        "status": bead.status,
-                        "dependencies": [],
-                    }
-                )
+            if project in skipped:
+                continue
+            if project not in by_project:
+                try:
+                    by_project[project] = list(self.beads.issues(project))
+                except SaseApiError:
+                    skipped.add(project)
+                    continue
             lookup = self.agents.lookup(request.bead_id)
             proofs.append(
                 {
@@ -294,6 +331,10 @@ class Harvest:
                     "done_marker_exists": bool(lookup.agent and lookup.agent.is_done),
                 }
             )
+        if skipped and not by_project:
+            return None
+        if not by_project:
+            return {}
         project_beads = [
             {"project": project, "issues": issues}
             for project, issues in by_project.items()
@@ -311,7 +352,7 @@ class Harvest:
         for row in decisions:
             project = str(row.get("project", ""))
             request_id = str(row.get("request_id", ""))
-            if project and request_id:
+            if project and request_id and project not in skipped:
                 keyed[(project, request_id)] = dict(row)
         return keyed
 
@@ -357,6 +398,9 @@ class Harvest:
         if request.grant_state in ("retired", "revoked"):
             self.counts["deferred"] += 1
             return None
+        drifted = self._recheck_waiting_grant(request)
+        if drifted is not request:
+            return drifted
         if self._grant_decisions is None:
             self.counts["deferred"] += 1
             return None
@@ -380,6 +424,40 @@ class Harvest:
             return None
         self.counts["deferred"] += 1
         return None
+
+    def _recheck_waiting_grant(self, request: Request) -> Request | None:
+        """Withdraw on drift or closure. ``None`` means this tick is done."""
+        if self.directory is None or self.launcher is None:
+            return request
+        try:
+            reason = LaunchDesk(
+                ledger=self.ledger,
+                bob=self.bob,
+                directory=self.directory,
+                config=self.config,
+                beads=self.beads,
+                gates=self.gates,
+                launcher=self.launcher,
+                admission=self.admission,
+            ).recheck(request, caps=False)
+        except (BobCommandError, SaseApiError):
+            self.counts["deferred"] += 1
+            return None
+        if reason is None:
+            return request
+        if reason == TASK_CLOSED:
+            if not self._withdraw_grant(request):
+                return None
+            self._drop_closed(self._fresh(request))
+            return None
+        if reason == CHANGED:
+            if not self._withdraw_grant(request):
+                return None
+            request = self._fresh(request)
+        if reason in {CHANGED, NOT_WRITER}:
+            self._reflect_core_hold(request, reason)
+            return None
+        return request
 
     def _prove_grant_launch(
         self, request: Request, reservation: Mapping[str, object] | None
@@ -1030,6 +1108,8 @@ def run_harvest(
     host_completion: HostCompletionLookup | None = None,
     support: EnforcementSupport | None = None,
     admission: Admission | None = None,
+    directory: Directory | None = None,
+    launcher: Launcher | None = None,
 ) -> Mapping[str, int]:
     """One harvest pass; raises :class:`NotWriterError` on bob's writer pin."""
     return Harvest(
@@ -1043,6 +1123,8 @@ def run_harvest(
         host_completion=host_completion,
         support=support,
         admission=admission,
+        directory=directory,
+        launcher=launcher,
     ).run()
 
 

@@ -202,6 +202,8 @@ def _harvest_stage(ctx: TickContext) -> Mapping[str, int]:
         notifier=ctx.notifier,
         host_completion=ctx.host_completion,
         admission=ctx.admission,
+        directory=ctx.directory,
+        launcher=ctx.launcher,
     )
 
 

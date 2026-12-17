@@ -408,6 +408,7 @@ def test_a_bead_op_failure_is_wrapped_without_its_message() -> None:
     beads = SaseBeads(open_store=broken)
     for call, code in (
         (lambda: beads.bead("p", "b-1"), "bead_show:RuntimeError"),
+        (lambda: beads.issues("p"), "bead_list:RuntimeError"),
         (lambda: beads.close("p", "b-1", reason="r"), "bead_close:RuntimeError"),
         (lambda: beads.hand_to_triage("p", "b-1"), "bead_ready:RuntimeError"),
     ):

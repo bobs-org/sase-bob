@@ -5,10 +5,17 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from bob_sase.launch_gate import (
+    grant_identity_matches,
+    journal_rows,
+    persist_owned_grant,
+    read_admission_status,
+)
 from bob_sase.ledger import (
     LAUNCH_ROLLBACK_KEY,
     Ledger,
     LedgerBusyError,
+    LedgerError,
     LedgerState,
     open_ledger,
 )
@@ -129,7 +136,7 @@ def _revert_result(
     if initial_status is None:
         facts.update(status="busy", detail="core journal is unavailable")
         return facts
-    rows, reservations, issue = _snapshot_rows(initial_status)
+    rows, reservations, issue = journal_rows(initial_status)
     if issue:
         facts.update(status="busy", detail=issue)
         return facts
@@ -158,15 +165,18 @@ def _revert_result(
         key = (request.destination.key, request.request_id)
         journal_row = by_key.get(key)
         if request.grant_state is None:
-            if journal_row is not None and (
-                journal_row.get("via") != ADMISSION_VIA
-                or journal_row.get("by") != BRIDGE_BY
-            ):
-                facts.update(
-                    status="busy",
-                    detail="journal grant conflicts with a local request",
-                )
-                return facts
+            if journal_row is not None:
+                if (
+                    journal_row.get("via") != ADMISSION_VIA
+                    or journal_row.get("by") != BRIDGE_BY
+                    or not grant_identity_matches(journal_row, request)
+                ):
+                    facts.update(
+                        status="busy",
+                        detail="journal grant conflicts with a local request",
+                    )
+                    return facts
+                continue
             reservation = reservations_by_key.get(key)
             if reservation is not None:
                 facts.update(
@@ -212,10 +222,19 @@ def _revert_result(
 
     revoked_keys: set[tuple[str, str]] = set()
     consumed_keys: set[tuple[str, str]] = set()
+    to_clear: list[str] = []
 
     def record_progress() -> None:
         facts["revoked"] = len(revoked_keys)
         facts["consumed"] = len(consumed_keys)
+
+    def restore_launched(row: Mapping[str, Any], request: Any) -> bool:
+        try:
+            persist_owned_grant(ledger, request, row)
+        except (TypeError, LedgerError):
+            facts.update(status="busy", detail="journal grant identity conflicts")
+            return False
+        return True
 
     for row, request in owned:
         key = (row["project"], row["request_id"])
@@ -247,10 +266,12 @@ def _revert_result(
                 return facts
             revoked_keys.add(key)
             record_progress()
-            _clear_revoked_local(ledger, request)
+            to_clear.append(request.request_id)
             continue
         if state == "retired":
             if reservation_state == "launched":
+                if not restore_launched(row, request):
+                    return facts
                 consumed_keys.add(key)
                 record_progress()
             elif reservation is not None and reservation_state != "released":
@@ -266,6 +287,8 @@ def _revert_result(
 
         if reservation_state == "launched":
             # Core only marks this after launch proof. Harvest owns its return.
+            if not restore_launched(row, request):
+                return facts
             consumed_keys.add(key)
             record_progress()
             continue
@@ -282,8 +305,8 @@ def _revert_result(
 
         revoked = _revoke_one(api, row)
         if revoked is None:
-            current = _read_status(api)
-            current_rows, current_reservations, issue = _snapshot_rows(current)
+            current = read_admission_status(api)
+            current_rows, current_reservations, issue = journal_rows(current)
             if issue:
                 facts.update(status="busy", detail="core journal is unavailable")
                 return facts
@@ -331,12 +354,12 @@ def _revert_result(
                 return facts
         revoked_keys.add(key)
         record_progress()
-        _clear_revoked_local(ledger, request)
+        to_clear.append(request.request_id)
 
     # Confirm from a fresh journal read immediately before the atomic authority
     # commit. A concurrent reservation or a missed grant keeps the fence active.
-    final_status = _read_status(api)
-    final_rows, final_reservations, issue = _snapshot_rows(final_status)
+    final_status = read_admission_status(api)
+    final_rows, final_reservations, issue = journal_rows(final_status)
     if issue:
         facts.update(status="busy", detail="core journal is unavailable")
         return facts
@@ -363,6 +386,8 @@ def _revert_result(
         state = row.get("state")
         if state in _ACTIVE_GRANT_STATES:
             if reservation_state == "launched":
+                if not restore_launched(row, request):
+                    return facts
                 consumed_keys.add(key)
                 record_progress()
             else:
@@ -389,6 +414,8 @@ def _revert_result(
                 return facts
         elif state == "retired":
             if reservation_state == "launched":
+                if not restore_launched(row, request):
+                    return facts
                 consumed_keys.add(key)
                 record_progress()
             elif reservation is not None and reservation_state != "released":
@@ -400,6 +427,17 @@ def _revert_result(
         else:
             facts.update(status="busy", detail="journal grant state is unknown")
             return facts
+
+    # Local grant fields stay until this fenced transaction commits, so a
+    # partial revert can replay without treating a cleared row as a conflict.
+    seen_clear: set[str] = set()
+    for request_id in to_clear:
+        if request_id in seen_clear:
+            continue
+        seen_clear.add(request_id)
+        found = ledger.request(request_id)
+        if found is not None:
+            _clear_revoked_local(ledger, found)
 
     # No new gate can be staged until this transaction both changes authority
     # and removes the rollback fence.
@@ -416,12 +454,16 @@ def _revert_result(
 
 
 def _drain_counts(ledger: Ledger) -> tuple[int, int]:
-    gated = ledger.requests(S.GATED)
+    tracked = [
+        request
+        for request in ledger.requests()
+        if request.state is S.GATED or request.gate_state == "pending"
+    ]
     gate_ids = {
         request.gate_request_id
         if request.gate_request_id
         else f"missing:{request.request_id}"
-        for request in gated
+        for request in tracked
     }
     unsubmitted = sum(
         request.launch_submitted_at is None for request in ledger.requests(S.LAUNCHING)
@@ -465,19 +507,6 @@ def _precondition_blockers(facts: Mapping[str, Any]) -> list[str]:
     elif facts.get("core_paused"):
         blockers.append("core is paused")
     return blockers
-
-
-def _snapshot_rows(
-    status: Mapping[str, Any] | None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
-    if status is None:
-        return [], [], "core journal is unavailable"
-    grants, reservations = status.get("grants"), status.get("reservations")
-    if not isinstance(grants, list) or not isinstance(reservations, list):
-        return [], [], "core journal facts are unavailable"
-    if any(not isinstance(row, Mapping) for row in (*grants, *reservations)):
-        return [], [], "core journal facts are unavailable"
-    return [dict(row) for row in grants], [dict(row) for row in reservations], None
 
 
 def _owned_request(ledger: Ledger, grant: Mapping[str, Any]) -> tuple[Any, str | None]:
@@ -527,14 +556,6 @@ def _revoke_one(api: Admission, grant: Mapping[str, Any]) -> Mapping[str, Any] |
         return api.revoke(str(grant["project"]), str(grant["request_id"]))
     except Exception:
         return None
-
-
-def _read_status(api: Admission) -> Mapping[str, Any] | None:
-    try:
-        result = api.status()
-    except Exception:
-        return None
-    return result if isinstance(result, Mapping) else None
 
 
 def _clear_ungranted_intent(ledger: Ledger, request: Any) -> None:
