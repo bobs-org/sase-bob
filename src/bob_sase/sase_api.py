@@ -990,8 +990,12 @@ class SaseNotifier:
             tags=["bob-dispatch"],
             dedup_key=key,
         )
+        # The Rust store refuses a dedup_key without a plus-one note, even on
+        # the create branch. The title is bridge-owned (bead ID + static
+        # reason), never vault text, so it is a safe nonempty note.
+        plus_one_note = title.strip() or key.strip() or NOTIFY_SENDER
         try:
-            upsert_notification(notification)
+            upsert_notification(notification, plus_one_note=plus_one_note)
         except Exception as exc:
             raise SaseApiError("notify", exc) from exc
 

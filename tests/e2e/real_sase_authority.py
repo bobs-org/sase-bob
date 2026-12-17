@@ -387,10 +387,28 @@ def _require_ok(payload: Mapping[str, Any], *, action: str) -> None:
         raise AssertionError(f"handoff {action} was not ok: {payload}")
 
 
+def _assert_ordered_submits(world: RealSaseWorld, expected_beads: list[str]) -> None:
+    attempts = list(world.submit_attempts)
+    actual = [(row.get("project"), row.get("bead_id")) for row in attempts]
+    want = [(world.project.key, bead_id) for bead_id in expected_beads]
+    if actual != want:
+        raise AssertionError(f"ordered submits {actual} != {want}")
+    # Map each bead back to its request ID to prove one launch per request.
+    by_bead = {r.bead_id: r.request_id for r in world.requests() if r.bead_id}
+    for row in attempts:
+        bead_id = str(row.get("bead_id"))
+        if bead_id not in by_bead:
+            raise AssertionError(f"submit {row} has no owning request")
+
+
 def scenario_answer_apply(world: RealSaseWorld) -> dict[str, Any]:
     request = reach_pending_gate(world)
     check_pending = handoff_cli(world, "check")
+    if check_pending.get("_exit") != 0:
+        raise AssertionError(f"check exit {check_pending}")
     apply_pending = handoff_cli(world, "apply")
+    if apply_pending.get("_exit") != 0:
+        raise AssertionError(f"apply exit {apply_pending}")
     if apply_pending.get("status") != "busy":
         raise AssertionError(f"pending apply was not busy: {apply_pending}")
     if apply_pending.get("authority") != "gate":
@@ -410,20 +428,31 @@ def scenario_answer_apply(world: RealSaseWorld) -> dict[str, Any]:
     submits_after_answer = list(world.submit_attempts)
     if len(submits_after_answer) != 1:
         raise AssertionError(f"expected one gate submit, got {submits_after_answer}")
+    _assert_ordered_submits(world, [str(request.bead_id)])
     check_drained = handoff_cli(world, "check")
+    if check_drained.get("_exit") != 0:
+        raise AssertionError(f"drained check exit {check_drained}")
     if check_drained.get("pending_gates") != 0 or check_drained.get("unsubmitted") != 0:
         raise AssertionError(f"drain did not clear: {check_drained}")
 
     enabled = enable_approved_launch(world)
     check_ready = handoff_cli(world, "check")
+    if check_ready.get("_exit") != 0:
+        raise AssertionError(f"ready check exit {check_ready}")
+    if check_ready.get("status") != "ok":
+        raise AssertionError(f"ready check was not ok: {check_ready}")
     applied = handoff_cli(world, "apply")
     _require_ok(applied, action="apply")
+    if applied.get("_exit") != 0:
+        raise AssertionError(f"apply exit {applied}")
     if applied.get("authority") != "approved":
         raise AssertionError(f"apply did not switch: {applied}")
     repeated = handoff_cli(world, "apply")
     _require_ok(repeated, action="apply")
     if repeated.get("authority") != "approved":
         raise AssertionError(f"replayed apply lost authority: {repeated}")
+    # Repeated apply and the later refused stale gate must not add submits.
+    _assert_ordered_submits(world, [str(request.bead_id)])
     return {
         "gate_id": request.gate_request_id,
         "first_request": request_summary(world.request()),
@@ -506,13 +535,34 @@ def scenario_grant_admission(world: RealSaseWorld) -> dict[str, Any]:
     outcome = world.answer_launch(first.gate_request_id)
     if outcome.status != "ok":
         raise AssertionError(f"Launch answer failed: {outcome.to_json()}")
+    _assert_ordered_submits(world, [str(first.bead_id)])
     enable_approved_launch(world)
     applied = handoff_cli(world, "apply")
     _require_ok(applied, action="apply")
+    if applied.get("_exit") != 0:
+        raise AssertionError(f"apply exit {applied}")
     first_bead = first.bead_id
     if not first_bead:
         raise AssertionError("gate-launched request has no bead")
     set_bead_in_progress(world, first_bead)
+    # Real grant replay for the gate-launched request: exact retry must not
+    # collide, and status alone never proves it.
+    first_grant = SaseAdmission().grant(
+        project=first.destination.key,
+        bead_id=str(first_bead),
+        request_id=first.request_id,
+        generation=int(first.generation),
+    )
+    first_replay = SaseAdmission().grant(
+        project=first.destination.key,
+        bead_id=str(first_bead),
+        request_id=first.request_id,
+        generation=int(first.generation),
+    )
+    if not first_grant or not first_replay:
+        raise AssertionError(f"first grant replay failed: {first_grant}")
+    if first_grant.get("request_id") != first.request_id:
+        raise AssertionError(f"first grant mismatch: {first_grant}")
 
     second = grant_next_request(world, SECOND_TITLE, SECOND_BLOCK)
     if _pending_gates(world):
@@ -523,6 +573,35 @@ def scenario_grant_admission(world: RealSaseWorld) -> dict[str, Any]:
         raise AssertionError(f"status --json failed: {status_cli}")
     if dry_run["exit"] != 0:
         raise AssertionError(f"dry-run failed: {dry_run}")
+    # Nonempty matching dry-run decision for the second request.
+    dry_payload = dry_run["payload"]
+    decisions = (
+        dry_payload
+        if isinstance(dry_payload, list)
+        else (dry_payload.get("decisions") if isinstance(dry_payload, dict) else None)
+    )
+    if not isinstance(decisions, list) or not decisions:
+        # Fall back to raw stdout JSON when the CLI wraps the list.
+        import json as _json
+
+        try:
+            raw = _json.loads(dry_run["stdout"])
+        except Exception:
+            raw = None
+        decisions = (
+            raw
+            if isinstance(raw, list)
+            else (raw.get("decisions") if isinstance(raw, dict) else decisions)
+        )
+    if not isinstance(decisions, list) or not decisions:
+        raise AssertionError(f"dry-run has no decisions: {dry_payload}")
+    if not any(
+        isinstance(row, dict) and row.get("request_id") == second.request_id
+        for row in decisions
+    ):
+        raise AssertionError(
+            f"dry-run omits second request {second.request_id}: {decisions}"
+        )
     snapshot = journal_status()
     cli_snapshot = status_cli["payload"]
     day = new_york_day()
@@ -554,7 +633,31 @@ def scenario_grant_admission(world: RealSaseWorld) -> dict[str, Any]:
         raise AssertionError(
             f"admission submits were {new_submits}, expected only {second.bead_id}"
         )
+    # Persisted proc acknowledgement and submitted reservation for the second.
+    proc_ack = new_submits[0].get("proc_id")
+    if not proc_ack:
+        raise AssertionError(f"second submit lacks proc ack: {new_submits[0]}")
+    submitted_res = SaseAdmission().reservation(
+        second.destination.key, second.request_id
+    )
+    if submitted_res is None or submitted_res.get("state") not in {
+        "submitted",
+        "reserved",
+        "launched",
+    }:
+        raise AssertionError(f"second reservation not submitted: {submitted_res}")
+    # Admission-time New York daily count must be nonzero and agree.
+    post_snapshot = journal_status()
+    post_cli = approved_launch_cli(world, "status", "--json")
+    if post_cli["exit"] != 0 or not isinstance(post_cli["payload"], dict):
+        raise AssertionError(f"post-admit status failed: {post_cli}")
+    if daily_count(post_cli["payload"], day) != daily_count(post_snapshot, day):
+        raise AssertionError("post-admit daily_counts drifted")
+    if daily_count(post_snapshot, day) <= 0:
+        raise AssertionError(f"post-admit daily count is empty: {post_snapshot}")
 
+    # Worker proof for the second, then real bridge + TaskTriage passes again.
+    set_bead_in_progress(world, str(second.bead_id))
     replay_ticks = [world.tick().to_json(), world.tick().to_json()]
     replay_admit = run_admission(world)
     final_submits = list(world.submit_attempts)
@@ -562,10 +665,11 @@ def scenario_grant_admission(world: RealSaseWorld) -> dict[str, Any]:
     for attempt in final_submits:
         bead_id = str(attempt["bead_id"])
         by_bead[bead_id] = by_bead.get(bead_id, 0) + 1
-    if by_bead.get(first_bead, 0) != 1:
+    if by_bead.get(str(first_bead), 0) != 1:
         raise AssertionError(f"gate-launched bead was submitted twice: {final_submits}")
     if by_bead.get(str(second.bead_id), 0) != 1:
         raise AssertionError(f"granted bead was not submitted once: {final_submits}")
+    _assert_ordered_submits(world, [str(first_bead), str(second.bead_id)])
 
     reservation = SaseAdmission().reservation(second.destination.key, second.request_id)
     return {
@@ -623,6 +727,9 @@ def _continue_after_interrupt(world: RealSaseWorld, expected: str) -> dict[str, 
     for attempt in world.submit_attempts:
         bead_id = str(attempt["bead_id"])
         by_bead[bead_id] = by_bead.get(bead_id, 0) + 1
+    # Exact ordered attempts by project and bead mapped to request IDs.
+    first_bead = str(world.requests()[0].bead_id or "")
+    _assert_ordered_submits(world, [first_bead, str(second.bead_id)])
     return {
         "surviving_authority": authority,
         "apply": applied,
@@ -666,6 +773,10 @@ def scenario_lost_ack(world: RealSaseWorld) -> dict[str, Any]:
     launched = SaseAdmission().reservation(second.destination.key, second.request_id)
     if launched is None or launched.get("state") != "launched":
         raise AssertionError(f"observed proof did not mark launched: {launched}")
+    # Replay after lost-ack resolution must not submit again.
+    after_proof = run_admission(world)
+    if list(world.submit_attempts) != after_lost:
+        raise AssertionError("post-proof admission submitted again")
     return {
         "apply": applied,
         "second_request": request_summary(second),
@@ -674,6 +785,7 @@ def scenario_lost_ack(world: RealSaseWorld) -> dict[str, Any]:
         "replay_before_proof": replay,
         "proven": proven,
         "reservation_after_proof": launched,
+        "replay_after_proof": after_proof,
         "submit_attempts": list(world.submit_attempts),
         "requests": requests_report(world),
     }
@@ -716,6 +828,8 @@ def scenario_rollback(world: RealSaseWorld) -> dict[str, Any]:
     _require_ok(reverted, action="revert")
     if reverted.get("authority") != "gate":
         raise AssertionError(f"revert did not restore gate: {reverted}")
+    if reverted.get("_exit") != 0:
+        raise AssertionError(f"revert exit {reverted}")
     disabled = disable_approved_launch(world)
     outstanding_grant = next(
         (
@@ -725,10 +839,17 @@ def scenario_rollback(world: RealSaseWorld) -> dict[str, Any]:
         ),
         None,
     )
+    # The consumed launch must survive rollback as launched.
+    survived = SaseAdmission().reservation(
+        consumed.destination.key, consumed.request_id
+    )
+    if survived is None or survived.get("state") != "launched":
+        raise AssertionError(f"consumed launch did not survive rollback: {survived}")
     return {
         "apply": applied,
         "consumed_request": request_summary(consumed),
         "consumed_reservation": consumed_reservation,
+        "consumed_after_rollback": survived,
         "outstanding_request": request_summary(outstanding),
         "admission": admitted,
         "proven": proven,

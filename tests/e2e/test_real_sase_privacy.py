@@ -46,10 +46,13 @@ def test_real_privacy_sentinels_cover_return_redo_grants_and_logs(
     assert report["handoff_apply"] == "ok"
     assert report["dry_run_exit"] == 0
     assert report["status_exit"] == 0
+    assert report["dry_run_decisions"] >= 1
+    assert report["admission_counters"] is not None
+    assert report["reservation_state"] in {"reserved", "submitted", "launched"}
     assert report["granted_state"] in {"granted", "admitted"}
     assert report["surfaces_scanned"] >= 4
     assert report["negative_control"] == [f"negative.control: {SENTINEL_NOTE}"]
-    assert report["cli_call_count"] >= 1
+    assert report["cli_call_count"] >= 3
     for path in report["resolved_paths"]:
         assert Path(path).resolve().is_relative_to(world)
     assert Path(report["source_modules"]["binding"]).is_file()

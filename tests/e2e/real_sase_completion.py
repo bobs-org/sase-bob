@@ -92,11 +92,16 @@ def materialize_enforced_completion(
     now = _time.time()
     run_id = f"e2e-completion-{timestamp}"
     if finalizer_status == "failed":
+        failed_instances = [
+            {"instance_id": str(entry.get("instance_id")), "status": "failed"}
+            for entry in entries
+            if isinstance(entry, dict) and entry.get("instance_id")
+        ]
+        if not failed_instances:
+            raise AssertionError(f"sealed plan has no instance IDs: {plan}")
         result: dict[str, Any] = {
             "status": "failed",
-            "instances": [
-                {"instance_id": "lint", "status": "failed"},
-            ],
+            "instances": failed_instances,
         }
     elif finalizer_status == "success":
         result = {
@@ -273,31 +278,76 @@ def _ledger_summary(suite: Any, request_id: str) -> dict[str, Any]:
 
 
 def _trip_facts(suite: Any) -> dict[str, Any]:
+    import sqlite3
+
+    from bob_sase.ledger.rows import ledger_path
+
     ledger = suite.peek()
     try:
         trip = ledger.active_trip()
-        if trip is None:
-            return {"active": False, "reason": None}
-        return {"active": True, "reason": trip.reason}
+        active = trip is not None
+        reason = trip.reason if trip is not None else None
     finally:
         ledger.close()
+    # Inspect the entire trips history, including cleared trips: a false
+    # Review must never appear even transiently.
+    db = ledger_path(suite.env)
+    try:
+        conn = sqlite3.connect(db)
+        try:
+            rows = conn.execute(
+                "SELECT id, reason, cleared_at FROM trips ORDER BY id"
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception as exc:
+        raise AssertionError(f"trip history unreadable: {exc}") from exc
+    history = [{"id": row[0], "reason": row[1], "cleared_at": row[2]} for row in rows]
+    for row in history:
+        if row["reason"] == "false Review":
+            raise AssertionError(f"false-Review trip in history: {row}")
+    return {"active": active, "reason": reason, "history": history}
 
 
 def _notifications(suite: Any) -> list[dict[str, Any]]:
-    try:
-        from sase.notifications.store import load_notifications
+    from sase.notifications.store import load_notifications
 
+    try:
         items = load_notifications(include_dismissed=True)
-        return [
+    except Exception as exc:
+        raise AssertionError(f"notification store unreadable: {exc}") from exc
+    out: list[dict[str, Any]] = []
+    for n in items:
+        if getattr(n, "sender", None) != "bob-dispatch":
+            continue
+        out.append(
             {
+                "sender": getattr(n, "sender", None),
                 "dedup_key": getattr(n, "dedup_key", None),
                 "notes": list(getattr(n, "notes", []) or []),
+                "plus_one_count": len(getattr(n, "plus_ones", []) or []),
             }
-            for n in items
-            if "bob-dispatch" in list(getattr(n, "tags", []) or [])
-        ]
-    except Exception:
-        return []
+        )
+    return out
+
+
+def _assert_failure_notification(
+    suite: Any, request_id: str, *, reason: str
+) -> list[dict[str, Any]]:
+    items = _notifications(suite)
+    key = f"launch_failed:{request_id}"
+    matching = [n for n in items if n.get("dedup_key") == key]
+    if len(matching) != 1:
+        raise AssertionError(
+            f"want one launch_failed notification for {request_id}, "
+            f"got {len(matching)} in {items}"
+        )
+    notes = matching[0].get("notes") or []
+    if not any(reason in str(note) for note in notes):
+        raise AssertionError(
+            f"failure notice omits safe reason {reason!r}: {matching[0]}"
+        )
+    return items
 
 
 def run_completion_failure_proofs(suite: Any) -> dict[str, Any]:
@@ -336,19 +386,50 @@ def run_completion_failure_proofs(suite: Any) -> dict[str, Any]:
         raise AssertionError(f"failed bead ledger is {ledger_first}, want failed")
     if ledger_first["reason"] != "finalizer failed":
         raise AssertionError(f"failed reason is {ledger_first['reason']!r}")
-    note_text = ""
-    try:
-        note_text = suite.agent_note_text(first_bead)
-    except AssertionError:
-        note_text = ""
-    # The note file holds Bob JSON; the state line must be Failed, never Review.
-    if "Review" in note_text and "Failed" not in note_text:
+    # No missing-note fallback: a Failed mapping must write its note.
+    note_text = suite.agent_note_text(first_bead)
+    # Reject any Review, even transiently before Failed.
+    if "Review" in note_text:
+        raise AssertionError(f"failed bead reached Review: {note_text[-500:]}")
+    if "Failed" not in note_text:
+        raise AssertionError(f"failed note is not Failed: {note_text[-500:]}")
+    # Every recorded Bob update for the failing bead must avoid Review, and
+    # the final show_agent state must be Failed with reason and timeline.
+    for entry in suite.bob_calls:
+        payload = entry.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        agent_payload = payload.get("agent_note")
+        if isinstance(agent_payload, dict):
+            if str(agent_payload.get("stem") or "") != first_bead:
+                continue
+            state = str(agent_payload.get("state") or "")
+            if state.lower().startswith("review"):
+                raise AssertionError(
+                    f"Bob update reached {state} for failing {first_bead}"
+                )
+        else:
+            text = str(entry.get("stdout") or "")
+            if first_bead in text and "Review" in text:
+                raise AssertionError(
+                    f"Bob output reached Review for failing {first_bead}"
+                )
+    final_note = suite.bob().show_agent(first_bead)
+    if final_note.state != "failed":
         raise AssertionError(
-            f"failed bead reached transient Review: {note_text[-500:]}"
+            f"final show_agent is {final_note.state}, want failed: {final_note.raw}"
         )
+    if (final_note.raw.get("reason") or "") != "finalizer failed":
+        raise AssertionError(
+            f"final reason is {final_note.raw.get('reason')!r}, want 'finalizer failed'"
+        )
+    timeline = final_note.raw.get("timeline")
+    if not isinstance(timeline, list) or not timeline:
+        raise AssertionError(f"failing {first_bead} has no Bob timeline")
     trip = _trip_facts(suite)
-    if trip["active"] and trip["reason"] == "false Review":
-        raise AssertionError("false-Review trip fired on a Failed mapping")
+    notifications = _assert_failure_notification(
+        suite, first_request.request_id, reason="finalizer failed"
+    )
 
     # Positive control: same return shape, settled finalizers -> Review.
     second_title = "Water the ferns second control"
@@ -380,18 +461,32 @@ def run_completion_failure_proofs(suite: Any) -> dict[str, Any]:
     ledger_second = _ledger_summary(suite, second_request.request_id)
     if ledger_second["state"] != "review":
         raise AssertionError(f"positive control ledger is {ledger_second}, want review")
-    try:
-        second_note = suite.agent_note_text(second_bead)
-    except AssertionError as exc:
-        raise AssertionError(f"positive control has no agent note: {exc}") from exc
+    second_note = suite.agent_note_text(second_bead)
     if "Review" not in second_note:
         raise AssertionError(
             f"positive control note is not Review: {second_note[-500:]}"
         )
     if COMPLETION_EVIDENCE not in second_note:
         raise AssertionError("positive control dropped the return evidence")
-    if COMPLETION_SUMMARY not in second_note and "Pictures copy" not in second_note:
-        raise AssertionError("positive control dropped the return summary")
+    if COMPLETION_SUMMARY not in second_note:
+        raise AssertionError("positive control dropped the exact return summary")
+    if COMPLETION_VERIFY not in second_note:
+        raise AssertionError("positive control dropped the exact return verify")
+    settled_show = suite.bob().show_agent(second_bead)
+    if settled_show.summary != COMPLETION_SUMMARY:
+        raise AssertionError(
+            f"settled show_agent summary {settled_show.summary!r} "
+            f"!= {COMPLETION_SUMMARY!r}"
+        )
+    if settled_show.verify != COMPLETION_VERIFY:
+        raise AssertionError(
+            f"settled show_agent verify {settled_show.verify!r} "
+            f"!= {COMPLETION_VERIFY!r}"
+        )
+    if COMPLETION_EVIDENCE not in settled_show.evidence_items:
+        raise AssertionError(
+            f"settled show_agent lost evidence: {settled_show.evidence_items}"
+        )
 
     suite.assert_paths_isolated()
     return {
@@ -411,7 +506,7 @@ def run_completion_failure_proofs(suite: Any) -> dict[str, Any]:
             "note_tail": second_note[-500:],
         },
         "submit_attempts": list(suite.submit_attempts),
-        "notifications": _notifications(suite),
+        "notifications": notifications,
         "redo_export": {
             "project_key": str(gate["project_key"]),
             "bead_id": second_bead,
@@ -438,7 +533,15 @@ def run_legacy_compatibility_proofs(suite: Any) -> dict[str, Any]:
 
     # Switch enforcement while the legacy generation is in flight, then do the
     # authority handoff so the new generation is approved-path stamped.
+    # Reopen in a fresh driver view after the config change so both stamps
+    # must survive a restart.
     suite._write_effective_config(enforcement=True)
+    suite.reopen()
+    reopened_legacy = suite.request()
+    if reopened_legacy.enforced:
+        raise AssertionError("legacy stamp did not survive reopen")
+    if str(reopened_legacy.bead_id) != legacy_bead:
+        raise AssertionError("reopen lost the legacy bead link")
     from e2e.real_sase_authority import enable_approved_launch, handoff_cli
 
     enabled = enable_approved_launch(suite)
@@ -463,14 +566,15 @@ def run_legacy_compatibility_proofs(suite: Any) -> dict[str, Any]:
         raise AssertionError(f"legacy ledger is {ledger_legacy}, want review")
     if ledger_legacy["enforced"]:
         raise AssertionError("legacy generation lost its unenforced stamp")
-    try:
-        legacy_note = suite.agent_note_text(legacy_bead)
-    except AssertionError as exc:
-        raise AssertionError(f"legacy agent note missing: {exc}") from exc
+    legacy_note = suite.agent_note_text(legacy_bead)
     if "Review" not in legacy_note:
         raise AssertionError(f"legacy note is not Review: {legacy_note[-500:]}")
     if list(suite.submit_attempts) != submits_after_answer:
         raise AssertionError("legacy ticks submitted again after proof")
+    # Both stored stamps: legacy unenforced, and the suite still enforces new
+    # generations after the switch.
+    if suite.request().enforced:
+        raise AssertionError("legacy request gained an enforced stamp")
 
     # Fresh generation under the new settings is stamped enforced and strict:
     # a settled host without a stored return must Fail, not best-effort Review.
@@ -492,9 +596,42 @@ def run_legacy_compatibility_proofs(suite: Any) -> dict[str, Any]:
     if not fresh_request.enforced:
         raise AssertionError("fresh generation is not stamped enforced")
     fresh_bead = str(fresh_request.bead_id)
+    # Verify the fresh bead carries the enforced close stamp.
+    fresh_read = suite.cli(
+        "bead",
+        "read",
+        fresh_bead,
+        "-r",
+        "Verify fresh enforced stamp",
+        "--format",
+        "json",
+        cwd=project_root,
+        check=True,
+    )
+    try:
+        fresh_payload = json.loads(fresh_read.stdout)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"fresh bead read is not JSON: {exc}") from exc
+    fresh_issue = fresh_payload.get("issue", fresh_payload)
+    if not isinstance(fresh_issue, dict) or not fresh_issue.get(
+        "close_requires_return"
+    ):
+        raise AssertionError(f"fresh bead {fresh_bead} is not stamped enforced")
+    # Exercise real admission before pickup of the fresh approved worker.
+    from e2e.real_sase_authority import run_admission
+
+    run_admission(suite)
     pickup_worker_with_lifecycle(suite, fresh_bead)
-    # Intentionally no bead return: strict harvest must Fail with no-return.
-    suite.cli("bead", "close", fresh_bead, cwd=project_root)
+    # Explicit fresh close refusal: no stored return, so close must refuse.
+    refused = suite.cli("bead", "close", fresh_bead, cwd=project_root)
+    if refused.returncode != 2:
+        raise AssertionError(
+            f"fresh close exited {refused.returncode}, want 2: {refused.stderr.strip()}"
+        )
+    if f"sase bead return {fresh_bead}" not in refused.stderr:
+        raise AssertionError(
+            f"fresh close refusal omits the return command: {refused.stderr.strip()}"
+        )
     fresh_shape = materialize_enforced_completion(
         suite, fresh_bead, timestamp=_timestamp(12), finalizer_status="success"
     )

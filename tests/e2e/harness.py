@@ -821,6 +821,9 @@ class Suite:
                     blobs.append((f"log:{path.name}", path.read_text(errors="replace")))
         for i, entry in enumerate(self.bob_calls):
             if skip_bob_argv(entry.get("argv")):
+                # Vault requests readback is a vault input, but its stderr
+                # is still a SASE output surface and must be scanned.
+                blobs.append((f"bob[{i}].stderr", str(entry.get("stderr") or "")))
                 continue
             payload = entry.get("payload")
             if isinstance(payload, dict):

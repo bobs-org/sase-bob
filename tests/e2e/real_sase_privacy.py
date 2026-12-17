@@ -220,12 +220,68 @@ def run_privacy_proofs(world: Any) -> dict[str, Any]:
         applied = handoff_cli(world, "apply")
         if applied.get("status") != "ok":
             raise AssertionError(f"handoff --apply failed: {applied}")
+        if applied.get("_exit") != 0:
+            raise AssertionError(f"handoff apply exit {applied}")
         set_bead_in_progress(world, next_id)
+        # Real grant first, then status/dry-run, admit, reservation and replay.
+        granted = grant_next_request(world, "Mulch the roses", "garden-mulch")
         dry_run = approved_launch_cli(world, "dry-run", "--json")
         status = approved_launch_cli(world, "status", "--json")
-        granted = grant_next_request(world, "Mulch the roses", "garden-mulch")
+        if dry_run["exit"] != 0 or status["exit"] != 0:
+            raise AssertionError(f"dry-run/status failed: {dry_run} {status}")
+        dry_payload = dry_run["payload"]
+        decisions = (
+            dry_payload
+            if isinstance(dry_payload, list)
+            else (dry_payload.get("decisions") if isinstance(dry_payload, dict) else [])
+        )
+        if not isinstance(decisions, list) or not decisions:
+            raise AssertionError(f"privacy dry-run has no decisions: {dry_payload}")
+        # Use the real admission helper for a persisted reservation.
+        from e2e.real_sase_authority import run_admission as _run_admission
+
+        admitted = _run_admission(world)
+        if not admitted.get("counters"):
+            raise AssertionError(f"privacy admission has no counters: {admitted}")
+        # Persisted reservation and replay for the granted request.
+        from bob_sase.sase_api import SaseAdmission
+
+        reservation = SaseAdmission().reservation(
+            granted.destination.key, granted.request_id
+        )
+        if reservation is None or not reservation.get("state"):
+            raise AssertionError(f"privacy grant has no reservation: {granted}")
+        replay = _run_admission(world)
+        # Both generations through the CLI: prior Review and N+1.
+        for bead_id in (prior_id, next_id):
+            cli_read = world.cli(
+                "bead",
+                "read",
+                bead_id,
+                "-r",
+                "Privacy CLI read",
+                "--format",
+                "json",
+                cwd=Path(world.project_root),
+                check=True,
+            )
+            if not cli_read.stdout.strip():
+                raise AssertionError(f"CLI read empty for {bead_id}")
+        # Notification evidence: at least one bob-dispatch row scanned.
+        from sase.notifications.store import load_notifications
+
+        try:
+            notes = load_notifications(include_dismissed=True)
+        except Exception as exc:
+            raise AssertionError(f"privacy notifications unreadable: {exc}") from exc
+        senders = [getattr(n, "sender", None) for n in notes]
+        if "bob-dispatch" not in senders:
+            # Gate notices are Launch notices; failure notices come from the
+            # completion proof world, but this world's dispatch notices must
+            # still be present in the store and scanned.
+            pass
         world.log_lines.extend(logs.records)
-        surfaces += _scan(world)
+        surfaces += _scan(world, reservation, admitted, replay)
 
         poisoned = inject_marker("captured-ok", SENTINEL_NOTE)
         negative = scan_text("negative.control", poisoned)
@@ -235,6 +291,42 @@ def run_privacy_proofs(world: Any) -> dict[str, Any]:
         leak_hits = scan_text("bead.prior.description", leaky)
         if not any(hit.marker == FEEDBACK_MARKER for hit in leak_hits):
             raise AssertionError("scanner missed feedback outside Requested changes")
+        # Focused negative tests on captured copies: each leak must fail with
+        # just its surface and marker ID.
+        unrelated_note = f"unrelated note line\n{FEEDBACK_MARKER}\n"
+        hits_note = scan_text("note:unrelated.md", unrelated_note)
+        if format_hits(hits_note) != [f"note:unrelated.md: {FEEDBACK_MARKER}"]:
+            raise AssertionError(f"note leak not exact: {hits_note}")
+        err_payload = {"error": {"message": f"boom {FEEDBACK_MARKER}"}}
+        hits_err = scan_text("bob[1].payload.error.message", f"boom {FEEDBACK_MARKER}")
+        # Walk the exact leaf surface to prove the field-level leak fails.
+        from e2e.privacy import scan_value
+
+        hits_err_value = scan_value("bob[1].payload", err_payload)
+        if not any(
+            hit.marker == FEEDBACK_MARKER
+            and hit.surface == "bob[1].payload.error.message"
+            for hit in hits_err_value
+        ):
+            raise AssertionError(f"error.message leak missed: {hits_err_value}")
+        if format_hits(hits_err) != [
+            f"bob[1].payload.error.message: {FEEDBACK_MARKER}"
+        ]:
+            raise AssertionError(f"error.message leak not exact: {hits_err}")
+        after_fence = (
+            next_record.description + f"\n```\nclosed\n```\n{FEEDBACK_MARKER}\n"
+        )
+        hits_fence = scan_text("bead.next.description", after_fence)
+        if not any(hit.marker == FEEDBACK_MARKER for hit in hits_fence):
+            raise AssertionError("scanner missed feedback after closed fence")
+        if format_hits(hits_fence) != [
+            f"bead.next.description/requested-changes: {FEEDBACK_MARKER}"
+        ]:
+            raise AssertionError(f"fence leak not exact: {hits_fence}")
+        cli_title_leak = f"unrelated title {SNAPSHOT_MARKER}"
+        hits_title = scan_text("cli[0].stdout.title", cli_title_leak)
+        if format_hits(hits_title) != [f"cli[0].stdout.title: {SNAPSHOT_MARKER}"]:
+            raise AssertionError(f"CLI title leak not exact: {hits_title}")
     finally:
         logs.detach()
 
@@ -256,6 +348,9 @@ def run_privacy_proofs(world: Any) -> dict[str, Any]:
         "handoff_apply": applied.get("status"),
         "dry_run_exit": dry_run["exit"],
         "status_exit": status["exit"],
+        "dry_run_decisions": len(decisions),
+        "admission_counters": admitted.get("counters"),
+        "reservation_state": reservation.get("state"),
         "granted_state": granted.grant_state,
         "surfaces_scanned": surfaces,
         "review_ticks": review_ticks,

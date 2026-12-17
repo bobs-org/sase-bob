@@ -795,14 +795,21 @@ def test_sase_agents_lookup_on_a_sase_without_it_is_unavailable(
 
 def test_sase_notifier_posts_with_sender(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[Any] = []
-    monkeypatch.setattr(
-        "sase.notifications.store.upsert_notification", lambda n: seen.append(n)
-    )
+    seen_kwargs: list[Any] = []
+
+    def fake_upsert(n: Any, **kwargs: Any) -> Any:
+        seen.append(n)
+        seen_kwargs.append(kwargs)
+        return None
+
+    monkeypatch.setattr("sase.notifications.store.upsert_notification", fake_upsert)
     SaseNotifier().notify(key="k", title="t", notes=("n",), icon="🚨")
     assert seen[0].sender == NOTIFY_SENDER
     assert seen[0].dedup_key == "k"
     assert seen[0].icon == "🚨"
     assert seen[0].notes == ["t", "n"]
+    # The Rust store refuses a dedup_key without a safe plus-one note.
+    assert seen_kwargs[0].get("plus_one_note") == "t"
 
 
 def test_gate_presentation_reads_title_and_notes(

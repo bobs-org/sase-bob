@@ -27,11 +27,14 @@ PRIVACY_FEEDBACK: Final = (
 )
 REQUESTED_CHANGES: Final = "Requested changes"
 _BOB_REQUESTS_ARGV = re.compile(r"(^| )requests( |$)")
-_TITLE_SURFACE = re.compile(r"(^|[./:])title$")
-_FEEDBACK_SURFACE = re.compile(
-    r"(change_request([./:]feedback)?|redo[./:]feedback|^feedback)$"
+# Exact allowed destinations: only a bead title may carry the clean snapshot.
+_BEAD_TITLE_SURFACE = re.compile(r"^bead\.[^.]+\.title$")
+# Exact feedback field and its Bob readback: change_request.feedback only.
+_FEEDBACK_FIELD_SURFACE = re.compile(
+    r"^bob\[\d+\]\.(payload\.)?change_request\.feedback$"
 )
-_BOB_VAULT_SURFACE = re.compile(r"^bob\[\d+\]\.(change_request|payload)")
+_FEEDBACK_SURFACE = re.compile(r"(change_request\.feedback|redo\.feedback|^feedback)$")
+_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 
 
 def _is_description_surface(surface: str) -> bool:
@@ -79,13 +82,20 @@ def split_description(text: str) -> tuple[str, str | None]:
 
 
 def _allowances(surface: str) -> frozenset[str]:
-    if surface.startswith("note:"):
+    # Exact destinations only: no whole-note or whole-payload exceptions, no
+    # suffix-only title rules. Only the source change-request feedback field
+    # and its Bob readback may carry feedback; only a bead title may carry
+    # the clean snapshot. Epic-2 private sentinels are never allowed.
+    if _FEEDBACK_FIELD_SURFACE.search(surface) or _FEEDBACK_SURFACE.search(surface):
         return frozenset({FEEDBACK_MARKER})
-    if _FEEDBACK_SURFACE.search(surface) or _BOB_VAULT_SURFACE.search(surface):
-        return frozenset({FEEDBACK_MARKER})
-    if _TITLE_SURFACE.search(surface):
+    if _BEAD_TITLE_SURFACE.search(surface):
         return frozenset({SNAPSHOT_MARKER})
     return frozenset()
+
+
+def _tail_outside_fences(tail: str) -> str:
+    """Tail text outside fenced blocks: feedback here is a leak."""
+    return _FENCE_RE.sub("", tail)
 
 
 def _scan_text(surface: str, text: str, allowed: frozenset[str]) -> list[MarkerHit]:
@@ -104,13 +114,40 @@ def scan_text(surface: str, text: str) -> list[MarkerHit]:
         head, tail = split_description(text)
         hits = _scan_text(f"{surface}/snapshot", head, frozenset({SNAPSHOT_MARKER}))
         if tail is not None:
-            hits.extend(
-                _scan_text(
-                    f"{surface}/requested-changes",
-                    tail,
-                    frozenset({FEEDBACK_MARKER}),
+            # Quoted Requested-changes block may carry feedback, but only
+            # inside its fence: feedback after a closed fence is a leak.
+            fenced: list[str] = _FENCE_RE.findall(tail)
+            inside = "\n".join(fenced)
+            outside = _tail_outside_fences(tail)
+            if FEEDBACK_MARKER in inside:
+                # Inside the fence is the one allowed destination: do not
+                # report it, but still report any other marker there.
+                for marker in all_markers():
+                    if marker == FEEDBACK_MARKER:
+                        continue
+                    if marker in inside:
+                        hits.append(MarkerHit(f"{surface}/requested-changes", marker))
+            else:
+                hits.extend(
+                    _scan_text(
+                        f"{surface}/requested-changes",
+                        tail,
+                        frozenset(),
+                    )
                 )
-            )
+                # Skip the outside check below: the whole tail already failed.
+                return hits
+            if FEEDBACK_MARKER in outside:
+                hits.append(MarkerHit(f"{surface}/requested-changes", FEEDBACK_MARKER))
+            # Other markers outside the fence are also leaks.
+            for marker in all_markers():
+                if (
+                    marker != FEEDBACK_MARKER
+                    and marker in outside
+                    and marker not in inside
+                    and MarkerHit(f"{surface}/requested-changes", marker) not in hits
+                ):
+                    hits.append(MarkerHit(f"{surface}/requested-changes", marker))
         return hits
     return _scan_text(surface, text, _allowances(surface))
 
