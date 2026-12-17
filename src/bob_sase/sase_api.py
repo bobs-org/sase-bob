@@ -871,6 +871,7 @@ class SaseHostCompletion:
 
     def lookup(self, name: str) -> HostCompletionRecord | None:
         try:
+            from sase.agent.host_completion import HostCompletion
             from sase.agent.host_completion import lookup as _lookup
         except ImportError:
             return None
@@ -880,27 +881,24 @@ class SaseHostCompletion:
             return HostCompletionRecord(verdict="unknown")
         if found is None:
             return None
-        verdict = str(getattr(found, "verdict", "") or "")
-        if not verdict:
+        if not isinstance(found, HostCompletion) or not found.verdict:
             return HostCompletionRecord(verdict="unknown")
-        commits = tuple(str(item) for item in getattr(found, "commits", ()) or ())
-        artifacts = tuple(str(item) for item in getattr(found, "artifacts", ()) or ())
-        ended = getattr(found, "ended_at", None)
+        ended = found.ended_at
         return HostCompletionRecord(
-            verdict=verdict,
-            outcome=_optional_text(getattr(found, "outcome", None)),
-            finalizer_status=_optional_text(getattr(found, "finalizer_status", None)),
-            commits=commits,
-            artifacts=artifacts,
-            host=_optional_text(getattr(found, "host", None)),
-            model=_optional_text(getattr(found, "model", None)),
-            launched_at=_optional_text(getattr(found, "launched_at", None)),
+            verdict=found.verdict,
+            outcome=_optional_text(found.outcome),
+            finalizer_status=_optional_text(found.finalizer_status),
+            commits=found.commits,
+            artifacts=found.artifacts,
+            host=_optional_text(found.host),
+            model=_optional_text(found.model),
+            launched_at=_optional_text(found.launched_at),
             ended_at=(
                 ended
                 if isinstance(ended, int | float) and not isinstance(ended, bool)
                 else None
             ),
-            latest_turn=_optional_text(getattr(found, "latest_turn", None)),
+            latest_turn=_optional_text(found.latest_turn),
         )
 
 

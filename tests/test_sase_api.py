@@ -717,6 +717,21 @@ def test_sase_host_completion_copies_the_sase_record(
     )
 
 
+def test_sase_host_completion_rejects_an_untyped_settled_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sase.agent.host_completion as host_completion
+
+    from bob_sase.sase_api import HostCompletionRecord, SaseHostCompletion
+
+    monkeypatch.setattr(
+        host_completion, "lookup", lambda name: SimpleNamespace(verdict="settled")
+    )
+    assert SaseHostCompletion().lookup("bob-cli-1") == HostCompletionRecord(
+        verdict="unknown"
+    )
+
+
 def test_sase_host_completion_unknown_on_lookup_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
