@@ -457,11 +457,13 @@ def draft_in_store(
                 and matches[0].task_type == BOB_TASK_TYPE
                 and dict(matches[0].fields) == dict(draft.fields)
             ):
-                target_id = _verify_derives_from_target(project, draft.derives_from)
+                repair_target_id = _verify_derives_from_target(
+                    project, draft.derives_from
+                )
                 if _ensure_derives_from_link(
                     project,
                     matches[0].id,
-                    target_id,
+                    repair_target_id,
                     generation=draft.fields.get("generation", "?"),
                 ):
                     repaired = matches[0]

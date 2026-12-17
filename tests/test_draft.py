@@ -782,3 +782,32 @@ def test_a_busy_vault_during_the_recheck_defers_without_holding(
     assert Counter(h.draft())["deferred"] == 1
     assert h.request().state is S.RESERVED
     assert h.beads.calls == []
+
+
+def test_redo_generations_skip_normal_draft_and_claim(h: Harness) -> None:
+    """Redo generations stay RESERVED/DRAFTED for reactions' lineage repair."""
+    import sqlite3
+
+    request = h.reserve(tagged("Water"))
+    conn = sqlite3.connect(str(h.path))
+    conn.execute(
+        "UPDATE requests SET redo_change_id = ? WHERE request_id = ?",
+        ("change-1", request.request_id),
+    )
+    conn.commit()
+    conn.close()
+
+    beads_before = list(h.beads.calls)
+    counts = Counter(h.draft())
+    assert counts.get("adopted", 0) == 0 and counts.get("drafted", 0) == 0
+    assert h.request().state is S.RESERVED and h.request().bead_id is None
+    assert h.beads.calls == beads_before
+
+    h.ledger.transition(
+        request.request_id, expect=S.RESERVED, to=S.DRAFTED, bead_id="bob-cli-9"
+    )
+    claims_before = len(h.vault.claims)
+    counts = Counter(h.claim())
+    assert counts.get("claimed", 0) == 0
+    assert h.request().state is S.DRAFTED
+    assert len(h.vault.claims) == claims_before

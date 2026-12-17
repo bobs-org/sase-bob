@@ -202,7 +202,7 @@ def _reactions_stage(ctx: TickContext) -> Mapping[str, int]:
     return run_reactions(
         ledger=ctx.ledger,
         bob=ctx.bob,  # type: ignore[arg-type]
-        directory=ctx.directory,  # type: ignore[arg-type]
+        directory=ctx.directory,
         config=ctx.config,
         beads=ctx.beads,
         gates=ctx.gates,

@@ -415,6 +415,40 @@ def test_the_draft_must_carry_the_ref_it_is_looked_up_by() -> None:
         draft_bead("gh_o__p", "bob:req:000000000000", _draft())
 
 
+def test_redo_lineage_rejects_bad_targets_and_conflicts() -> None:
+    """Cover the redo lineage guards without a real store."""
+    from bob_sase.sase_api import (
+        _ensure_derives_from_link,
+        _verify_derives_from_target,
+    )
+
+    with pytest.raises(SaseApiError, match="bead_link"):
+        _verify_derives_from_target(SimpleNamespace(), "")
+    with pytest.raises(SaseApiError, match="bead_link"):
+        _verify_derives_from_target(SimpleNamespace(), "   ")
+
+    class _Missing:
+        def show(self, _ref: str) -> Any:
+            raise RuntimeError("no such bead")
+
+    with pytest.raises(SaseApiError, match="bead_link"):
+        _verify_derives_from_target(_Missing(), "bead:gone")
+    with pytest.raises(SaseApiError, match="bead_link"):
+        _ensure_derives_from_link(_Missing(), "bead:1", "2", generation="2")
+
+    link = SimpleNamespace(
+        relation="derives-from", direction="out", target_ref="bead:other"
+    )
+    issue = SimpleNamespace(id="bead:1", links=[link])
+
+    class _Conflict:
+        def show(self, _ref: str) -> Any:
+            return issue
+
+    with pytest.raises(SaseApiError, match="bead_link"):
+        _ensure_derives_from_link(_Conflict(), "bead:1", "2", generation="2")
+
+
 def test_tests_never_lease_a_real_store() -> None:
     with pytest.raises(SaseApiError) as excinfo:
         SaseBeads().draft("gh_o__p", REF, None)

@@ -305,6 +305,11 @@ class Drafter:
         return self.counts
 
     def _draft(self, request: Request) -> bool:
+        if request.redo_change_id is not None:
+            # Redo generations own their lineage repair in reactions
+            # (reserve, draft with derives-from, claim with supersedes).
+            # The normal draft path must not adopt their orphan bead first.
+            return False
         if not request.digest_ok:
             return self._hold(request, ID_COLLISION)
         line, drifted = self._check(request)
@@ -382,6 +387,10 @@ class Drafter:
         return self.counts
 
     def _claim(self, request: Request) -> bool:
+        if request.redo_change_id is not None:
+            # Redo claims bind with supersedes in reactions; the normal
+            # claim path must not bind them first.
+            return False
         assert request.bead_id is not None
         if request.reason == UNPUBLISHED and not self._published(request):
             return False
