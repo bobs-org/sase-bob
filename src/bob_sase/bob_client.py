@@ -287,6 +287,9 @@ class BobClient:
         expect: str | None = None,
         project: str | None = None,
         mode: str | None = None,
+        size: str | None = None,
+        visibility: str | None = None,
+        supersedes: str | None = None,
     ) -> BindResult:
         """``bob agents bind`` in claim mode: the dispatch bridge's bind.
 
@@ -300,7 +303,14 @@ class BobClient:
         args = ["--task", task, "--agent", bead, "--run", request]
         args += ["--state", CLAIMED_STATE, "--origin", DISPATCH_ORIGIN]
         args += ["--request", request, "--bead", bead]
-        args += _flags(("--project", project), ("--mode", mode), ("--expect", expect))
+        args += _flags(
+            ("--project", project),
+            ("--mode", mode),
+            ("--expect", expect),
+            ("--size", size),
+            ("--visibility", visibility),
+            ("--supersedes", supersedes),
+        )
         data, version = self._run_json("agents bind", args)
         return BindResult.from_json(data, version)
 
@@ -377,6 +387,8 @@ class BobClient:
         summary: str | None = None,
         verify: str | None = None,
         evidence: object | None = None,
+        size: str | None = None,
+        visibility: str | None = None,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch``: one dispatch-state write.
 
@@ -403,6 +415,8 @@ class BobClient:
             ("--outcome", outcome),
             ("--summary", summary),
             ("--verify", verify),
+            ("--size", size),
+            ("--visibility", visibility),
         )
         if evidence is None:
             data, version = self._run_json("agents update", args)

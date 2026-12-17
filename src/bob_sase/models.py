@@ -372,6 +372,31 @@ class RequestsReport:
 
 
 @dataclass(frozen=True)
+class ChangeRequest:
+    """A redo change request on an agent note (``bob agents redo``)."""
+
+    id: str
+    requested_at: str | None = None
+    feedback: str | None = None
+
+    @classmethod
+    def from_json(
+        cls, value: object, context: str = "change_request"
+    ) -> ChangeRequest | None:
+        if value is None:
+            return None
+        data = require_mapping(value, context)
+        ident = _opt_str(data, "id", context)
+        if not ident:
+            return None
+        return cls(
+            id=ident,
+            requested_at=_opt_str(data, "requested_at", context),
+            feedback=_opt_str(data, "feedback", context),
+        )
+
+
+@dataclass(frozen=True)
 class AgentNote:
     """The facts of one ``agents/<YYYY>/<stem>.md`` agent note."""
 
@@ -400,6 +425,13 @@ class AgentNote:
     #: A dispatch claim's request ID and bead (``origin: dispatch`` only).
     request: str | None = None
     bead: str | None = None
+    #: Sparse dispatch keys the bridge writes at claim (``size``, ``visibility``,
+    #: and the superseding generation's ``next`` pointer).
+    size: str | None = None
+    visibility: str | None = None
+    next: str | None = None
+    #: A pending redo change request (``bob agents redo``), if any.
+    change_request: ChangeRequest | None = None
 
     @property
     def is_active(self) -> bool:
@@ -413,6 +445,14 @@ class AgentNote:
     @classmethod
     def from_json(cls, value: object, context: str = "agent_note") -> AgentNote:
         data = require_mapping(value, context)
+        change: ChangeRequest | None = None
+        if data.get("change_request") is not None:
+            try:
+                change = ChangeRequest.from_json(
+                    data.get("change_request"), f"{context}.change_request"
+                )
+            except Exception:
+                change = None
         return cls(
             stem=_req_str(data, "stem", context),
             state=_req_str(data, "state", context),
@@ -442,6 +482,10 @@ class AgentNote:
             raw=data,
             request=_opt_str(data, "request", context),
             bead=_opt_str(data, "bead", context),
+            size=_opt_str(data, "size", context),
+            visibility=_opt_str(data, "visibility", context),
+            next=_opt_str(data, "next", context),
+            change_request=change,
         )
 
 

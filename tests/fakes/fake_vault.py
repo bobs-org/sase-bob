@@ -207,7 +207,59 @@ class FakeVault:
             {"stem": f"note-{i}", "state": state}
             for i, state in enumerate(self.agent_states)
         )
+        for stem, note in self.claims.items():
+            row: dict[str, object] = {
+                "stem": stem,
+                "state": note.get("state", "claimed"),
+                "origin": "dispatch",
+                "request": note.get("request"),
+                "bead": note.get("bead", stem),
+                "run": note.get("request"),
+            }
+            for key in (
+                "size",
+                "visibility",
+                "next",
+                "change_request",
+                "project",
+                "task",
+                "reason",
+            ):
+                if note.get(key) is not None:
+                    row[key] = note[key]
+            agents.append(row)
         return AgentList.from_json({"agents": agents}, 1)
+
+    def set_note_state(self, agent: str, state: str, reason: str = "") -> None:
+        """Move a claimed note to ``state`` (accept, drop, review, ...)."""
+        note = self.claims.get(agent)
+        if note is None:
+            self.claims[agent] = {
+                "request": agent,
+                "bead": agent,
+                "task": agent,
+                "state": state,
+                "reason": reason,
+            }
+            return
+        note["state"] = state
+        note["reason"] = reason
+
+    def set_change_request(self, agent: str, change_id: str, feedback: str) -> None:
+        """Record a redo change request on a claimed note."""
+        note = self.claims.setdefault(
+            agent, {"request": agent, "bead": agent, "task": agent}
+        )
+        note["change_request"] = {
+            "id": change_id,
+            "requested_at": "2026-12-16T00:00:00Z",
+            "feedback": feedback,
+        }
+
+    def clear_change_request(self, agent: str) -> None:
+        note = self.claims.get(agent)
+        if note is not None:
+            note.pop("change_request", None)
 
     def update(
         self,
@@ -298,6 +350,9 @@ class FakeVault:
         expect: str | None = None,
         project: str | None = None,
         mode: str | None = None,
+        size: str | None = None,
+        visibility: str | None = None,
+        supersedes: str | None = None,
     ) -> BindResult:
         """``bob agents bind`` in claim mode, keyed by its request."""
         self.calls.append(("claim", task, bead, request, expect or ""))
@@ -330,7 +385,30 @@ class FakeVault:
             found.block_id = self._mint(path, found)
         created = prior is None
         if created:
-            self.claims[bead] = {"request": request, "bead": bead, "task": task}
+            self.claims[bead] = {
+                "request": request,
+                "bead": bead,
+                "task": task,
+                "project": project,
+                "mode": mode,
+                "size": size,
+                "visibility": visibility,
+            }
+        else:
+            if size is not None:
+                prior["size"] = size
+            if visibility is not None:
+                prior["visibility"] = visibility
+        if supersedes is not None:
+            prev = self.claims.get(supersedes)
+            if prev is not None:
+                prev["next"] = bead
+            old_link = f"{AGENTS_DIR}/{supersedes}"
+            if old_link in found.links:
+                found.links.remove(old_link)
+            if link not in found.links:
+                found.links.append(link)
+                consumed.append(f"supersedes {supersedes}")
         data = {
             "changed": created or bool(consumed),
             "task": self.locator(path, found),
@@ -370,6 +448,8 @@ class FakeVault:
         summary: str | None = None,
         verify: str | None = None,
         evidence: object | None = None,
+        size: str | None = None,
+        visibility: str | None = None,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch`` on a claimed note."""
         facts = {
@@ -397,13 +477,22 @@ class FakeVault:
         before = (note.get("state", "claimed"), note.get("reason", ""))
         older = note["request"] != request
         recorded = {key: value for key, value in returning.items() if value is not None}
+        sparse = {
+            key: value
+            for key, value in (("size", size), ("visibility", visibility))
+            if value is not None
+        }
         changed = not older and (
-            before != (state, reason or "") or bool(recorded) or any(facts.values())
+            before != (state, reason or "")
+            or bool(recorded)
+            or any(facts.values())
+            or any(note.get(key) != value for key, value in sparse.items())
         )
         if not older:
             note["state"], note["reason"] = state, reason or ""
             note["facts"] = {key: value for key, value in facts.items() if value}
             note["return"] = recorded
+            note.update(sparse)
         data = {
             "changed": changed,
             "state": note.get("state", "claimed"),

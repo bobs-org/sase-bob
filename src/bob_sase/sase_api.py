@@ -200,6 +200,10 @@ class BeadDraft:
     fields: Mapping[str, str]
     size: str = BOB_DEFAULT_SIZE
     creation_reason: str = CREATION_REASON
+    #: A prior generation's bead ID this generation derives from (a redo).
+    #: When set, the draft writes a ``derives-from`` bead link to it after
+    #: verifying the relation accepts a bead target.
+    derives_from: str | None = None
 
 
 @dataclass(frozen=True)
@@ -295,6 +299,25 @@ def bob_field_problems(fields: Mapping[str, str]) -> list[tuple[str, str]]:
 # --------------------------------------------------------------------------- #
 # Drafting
 # --------------------------------------------------------------------------- #
+
+#: The one bead-link relation a redo generation writes.
+DERIVES_FROM_RELATION: Final = "derives-from"
+
+
+def _verify_derives_from_target(project: Any, target_ref: str) -> None:
+    """Verify ``derives-from`` accepts a bead target before linking it.
+
+    The relation is fixed to ``derives-from`` and the target must be a bead
+    the store can show; anything else raises :class:`SaseApiError` so a redo
+    never mints a generation with a dangling lineage link.
+    """
+    if not target_ref or not target_ref.strip():
+        raise SaseApiError("bead_link", ValueError("derives-from needs a bead target"))
+    try:
+        project.show(target_ref)
+    except Exception as exc:
+        raise SaseApiError("bead_link", exc) from exc
+
 
 StoreOpener = Callable[[str], AbstractContextManager[tuple[Path, Path, Any]]]
 
@@ -398,6 +421,16 @@ def draft_in_store(
             task_type_fields=dict(draft.fields),
             creation_reason=draft.creation_reason,
         )
+        if draft.derives_from:
+            _verify_derives_from_target(project, draft.derives_from)
+            project.add_link(
+                str(issue.id),
+                draft.derives_from,
+                "derives-from",
+                f"generation {draft.fields.get('generation', '?')} "
+                f"from requested changes",
+                origin="machine",
+            )
         created_id = str(issue.id)
         record = BeadRecord.of(issue)
         mutation.commit(f"chore(beads): draft bob bead {created_id}")

@@ -89,6 +89,17 @@ def maybe_state_of(text: str | None) -> LedgerState | None:
     return None if text is None else state_of(text)
 
 
+def _maybe_redo_change_id(row: sqlite3.Row) -> str | None:
+    """The v5 ``redo_change_id`` column, or ``None`` on older ledgers."""
+    from typing import cast
+
+    try:
+        value = row["redo_change_id"]
+    except (IndexError, KeyError):
+        return None
+    return None if value is None else cast(str, value)
+
+
 def utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -210,6 +221,9 @@ class Request:
     #: Approved-launch grant facts (schema v4 and later); NULL until granted.
     grant_state: str | None = None
     granted_at: datetime | None = None
+    #: Redo change-request UUID that minted this generation (schema v5);
+    #: NULL for generations intake reserved.
+    redo_change_id: str | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -282,6 +296,7 @@ class Request:
             enforced=bool(row["enforced"]),
             grant_state=row["grant_state"],
             granted_at=maybe_when(row["granted_at"]),
+            redo_change_id=_maybe_redo_change_id(row),
         )
 
 

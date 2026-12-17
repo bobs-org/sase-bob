@@ -41,14 +41,15 @@ class LedgerState(StrEnum):
     DECLINED = "declined"
     FAILED = "failed"
     DROPPED = "dropped"
+    ACCEPTED = "accepted"
 
 
 S = LedgerState
 
-#: A generation in one of these is over: only Bryan's explicit re-tag starts
-#: the next one.
+#: A generation in one of these is over: only Bryan's explicit re-tag (or a
+#: redo change request) starts the next one.
 TERMINAL_STATES: Final = frozenset(
-    {S.REVIEW, S.REVIEW_THIN, S.DECLINED, S.FAILED, S.DROPPED}
+    {S.REVIEW, S.REVIEW_THIN, S.DECLINED, S.FAILED, S.DROPPED, S.ACCEPTED}
 )
 #: States whose rows must carry a reason (``Held · reason``, a refusal row).
 REASON_REQUIRED: Final = frozenset({S.REFUSED, S.HELD, S.REVOKED})
@@ -88,6 +89,12 @@ REQUEST_FLOW: Final[Mapping[LedgerState, frozenset[LedgerState]]] = MappingProxy
         # A request handed to triage can still be launched from its bead.
         S.REVOKED: _HARVESTED | {S.LAUNCHED, S.DROPPED},
         **{state: frozenset() for state in TERMINAL_STATES},
+        # Card reactions: Accept moves a reviewed generation to accepted;
+        # Drop moves a reviewed (or declined/failed) generation to dropped.
+        S.REVIEW: frozenset({S.ACCEPTED, S.DROPPED}),
+        S.REVIEW_THIN: frozenset({S.ACCEPTED, S.DROPPED}),
+        S.DECLINED: frozenset({S.DROPPED}),
+        S.FAILED: frozenset({S.DROPPED}),
     }
 )
 #: States an observation row can hold. ``RESERVED`` marks an observation

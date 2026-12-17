@@ -104,8 +104,10 @@ Each tick:
    kill switch: with intake off, no stage up to and including claim runs, so the tick
    drafts no bead and makes no intake write.
 3. Runs the stages that do not depend on intake on every tick: the
-   [launch gates](#the-launch-gate), then [harvest](#harvest). Harvest still reads
-   `bob agents list` so bind notes stay truthful while intake is off.
+   [launch gates](#the-launch-gate), then [card reactions](#card-reactions), then
+   [harvest](#harvest). Reactions runs before harvest so a dropped note never gets
+   overwritten; harvest still reads `bob agents list` so bind notes stay truthful
+   while intake is off.
 
 A stage that fails is reported by its name and error class, never its message, and the
 next stage still runs. The tick prints one summary line and writes the job result,
@@ -258,7 +260,8 @@ Each `drafted` request is claimed through bob's
 ```bash
 bob agents bind --task <path#^id> --agent <bead> --run <request-id> \
   --state claimed --origin dispatch --request <request-id> --bead <bead> \
-  --project <display name> --mode direct --expect <digest>
+  --project <display name> --mode direct --expect <digest> \
+  --size medium --visibility <private|public>
 ```
 
 - The line is re-read and re-checked first, as at draft. A line that already carries
@@ -399,10 +402,37 @@ writing only when the state or reason changed:
 `not_writer` stops the stage (outcome `refused`) and the write is retried later; a note
 that no longer exists is left alone.
 
+## Card reactions
+
+The card acts through the human-only `bob agents accept`, `drop`, and `redo` verbs;
+the bridge keeps the ledger truthful. Reactions run on every tick, before harvest,
+so a dropped note never gets overwritten. Counts only, never vault text.
+
+- **Accept.** An `accepted` note moves its generation `review` (or `review_thin`)
+  to ledger `accepted`. It no longer counts as unreviewed.
+- **Drop.** A `dropped` note moves its generation to ledger `dropped`. Before
+  launch the bridge closes a still-open bead `canceled` ("dropped from the card"),
+  cancels the pending gate or revokes the grant, then moves the ledger; after
+  Review it moves the ledger only. A live worker runs to completion and is never
+  killed; the note stays dropped and harvest skips terminal rows.
+- **Redo.** A `change_request` on a terminal `review`, `review_thin`, `failed`,
+  or `declined` note mints generation N+1: reserve with `supersedes`, draft a
+  bead carrying the snapshot plus the feedback fenced as data under "Requested
+  changes" with a `derives-from` link to N (verified before it is written),
+  claim with `bind --supersedes <N stem>` plus size and visibility, then leave
+  launch to the gates stage (a gate under `gate`, a grant under `approved`).
+  Idempotent by change-request ID across crashes (after reserve, after draft,
+  after claim); a redo of a non-terminal generation is ignored.
+- **Size and visibility.** Claims write both (`medium`, the request's
+  visibility). Reactions backfill them on any non-terminal or review-state
+  dispatch note that lacks them.
+
 ## Harvest
 
-Harvest is the fifth tick stage. It runs on every tick, whatever the intake switch
+Harvest is the sixth tick stage. It runs on every tick, whatever the intake switch
 says, and is the only stage that maps a named agent onto its agent note after launch.
+It skips terminal rows (including `accepted` and `dropped`), so it never overwrites
+a dropped note.
 
 Each non-terminal request is looked up by bead name (`find_named_agent`, including dead
 runs). An unavailable lookup writes nothing, so a stale `observed_at` shows Checking.
@@ -580,7 +610,7 @@ refuses to open rather than be written by code that does not know its shape.
 | --------------- | --------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state     |
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
-| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at` |
+| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake) |
 | `budget`        | New York day                                  | reservations debited that day                                                         |
 | `notifications` | failure notification posted                   | its dedupe key                                                                        |
 | `trips`         | automatic intake trip                         | reason, tripped and cleared times                                                     |
@@ -631,7 +661,11 @@ legal move._
 | `launched`  | `review`, `review_thin`, `declined`, `failed`, `dropped`                      |
 | `held`      | the state it was held from, `held` (new reason), `revoked`, `dropped`         |
 | `revoked`   | `launched`, `review`, `review_thin`, `declined`, `failed`, `dropped`          |
-| terminal    | nothing: `review`, `review_thin`, `declined`, `failed`, `dropped`             |
+| `review`    | `accepted`, `dropped`                                                         |
+| `review_thin` | `accepted`, `dropped`                                                       |
+| `declined`  | `dropped`                                                                    |
+| `failed`    | `dropped`                                                                    |
+| terminal    | nothing: `dropped`, `accepted`                                               |
 
 The rules the moves enforce:
 

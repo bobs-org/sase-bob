@@ -9,8 +9,8 @@ the one host bob's ``agents.writer`` names (athena). Each tick:
    and no trip is set (the kill switch): intake, then draft, then claim
    (:mod:`bob_sase.draft`);
 3. then runs the stages that do not depend on intake, whatever the switch
-   says: the launch gates (:mod:`bob_sase.launch_gate`), then harvest
-   (:mod:`bob_sase.harvest`).
+   says: the launch gates (:mod:`bob_sase.launch_gate`), the card reactions
+   (:mod:`bob_sase.reactions`), then harvest (:mod:`bob_sase.harvest`).
 
 A stage that fails is reported by its name and error class, and the next
 stage still runs. A ``not_writer`` refusal from bob makes the tick's outcome
@@ -46,6 +46,7 @@ from bob_sase.intake import (
 from bob_sase.launch_gate import GATE_COUNT_KEYS, GateBob, run_gates
 from bob_sase.ledger import Clock, Ledger, LedgerBusyError, LedgerError, open_ledger
 from bob_sase.ledger.rows import iso
+from bob_sase.reactions import REACTION_COUNT_KEYS, run_reactions
 from bob_sase.sase_api import (
     Admission,
     Agents,
@@ -93,6 +94,11 @@ ACTION_KEYS: Final = frozenset(
         "unacked",
         "dropped",
         "revoked",
+        "accepted",
+        "redo_reserved",
+        "redo_drafted",
+        "redo_claimed",
+        "backfilled",
         "notes",
         "harvested",
         "refreshed",
@@ -111,6 +117,7 @@ TICK_COUNT_KEYS: Final = (
     *COUNT_KEYS,
     *(key for key in DRAFT_COUNT_KEYS if key not in COUNT_KEYS),
     *(key for key in GATE_COUNT_KEYS if key not in COUNT_KEYS),
+    *(key for key in REACTION_COUNT_KEYS if key not in COUNT_KEYS),
     *(key for key in HARVEST_COUNT_KEYS if key not in COUNT_KEYS),
     *REPORT_COUNT_KEYS,
 )
@@ -191,6 +198,19 @@ def _gates_stage(ctx: TickContext) -> Mapping[str, int]:
     )
 
 
+def _reactions_stage(ctx: TickContext) -> Mapping[str, int]:
+    return run_reactions(
+        ledger=ctx.ledger,
+        bob=ctx.bob,  # type: ignore[arg-type]
+        directory=ctx.directory,  # type: ignore[arg-type]
+        config=ctx.config,
+        beads=ctx.beads,
+        gates=ctx.gates,
+        agents=ctx.agents,
+        admission=ctx.admission,
+    )
+
+
 def _harvest_stage(ctx: TickContext) -> Mapping[str, int]:
     return run_harvest(
         ledger=ctx.ledger,
@@ -208,16 +228,17 @@ def _harvest_stage(ctx: TickContext) -> Mapping[str, int]:
 
 
 #: The tick's stages, in order: intake, draft, and claim (intake-gated), then
-#: the launch gates and harvest (every tick).
+#: the launch gates, reactions, and harvest (every tick).
 INTAKE: Final = Stage("intake", _intake_stage, intake=True)
 DRAFT: Final = Stage("draft", _draft_stage, intake=True)
 CLAIM: Final = Stage("claim", _claim_stage, intake=True)
 GATES: Final = Stage("gates", _gates_stage, intake=False)
+REACTIONS: Final = Stage("reactions", _reactions_stage, intake=False)
 HARVEST: Final = Stage("harvest", _harvest_stage, intake=False)
 
 
 def default_stages() -> tuple[Stage, ...]:
-    return (INTAKE, DRAFT, CLAIM, GATES, HARVEST)
+    return (INTAKE, DRAFT, CLAIM, GATES, REACTIONS, HARVEST)
 
 
 @dataclass(frozen=True)

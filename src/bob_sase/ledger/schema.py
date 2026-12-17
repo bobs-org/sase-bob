@@ -160,7 +160,20 @@ _V4: Final = (
     "ON CONFLICT(key) DO NOTHING",
 )
 
-MIGRATIONS: Final[tuple[Migration, ...]] = ((1, _V1), (2, _V2), (3, _V3), (4, _V4))
+#: v5 (bridge-actions): the redo change request that minted this generation.
+#: ``redo_change_id`` is the ``change_request`` UUID from the prior
+#: generation's agent note; NULL for generations intake reserved. It makes a
+#: redo idempotent across crashes: a second tick with the same change ID
+#: reuses the generation that already carries it.
+_V5: Final = ("ALTER TABLE requests ADD COLUMN redo_change_id TEXT",)
+
+MIGRATIONS: Final[tuple[Migration, ...]] = (
+    (1, _V1),
+    (2, _V2),
+    (3, _V3),
+    (4, _V4),
+    (5, _V5),
+)
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 
 

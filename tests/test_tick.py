@@ -26,6 +26,7 @@ from bob_sase.tick import (
     HARVEST,
     INTAKE,
     JOB_NAME,
+    REACTIONS,
     ROUTINE_NAME,
     TICK_COUNT_KEYS,
     Stage,
@@ -92,11 +93,12 @@ def _tick(
 
 
 def test_the_default_stages_are_intake_draft_claim_gates_then_harvest() -> None:
-    assert default_stages() == (INTAKE, DRAFT, CLAIM, GATES, HARVEST)
+    assert default_stages() == (INTAKE, DRAFT, CLAIM, GATES, REACTIONS, HARVEST)
     assert [stage.intake for stage in default_stages()] == [
         True,
         True,
         True,
+        False,
         False,
         False,
     ]
@@ -108,7 +110,7 @@ def test_intake_runs_while_enabled() -> None:
     first = _tick(vault, _config())
     assert first.outcome == "ok"
     assert first.intake == "on"
-    assert first.stages == ("intake", "draft", "claim", "gates", "harvest")
+    assert first.stages == ("intake", "draft", "claim", "gates", "reactions", "harvest")
     assert first.counts["baselined"] == 1
     vault.add("bob.md", tagged("New"))
     beads = FakeBeads()
@@ -136,7 +138,7 @@ def test_kill_switch_off_runs_no_intake_and_touches_no_vault() -> None:
     assert result.outcome == "no_op"
     assert result.reason == "intake_off"
     assert result.intake == "off"
-    assert result.stages == ("gates", "harvest")
+    assert result.stages == ("gates", "reactions", "harvest")
     assert vault.writes() == []
     # One read for the source report plus the gate/harvest reads.
     assert vault.calls and {call[0] for call in vault.calls} == {"list"}
@@ -153,7 +155,7 @@ def test_kill_switch_off_stops_draft_and_claim_of_reserved_requests() -> None:
     beads = FakeBeads()
     vault.calls.clear()
     result = _tick(vault, _config(enabled=False), beads)
-    assert result.stages == ("gates", "harvest")
+    assert result.stages == ("gates", "reactions", "harvest")
     assert beads.ops == []
     assert vault.writes() == []
     assert {call[0] for call in vault.calls} <= {"list", "requests"}
@@ -166,7 +168,7 @@ def test_a_trip_turns_intake_off_but_other_stages_still_run() -> None:
     vault.add("bob.md", tagged("Water"))
     result = _tick(vault, _config())
     assert result.intake == "tripped"
-    assert result.stages == ("gates", "harvest")
+    assert result.stages == ("gates", "reactions", "harvest")
     assert result.counts.get("notified", 0) == 1
     assert vault.writes() == []
     assert vault.calls and {call[0] for call in vault.calls} == {"list"}

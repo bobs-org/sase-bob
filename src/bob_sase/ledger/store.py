@@ -68,6 +68,7 @@ ANNOTATIONS: Final = frozenset(
         "bead_settled",
         "grant_state",
         "granted_at",
+        "redo_change_id",
     }
 )
 #: Which path may launch a request. ``gate`` until the handoff phase commits
@@ -494,6 +495,107 @@ class Ledger:
         made = self.request(request_id)
         assert made is not None
         return Reservation(made, created=True)
+
+    def reserve_redo(
+        self,
+        prior: Request,
+        *,
+        destination: Destination,
+        visibility: Visibility,
+        fingerprint: str,
+        daily_cap: int,
+        change_id: str,
+    ) -> Reservation:
+        """Reserve generation N+1 for a redo change request, idempotently.
+
+        The prior generation must be the current one for its anchor and
+        terminal; the new row carries ``generation = prior.generation + 1``
+        and ``redo_change_id = change_id``. A second call with the same
+        ``change_id`` reuses the generation that already carries it, so a
+        crash after reserve, draft, or claim converges instead of minting
+        another generation.
+        """
+        now = self.now()
+        at, day = iso(now), new_york_day(now)
+        with self._write() as conn:
+            current = self.current_request(prior.anchor)
+            if current is None or current.request_id != prior.request_id:
+                raise StaleStateError(
+                    f"{prior.request_id} is not the current generation "
+                    f"of {prior.anchor}"
+                )
+            if not current.is_terminal:
+                raise IllegalTransitionError(
+                    f"generation {current.generation} of {prior.anchor} is "
+                    f"still {current.state}; only a terminal one is superseded"
+                )
+            existing = self._one(
+                "SELECT * FROM requests WHERE redo_change_id = ?", change_id
+            )
+            if existing is not None:
+                found = Request.from_row(existing)
+                return Reservation(found, created=False)
+            used = self._budget_used(day)
+            if used >= daily_cap:
+                raise BudgetExhaustedError(
+                    f"the daily cap of {daily_cap} is reached for {day}",
+                    hint="it resets after midnight New York time",
+                )
+            request_id = self._new_request_id()
+            digest12 = request_digest(request_id)
+            if self._one(
+                "SELECT 1 FROM requests WHERE request_id = ? OR digest12 = ?",
+                request_id,
+                digest12,
+            ):
+                raise DigestCollisionError(
+                    f"request digest {digest12} is already taken",
+                    hint="hold the request; never reuse another request's digest",
+                )
+            conn.execute(
+                "INSERT INTO requests (request_id, digest12, anchor, generation, "
+                "block_id, residence, intent_digest, project_key, project_name, "
+                "visibility, fingerprint, budget_day, state, created_at, "
+                "state_since, updated_at, redo_change_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    request_id,
+                    digest12,
+                    prior.anchor,
+                    prior.generation + 1,
+                    prior.block_id,
+                    prior.residence,
+                    prior.intent_digest,
+                    destination.key,
+                    destination.name,
+                    visibility,
+                    fingerprint,
+                    day.isoformat(),
+                    S.RESERVED,
+                    at,
+                    at,
+                    at,
+                    change_id,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO budget (ny_date, reservations) VALUES (?, 1) "
+                "ON CONFLICT (ny_date) DO UPDATE SET reservations = reservations + 1",
+                (day.isoformat(),),
+            )
+        made = self.request(request_id)
+        assert made is not None
+        return Reservation(made, created=True)
+
+    def request_for_change(self, change_id: str) -> Request | None:
+        """The generation minted for redo ``change_id``, if any."""
+        try:
+            row = self._one(
+                "SELECT * FROM requests WHERE redo_change_id = ?", change_id
+            )
+        except Exception:
+            return None
+        return None if row is None else Request.from_row(row)
 
     def _hand_off(
         self, conn: sqlite3.Connection, obs: Observation, request_id: str, at: str

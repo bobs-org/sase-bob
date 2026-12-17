@@ -86,7 +86,10 @@ takes (`note:block-id`, `[[note#^block-id]]`, `note#^block-id`, or a stable key)
 - **Optional:** `path`, `agent`, `run`, `task`, `project`, `mode`, `origin`,
   `state_since`, `model`, `host`, `launched_at`, `ended_at`, `terminal`, `outcome`,
   `summary`, `verify`, `evidence` (a count), `evidence_items[]`, and `no_evidence`,
-  plus a dispatch claim's `request` and `bead`.
+  plus a dispatch claim's `request` and `bead`, the sparse dispatch keys `size`
+  (`xsmall`…`xlarge`), `visibility` (`private`|`public`), and `next` (the
+  superseding generation's stem), and the redo `change_request`
+  (`{id, requested_at, feedback}`) when one is pending.
 
 **States.** bob reserves `claimed`, `queued`, `held`, `running`, `needs_you`, `review`,
 `review_thin`, `declined`, `failed`, `unknown`, `accepted`, and `dropped`.
@@ -109,12 +112,14 @@ the mode (from the task's family tag).
 
 ### Claims
 
-The dispatch claim stage (`BobClient.claim`) binds in claim mode:
+The dispatch claim stage (`BobClient.claim`) binds in claim mode (redo passes
+`--supersedes` for N+1):
 
 ```bash
 bob agents bind --task <path#^id> --agent <bead> --run <request-id> \
   --state claimed --origin dispatch --request <request-id> --bead <bead> \
-  --project <display name> --mode direct --expect <digest> -f json
+  --project <display name> --mode direct --expect <digest> \
+  --size medium --visibility <private|public> [--supersedes <prior-stem>] -f json
 ```
 
 - The bead ID is the agent name, and the request ID is the run. bob writes the note as
@@ -146,7 +151,8 @@ step with the ledger:
 
 ```bash
 bob agents update --agent <bead> --run <request-id> --state <state> \
-  --reason <reason or ""> --request <request-id> --origin dispatch -f json
+  --reason <reason or ""> --request <request-id> --origin dispatch \
+  [--size medium] [--visibility <private|public>] -f json
 ```
 
 - `--state` is `needs_you`, `queued`, `held`, `dropped`, `running`, `review`,
@@ -158,6 +164,8 @@ bob agents update --agent <bead> --run <request-id> --state <state> \
   generation, answered with `stale_run: true` and no state change.
 - A note that does not exist exits 2 (`agent_note_missing`); the launch gate then stops
   writing it.
+- Card reactions backfill `--size` and `--visibility` on any non-terminal or
+  review-state dispatch note that lacks them.
 - Harvest also passes host-attested run facts when it has them: `--observed-at`,
   `--host`, `--launched-at`, `--ended-at`, `--model`, `--host-outcome`
   (`completed` / `failed` / `unknown`), `--host-commits`, and `--host-artifacts`

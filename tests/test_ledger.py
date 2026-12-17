@@ -44,7 +44,7 @@ from bob_sase.ledger import (
     schema_version,
     writer_lock,
 )
-from bob_sase.ledger.states import HOLDABLE, TERMINAL_STATES
+from bob_sase.ledger.states import HOLDABLE
 from bob_sase.scan import Destination
 
 S = LedgerState
@@ -150,7 +150,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 4
+    assert ledger.schema_version == SCHEMA_VERSION == 5
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -264,7 +264,7 @@ def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> Non
     assert "grant_state" not in names and "granted_at" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 4
+    assert ledger.schema_version == SCHEMA_VERSION == 5
     assert ledger.launch_authority() == "gate"
     assert ledger.launch_decisions_enabled()
     conn = _raw(ledger)
@@ -272,6 +272,25 @@ def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> Non
     assert "grant_state" in columns and "granted_at" in columns
     req = _reserved(ledger)
     assert req.grant_state is None and req.granted_at is None
+    ledger.close()
+
+
+def test_v5_adds_redo_change_id_defaulting_to_null(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:4])
+    assert schema_version(conn) == 4
+    names = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+    assert "redo_change_id" not in names
+    conn.close()
+    ledger = Ledger.connect(path)
+    assert ledger.schema_version == SCHEMA_VERSION == 5
+    conn = _raw(ledger)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+    assert "redo_change_id" in columns
+    req = _reserved(ledger)
+    assert req.redo_change_id is None
+    assert ledger.request_for_change("missing") is None
     ledger.close()
 
 
@@ -382,7 +401,7 @@ def test_a_newer_ledger_refuses(tmp_path: Path) -> None:
 def test_a_failed_migration_leaves_the_old_schema(tmp_path: Path) -> None:
     path = tmp_path / "dispatch.sqlite"
     Ledger.connect(path).close()
-    broken = (5, ("CREATE TABLE extra (x TEXT)", "THIS IS NOT SQL"))
+    broken = (6, ("CREATE TABLE extra (x TEXT)", "THIS IS NOT SQL"))
     conn = sqlite3.connect(path, isolation_level=None)
     with pytest.raises(LedgerSchemaError, match="migrating the dispatch ledger"):
         migrate(conn, (*MIGRATIONS, broken))
@@ -924,8 +943,14 @@ def test_every_request_move(ledger: Ledger, current: LedgerState) -> None:
 
 
 def test_terminal_states_never_move() -> None:
-    for state in TERMINAL_STATES:
-        assert REQUEST_FLOW[state] == frozenset()
+    # Card reactions move reviewed generations to another terminal state;
+    # only the final sinks never move.
+    assert REQUEST_FLOW[S.DROPPED] == frozenset()
+    assert REQUEST_FLOW[S.ACCEPTED] == frozenset()
+    assert REQUEST_FLOW[S.REVIEW] == frozenset({S.ACCEPTED, S.DROPPED})
+    assert REQUEST_FLOW[S.REVIEW_THIN] == frozenset({S.ACCEPTED, S.DROPPED})
+    assert REQUEST_FLOW[S.DECLINED] == frozenset({S.DROPPED})
+    assert REQUEST_FLOW[S.FAILED] == frozenset({S.DROPPED})
 
 
 def test_the_happy_path(ledger: Ledger, clock: Clock) -> None:

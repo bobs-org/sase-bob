@@ -44,6 +44,8 @@ class StoredBead:
     task_type: str = "bob"
     status: str = "open"
     creation_reason: str = ""
+    derives_from: str | None = None
+    links: list[tuple[str, str, str]] = field(default_factory=list)
 
     close_reason: str = ""
     resolution: str = ""
@@ -117,6 +119,12 @@ class FakeBeads:
             fields=dict(draft.fields),
             size=draft.size,
             creation_reason=draft.creation_reason,
+            derives_from=draft.derives_from,
+            links=(
+                [("derives-from", draft.derives_from, "redo")]
+                if draft.derives_from
+                else []
+            ),
         )
         store.append(bead)
         if self.crash_after_create:
