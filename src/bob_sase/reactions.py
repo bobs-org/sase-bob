@@ -26,13 +26,15 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Final, Protocol
 
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import bead_redo_draft
 from bob_sase.errors import BobCommandError, BobSaseError
-from bob_sase.intake import DIRECT_MODE
+from bob_sase.intake import DIRECT_MODE, UNREVIEWED_STATES
+from bob_sase.launch_gate import journal_rows, lookup_owned_grant, read_admission_status
 from bob_sase.ledger import Ledger, LedgerState, Request
 from bob_sase.ledger.store import BudgetExhaustedError, DigestCollisionError
 from bob_sase.models import AgentList, AgentNote, AgentRequest
@@ -191,17 +193,53 @@ class Reactor:
     def _drop(self, request: Request, note: AgentNote) -> None:
         if request.state in (S.DROPPED, S.ACCEPTED):
             return
+        # Harvest runs after reactions in the same tick. Record the card's
+        # externally written Drop before attempting fallible cleanup so
+        # harvest cannot rewrite it while revoke/cancel is being retried.
+        if request.note_state != "dropped":
+            self.ledger.annotate(
+                request.request_id,
+                expect=request.state,
+                note_state="dropped",
+                note_reason=None,
+            )
         if request.state in POST_REVIEW:
+            self.ledger.annotate(
+                request.request_id, expect=request.state, bead_settled="left_open"
+            )
             self.ledger.transition(
                 request.request_id, expect=request.state, to=S.DROPPED
             )
             self.counts["dropped"] += 1
             return
-        # Before launch: close the bead, cancel the gate or revoke the grant,
-        # then move the ledger. A live worker runs to completion instead.
-        if not self._worker_live(request):
-            self._close_bead(request)
-        self._cancel_launch(request)
+        # A submitted or live generation is left open across later gate passes.
+        # Unknown worker facts are treated the same way and never authorize a
+        # close. An unresolved journal read keeps the row active for retry.
+        worker_live = self._worker_live(request)
+        launch_uncertain = (
+            request.launch_submitted_at is not None
+            or request.launch_proc_id is not None
+        )
+        cancellation = self._cancel_launch(request)
+        if cancellation == "failed":
+            self.counts["deferred"] += 1
+            return
+        leave_open = (
+            worker_live is not False or launch_uncertain or cancellation == "reserved"
+        )
+        if leave_open:
+            self.ledger.annotate(
+                request.request_id, expect=request.state, bead_settled="left_open"
+            )
+        elif not self._close_bead(request):
+            self.counts["deferred"] += 1
+            return
+        else:
+            # Record the successful close before terminalizing so a restart
+            # cannot close the bead a second time in launch-gate follow-through.
+            self.ledger.annotate(
+                request.request_id, expect=request.state, bead_settled="closed"
+            )
         try:
             self.ledger.transition(
                 request.request_id, expect=request.state, to=S.DROPPED
@@ -213,60 +251,139 @@ class Reactor:
             return
         self.counts["dropped"] += 1
 
-    def _worker_live(self, request: Request) -> bool:
+    def _worker_live(self, request: Request) -> bool | None:
         if request.bead_id is None:
             return False
+        bead_error = False
         try:
             bead = self.beads.bead(request.destination.key, request.bead_id)
         except SaseApiError:
             bead = None
+            bead_error = True
         if bead is not None and bead.in_progress:
             return True
         try:
             lookup = self.agents.lookup(request.bead_id)
         except Exception:
-            return False
-        return bool(lookup.agent is not None and lookup.agent.is_live)
+            return None
+        if lookup.unavailable:
+            return None
+        if lookup.live_count > 0:
+            return True
+        if lookup.agent is not None and lookup.agent.is_live:
+            return True
+        if bead_error:
+            return None
+        return False
 
-    def _close_bead(self, request: Request) -> None:
+    def _close_bead(self, request: Request) -> bool:
         if request.bead_id is None:
-            return
+            return True
         try:
             bead = self.beads.bead(request.destination.key, request.bead_id)
         except SaseApiError:
-            self.counts["deferred"] += 1
-            return
+            return False
         if bead is None or bead.is_closed:
-            return
+            return True
         try:
             self.beads.close(
                 request.destination.key, request.bead_id, reason=DROP_CLOSE_REASON
             )
         except SaseApiError:
-            self.counts["deferred"] += 1
+            return False
+        return True
 
-    def _cancel_launch(self, request: Request) -> None:
-        if request.grant_state not in (None, "revoked", "retired"):
+    def _cancel_launch(self, request: Request) -> str:
+        if request.grant_state is not None:
             if self.admission is None:
-                self.counts["deferred"] += 1
-                return
-            try:
-                self.admission.revoke(request.destination.key, request.request_id)
-            except SaseApiError:
-                self.counts["deferred"] += 1
-                return
+                return "failed"
+            snapshot = read_admission_status(self.admission)
+            grants, reservations, issue = journal_rows(snapshot)
+            if issue is not None:
+                return "failed"
+            lookup = lookup_owned_grant(request, grants)
+            if lookup.conflict:
+                return "failed"
+            matches = [
+                row
+                for row in reservations
+                if row.get("project") == request.destination.key
+                and row.get("request_id") == request.request_id
+            ]
+            if len(matches) > 1:
+                return "failed"
+            reservation = matches[0] if matches else None
+            if reservation is not None and reservation.get("state") != "released":
+                return "reserved"
+            grant = lookup.row
+            if grant is None:
+                if request.grant_state not in ("intent", "revoked", "retired"):
+                    return "failed"
+                return "clear"
+            state = grant.get("state")
+            if state not in ("granted", "admitted", "retired", "revoked"):
+                return "failed"
+            if state not in ("retired", "revoked"):
+                with suppress(Exception):
+                    self.admission.revoke(request.destination.key, request.request_id)
+                    # The reply may have been lost after the journal commit.
+                snapshot = read_admission_status(self.admission)
+                grants, reservations, issue = journal_rows(snapshot)
+                if issue is not None:
+                    return "failed"
+                lookup = lookup_owned_grant(request, grants)
+                if lookup.conflict or lookup.row is None:
+                    return "failed"
+                state = lookup.row.get("state")
+                matches = [
+                    row
+                    for row in reservations
+                    if row.get("project") == request.destination.key
+                    and row.get("request_id") == request.request_id
+                ]
+                if state != "revoked" or any(
+                    row.get("state") != "released" for row in matches
+                ):
+                    return "failed"
             try:
                 self.ledger.annotate(
-                    request.request_id, expect=request.state, grant_state="revoked"
+                    request.request_id,
+                    expect=request.state,
+                    grant_state=str(state),
                 )
             except Exception:
-                self.counts["deferred"] += 1
-            return
-        if request.gate_request_id:
+                return "failed"
+            return "clear"
+        if request.gate_request_id and request.gate_state == "pending":
+            members = self.ledger.requests_for_gate(request.gate_request_id)
+            if any(
+                member.request_id != request.request_id and member.state is S.GATED
+                for member in members
+            ):
+                # A card drop removes one member; the shared gate remains for
+                # its other pending requests and cleanup will cancel it later.
+                return "clear"
             try:
-                self.gates.cancel(request.gate_request_id, reason=DROP_CLOSE_REASON)
-            except SaseApiError:
-                self.counts["deferred"] += 1
+                canceled = self.gates.cancel(
+                    request.gate_request_id, reason=DROP_CLOSE_REASON
+                )
+                if not canceled:
+                    state = self.gates.state(request.gate_request_id)
+                    if state == "pending":
+                        return "failed"
+                    if state == "answered":
+                        return "reserved"
+            except Exception:
+                return "failed"
+            try:
+                self.ledger.annotate(
+                    request.request_id, expect=request.state, gate_state="closed"
+                )
+            except Exception:
+                return "failed"
+        elif request.gate_state == "answered":
+            return "reserved"
+        return "clear"
 
     # ------------------------------------------------------------------ #
     # Redo
@@ -289,7 +406,9 @@ class Reactor:
         current = self.ledger.current_request(request.anchor)
         if current is None or current.request_id != request.request_id:
             return
-        if not self._qualify_redo(request):
+        _line, reason = self._redo_check(request, check_caps=True)
+        if reason is not None:
+            self.counts["held"] += 1
             return
         try:
             made = self.ledger.reserve_redo(
@@ -312,26 +431,44 @@ class Reactor:
             self.ledger.request(made.request.request_id) or made.request, request, note
         )
 
-    def _qualify_redo(self, request: Request) -> bool:
-        # Caps: the daily budget and the unreviewed hold gate new generations.
+    def _redo_check(
+        self, request: Request, *, check_caps: bool
+    ) -> tuple[AgentRequest | None, str | None]:
+        """Return the checked live task snapshot or a safe hold reason."""
+        dispatch = self.config.dispatch
+        if not dispatch.enabled:
+            return None, "dispatch paused"
         try:
-            from bob_sase.ledger.rows import new_york_day
+            if self.ledger.active_trip() is not None:
+                return None, "dispatch tripped"
+            if check_caps:
+                from bob_sase.ledger.rows import new_york_day
 
-            if (
-                self.ledger.budget_used(new_york_day(self.ledger.now()))
-                >= self.config.dispatch.daily_cap
-            ):
-                return False
+                if (
+                    self.ledger.budget_used(new_york_day(self.ledger.now()))
+                    >= dispatch.daily_cap
+                ):
+                    return None, "daily cap"
+                unreviewed = sum(
+                    note.state in UNREVIEWED_STATES
+                    for note in self.bob.list_agents().agents
+                )
+                if unreviewed >= dispatch.unreviewed_hold:
+                    return None, "review backlog"
         except Exception:
-            return False
-        # Exposure and route re-check against the persisted destination.
+            return None, "dispatch facts unavailable"
+        if self.ledger.launch_authority() == "approved":
+            if self.admission is None:
+                return None, "launch authority unavailable"
+            status = read_admission_status(self.admission)
+            if status is None or not isinstance(status.get("paused"), bool):
+                return None, "launch authority unavailable"
+            if status["paused"]:
+                return None, "admission paused"
         if self.directory is None:
-            return True
+            return None, "route unavailable"
         try:
             line = self.bob.request_for_task(request.anchor)
-        except (BobCommandError, BobSaseError):
-            return False
-        try:
             projects = list(self.directory.projects())
             refusals = recheck_destination(
                 line,
@@ -340,18 +477,54 @@ class Reactor:
                 config=self.config,
                 visibility=self.directory.visibility,
             )
+            project = next(
+                (item for item in projects if item.key == request.destination.key),
+                None,
+            )
+            if project is None:
+                return None, "route unavailable"
+            if self.directory.visibility(project).visibility != request.visibility:
+                return None, "visibility changed"
         except Exception:
-            return False
+            return None, "route unavailable"
         if refusals:
-            self.counts["held"] += 1
-            return False
-        return True
+            return None, "destination not dispatchable"
+        return line, None
+
+    def _checked_redo_line(self, made: Request, prior: Request) -> AgentRequest | None:
+        line, reason = self._redo_check(prior, check_caps=False)
+        if reason is not None:
+            self._hold_redo(made, reason)
+            return None
+        return line
+
+    def _hold_redo(self, made: Request, reason: str) -> None:
+        try:
+            self.ledger.transition(
+                made.request_id,
+                expect=made.state,
+                to=S.HELD,
+                reason=reason,
+            )
+        except Exception:
+            self.counts["deferred"] += 1
+            return
+        self.counts["held"] += 1
 
     def _advance_redo(self, made: Request, prior: Request, note: AgentNote) -> None:
         change = note.change_request
         if change is None or not change.feedback:
             return
         feedback = change.feedback
+        if made.state is S.HELD and made.held_from in (S.RESERVED, S.DRAFTED):
+            _line, reason = self._redo_check(prior, check_caps=False)
+            if reason is not None:
+                self._hold_redo(made, reason)
+                return
+            assert made.held_from is not None
+            made = self.ledger.transition(
+                made.request_id, expect=S.HELD, to=made.held_from
+            )
         # After reserve: draft the N+1 bead with feedback + derives-from.
         if made.state is S.RESERVED:
             if not self._draft_redo(made, prior, feedback):
@@ -366,10 +539,8 @@ class Reactor:
     def _draft_redo(self, made: Request, prior: Request, feedback: str) -> bool:
         if prior.bead_id is None:
             return False
-        try:
-            line = self.bob.request_for_task(prior.anchor)
-        except (BobCommandError, BobSaseError):
-            self.counts["deferred"] += 1
+        line = self._checked_redo_line(made, prior)
+        if line is None:
             return False
         enforced = self.config.enforcement.enabled
         draft = bead_redo_draft(made, line, prior.bead_id, feedback, enforced=enforced)
@@ -426,10 +597,8 @@ class Reactor:
     def _claim_redo(self, made: Request, prior: Request) -> bool:
         if made.bead_id is None or prior.bead_id is None:
             return False
-        try:
-            line = self.bob.request_for_task(prior.anchor)
-        except (BobCommandError, BobSaseError):
-            self.counts["deferred"] += 1
+        line = self._checked_redo_line(made, prior)
+        if line is None:
             return False
         try:
             self.bob.claim(

@@ -212,6 +212,11 @@ class Harvest:
         return dict(self.counts)
 
     def _harvest_one(self, request: Request) -> None:
+        # Drop is a card action. Reactions retries any required cancellation
+        # or revocation and settles the ledger; harvest must leave the card's
+        # state untouched while that cleanup is pending.
+        if request.note_state == "dropped":
+            return
         if request.bead_id is None:
             if self._closed_before_launch(request, live=False):
                 self._drop_closed(request)

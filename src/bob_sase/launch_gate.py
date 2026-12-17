@@ -357,6 +357,7 @@ class LaunchDesk:
         self.skip_grants = skip_grants
         self.counts: Counter[str] = Counter()
         self._unreviewed: int | None = None
+        self._note_states: dict[str, str] | None = None
 
     # ------------------------------------------------------------------ #
     # The tick stage
@@ -364,20 +365,29 @@ class LaunchDesk:
 
     def run_stage(self) -> Counter[str]:
         """One tick's pass; raises :class:`NotWriterError` on bob's pin."""
+        self._load_note_states()
+        if self._note_states is None:
+            self.counts["deferred"] += 1
         self._recover_grant_backed()
         self._revoke_due()
         authority = self.ledger.launch_authority()
         if authority == "approved":
-            if (
+            if self._note_states is None:
+                self.counts["deferred"] += 1
+            elif (
                 self.admission is not None
                 and not self.skip_grants
                 and self.ledger.get_meta(LAUNCH_ROLLBACK_KEY) != "active"
             ):
+                self._launch_approved()
                 self._grant_claimed()
         elif self.ledger.launch_decisions_enabled():
-            self._launch_approved()
-            self._stage_new()
-            self._repair_gated()
+            if self._note_states is None:
+                self.counts["deferred"] += 1
+            else:
+                self._launch_approved()
+                self._stage_new()
+                self._repair_gated()
         self._cleanup_gates()
         self._follow_through(self.ledger.requests(S.DROPPED, S.REVOKED))
         self._sync_notes(self.ledger.requests())
@@ -485,7 +495,7 @@ class LaunchDesk:
         """Grant eligible claimed generations; never create a gate or submit."""
         self._resume_grantable_holds()
         for request in self.ledger.requests(S.CLAIMED):
-            if self._grant_eligible(request):
+            if not self._note_dropped(request) and self._grant_eligible(request):
                 self._grant_one(request)
 
     def _resume_grantable_holds(self) -> None:
@@ -576,13 +586,15 @@ class LaunchDesk:
         for request in self.ledger.requests(S.LAUNCHING):
             if started >= cap:
                 break
+            if self._note_dropped(request):
+                continue
             if request.approved and self.launch(request) in ("launched", "unacked"):
                 started += 1
 
     def _stage_new(self) -> None:
         members: list[tuple[Request, GateMember]] = []
         for request in self.ledger.requests(S.CLAIMED):
-            if request.grant_backed:
+            if request.grant_backed or self._note_dropped(request):
                 continue
             member = self._member(request)
             if member is not None:
@@ -634,6 +646,8 @@ class LaunchDesk:
         """Create missing gates; replace answered ones that took no effect."""
         groups: dict[str, list[Request]] = defaultdict(list)
         for request in self.ledger.requests(S.GATED):
+            if self._note_dropped(request):
+                continue
             groups[str(request.gate_request_id)].append(request)
         now = self.ledger.now()
         for gate_id, requests in groups.items():
@@ -713,13 +727,34 @@ class LaunchDesk:
 
     def _sync_notes(self, requests: Iterable[Request]) -> None:
         """Write each claimed note's dispatch state where the ledger moved on."""
+        if self._note_states is None:
+            return
         for request in requests:
             desired = desired_note(request)
             if desired is None or not request.has_note:
                 continue
+            if self._note_dropped(request):
+                continue
             if desired == (request.note_state, request.note_reason):
                 continue
             self._write_note(request, *desired)
+
+    def _note_dropped(self, request: Request) -> bool:
+        """Whether the current card state is a Drop that reactions must see."""
+        return (
+            self._note_states is not None
+            and request.bead_id is not None
+            and self._note_states.get(request.bead_id) == DROPPED_NOTE
+        )
+
+    def _load_note_states(self) -> bool:
+        try:
+            self._note_states = {
+                note.stem: note.state for note in self.bob.list_agents().agents
+            }
+        except Exception:
+            self._note_states = None
+        return self._note_states is not None
 
     def _write_note(self, request: Request, state: str, reason: str | None) -> None:
         assert request.bead_id is not None
@@ -896,6 +931,8 @@ class LaunchDesk:
 
     def answer(self, option: str, gate_id: str) -> GateOutcome:
         """What a Launch or Drop answer to ``gate_id`` does."""
+        if not self._load_note_states():
+            return GateOutcome("failed", "card state unavailable; nothing changed")
         if self.ledger.launch_authority() == "approved":
             return GateOutcome("refused", APPROVED_REFUSED_DETAIL)
         if not self.ledger.launch_decisions_enabled():

@@ -10,10 +10,12 @@ import pytest
 
 from bob_sase.config import parse_config
 from bob_sase.draft import run_claim, run_draft
+from bob_sase.harvest import run_harvest
 from bob_sase.intake import run_intake
+from bob_sase.launch_gate import run_gates
 from bob_sase.ledger import Ledger, LedgerState, Request
 from bob_sase.reactions import run_reactions
-from bob_sase.sase_api import FakeAdmission
+from bob_sase.sase_api import FakeAdmission, SaseApiError
 from bob_sase.sase_client import SaseProject
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_agents import FakeAgents, FakeNotifier
@@ -116,6 +118,33 @@ class Harness:
             admission=self.admission,
         )
 
+    def tick(self) -> None:
+        """Run the real non-intake stages in tick.py order."""
+        run_gates(
+            ledger=self.ledger,
+            bob=self.vault,
+            directory=self.directory,
+            config=self.config,
+            beads=self.beads,
+            gates=self.gates,
+            launcher=self.launcher,
+            admission=self.admission,
+        )
+        self.react()
+        run_harvest(
+            ledger=self.ledger,
+            bob=self.vault,
+            config=self.config,
+            beads=self.beads,
+            gates=self.gates,
+            agents=self.agents,
+            notifier=self.notifier,
+            host_completion=self.host_completion,
+            admission=self.admission,
+            directory=self.directory,
+            launcher=self.launcher,
+        )
+
     def to_review(self, request: Request) -> Request:
         rid = request.request_id
         self.ledger.transition(rid, expect=request.state, to=S.LAUNCHED)
@@ -186,9 +215,12 @@ def test_drop_after_review_moves_ledger_only(h: Harness) -> None:
     bead_before = h.beads.bead(request.destination.key, request.bead_id)
     assert bead_before is not None
     h.vault.set_note_state(request.bead_id, "dropped")
-    counts = h.react()
-    assert counts["dropped"] == 1
-    assert h.ledger.request(request.request_id).state is S.DROPPED
+    h.tick()
+    dropped = h.ledger.request(request.request_id)
+    assert dropped is not None and dropped.state is S.DROPPED
+    bead = h.beads.bead(request.destination.key, request.bead_id)
+    assert bead is not None and not bead.is_closed
+    h.tick()
     bead = h.beads.bead(request.destination.key, request.bead_id)
     assert bead is not None and not bead.is_closed
 
@@ -199,11 +231,73 @@ def test_drop_with_live_worker_never_kills_it(h: Harness) -> None:
     h.agents.seed(request.bead_id, is_live=True)
     h.beads.set_status(request.bead_id, "in_progress")
     h.vault.set_note_state(request.bead_id, "dropped")
-    counts = h.react()
-    assert counts["dropped"] == 1
-    assert h.ledger.request(request.request_id).state is S.DROPPED
+    h.tick()
+    dropped = h.ledger.request(request.request_id)
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert dropped.bead_settled == "left_open"
     bead = h.beads.bead(request.destination.key, request.bead_id)
     assert bead is not None and not bead.is_closed
+    h.tick()
+    bead = h.beads.bead(request.destination.key, request.bead_id)
+    assert bead is not None and bead.in_progress
+    assert len([op for op in h.beads.ops if op[0] == "close"]) == 0
+
+
+def test_drop_with_unavailable_worker_leaves_bead_open_across_ticks(h: Harness) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    h.agents.unavailable = True
+    h.vault.set_note_state(request.bead_id, "dropped")
+
+    h.tick()
+    dropped = h.ledger.request(request.request_id)
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert dropped.bead_settled == "left_open"
+    h.tick()
+
+    bead = h.beads.bead(request.destination.key, request.bead_id)
+    assert bead is not None and not bead.is_closed
+    assert not any(op[0] == "close" for op in h.beads.ops)
+
+
+def test_drop_with_unavailable_bead_facts_leaves_bead_open(h: Harness) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    h.beads.fail_ops = True
+    h.vault.set_note_state(request.bead_id, "dropped")
+
+    h.tick()
+
+    dropped = h.ledger.request(request.request_id)
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert dropped.note_state == "dropped"
+    assert dropped.bead_settled == "left_open"
+
+
+def test_drop_retries_a_failed_bead_close_without_rewriting_card(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    h.vault.set_note_state(request.bead_id, "dropped")
+    real_close = h.beads.close
+
+    def _close_fails(*_args, **_kwargs):
+        raise SaseApiError("bead_close", RuntimeError("store unavailable"))
+
+    monkeypatch.setattr(h.beads, "close", _close_fails)
+    h.tick()
+    pending = h.ledger.request(request.request_id)
+    assert pending is not None and pending.state is S.CLAIMED
+    assert pending.note_state == "dropped"
+    assert not any(op[0] == "close" for op in h.beads.ops)
+
+    monkeypatch.setattr(h.beads, "close", real_close)
+    h.tick()
+    dropped = h.ledger.request(request.request_id)
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert dropped.bead_settled == "closed"
+    assert h.beads.get(request.bead_id).status == "closed"
 
 
 def test_drop_under_approved_revokes_grant(h: Harness) -> None:
@@ -225,6 +319,455 @@ def test_drop_under_approved_revokes_grant(h: Harness) -> None:
         h.admission.grants[(request.destination.key, request.request_id)]["state"]
         == "revoked"
     )
+
+
+def test_drop_retries_revoke_before_closing_bead(h: Harness) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    h.ledger._set_launch_authority("approved")
+    h.admission.grant(
+        project=request.destination.key,
+        bead_id=request.bead_id,
+        request_id=request.request_id,
+        generation=request.generation,
+    )
+    h.ledger.annotate(request.request_id, expect=request.state, grant_state="granted")
+    h.admission.fail_next["revoke"] = True
+    h.vault.set_note_state(request.bead_id, "dropped")
+
+    h.tick()
+    pending = h.ledger.request(request.request_id)
+    assert pending is not None and pending.state is S.CLAIMED
+    assert (
+        h.admission.grants[(request.destination.key, request.request_id)]["state"]
+        == "granted"
+    )
+    assert not any(op[0] == "close" for op in h.beads.ops)
+
+    h.tick()
+    dropped = h.ledger.request(request.request_id)
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert dropped.bead_settled == "closed"
+    assert (
+        h.admission.grants[(request.destination.key, request.request_id)]["state"]
+        == "revoked"
+    )
+    h.tick()
+    assert len([op for op in h.beads.ops if op[0] == "close"]) == 1
+
+
+def test_drop_recovers_lost_revoke_reply_from_owned_status(
+    h: Harness, monkeypatch
+) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    h.ledger._set_launch_authority("approved")
+    h.admission.grant(
+        project=request.destination.key,
+        bead_id=request.bead_id,
+        request_id=request.request_id,
+        generation=request.generation,
+    )
+    h.ledger.annotate(request.request_id, expect=request.state, grant_state="granted")
+    real_revoke = h.admission.revoke
+
+    def _revoke_then_lose_reply(project: str, request_id: str):
+        real_revoke(project, request_id)
+        raise RuntimeError("reply lost")
+
+    monkeypatch.setattr(h.admission, "revoke", _revoke_then_lose_reply)
+    h.vault.set_note_state(request.bead_id, "dropped")
+
+    h.tick()
+
+    dropped = h.ledger.request(request.request_id)
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert (
+        h.admission.grants[(request.destination.key, request.request_id)]["state"]
+        == "revoked"
+    )
+    assert h.beads.get(request.bead_id).status == "closed"
+
+
+def test_drop_refuses_to_act_on_foreign_grant(h: Harness) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    h.ledger._set_launch_authority("approved")
+    grant = h.admission.grant(
+        project=request.destination.key,
+        bead_id=request.bead_id,
+        request_id=request.request_id,
+        generation=request.generation,
+    )
+    grant["by"] = "bridge:other"
+    h.admission.grants[(request.destination.key, request.request_id)] = grant
+    h.ledger.annotate(request.request_id, expect=request.state, grant_state="granted")
+    h.vault.set_note_state(request.bead_id, "dropped")
+
+    h.tick()
+
+    unchanged = h.ledger.request(request.request_id)
+    assert unchanged is not None and unchanged.state is S.CLAIMED
+    assert h.beads.get(request.bead_id).status == "open"
+    assert not any(call[0] == "revoke" for call in h.admission.calls)
+
+
+def test_drop_waits_while_approved_reservation_is_active(h: Harness) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    h.ledger._set_launch_authority("approved")
+    h.admission.grant(
+        project=request.destination.key,
+        bead_id=request.bead_id,
+        request_id=request.request_id,
+        generation=request.generation,
+    )
+    h.admission.seed_reservation(
+        project=request.destination.key,
+        bead_id=request.bead_id,
+        request_id=request.request_id,
+    )
+    h.ledger.annotate(request.request_id, expect=request.state, grant_state="granted")
+    h.vault.set_note_state(request.bead_id, "dropped")
+
+    h.tick()
+
+    dropped = h.ledger.request(request.request_id)
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert dropped.bead_settled == "left_open"
+    assert (
+        h.admission.reservations[(request.destination.key, request.request_id)]["state"]
+        == "reserved"
+    )
+    assert h.beads.get(request.bead_id).status == "open"
+
+
+def test_drop_waits_when_approved_journal_facts_are_unavailable(h: Harness) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    h.ledger._set_launch_authority("approved")
+    h.admission.grant(
+        project=request.destination.key,
+        bead_id=request.bead_id,
+        request_id=request.request_id,
+        generation=request.generation,
+    )
+    h.ledger.annotate(request.request_id, expect=request.state, grant_state="granted")
+    h.admission.fail_next["status"] = True
+    h.vault.set_note_state(request.bead_id, "dropped")
+
+    counts = h.react()
+
+    pending = h.ledger.request(request.request_id)
+    assert counts["deferred"] == 1
+    assert pending is not None and pending.state is S.CLAIMED
+    assert pending.note_state == "dropped"
+    assert not any(op[0] == "close" for op in h.beads.ops)
+
+
+def test_drop_retries_when_post_revoke_status_is_unavailable(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    h.ledger._set_launch_authority("approved")
+    h.admission.grant(
+        project=request.destination.key,
+        bead_id=request.bead_id,
+        request_id=request.request_id,
+        generation=request.generation,
+    )
+    h.ledger.annotate(request.request_id, expect=request.state, grant_state="granted")
+    h.vault.set_note_state(request.bead_id, "dropped")
+    real_status = h.admission.status
+    calls = 0
+
+    def _status_unavailable_after_revoke():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise SaseApiError("admission_status", RuntimeError("store unavailable"))
+        return real_status()
+
+    monkeypatch.setattr(h.admission, "status", _status_unavailable_after_revoke)
+
+    first = h.react()
+    pending = h.ledger.request(request.request_id)
+    assert first["deferred"] == 1
+    assert pending is not None and pending.state is S.CLAIMED
+    assert (
+        h.admission.grants[(request.destination.key, request.request_id)]["state"]
+        == "revoked"
+    )
+
+    monkeypatch.setattr(h.admission, "status", real_status)
+    second = h.react()
+    dropped = h.ledger.request(request.request_id)
+    assert second["dropped"] == 1
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert h.beads.get(request.bead_id).status == "closed"
+
+
+def test_drop_refuses_duplicate_approved_reservation_facts(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    h.ledger._set_launch_authority("approved")
+    h.admission.grant(
+        project=request.destination.key,
+        bead_id=request.bead_id,
+        request_id=request.request_id,
+        generation=request.generation,
+    )
+    h.ledger.annotate(request.request_id, expect=request.state, grant_state="granted")
+    real_status = h.admission.status
+
+    def _duplicate_reservation_status():
+        snapshot = real_status()
+        reservation = {
+            "project": request.destination.key,
+            "request_id": request.request_id,
+            "state": "released",
+        }
+        snapshot["reservations"] = [reservation, dict(reservation)]
+        return snapshot
+
+    monkeypatch.setattr(h.admission, "status", _duplicate_reservation_status)
+    h.vault.set_note_state(request.bead_id, "dropped")
+
+    counts = h.react()
+
+    pending = h.ledger.request(request.request_id)
+    assert counts["deferred"] == 1
+    assert pending is not None and pending.state is S.CLAIMED
+    assert not any(call[0] == "revoke" for call in h.admission.calls)
+    assert h.beads.get(request.bead_id).status == "open"
+
+
+def test_drop_defers_when_approved_grant_client_is_unavailable(h: Harness) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    h.ledger._set_launch_authority("approved")
+    h.ledger.annotate(request.request_id, expect=request.state, grant_state="intent")
+    h.vault.set_note_state(request.bead_id, "dropped")
+    h.admission = None
+
+    counts = h.react()
+
+    pending = h.ledger.request(request.request_id)
+    assert counts["deferred"] == 1
+    assert pending is not None and pending.state is S.CLAIMED
+    assert pending.note_state == "dropped"
+    assert h.beads.get(request.bead_id).status == "open"
+
+
+def test_drop_refuses_unknown_approved_grant_state(h: Harness) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    h.ledger._set_launch_authority("approved")
+    h.admission.seed_grant(
+        project=request.destination.key,
+        bead_id=request.bead_id,
+        request_id=request.request_id,
+        generation=request.generation,
+        state="unknown",
+    )
+    h.ledger.annotate(request.request_id, expect=request.state, grant_state="granted")
+    h.vault.set_note_state(request.bead_id, "dropped")
+
+    counts = h.react()
+
+    pending = h.ledger.request(request.request_id)
+    assert counts["deferred"] == 1
+    assert pending is not None and pending.state is S.CLAIMED
+    assert not any(call[0] == "revoke" for call in h.admission.calls)
+    assert h.beads.get(request.bead_id).status == "open"
+
+
+def test_drop_closes_after_owned_grant_was_retired(h: Harness) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    h.ledger._set_launch_authority("approved")
+    h.admission.seed_grant(
+        project=request.destination.key,
+        bead_id=request.bead_id,
+        request_id=request.request_id,
+        generation=request.generation,
+        state="retired",
+    )
+    h.ledger.annotate(request.request_id, expect=request.state, grant_state="granted")
+    h.vault.set_note_state(request.bead_id, "dropped")
+
+    counts = h.react()
+
+    dropped = h.ledger.request(request.request_id)
+    assert counts["dropped"] == 1
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert dropped.grant_state == "retired"
+    assert not any(call[0] == "revoke" for call in h.admission.calls)
+    assert h.beads.get(request.bead_id).status == "closed"
+
+
+def test_drop_closes_an_unpersisted_grant_intent_with_no_journal_row(
+    h: Harness,
+) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    h.ledger._set_launch_authority("approved")
+    h.ledger.annotate(request.request_id, expect=request.state, grant_state="intent")
+    h.vault.set_note_state(request.bead_id, "dropped")
+
+    counts = h.react()
+
+    dropped = h.ledger.request(request.request_id)
+    assert counts["dropped"] == 1
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert dropped.grant_state == "intent"
+    assert h.beads.get(request.bead_id).status == "closed"
+
+
+def test_card_drop_does_not_cancel_other_shared_gate_members(h: Harness) -> None:
+    first = h.claim_one("first request", "first.md")
+    h.vault.add("second.md", tagged("second request"))
+    h.intake()
+    h.intake()
+    h.draft_and_claim()
+    second = next(
+        request
+        for request in h.ledger.requests(S.CLAIMED)
+        if request.request_id != first.request_id
+    )
+    assert first.bead_id is not None and second.bead_id is not None
+    gate_id = "shared-gate"
+    for request in (first, second):
+        h.ledger.stage_gate(
+            request.request_id,
+            expect=S.CLAIMED,
+            gate_request_id=gate_id,
+        )
+    h.gates.create({"request_id": gate_id})
+    h.vault.set_note_state(first.bead_id, "dropped")
+
+    h.tick()
+
+    assert h.ledger.request(first.request_id).state is S.DROPPED
+    assert h.ledger.request(second.request_id).state is S.GATED
+    assert gate_id not in h.gates.cancels
+    assert h.gates.state(gate_id) == "pending"
+
+
+def test_card_drop_cancels_its_pending_gate_before_closing_bead(h: Harness) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    gate_id = "drop-pending-gate"
+    h.ledger.stage_gate(request.request_id, expect=S.CLAIMED, gate_request_id=gate_id)
+    h.gates.create({"request_id": gate_id})
+    h.vault.set_note_state(request.bead_id, "dropped")
+
+    counts = h.react()
+
+    dropped = h.ledger.request(request.request_id)
+    assert counts["dropped"] == 1
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert dropped.gate_state == "closed"
+    assert h.gates.cancels == [gate_id]
+    assert h.gates.state(gate_id) == "cancelled"
+    assert h.beads.get(request.bead_id).status == "closed"
+
+
+@pytest.mark.parametrize("gate_state", ["pending", "answered"])
+def test_card_drop_keeps_bead_open_when_gate_cancel_is_uncertain(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, gate_state: str
+) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    gate_id = f"drop-{gate_state}-gate"
+    h.ledger.stage_gate(request.request_id, expect=S.CLAIMED, gate_request_id=gate_id)
+    h.gates.create({"request_id": gate_id})
+    if gate_state == "answered":
+        h.gates.answer(gate_id)
+    monkeypatch.setattr(h.gates, "cancel", lambda *_args, **_kwargs: False)
+    h.vault.set_note_state(request.bead_id, "dropped")
+
+    counts = h.react()
+
+    dropped = h.ledger.request(request.request_id)
+    assert dropped is not None
+    assert h.beads.get(request.bead_id).status == "open"
+    if gate_state == "pending":
+        assert counts.get("dropped", 0) == 0
+        assert dropped.state is S.GATED
+    else:
+        assert counts["dropped"] == 1
+        assert dropped.state is S.DROPPED
+        assert dropped.bead_settled == "left_open"
+        assert h.gates.state(gate_id) == "answered"
+
+
+def test_drop_retries_when_gate_cancel_raises(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    gate_id = "drop-gate-cancel-error"
+    h.ledger.stage_gate(request.request_id, expect=S.CLAIMED, gate_request_id=gate_id)
+    h.gates.create({"request_id": gate_id})
+    real_cancel = h.gates.cancel
+
+    def _cancel_raises(*_args, **_kwargs):
+        raise RuntimeError("gate store unavailable")
+
+    monkeypatch.setattr(h.gates, "cancel", _cancel_raises)
+    h.vault.set_note_state(request.bead_id, "dropped")
+
+    first = h.react()
+    pending = h.ledger.request(request.request_id)
+    assert first["deferred"] == 1
+    assert pending is not None and pending.state is S.GATED
+    assert pending.note_state == "dropped"
+    assert h.beads.get(request.bead_id).status == "open"
+
+    monkeypatch.setattr(h.gates, "cancel", real_cancel)
+    second = h.react()
+    dropped = h.ledger.request(request.request_id)
+    assert second["dropped"] == 1
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert h.beads.get(request.bead_id).status == "closed"
+
+
+def test_drop_recovers_when_gate_cancel_commits_before_ledger_write(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    gate_id = "drop-gate-ledger-error"
+    h.ledger.stage_gate(request.request_id, expect=S.CLAIMED, gate_request_id=gate_id)
+    h.gates.create({"request_id": gate_id})
+    real_annotate = h.ledger.annotate
+
+    def _annotate_fails_for_gate_state(request_id: str, *, expect, **values):
+        if "gate_state" in values:
+            raise RuntimeError("ledger unavailable")
+        return real_annotate(request_id, expect=expect, **values)
+
+    monkeypatch.setattr(h.ledger, "annotate", _annotate_fails_for_gate_state)
+    h.vault.set_note_state(request.bead_id, "dropped")
+
+    first = h.react()
+    pending = h.ledger.request(request.request_id)
+    assert first["deferred"] == 1
+    assert pending is not None and pending.state is S.GATED
+    assert h.gates.state(gate_id) == "cancelled"
+    assert h.beads.get(request.bead_id).status == "open"
+
+    monkeypatch.setattr(h.ledger, "annotate", real_annotate)
+    second = h.react()
+    dropped = h.ledger.request(request.request_id)
+    assert second["dropped"] == 1
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert dropped.gate_state == "closed"
+    assert h.beads.get(request.bead_id).status == "closed"
 
 
 def test_redo_mints_n_plus_one_with_feedback_and_link(h: Harness) -> None:
@@ -254,6 +797,157 @@ def test_redo_mints_n_plus_one_with_feedback_and_link(h: Harness) -> None:
     # Prior bead and return are intact; only N+1 advances.
     assert h.beads.get(prior_bead).description != nxt.description
     assert h.ledger.request(request.request_id).state is S.REVIEW
+
+
+def _prepare_redo(h: Harness, change_id: str = "change-safety") -> Request:
+    request = h.claim_one("Pictures copy into img/")
+    request = h.to_review(request)
+    assert request.bead_id is not None
+    h.vault.set_note_state(request.bead_id, "review")
+    h.vault.set_change_request(request.bead_id, change_id, "keep this feedback")
+    return request
+
+
+def test_redo_holds_for_pause_trip_budget_and_review_backlog(h: Harness) -> None:
+    prior = _prepare_redo(h)
+    h.block["dispatch"]["enabled"] = False
+    assert h.react().get("held") == 1
+    assert h.ledger.current_request(prior.anchor).generation == 1
+
+    h.block["dispatch"]["enabled"] = True
+    h.ledger.trip("incident")
+    assert h.react().get("held") == 1
+    assert h.ledger.current_request(prior.anchor).generation == 1
+
+    h.ledger.clear_trip()
+    h.block["dispatch"]["daily_cap"] = 1
+    assert h.react().get("held") == 1
+    assert h.ledger.current_request(prior.anchor).generation == 1
+
+    h.block["dispatch"]["daily_cap"] = 2
+    h.block["dispatch"]["unreviewed_hold"] = 1
+    assert h.react().get("held") == 1
+    assert h.ledger.current_request(prior.anchor).generation == 1
+
+    h.block["dispatch"]["unreviewed_hold"] = 8
+    assert h.react().get("redo_claimed") == 1
+    assert h.ledger.current_request(prior.anchor).generation == 2
+
+
+def test_redo_holds_when_core_admission_is_paused(h: Harness) -> None:
+    prior = _prepare_redo(h)
+    h.ledger._set_launch_authority("approved")
+    h.admission.paused = True
+
+    assert h.react().get("held") == 1
+    assert h.ledger.current_request(prior.anchor).generation == 1
+
+    h.admission.paused = False
+    assert h.react().get("redo_claimed") == 1
+
+
+def test_redo_rechecks_route_before_retrying_failed_draft(h: Harness) -> None:
+    prior = _prepare_redo(h)
+    h.beads.fail_next = True
+    first = h.react()
+    assert first["redo_reserved"] == 1
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.state is S.RESERVED
+    payloads_before_hold = len(h.beads.payloads)
+    budget_after_reserve = h.ledger.budget_used(made.budget_day)
+    original_allowlist = list(h.block["dispatch_ok"])
+    h.block["dispatch_ok"] = [
+        name for name in original_allowlist if name != prior.destination.name
+    ]
+
+    held = h.react()
+
+    made = h.ledger.current_request(prior.anchor)
+    assert held.get("held") == 1
+    assert made is not None and made.state is S.HELD
+    assert made.reason == "destination not dispatchable"
+    assert len(h.beads.payloads) == payloads_before_hold
+    assert not any(
+        claim.get("request") == made.request_id for claim in h.vault.claims.values()
+    )
+
+    h.block["dispatch_ok"] = original_allowlist
+    resumed = h.react()
+    made = h.ledger.current_request(prior.anchor)
+    assert resumed["redo_claimed"] == 1
+    assert made is not None and made.state is S.CLAIMED
+    assert h.ledger.budget_used(made.budget_day) == budget_after_reserve
+    assert (
+        len([bead for bead in h.beads.all() if bead.external_ref == made.external_ref])
+        == 1
+    )
+    assert h.beads.get(made.bead_id).derives_from == prior.bead_id
+
+
+@pytest.mark.parametrize("field", ["request_digest", "generation"])
+def test_redo_refuses_adoption_with_digest_or_generation_mismatch(
+    h: Harness, field: str
+) -> None:
+    prior = _prepare_redo(h, f"change-{field}")
+    h.beads.crash_after_create = True
+    h.react()
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.state is S.RESERVED
+    stored = next(
+        bead for bead in h.beads.all() if bead.external_ref == made.external_ref
+    )
+    stored.fields[field] = "wrong-value"
+
+    h.react()
+
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.state is S.RESERVED
+    assert made.bead_id is None
+    assert (
+        len([bead for bead in h.beads.all() if bead.external_ref == made.external_ref])
+        == 1
+    )
+
+
+def test_redo_refuses_ambiguous_adoption(h: Harness) -> None:
+    prior = _prepare_redo(h, "change-ambiguous")
+    h.beads.crash_after_create = True
+    h.react()
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None
+    import copy
+
+    duplicate = copy.deepcopy(
+        next(bead for bead in h.beads.all() if bead.external_ref == made.external_ref)
+    )
+    duplicate.id = f"{duplicate.id}-duplicate"
+    h.beads.stores[made.destination.key].append(duplicate)
+
+    h.react()
+
+    assert h.ledger.current_request(prior.anchor).state is S.RESERVED
+    assert (
+        len([bead for bead in h.beads.all() if bead.external_ref == made.external_ref])
+        == 2
+    )
+
+
+def test_redo_refuses_bead_owned_by_another_generation(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prior = _prepare_redo(h, "change-owned")
+    h.beads.crash_after_create = True
+    h.react()
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None
+    monkeypatch.setattr(h.ledger, "request_for_bead", lambda _bead_id: prior)
+
+    h.react()
+
+    assert h.ledger.current_request(prior.anchor).state is S.RESERVED
+    assert not any(
+        claim.get("request") == made.request_id for claim in h.vault.claims.values()
+    )
 
 
 def test_redo_is_idempotent_across_crashes(h: Harness) -> None:

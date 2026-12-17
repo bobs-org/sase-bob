@@ -277,7 +277,40 @@ def test_one_gate_per_claimed_request_and_restaging_is_a_no_op(h: Harness) -> No
     h.vault.calls.clear()
     assert h.gates_stage() == Counter()
     assert h.gates.creates == before
-    assert h.vault.calls == []
+    assert h.vault.calls == [("list",)]
+
+
+def test_stage_defers_without_card_state_facts(h: Harness, monkeypatch) -> None:
+    h.claim("Water the plants")
+    h.vault.calls.clear()
+    monkeypatch.setattr(
+        h.vault,
+        "list_agents",
+        lambda: (_ for _ in ()).throw(RuntimeError("card unavailable")),
+    )
+
+    counts = h.gates_stage()
+
+    assert counts["deferred"] >= 1
+    assert h.ledger.requests(S.CLAIMED)
+    assert h.gates.creates == []
+    assert h.vault.writes() == []
+
+
+def test_answer_fails_closed_without_card_state_facts(h: Harness, monkeypatch) -> None:
+    h.gated("Water the plants")
+    (gate_id,) = h.gates.pending()
+    monkeypatch.setattr(
+        h.vault,
+        "list_agents",
+        lambda: (_ for _ in ()).throw(RuntimeError("card unavailable")),
+    )
+
+    outcome = h.desk().answer("launch", gate_id)
+
+    assert outcome == GateOutcome("failed", "card state unavailable; nothing changed")
+    assert h.ledger.requests(S.GATED)
+    assert h.launcher.submits == []
     assert h.launcher.submits == []
 
 
@@ -566,8 +599,9 @@ def test_drop_closes_the_bead_and_never_touches_the_task_line(h: Harness) -> Non
     assert [call[0] for call in h.vault.writes()] == ["update"]
     assert h.vault.record("bob.md", h.task()) == line_before
     assert h.launcher.submits == []
+    writes_before_tick = h.vault.writes()
     h.gates_stage()
-    assert h.launcher.submits == [] and h.vault.writes() == [h.vault.calls[0]]
+    assert h.launcher.submits == [] and h.vault.writes() == writes_before_tick
 
 
 def test_a_failed_bead_close_on_drop_is_retried_by_the_tick(h: Harness) -> None:
