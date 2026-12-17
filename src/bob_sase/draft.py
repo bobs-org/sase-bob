@@ -192,23 +192,25 @@ class WorkerSnapshot:
         return cls(title=title, reqs=tuple(reqs))
 
 
-def bead_description(snapshot: WorkerSnapshot) -> str:
+def bead_description(snapshot: WorkerSnapshot, *, enforced: bool = False) -> str:
     """The stored description a ``bob`` bead's worker reads."""
     quoted = [snapshot.title]
     if snapshot.reqs:
         quoted += ["", "Open requirements:", *(f"- {req}" for req in snapshot.reqs)]
     lines = [VAULT_INSTRUCTIONS, "", QUOTE_LEAD_IN, ""]
     lines += [*quote("\n".join(quoted)), ""]
-    lines += return_instructions()
+    lines += return_instructions(enforced=enforced)
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
-def bead_draft(request: Request, line: AgentRequest) -> BeadDraft:
+def bead_draft(
+    request: Request, line: AgentRequest, *, enforced: bool = False
+) -> BeadDraft:
     """The ``bob`` bead one request drafts, from its line's current snapshot."""
     snapshot = WorkerSnapshot.of(line.snapshot)
     return BeadDraft(
         title=snapshot.title,
-        description=bead_description(snapshot),
+        description=bead_description(snapshot, enforced=enforced),
         external_ref=request.external_ref,
         fields=bob_task_fields(
             request_digest=request.digest12, generation=request.generation
@@ -254,7 +256,12 @@ class Drafter:
         if not request.digest_ok:
             return self._hold(request, ID_COLLISION)
         line, drifted = self._check(request)
-        draft = None if drifted or line is None else bead_draft(request, line)
+        enforced = self.config.enforcement.enabled
+        draft = (
+            None
+            if drifted or line is None
+            else bead_draft(request, line, enforced=enforced)
+        )
         found = self.beads.draft(request.destination.key, request.external_ref, draft)
         bead, reason = self._bead_of(request, found)
         if bead is None:
@@ -266,6 +273,7 @@ class Drafter:
             to=S.DRAFTED,
             bead_id=bead,
             reason=reason,
+            enforced=enforced,
         )
         if drifted:
             # The bead is recorded first, so it is never drafted twice.

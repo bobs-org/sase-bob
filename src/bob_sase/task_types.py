@@ -37,9 +37,14 @@ def _field(name: str, **spec: Any) -> dict[str, Any]:
     return {"name": name, "required": True, "role": ["data"], **spec}
 
 
-def task_type_spec() -> dict[str, Any]:
-    """A fresh copy of the ``bob`` task-type spec (``TaskTypeSpecWire``)."""
-    return {
+def task_type_spec(*, enforcement: bool | None = None) -> dict[str, Any]:
+    """A fresh copy of the ``bob`` task-type spec (``TaskTypeSpecWire``).
+
+    With ``enforcement`` off (the default, and epic 2), the spec has no
+    ``close`` key. With it on, ``close.require_evidence`` is true so a new
+    ``bob`` bead is stamped ``close_requires_return``.
+    """
+    spec: dict[str, Any] = {
         "schema_version": TASK_TYPE_SPEC_SCHEMA_VERSION,
         "task_type": BOB_TASK_TYPE,
         "label": "Bob",
@@ -85,6 +90,13 @@ def task_type_spec() -> dict[str, Any]:
             ),
         ],
     }
+    if enforcement is None:
+        from bob_sase.config import load_config
+
+        enforcement = load_config().enforcement.enabled
+    if enforcement:
+        spec["close"] = {"require_evidence": True}
+    return spec
 
 
 def bob_task_fields(*, request_digest: str, generation: int) -> dict[str, str]:

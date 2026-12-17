@@ -136,5 +136,6 @@ def test_installed_sase_merges_the_plugin_defaults(tmp_path: Path) -> None:
             "held_revoke_hours": 24,
             "max_failed_launches": 2,
         },
+        "enforcement": {"enabled": False},
         "issues": [],
     }

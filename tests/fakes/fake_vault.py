@@ -366,6 +366,10 @@ class FakeVault:
         host_outcome: str | None = None,
         host_commits: str | None = None,
         host_artifacts: str | None = None,
+        outcome: str | None = None,
+        summary: str | None = None,
+        verify: str | None = None,
+        evidence: object | None = None,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch`` on a claimed note."""
         facts = {
@@ -378,6 +382,12 @@ class FakeVault:
             "host_commits": host_commits,
             "host_artifacts": host_artifacts,
         }
+        returning = {
+            "outcome": outcome,
+            "summary": summary,
+            "verify": verify,
+            "evidence": evidence,
+        }
         self.calls.append(("update", agent, request, state, reason or ""))
         self._writer("update")
         self._injected("update")
@@ -386,10 +396,14 @@ class FakeVault:
             raise self._error("update", "agent_note_missing", "no agent note")
         before = (note.get("state", "claimed"), note.get("reason", ""))
         older = note["request"] != request
-        changed = not older and before != (state, reason or "")
+        recorded = {key: value for key, value in returning.items() if value is not None}
+        changed = not older and (
+            before != (state, reason or "") or bool(recorded) or any(facts.values())
+        )
         if not older:
             note["state"], note["reason"] = state, reason or ""
             note["facts"] = {key: value for key, value in facts.items() if value}
+            note["return"] = recorded
         data = {
             "changed": changed,
             "state": note.get("state", "claimed"),
@@ -417,6 +431,11 @@ class FakeVault:
         """Host-attested facts harvest last wrote on a claimed note."""
         note = self.claims[agent]
         return dict(note.get("facts") or {})
+
+    def recorded(self, agent: str) -> dict[str, object]:
+        """The bead return harvest last wrote on a claimed note."""
+        note = self.claims[agent]
+        return dict(note.get("return") or {})
 
     def pickups(self) -> int:
         """Every Work Log pickup line in the vault."""

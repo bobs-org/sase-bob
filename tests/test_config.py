@@ -11,8 +11,10 @@ import yaml
 from bob_sase import config as config_mod
 from bob_sase.config import (
     DISPATCH_KEYS,
+    ENFORCEMENT_KEYS,
     KNOWN_KEYS,
     DispatchConfig,
+    EnforcementConfig,
     load_config,
     load_packaged_defaults,
     parse_config,
@@ -28,6 +30,7 @@ INERT_DISPATCH = {
     "held_revoke_hours": 24,
     "max_failed_launches": 2,
 }
+INERT_ENFORCEMENT = {"enabled": False}
 
 
 def test_packaged_defaults_are_clean_and_fail_closed() -> None:
@@ -45,6 +48,9 @@ def test_packaged_dispatch_defaults_are_inert() -> None:
     assert defaults.dispatch == DispatchConfig()
     assert defaults.dispatch.enabled is False
     assert defaults.dispatch.summary() == INERT_DISPATCH
+    assert defaults.enforcement == EnforcementConfig()
+    assert defaults.enforcement.enabled is False
+    assert defaults.enforcement.summary() == INERT_ENFORCEMENT
 
 
 def test_default_config_declares_exactly_the_known_keys() -> None:
@@ -56,6 +62,7 @@ def test_default_config_declares_exactly_the_known_keys() -> None:
     assert list(raw["axe"]["routines"]) == ["bob_dispatch"]
     assert tuple(raw["bob_sase"]) == KNOWN_KEYS
     assert tuple(raw["bob_sase"]["dispatch"]) == DISPATCH_KEYS
+    assert tuple(raw["bob_sase"]["enforcement"]) == ENFORCEMENT_KEYS
 
 
 def test_custom_values() -> None:
@@ -79,6 +86,7 @@ def test_custom_values() -> None:
         "dispatch_ok": [],
         "private_sources": [],
         "dispatch": INERT_DISPATCH,
+        "enforcement": INERT_ENFORCEMENT,
         "issues": [],
     }
 
@@ -181,6 +189,21 @@ def test_dispatch_problems_report_without_breaking_the_rest() -> None:
         "bob_sase.dispatch: expected a mapping, got bool; using the defaults",
     )
     assert flat.dispatch == DispatchConfig()
+
+
+def test_custom_enforcement_values() -> None:
+    config = parse_config({"enforcement": {"enabled": True}}, source="test")
+    assert config.issues == ()
+    assert config.enforcement.enabled is True
+    assert config.summary()["enforcement"] == {"enabled": True}
+    bad = parse_config({"enforcement": {"enabled": "yes"}}, source="test")
+    assert bad.enforcement.enabled is False
+    assert bad.issues[0].startswith(
+        "bob_sase.enforcement.enabled: expected true or false"
+    )
+    typo = parse_config({"enforcement": {"enabeld": True}}, source="test")
+    assert typo.enforcement.enabled is False
+    assert "bob_sase.enforcement.enabeld" in typo.issues[0]
 
 
 def test_unknown_keys_suggest_a_fix() -> None:

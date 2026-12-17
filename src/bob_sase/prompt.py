@@ -31,6 +31,7 @@ def render_prompt_part(
     bound_as: str | None,
     ask_return: bool,
     unread_reason: str | None = None,
+    enforced: bool = False,
 ) -> str:
     """Build the prompt part for one ``#bob(<locator>)`` expansion.
 
@@ -56,7 +57,7 @@ def render_prompt_part(
     lines = ["### Bob task", "", intro, "", VAULT_RULES, "", lead_in, ""]
     lines += [*quote(quoted), ""]
     if ask_return:
-        lines += return_instructions()
+        lines += return_instructions(enforced=enforced, bead=bound_as)
     return "\n".join(lines).rstrip("\n") + "\n\n"
 
 
@@ -92,23 +93,40 @@ def quote(text: str) -> list[str]:
     return [f"{fence}text", *text.splitlines(), fence]
 
 
-def return_instructions() -> list[str]:
+def return_instructions(
+    *, enforced: bool = False, bead: str | None = None
+) -> list[str]:
+    if not enforced:
+        return [
+            f"When you finish, end your final response with exactly one fenced "
+            f"`{FENCE_INFO}` block in YAML. It is recorded on this task's agent "
+            "note in Bob:",
+            "",
+            f"```{FENCE_INFO}",
+            "outcome: done  # done | partial | declined",
+            f"summary: <one line, at most {SUMMARY_MAX} characters>",
+            f"verify: <one line, at most {VERIFY_MAX} characters: how Bryan "
+            "checks the result>",
+            "evidence:  # commit SHAs, PR or stitch URLs, artifact refs, or file paths",
+            "  - <item>",
+            "```",
+            "",
+            "When there is nothing to point at, replace `evidence:` with "
+            "`no_evidence: <reason>`.",
+        ]
+    target = bead or "<this-bead-id>"
     return [
-        f"When you finish, end your final response with exactly one fenced "
-        f"`{FENCE_INFO}` block in YAML. It is recorded on this task's agent note "
-        "in Bob:",
+        "Before you close this bead, record a return. A done close without one "
+        "is refused while you are still alive:",
         "",
-        f"```{FENCE_INFO}",
-        "outcome: done  # done | partial | declined",
-        f"summary: <one line, at most {SUMMARY_MAX} characters>",
-        f"verify: <one line, at most {VERIFY_MAX} characters: how Bryan checks "
-        "the result>",
-        "evidence:  # commit SHAs, PR or stitch URLs, artifact refs, or file paths",
-        "  - <item>",
-        "```",
+        f"sase bead return {target} -o done "
+        f"-s '<one line, at most {SUMMARY_MAX} characters>' \\",
+        f"  -v '<one line, at most {VERIFY_MAX} characters: how Bryan checks "
+        "the result>' \\",
+        "  -e <commit SHA, SASE ref, or https URL>",
         "",
-        "When there is nothing to point at, replace `evidence:` with "
-        "`no_evidence: <reason>`.",
+        "When there is nothing to point at, replace `-e …` with "
+        "`-n '<reason>'`. Outcomes are done, partial, or declined.",
     ]
 
 

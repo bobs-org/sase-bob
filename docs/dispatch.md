@@ -30,6 +30,8 @@ bob_sase:
     settle_seconds: 60
     held_revoke_hours: 24
     max_failed_launches: 2
+  enforcement:
+    enabled: false # return contract and honest Review; harvest ignores in-flight gens
 ```
 
 | Key                            | Type                | Meaning                                                                    |
@@ -44,6 +46,7 @@ bob_sase:
 | `dispatch.settle_seconds`      | whole number ≥ 0    | a tag settles after two sightings at least this far apart                  |
 | `dispatch.held_revoke_hours`   | whole number ≥ 1    | a request held this long is handed to ordinary triage                      |
 | `dispatch.max_failed_launches` | whole number ≥ 1    | failed launches before a request is handed to ordinary triage              |
+| `enforcement.enabled`          | `true` / `false`    | the return contract; off keeps epic 2's spec, prompt, and harvest mapping  |
 
 A bad value never crashes anything: that one key keeps its default and
 `sase bob doctor` names the problem. An unknown key under `dispatch:` is reported with
@@ -233,8 +236,11 @@ bead's stored description carries everything it needs (nothing relies on a
   bare URL) and image is stripped whole, target and alias alike. Met, dropped, or
   carried requirements, note bullets, image paths, mail, and sibling or child tasks
   never cross;
-- the `bob-return` contract: `outcome`, `summary` (≤ 160), `verify` (≤ 240), and
-  `evidence` or `no_evidence: <reason>`.
+- the return contract. With `enforcement.enabled` off, that is a fenced
+  `bob-return` block (`outcome`, `summary` ≤ 160, `verify` ≤ 240, `evidence` or
+  `no_evidence: <reason>`). With it on, the fence is dropped and the worker is told
+  to run `sase bead return <bead> -o … -s … -v … -e …` (or `-n '<reason>'`) before
+  closing.
 
 **Unpublished drafts.** A bead whose commit did not reach its store's remote is still
 recorded, with reason `unpublished`, so a retry never drafts a second one. Claim then
@@ -411,6 +417,28 @@ Host-attested facts come from `agent_meta.json` (`host`, `launched_at`, `model`)
 `--observed-at --host --launched-at --ended-at --model --host-outcome --host-commits
 --host-artifacts` on `bob agents update --origin dispatch`.
 
+**Enforced generations** (`requests.enforced`, stamped at draft from
+`bob_sase.enforcement.enabled`) map from `sase.agent.host_completion.lookup` plus the
+bead's return instead of `done.json`. In-flight rows stay 0 after the switch flips, so
+they keep the table above. When enforcement is on but this sase lacks `sase bead return`
+or `sase.agent.host_completion`, harvest writes nothing but `observed_at` (Checking).
+
+| Host verdict | Bead | Note |
+| ------------ | ---- | ---- |
+| `running` | any | Running (with run facts) |
+| `needs_you` | any | Needs you |
+| `settled` | closed `done`, return with evidence | Review |
+| `settled` | closed `done`, return `no_evidence` | Review · thin (reason from `no_evidence`, inert, ≤ 60 characters) |
+| `settled` | return outcome `declined` | Declined · reason |
+| `settled` | not closed, or no return | Failed · ended without a return |
+| `finalizer_failed` | any | Failed · finalizer failed |
+| `failed` | any | Failed · run failed (or the host reason) |
+| `unknown`, or no lookup | any | Checking (write nothing but `observed_at`) |
+
+Harvest writes the return's outcome, summary, verify, and evidence through
+`update -O dispatch` (summary and verify go under "Agent says" on the card). The false
+Review trip fires when anything but `settled` plus a return would have produced Review.
+
 Manual `origin: bind` notes are refreshed with the same rules as `sase bob refresh`,
 but through a per-name lookup instead of the capped `sase agent list -a`. When that
 lookup finds a different run of the same name, the note is skipped, never credited with
@@ -422,17 +450,20 @@ launch failed, launch unproven, revoked, a refusal held more than a day, and
 `not_writer` while intake is enabled. Successes stay quiet.
 
 **Trips.** Duplicate live agents (or two open beads for one request), a Review write
-without `done.json`, an update that reports a closed task lane, and leftover link
-syntax (`[[`, `![[`, `mailto:`, a URL) in the bead description or a launch-gate body
-each set the intake trip and post one 🚨. Harvest keeps running. Clear a trip with
+without `done.json` (or, for an enforced generation, without `settled` plus a return),
+an update that reports a closed task lane, and leftover link syntax (`[[`, `![[`,
+`mailto:`, a URL) in the bead description or a launch-gate body each set the intake
+trip and post one 🚨. Harvest keeps running. Clear a trip with
 `sase bob dispatch resume --reason`. `sase bob dispatch pause` sets a trip so intake
 stops; harvest does not.
 
 The last tick's counts-only summary is stored in ledger `meta` (`last_tick`; no schema
 bump). `sase bob dispatch status` prints intake, the trip, today's New York-day budget,
 counts by ledger state, and that last tick. `sase bob doctor` adds
-`dispatch.ledger`, `dispatch.trip`, `dispatch.intake`, `dispatch.routine`, and
-`dispatch.writer` checks.
+`dispatch.ledger`, `dispatch.trip`, `dispatch.intake`, `dispatch.routine`,
+`dispatch.writer`, and `enforcement.sase` checks. `enforcement.sase` is an error when
+enforcement is on but this sase lacks `sase bead return` or
+`sase.agent.host_completion`.
 
 ## The ledger
 
@@ -453,7 +484,7 @@ refuses to open rather than be written by code that does not know its shape.
 | --------------- | --------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state     |
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
-| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts) |
+| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft) |
 | `budget`        | New York day                                  | reservations debited that day                                                         |
 | `notifications` | failure notification posted                   | its dedupe key                                                                        |
 | `trips`         | automatic intake trip                         | reason, tripped and cleared times                                                     |
@@ -573,6 +604,7 @@ request generation.
 | `agent_creatable`| `false`: `sase bead create` refuses it                        |
 | `default_size`   | `medium` (sase never applies it, so the bridge passes `size`) |
 | `triage`         | `min_plus_ones: 0`                                            |
+| `close`          | omitted while `enforcement.enabled` is off; `{require_evidence: true}` when it is on |
 
 Its fields hold only values the bridge sets:
 

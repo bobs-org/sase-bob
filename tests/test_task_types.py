@@ -17,7 +17,7 @@ from bob_sase.task_types import (
 
 
 def test_the_spec_is_bridge_only_and_medium() -> None:
-    spec = task_type_spec()
+    spec = task_type_spec(enforcement=False)
     assert spec["task_type"] == BOB_TASK_TYPE == "bob"
     assert spec["agent_creatable"] is False
     assert spec["default_size"] == BOB_DEFAULT_SIZE == "medium"
@@ -27,7 +27,9 @@ def test_the_spec_is_bridge_only_and_medium() -> None:
 
 
 def test_fields_hold_only_bridge_set_data() -> None:
-    fields = {field["name"]: field for field in task_type_spec()["fields"]}
+    fields = {
+        field["name"]: field for field in task_type_spec(enforcement=False)["fields"]
+    }
     assert set(fields) == {"request_digest", "mode", "generation"}
     assert all(field["required"] for field in fields.values())
     assert all(field["role"] == ["data"] for field in fields.values())
@@ -38,13 +40,27 @@ def test_fields_hold_only_bridge_set_data() -> None:
 
 
 def test_each_call_returns_a_fresh_copy() -> None:
-    spec = task_type_spec()
+    spec = task_type_spec(enforcement=False)
     spec["fields"].clear()
-    assert len(task_type_spec()["fields"]) == 3
+    assert len(task_type_spec(enforcement=False)["fields"]) == 3
 
 
 def test_the_hook_returns_the_spec() -> None:
     assert BOB_TASK_TYPES.task_type_specs() == (task_type_spec(),)
+
+
+def test_enforcement_off_is_byte_identical_to_epic_2() -> None:
+    spec = task_type_spec(enforcement=False)
+    assert "close" not in spec
+    assert spec == task_type_spec(enforcement=False)
+
+
+def test_enforcement_on_requires_evidence_and_otherwise_matches_epic_2() -> None:
+    off = task_type_spec(enforcement=False)
+    on = task_type_spec(enforcement=True)
+    assert on["close"] == {"require_evidence": True}
+    without_close = {key: value for key, value in on.items() if key != "close"}
+    assert without_close == off
 
 
 def test_bob_task_fields() -> None:
@@ -65,7 +81,10 @@ def test_bob_task_fields() -> None:
 def test_installed_sase_accepts_the_spec() -> None:
     from sase.task_types import validate_task_type_spec
 
-    digest = validate_task_type_spec(task_type_spec())
+    digest = validate_task_type_spec(task_type_spec(enforcement=False))
+    enforced = validate_task_type_spec(task_type_spec(enforcement=True))
+    assert isinstance(enforced, str) and len(enforced) == 64
+    assert enforced != digest
     assert isinstance(digest, str) and len(digest) == 64
 
 
@@ -73,7 +92,7 @@ def test_installed_sase_accepts_the_spec() -> None:
 def test_installed_sase_validates_the_bridge_fields() -> None:
     from sase.task_types.fields import task_type_field_problems
 
-    spec = task_type_spec()
+    spec = task_type_spec(enforcement=False)
     good = bob_task_fields(request_digest="0123456789ab", generation=1)
     assert task_type_field_problems(spec, good) == []
     bad = {"request_digest": "XYZ", "mode": "plan", "generation": "two"}

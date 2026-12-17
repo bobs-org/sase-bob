@@ -205,6 +205,8 @@ class Request:
     note_reason: str | None = None
     #: What the bridge last did to the bead: ``closed`` or ``ready``.
     bead_settled: str | None = None
+    #: Whether this generation was drafted under ``enforcement.enabled``.
+    enforced: bool = False
 
     @property
     def is_terminal(self) -> bool:
@@ -269,6 +271,7 @@ class Request:
             note_state=row["note_state"],
             note_reason=row["note_reason"],
             bead_settled=row["bead_settled"],
+            enforced=bool(row["enforced"]),
         )
 
 

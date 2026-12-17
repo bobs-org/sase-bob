@@ -503,6 +503,7 @@ class Ledger:
         reason: str | None = None,
         bead_id: str | None = None,
         gate_request_id: str | None = None,
+        enforced: bool | None = None,
     ) -> Request:
         """Compare-and-set one request's state.
 
@@ -555,6 +556,8 @@ class Ledger:
                 values["failure_count"] = req.failure_count + 1
             if to is S.CLAIMED and req.note_state is None:
                 values["note_state"] = CLAIMED_NOTE
+            if enforced is not None:
+                values["enforced"] = int(bool(enforced))
             self._update(conn, "requests", "request_id", request_id, req.state, values)
         found = self.request(request_id)
         assert found is not None

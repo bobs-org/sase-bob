@@ -220,6 +220,15 @@ def test_the_description_quotes_the_snapshot_and_states_the_contract() -> None:
     assert "160 characters" in text and "240 characters" in text
 
 
+def test_an_enforced_description_asks_for_sase_bead_return() -> None:
+    text = bead_description(
+        WorkerSnapshot("Water ```the``` plants", ("weekly",)), enforced=True
+    )
+    assert "bob-return" not in text
+    assert "sase bead return <this-bead-id> -o done" in text
+    assert "-n '<reason>'" in text
+
+
 def test_a_description_without_open_reqs_has_no_reqs_header() -> None:
     text = bead_description(WorkerSnapshot("Water", ()))
     assert "Open requirements" not in text
@@ -266,6 +275,22 @@ def test_a_reserved_request_becomes_one_bead_and_one_claim(h: Harness) -> None:
     (call,) = calls_of(h.vault, "claim")
     assert call[1:4] == (request.anchor, "bob-cli-1", request.request_id)
     assert h.vault.claims["bob-cli-1"]["request"] == request.request_id
+    assert h.request().enforced is False
+    assert "```bob-return" in bead.description
+
+
+def test_an_enforced_draft_stamps_the_generation_and_drops_bob_return(
+    h: Harness,
+) -> None:
+    h.block["enforcement"] = {"enabled": True}
+    h.reserve(tagged("Water the plants"))
+    Counter(h.draft())
+    (bead,) = h.beads.all()
+    drafted = h.request()
+    assert drafted.enforced is True
+    assert drafted.bead_id == bead.id
+    assert "bob-return" not in bead.description
+    assert "sase bead return" in bead.description
 
 
 def test_only_the_title_and_open_reqs_cross_into_the_bead(h: Harness) -> None:

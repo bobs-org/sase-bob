@@ -373,15 +373,20 @@ class BobClient:
         host_outcome: str | None = None,
         host_commits: str | None = None,
         host_artifacts: str | None = None,
+        outcome: str | None = None,
+        summary: str | None = None,
+        verify: str | None = None,
+        evidence: object | None = None,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch``: one dispatch-state write.
 
         Writes the claimed note's reserved state and its reason, for the
         request the note was claimed for (whose ID is also the note's run).
         ``reason=None`` clears the reason. Harvest also supplies host-attested
-        run facts when it has them. Pinned to bob's ``agents.writer`` host; an
-        update for another request is an older generation and never regresses
-        the note.
+        run facts when it has them, and the bead return (outcome, summary,
+        verify, evidence) when one was recorded. Pinned to bob's
+        ``agents.writer`` host; an update for another request is an older
+        generation and never regresses the note.
         """
         args = ["--agent", agent, "--run", request, "--state", state]
         args += ["--reason", reason or "", "--request", request]
@@ -395,8 +400,18 @@ class BobClient:
             ("--host-outcome", host_outcome),
             ("--host-commits", host_commits),
             ("--host-artifacts", host_artifacts),
+            ("--outcome", outcome),
+            ("--summary", summary),
+            ("--verify", verify),
         )
-        data, version = self._run_json("agents update", args)
+        if evidence is None:
+            data, version = self._run_json("agents update", args)
+            return UpdateResult.from_json(data, version)
+        with tempfile.TemporaryDirectory(prefix="sase-bob-") as tmp:
+            evidence_path = Path(tmp) / "evidence.json"
+            evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+            args += ["--evidence-json", f"@{evidence_path}"]
+            data, version = self._run_json("agents update", args)
         return UpdateResult.from_json(data, version)
 
     def refuse(

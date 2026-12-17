@@ -13,6 +13,7 @@ import pytest
 
 from bob_sase.config import BobSaseConfig, parse_config
 from bob_sase.draft import run_claim, run_draft
+from bob_sase.enforcement import REASON_FINALIZER, REASON_NO_RETURN, EnforcementSupport
 from bob_sase.harvest import (
     LAST_TICK_KEY,
     PAUSED,
@@ -30,18 +31,36 @@ from bob_sase.harvest import (
 )
 from bob_sase.intake import NotWriterError, run_intake
 from bob_sase.ledger import Ledger, LedgerState, Request, ledger_path, open_ledger
+from bob_sase.sase_api import BeadReturnFacts
 from bob_sase.sase_client import SaseProject
 from bob_sase.tick import run_tick
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_agents import FakeAgents, FakeNotifier
 from fakes.fake_beads import FakeBeads
 from fakes.fake_gates import FakeGates, FakeLauncher
+from fakes.fake_host_completion import FakeHostCompletion
 from fakes.fake_vault import FakeVault, tagged
 from fakes.sase_data import PROJECTS, write_done
 
 S = LedgerState
 NOON = datetime(2026, 12, 15, 17, 0, tzinfo=UTC)
 PRIVATE = StoreVisibility("o/r", "private", "gh")
+READY = EnforcementSupport(bead_return=True, host_completion=True)
+DONE_RETURN = BeadReturnFacts(
+    outcome="done",
+    summary="Pictures copy into img/",
+    verify="Run bob gkeep pull",
+    evidence=("abc1234",),
+)
+THIN_RETURN = BeadReturnFacts(
+    outcome="done",
+    summary="Nothing to point at",
+    verify="Look at the note",
+    no_evidence="no commit this time",
+)
+DECLINED_RETURN = BeadReturnFacts(
+    outcome="declined", summary="out of scope", no_evidence="out of scope"
+)
 RETURN = (
     "Fixed it.\n\n```bob-return\noutcome: done\nsummary: Pictures copy into img/\n"
     "verify: Run bob gkeep pull\nevidence:\n  - abc1234\n```\n"
@@ -81,6 +100,8 @@ class Harness:
         self.launcher = FakeLauncher()
         self.agents = FakeAgents()
         self.notifier = FakeNotifier()
+        self.host_completion = FakeHostCompletion()
+        self.support = READY
         self.directory = Directory()
         self.block: dict[str, Any] = {
             "dispatch_ok": ["bob-cli", "sase"],
@@ -159,6 +180,8 @@ class Harness:
                 gates=self.gates,
                 agents=self.agents,
                 notifier=self.notifier,
+                host_completion=self.host_completion,
+                support=self.support,
             )
         )
 
@@ -384,6 +407,178 @@ def test_a_revoked_live_agent_moves_to_launched_then_running(
     assert launched.state is S.LAUNCHED
     assert h.vault.note(req.bead_id) == ("running", "")
     assert any(post["key"] == f"revoked:{req.request_id}" for post in h.notifier.posts)
+
+
+# --------------------------------------------------------------------------- #
+# Enforcement mapping
+# --------------------------------------------------------------------------- #
+
+
+def _enforced(h: Harness) -> Request:
+    h.block["enforcement"] = {"enabled": True}
+    req = h.to_launching(h.claim("Water")[0], acked=True)
+    assert req.enforced
+    assert req.bead_id is not None
+    return req
+
+
+def test_enforcement_off_is_byte_identical_to_epic_2(
+    h: Harness, tmp_path: Path
+) -> None:
+    req = h.to_launching(h.claim("Water")[0], acked=True)
+    arts = _meta(tmp_path / "run")
+    write_done(arts, response=RETURN, commits=3)
+    h.agents.seed(req.bead_id, is_done=True, outcome="DONE", artifacts_dir=arts)
+    h.host_completion.seed(req.bead_id, "failed", outcome="timeout")
+    h.harvest()
+    settled = h._req(req.request_id)
+    assert settled.state is S.REVIEW
+    assert h.vault.note(req.bead_id)[0] == "review"
+    assert h.vault.recorded(req.bead_id) == {}
+
+
+def test_an_in_flight_non_enforced_generation_stays_best_effort_after_the_switch(
+    h: Harness, tmp_path: Path
+) -> None:
+    req = h.to_launching(h.claim("Water")[0], acked=True)
+    assert req.enforced is False
+    h.block["enforcement"] = {"enabled": True}
+    arts = _meta(tmp_path / "run")
+    write_done(arts, response=RETURN, commits=1)
+    h.agents.seed(req.bead_id, is_done=True, outcome="DONE", artifacts_dir=arts)
+    h.host_completion.seed(req.bead_id, "settled")
+    h.harvest()
+    assert h._req(req.request_id).state is S.REVIEW
+    assert h.vault.note(req.bead_id)[0] == "review"
+
+
+def test_enforced_running_writes_run_facts(h: Harness) -> None:
+    req = _enforced(h)
+    h.host_completion.seed(
+        req.bead_id,
+        "running",
+        host="athena",
+        model="opus",
+        launched_at="2026-12-14T18:33:00+00:00",
+    )
+    counts = h.harvest()
+    assert counts["harvested"] == 1
+    assert h._req(req.request_id).state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == ("running", "")
+    facts = h.vault.facts(req.bead_id)
+    assert facts["host"] == "athena"
+    assert facts["model"] == "opus"
+    assert facts["observed_at"]
+
+
+def test_enforced_needs_you(h: Harness) -> None:
+    req = _enforced(h)
+    h.host_completion.seed(req.bead_id, "needs_you")
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("needs_you", WAITING_REASON)
+    assert h._req(req.request_id).state is S.LAUNCHED
+
+
+def test_enforced_settled_with_evidence_is_review(h: Harness) -> None:
+    req = _enforced(h)
+    h.beads.close_done(req.bead_id, return_record=DONE_RETURN)
+    h.host_completion.seed(
+        req.bead_id,
+        "settled",
+        outcome="completed",
+        ended_at=1_766_000_000.0,
+        commits=("abc1234",),
+        artifacts=("done.json",),
+    )
+    counts = h.harvest()
+    settled = h._req(req.request_id)
+    assert settled.state is S.REVIEW
+    assert counts["harvested"] == 1
+    assert h.vault.note(req.bead_id) == ("review", "")
+    recorded = h.vault.recorded(req.bead_id)
+    assert recorded["outcome"] == "done"
+    assert recorded["summary"] == "Pictures copy into img/"
+    assert recorded["verify"] == "Run bob gkeep pull"
+    assert recorded["evidence"] == ["abc1234"]
+    facts = h.vault.facts(req.bead_id)
+    assert facts["host_outcome"] == "completed"
+    assert facts["host_commits"] == "1"
+    assert facts["ended_at"]
+
+
+def test_enforced_settled_without_evidence_is_review_thin(h: Harness) -> None:
+    req = _enforced(h)
+    h.beads.close_done(req.bead_id, return_record=THIN_RETURN)
+    h.host_completion.seed(req.bead_id, "settled")
+    h.harvest()
+    settled = h._req(req.request_id)
+    assert settled.state is S.REVIEW_THIN
+    assert h.vault.note(req.bead_id) == ("review_thin", "no commit this time")
+    assert h.vault.recorded(req.bead_id)["evidence"] == {
+        "no_evidence": "no commit this time"
+    }
+
+
+def test_enforced_declined_return(h: Harness) -> None:
+    req = _enforced(h)
+    h.beads.close_done(req.bead_id, return_record=DECLINED_RETURN)
+    h.host_completion.seed(req.bead_id, "settled")
+    h.harvest()
+    settled = h._req(req.request_id)
+    assert settled.state is S.DECLINED
+    assert h.vault.note(req.bead_id) == ("declined", "out of scope")
+    assert h.vault.recorded(req.bead_id)["outcome"] == "declined"
+
+
+def test_enforced_settled_without_a_return_is_failed(h: Harness) -> None:
+    req = _enforced(h)
+    h.beads.close_done(req.bead_id)
+    h.host_completion.seed(req.bead_id, "settled")
+    counts = h.harvest()
+    failed = h._req(req.request_id)
+    assert failed.state is S.FAILED
+    assert h.vault.note(req.bead_id) == ("failed", REASON_NO_RETURN)
+    assert counts["notified"] >= 1
+
+
+def test_enforced_finalizer_failed(h: Harness) -> None:
+    req = _enforced(h)
+    h.host_completion.seed(req.bead_id, "finalizer_failed")
+    h.harvest()
+    assert h._req(req.request_id).state is S.FAILED
+    assert h.vault.note(req.bead_id) == ("failed", REASON_FINALIZER)
+
+
+def test_enforced_failed_uses_the_host_reason(h: Harness) -> None:
+    req = _enforced(h)
+    h.host_completion.seed(req.bead_id, "failed", outcome="timeout")
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("failed", "timeout")
+
+
+def test_enforced_unknown_or_missing_lookup_is_checking(h: Harness) -> None:
+    req = _enforced(h)
+    before = h.vault.note(req.bead_id)
+    h.host_completion.miss(req.bead_id)
+    h.harvest()
+    assert h._req(req.request_id).state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == before
+    h.host_completion.seed(req.bead_id, "unknown")
+    h.harvest()
+    assert h.vault.note(req.bead_id) == before
+    facts = h.vault.facts(req.bead_id)
+    assert list(facts) == ["observed_at"]
+
+
+def test_enforced_without_sase_support_is_checking(h: Harness) -> None:
+    req = _enforced(h)
+    h.support = EnforcementSupport(bead_return=False, host_completion=True)
+    h.beads.close_done(req.bead_id, return_record=DONE_RETURN)
+    h.host_completion.seed(req.bead_id, "settled")
+    before = h.vault.note(req.bead_id)
+    h.harvest()
+    assert h._req(req.request_id).state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == before
 
 
 # --------------------------------------------------------------------------- #

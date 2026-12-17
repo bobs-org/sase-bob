@@ -31,6 +31,7 @@ KNOWN_KEYS = (
     "dispatch_ok",
     "private_sources",
     "dispatch",
+    "enforcement",
 )
 #: Keys of the ``bob_sase.dispatch:`` block, in ``default_config.yml`` order.
 DISPATCH_KEYS = (
@@ -43,6 +44,8 @@ DISPATCH_KEYS = (
     "held_revoke_hours",
     "max_failed_launches",
 )
+#: Keys of the ``bob_sase.enforcement:`` block, in ``default_config.yml`` order.
+ENFORCEMENT_KEYS = ("enabled",)
 
 
 def _empty_routes() -> Mapping[str, str]:
@@ -79,6 +82,20 @@ class DispatchConfig:
 
 
 @dataclass(frozen=True)
+class EnforcementConfig:
+    """The ``bob_sase.enforcement:`` block: the return contract's kill switch.
+
+    Default off: the ``bob`` spec, worker instructions, and harvest mapping
+    stay byte-identical to epic 2 until rollout-3 flips this.
+    """
+
+    enabled: bool = False
+
+    def summary(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class BobSaseConfig:
     """Effective ``bob_sase:`` settings plus any problems found reading them."""
 
@@ -88,6 +105,7 @@ class BobSaseConfig:
     dispatch_ok: tuple[str, ...] = ()
     private_sources: tuple[str, ...] = ()
     dispatch: DispatchConfig = field(default_factory=DispatchConfig)
+    enforcement: EnforcementConfig = field(default_factory=EnforcementConfig)
     source: str = "defaults"
     issues: tuple[str, ...] = ()
 
@@ -101,6 +119,7 @@ class BobSaseConfig:
             "dispatch_ok": list(self.dispatch_ok),
             "private_sources": list(self.private_sources),
             "dispatch": self.dispatch.summary(),
+            "enforcement": self.enforcement.summary(),
             "issues": list(self.issues),
         }
 
@@ -127,6 +146,7 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
     dispatch_ok = _read(block, "dispatch_ok", no_names, _as_project_list, issues)
     private_sources = _read(block, "private_sources", no_names, _as_stem_list, issues)
     dispatch = _read_dispatch(block.get("dispatch"), issues)
+    enforcement = _read_enforcement(block.get("enforcement"), issues)
     return BobSaseConfig(
         bob_bin=bob_bin,
         public_ok=public_ok,
@@ -134,6 +154,7 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
         dispatch_ok=dispatch_ok,
         private_sources=private_sources,
         dispatch=dispatch,
+        enforcement=enforcement,
         source=source,
         issues=tuple(issues),
     )
@@ -159,6 +180,24 @@ def _read_dispatch(block: object, issues: list[str]) -> DispatchConfig:
         coerce = _as_bool if isinstance(default, bool) else _COUNT_COERCERS[key]
         values[key] = _read(block, key, default, coerce, issues, where=where)
     return replace(defaults, **values)
+
+
+def _read_enforcement(block: object, issues: list[str]) -> EnforcementConfig:
+    """Validate ``bob_sase.enforcement:``; a bad key keeps its default."""
+    defaults = EnforcementConfig()
+    if block is None:
+        return defaults
+    where = f"{CONFIG_KEY}.enforcement"
+    if not isinstance(block, Mapping):
+        issues.append(
+            f"{where}: expected a mapping, got {_type_name(block)}; using the defaults"
+        )
+        return defaults
+    for key in block:
+        if key not in ENFORCEMENT_KEYS:
+            issues.append(_unknown_key_issue(str(key), ENFORCEMENT_KEYS, where))
+    enabled = _read(block, "enabled", defaults.enabled, _as_bool, issues, where=where)
+    return replace(defaults, enabled=enabled)
 
 
 def load_config(root: Mapping[str, Any] | None = None) -> BobSaseConfig:
@@ -297,9 +336,11 @@ __all__ = [
     "CONFIG_KEY",
     "DEFAULT_BOB_BIN",
     "DISPATCH_KEYS",
+    "ENFORCEMENT_KEYS",
     "KNOWN_KEYS",
     "BobSaseConfig",
     "DispatchConfig",
+    "EnforcementConfig",
     "load_config",
     "load_packaged_defaults",
     "parse_config",

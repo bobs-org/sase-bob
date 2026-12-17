@@ -21,7 +21,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from bob_sase.sase_api import BeadDraft, BeadRecord, DraftResult, SaseApiError
+from bob_sase.sase_api import (
+    BeadDraft,
+    BeadRecord,
+    BeadReturnFacts,
+    DraftResult,
+    SaseApiError,
+)
 
 
 @dataclass
@@ -40,6 +46,7 @@ class StoredBead:
 
     close_reason: str = ""
     resolution: str = ""
+    return_record: BeadReturnFacts | None = None
 
     def record(self) -> BeadRecord:
         return BeadRecord(
@@ -51,6 +58,8 @@ class StoredBead:
             title=self.title,
             size=self.size,
             description=self.description,
+            resolution=self.resolution or None,
+            return_record=self.return_record,
         )
 
 
@@ -136,6 +145,20 @@ class FakeBeads:
         """Move a stored bead's status (``in_progress`` after an accepted launch)."""
         bead = self.get(bead_id)
         bead.status = status
+        return bead
+
+    def close_done(
+        self,
+        bead_id: str,
+        *,
+        return_record: BeadReturnFacts | None = None,
+        resolution: str = "done",
+    ) -> StoredBead:
+        """Close a stored bead ``done`` (optionally with a return)."""
+        bead = self.get(bead_id)
+        bead.status = "closed"
+        bead.resolution = resolution
+        bead.return_record = return_record
         return bead
 
     def seed(self, project: str, bead: StoredBead) -> StoredBead:

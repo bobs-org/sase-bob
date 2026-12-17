@@ -38,6 +38,12 @@ from typing import Final, Protocol
 from bob_sase.bridge import refresh
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import leaks_links
+from bob_sase.enforcement import (
+    REASON_NO_RETURN,
+    EnforcementSupport,
+    detect_enforcement_support,
+    map_enforced_note,
+)
 from bob_sase.errors import BobCommandError, BobSaseError
 from bob_sase.intake import NotWriterError
 from bob_sase.launch import host_slug, read_agent_meta
@@ -57,11 +63,16 @@ from bob_sase.run_end import DONE_FILE, FAILED_EVENT, end_update, read_run_end
 from bob_sase.sase_api import (
     AgentLookup,
     Agents,
+    BeadRecord,
+    BeadReturnFacts,
     Beads,
     Gates,
+    HostCompletionLookup,
+    HostCompletionRecord,
     NamedAgentRecord,
     Notifier,
     SaseApiError,
+    SaseHostCompletion,
 )
 
 S = LedgerState
@@ -132,6 +143,10 @@ class HarvestBob(GateBob, Protocol):
         host_outcome: str | None = None,
         host_commits: str | None = None,
         host_artifacts: str | None = None,
+        outcome: str | None = None,
+        summary: str | None = None,
+        verify: str | None = None,
+        evidence: object | None = None,
     ) -> UpdateResult: ...
 
 
@@ -151,6 +166,8 @@ class Harvest:
     gates: Gates
     agents: Agents
     notifier: Notifier
+    host_completion: HostCompletionLookup | None = None
+    support: EnforcementSupport | None = None
     counts: Counter[str] = field(default_factory=Counter)
     _tripped: bool = False
 
@@ -210,7 +227,7 @@ class Harvest:
             self.ledger.transition(request.request_id, expect=S.REVOKED, to=S.LAUNCHED)
             request = self._fresh(request)
 
-        self._map_note(request, lookup)
+        self._map_note(request, lookup, bead)
 
     def _resolve_unproven(
         self, request: Request, lookup: AgentLookup, bead: object
@@ -238,9 +255,13 @@ class Harvest:
         )
         self.ledger.transition(request.request_id, expect=S.LAUNCHING, to=S.LAUNCHED)
         self.counts["acked"] += 1
-        self._map_note(self._fresh(request), lookup)
+        self._map_note(self._fresh(request), lookup, bead)
 
-    def _map_note(self, request: Request, lookup: AgentLookup) -> None:
+    def _map_note(self, request: Request, lookup: AgentLookup, bead: object) -> None:
+        if request.enforced:
+            record = bead if isinstance(bead, BeadRecord) else None
+            self._map_enforced(request, lookup, record)
+            return
         agent = lookup.agent
         if lookup.waiting:
             self._write_note(request, "needs_you", WAITING_REASON)
@@ -260,6 +281,84 @@ class Harvest:
             return
         # Miss: a launched worker that dropped out of the index stays Checking.
         return
+
+    def _map_enforced(
+        self,
+        request: Request,
+        lookup: AgentLookup,
+        bead: BeadRecord | None,
+    ) -> None:
+        if not self._enforcement_ready():
+            self._write_checking(request)
+            return
+        completion = self._host().lookup(request.bead_id or "")
+        mapped = map_enforced_note(completion, bead)
+        if mapped.checking:
+            self._write_checking(request)
+            return
+        assert mapped.state is not None
+        if mapped.state in REVIEW_NOTES and (
+            completion is None
+            or completion.verdict != "settled"
+            or bead is None
+            or bead.return_record is None
+        ):
+            self._trip(TRIP_FALSE_REVIEW)
+            return
+        request = self._ensure_launched(request)
+        target = _ledger_state(mapped.state)
+        if request.state in (S.LAUNCHED, S.REVOKED, S.LAUNCHING) and target is not None:
+            self.ledger.transition(
+                request.request_id,
+                expect=request.state,
+                to=target,
+                reason=mapped.reason if target in (S.FAILED, S.HELD) else None,
+            )
+            request = self._fresh(request)
+        facts = _completion_facts(
+            completion, lookup.agent, host=host_slug(), now=iso(self.ledger.now())
+        )
+        recorded = None if bead is None else bead.return_record
+        returning = _return_write(recorded, write=mapped.write_return)
+        self._write_note(
+            request,
+            mapped.state,
+            mapped.reason,
+            facts=facts,
+            outcome=returning.outcome,
+            summary=returning.summary,
+            verify=returning.verify,
+            evidence=returning.evidence,
+        )
+        self.counts["harvested"] += 1
+        if mapped.state == "failed":
+            self._notify(
+                f"launch_failed:{request.request_id}",
+                f"Launch of {request.bead_id} failed",
+                mapped.reason or REASON_NO_RETURN,
+                request_id=request.request_id,
+            )
+
+    def _enforcement_ready(self) -> bool:
+        if self.support is None:
+            self.support = detect_enforcement_support()
+        return self.support.ready
+
+    def _host(self) -> HostCompletionLookup:
+        if self.host_completion is None:
+            self.host_completion = SaseHostCompletion()
+        return self.host_completion
+
+    def _write_checking(self, request: Request) -> None:
+        state = request.note_state
+        if state is None:
+            return
+        self._write_note(
+            request,
+            state,
+            request.note_reason,
+            facts={"observed_at": iso(self.ledger.now())},
+        )
 
     def _write_running(self, request: Request, agent: NamedAgentRecord) -> None:
         if request.state is S.LAUNCHING:
@@ -382,29 +481,45 @@ class Harvest:
         *,
         dropping: bool = False,
         facts: Mapping[str, str | None] | None = None,
+        outcome: str | None = None,
+        summary: str | None = None,
+        verify: str | None = None,
+        evidence: object | None = None,
     ) -> None:
         if request.bead_id is None or not request.has_note:
             return
         payload = {
             key: value for key, value in (facts or {}).items() if value is not None
         }
-        if (state, reason) == (request.note_state, request.note_reason) and not payload:
+        returning = any(
+            value is not None for value in (outcome, summary, verify, evidence)
+        )
+        if (
+            (state, reason) == (request.note_state, request.note_reason)
+            and not payload
+            and not returning
+        ):
             return
+        kwargs: dict[str, object] = {
+            "agent": request.bead_id,
+            "request": request.request_id,
+            "state": state,
+            "reason": reason,
+            "observed_at": payload.get("observed_at"),
+            "host": payload.get("host"),
+            "launched_at": payload.get("launched_at"),
+            "ended_at": payload.get("ended_at"),
+            "model": payload.get("model"),
+            "host_outcome": payload.get("host_outcome"),
+            "host_commits": payload.get("host_commits"),
+            "host_artifacts": payload.get("host_artifacts"),
+            "outcome": outcome,
+            "summary": summary,
+            "verify": verify,
+            "evidence": evidence,
+        }
         try:
-            result = self.bob.dispatch_update(
-                agent=request.bead_id,
-                request=request.request_id,
-                state=state,
-                reason=reason,
-                observed_at=payload.get("observed_at"),
-                host=payload.get("host"),
-                launched_at=payload.get("launched_at"),
-                ended_at=payload.get("ended_at"),
-                model=payload.get("model"),
-                host_outcome=payload.get("host_outcome"),
-                host_commits=payload.get("host_commits"),
-                host_artifacts=payload.get("host_artifacts"),
-            )
+            result = self.bob.dispatch_update(**kwargs)  # type: ignore[arg-type]
         except TypeError:
             result = self.bob.dispatch_update(
                 agent=request.bead_id,
@@ -518,6 +633,26 @@ def _is_unproven(request: Request) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class _ReturnWrite:
+    outcome: str | None = None
+    summary: str | None = None
+    verify: str | None = None
+    evidence: object | None = None
+
+
+def _return_write(recorded: BeadReturnFacts | None, *, write: bool) -> _ReturnWrite:
+    """Outcome/summary/verify/evidence when a bead return is written."""
+    if not write or recorded is None:
+        return _ReturnWrite()
+    return _ReturnWrite(
+        outcome=recorded.outcome,
+        summary=recorded.summary or None,
+        verify=recorded.verify or None,
+        evidence=recorded.evidence_payload(),
+    )
+
+
 def _ledger_state(note_state: str) -> LedgerState | None:
     try:
         return LedgerState(note_state)
@@ -539,6 +674,37 @@ def _live_facts(
         "launched_at": _text(meta.get("started_at")) or _text(meta.get("launched_at")),
         "model": _text(meta.get("model")),
     }
+
+
+def _completion_facts(
+    completion: HostCompletionRecord | None,
+    agent: NamedAgentRecord | None,
+    *,
+    host: str,
+    now: str,
+) -> dict[str, str | None]:
+    meta = (
+        read_agent_meta(agent.artifacts_dir)
+        if agent is not None and agent.artifacts_dir
+        else {}
+    )
+    facts = _live_facts(meta, host=host, now=now)
+    if completion is None:
+        return facts
+    commits = completion.commits
+    ended: str | None = None
+    if completion.ended_at is not None:
+        ended = datetime.fromtimestamp(float(completion.ended_at), UTC).isoformat()
+    facts.update(
+        host=completion.host or facts.get("host"),
+        launched_at=completion.launched_at or facts.get("launched_at"),
+        model=completion.model or facts.get("model"),
+        ended_at=ended,
+        host_outcome=completion.outcome,
+        host_commits=str(len(commits)) if commits else None,
+        host_artifacts=",".join(completion.artifacts) if completion.artifacts else None,
+    )
+    return facts
 
 
 def _end_facts(
@@ -599,6 +765,8 @@ def run_harvest(
     gates: Gates,
     agents: Agents,
     notifier: Notifier,
+    host_completion: HostCompletionLookup | None = None,
+    support: EnforcementSupport | None = None,
 ) -> Mapping[str, int]:
     """One harvest pass; raises :class:`NotWriterError` on bob's writer pin."""
     return Harvest(
@@ -609,6 +777,8 @@ def run_harvest(
         gates=gates,
         agents=agents,
         notifier=notifier,
+        host_completion=host_completion,
+        support=support,
     ).run()
 
 

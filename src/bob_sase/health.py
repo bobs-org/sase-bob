@@ -24,6 +24,7 @@ from bob_sase.bob_client import (
     parse_agents_verbs,
 )
 from bob_sase.config import BobSaseConfig
+from bob_sase.enforcement import EnforcementSupport, detect_enforcement_support
 from bob_sase.errors import BobSaseError
 from bob_sase.models import AGENT_STATES, AgentList
 from bob_sase.paths import vault_dir
@@ -141,6 +142,7 @@ def collect(
     client: BobClient | None = None,
     env: Mapping[str, str] | None = None,
     deep: bool = False,
+    support: EnforcementSupport | None = None,
 ) -> HealthReport:
     """Run every check. ``deep`` adds the ``bob agents requests`` probe."""
     client = client or BobClient(config.bob_bin, env=env)
@@ -167,6 +169,7 @@ def collect(
     checks.append(_macro_check(macro_problems, journal_path))
     dispatch_snapshot, dispatch_checks = _dispatch_checks(config, env=env)
     checks.extend(dispatch_checks)
+    checks.append(_enforcement_check(config, support=support))
 
     bob_path = bob_version = None
     agents_available: bool | None = None
@@ -399,6 +402,37 @@ def _dispatch_checks(
         )
     )
     return snapshot, checks
+
+
+def _enforcement_check(
+    config: BobSaseConfig, *, support: EnforcementSupport | None = None
+) -> Check:
+    """Report when enforcement is on but this sase cannot honour the contract."""
+    if not config.enforcement.enabled:
+        return Check(
+            "enforcement.sase",
+            "ok",
+            "enforcement is off; harvest stays epic 2",
+        )
+    found = support if support is not None else detect_enforcement_support()
+    if found.ready:
+        return Check(
+            "enforcement.sase",
+            "ok",
+            "`sase bead return` and host_completion are available",
+        )
+    missing: list[str] = []
+    if not found.bead_return:
+        missing.append("`sase bead return`")
+    if not found.host_completion:
+        missing.append("`sase.agent.host_completion`")
+    named = " and ".join(missing)
+    return Check(
+        "enforcement.sase",
+        "error",
+        f"enforcement is on but this sase lacks {named}",
+        hint="upgrade sase, or set bob_sase.enforcement.enabled false",
+    )
 
 
 def _agent_state_checks(agents: AgentList) -> list[Check]:

@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol
@@ -78,6 +78,33 @@ class FieldProblemError(SaseApiError):
 
 
 @dataclass(frozen=True)
+class BeadReturnFacts:
+    """The return record harvest reads off a bead, if one was recorded."""
+
+    outcome: str
+    summary: str = ""
+    verify: str = ""
+    evidence: tuple[str, ...] = ()
+    no_evidence: str | None = None
+
+    @property
+    def has_evidence(self) -> bool:
+        return bool(self.evidence)
+
+    @property
+    def declined(self) -> bool:
+        return self.outcome == "declined"
+
+    def evidence_payload(self) -> object | None:
+        """The ``bob agents update --evidence-json`` payload, or ``None``."""
+        if self.evidence:
+            return list(self.evidence)
+        if self.no_evidence:
+            return {"no_evidence": self.no_evidence}
+        return None
+
+
+@dataclass(frozen=True)
 class BeadRecord:
     """The facts of one bead the bridge acts on."""
 
@@ -94,6 +121,10 @@ class BeadRecord:
     description: str = ""
     #: Host-run identity stamped on a close, when sase recorded one.
     close_provenance: Mapping[str, str] | None = None
+    #: Close resolution (``done``, ``canceled``, ``superseded``), when closed.
+    resolution: str | None = None
+    #: The worker's return, when ``sase bead return`` recorded one.
+    return_record: BeadReturnFacts | None = None
 
     @property
     def is_closed(self) -> bool:
@@ -103,12 +134,21 @@ class BeadRecord:
     def in_progress(self) -> bool:
         return self.status == "in_progress"
 
+    @property
+    def closed_done(self) -> bool:
+        """A ``done`` close (the default resolution when none is stored)."""
+        if not self.is_closed:
+            return False
+        return self.resolution in (None, "", "done")
+
     @classmethod
     def of(cls, issue: Any) -> BeadRecord:
         status = getattr(issue.status, "value", issue.status)
         size = getattr(issue, "size", None)
         size = getattr(size, "value", size)
         provenance = getattr(issue, "close_provenance", None)
+        resolution = getattr(issue, "resolution", None)
+        resolution = getattr(resolution, "value", resolution)
         return cls(
             id=str(issue.id),
             status=str(status),
@@ -119,6 +159,8 @@ class BeadRecord:
             size=str(size or ""),
             description=str(getattr(issue, "description", "") or ""),
             close_provenance=_provenance(provenance),
+            resolution=None if resolution in (None, "") else str(resolution),
+            return_record=_return_facts(getattr(issue, "return_record", None)),
         )
 
 
@@ -126,6 +168,26 @@ def _provenance(value: object) -> Mapping[str, str] | None:
     if not isinstance(value, Mapping):
         return None
     return {str(key): str(item) for key, item in value.items() if item is not None}
+
+
+def _return_facts(value: object) -> BeadReturnFacts | None:
+    if value is None:
+        return None
+    if isinstance(value, BeadReturnFacts):
+        return value
+    outcome = getattr(value, "outcome", None)
+    outcome = getattr(outcome, "value", outcome)
+    if not isinstance(outcome, str) or not outcome.strip():
+        return None
+    evidence = getattr(value, "evidence", ()) or ()
+    no_evidence = getattr(value, "no_evidence", None)
+    return BeadReturnFacts(
+        outcome=outcome.strip(),
+        summary=str(getattr(value, "summary", "") or ""),
+        verify=str(getattr(value, "verify", "") or ""),
+        evidence=tuple(str(item) for item in evidence if item is not None),
+        no_evidence=None if no_evidence is None else str(no_evidence),
+    )
 
 
 @dataclass(frozen=True)
@@ -339,17 +401,7 @@ def draft_in_store(
         mutation.commit(f"chore(beads): draft bob bead {created_id}")
     published, final_id = _publish(store_dir, created_id)
     if final_id != created_id:
-        record = BeadRecord(
-            id=final_id,
-            status=record.status,
-            task_type=record.task_type,
-            external_ref=record.external_ref,
-            fields=record.fields,
-            title=record.title,
-            size=record.size,
-            description=record.description,
-            close_provenance=record.close_provenance,
-        )
+        record = replace(record, id=final_id)
     return DraftResult(created=record, published=published)
 
 
@@ -662,6 +714,72 @@ class Agents(Protocol):
     def lookup(self, name: str) -> AgentLookup: ...
 
 
+@dataclass(frozen=True)
+class HostCompletionRecord:
+    """One host-completion verdict, shaped like ``sase.agent.host_completion``."""
+
+    verdict: str
+    outcome: str | None = None
+    finalizer_status: str | None = None
+    commits: tuple[str, ...] = ()
+    artifacts: tuple[str, ...] = ()
+    host: str | None = None
+    model: str | None = None
+    launched_at: str | None = None
+    ended_at: float | None = None
+    latest_turn: str | None = None
+
+
+class HostCompletionLookup(Protocol):
+    """``sase.agent.host_completion.lookup`` as harvest calls it."""
+
+    def lookup(self, name: str) -> HostCompletionRecord | None: ...
+
+
+class SaseHostCompletion:
+    """:class:`HostCompletionLookup` over the installed sase plugin API."""
+
+    def lookup(self, name: str) -> HostCompletionRecord | None:
+        try:
+            from sase.agent.host_completion import lookup as _lookup
+        except ImportError:
+            return None
+        try:
+            found = _lookup(name)
+        except Exception:  # unreadable records degrade to unknown, never raise
+            return HostCompletionRecord(verdict="unknown")
+        if found is None:
+            return None
+        verdict = str(getattr(found, "verdict", "") or "")
+        if not verdict:
+            return HostCompletionRecord(verdict="unknown")
+        commits = tuple(str(item) for item in getattr(found, "commits", ()) or ())
+        artifacts = tuple(str(item) for item in getattr(found, "artifacts", ()) or ())
+        ended = getattr(found, "ended_at", None)
+        return HostCompletionRecord(
+            verdict=verdict,
+            outcome=_optional_text(getattr(found, "outcome", None)),
+            finalizer_status=_optional_text(getattr(found, "finalizer_status", None)),
+            commits=commits,
+            artifacts=artifacts,
+            host=_optional_text(getattr(found, "host", None)),
+            model=_optional_text(getattr(found, "model", None)),
+            launched_at=_optional_text(getattr(found, "launched_at", None)),
+            ended_at=(
+                ended
+                if isinstance(ended, int | float) and not isinstance(ended, bool)
+                else None
+            ),
+            latest_turn=_optional_text(getattr(found, "latest_turn", None)),
+        )
+
+
+def _optional_text(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
 class Notifier(Protocol):
     """One failure notification, already deduped by the ledger."""
 
@@ -764,12 +882,15 @@ __all__ = [
     "Agents",
     "BeadDraft",
     "BeadRecord",
+    "BeadReturnFacts",
     "Beads",
     "DraftResult",
     "FieldProblemError",
     "GateRef",
     "GateState",
     "Gates",
+    "HostCompletionLookup",
+    "HostCompletionRecord",
     "LaunchAck",
     "Launcher",
     "LookupUnavailable",
@@ -779,6 +900,7 @@ __all__ = [
     "SaseApiError",
     "SaseBeads",
     "SaseGates",
+    "SaseHostCompletion",
     "SaseLauncher",
     "SaseNotifier",
     "StoreOpener",

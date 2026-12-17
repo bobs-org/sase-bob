@@ -711,6 +711,27 @@ def test_dispatch_update_passes_host_attested_facts(fake_bob: FakeBob) -> None:
     assert argv[argv.index("--host-artifacts") + 1] == "done.json,report.md"
 
 
+def test_dispatch_update_passes_the_bead_return(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
+    _client().dispatch_update(
+        agent="sase-q1",
+        request=CLAIM_REQUEST,
+        state="review",
+        outcome="done",
+        summary="Pictures copy into img/",
+        verify="Run bob gkeep pull",
+        evidence=["abc1234"],
+    )
+    (call,) = fake_bob.calls()
+    assert call["evidence"] == ["abc1234"]
+    argv = call["argv"]
+    assert argv[argv.index("--outcome") + 1] == "done"
+    assert argv[argv.index("--summary") + 1] == "Pictures copy into img/"
+    assert argv[argv.index("--verify") + 1] == "Run bob gkeep pull"
+    evidence_flag = argv[argv.index("--evidence-json") + 1]
+    assert evidence_flag.startswith("@")
+
+
 def test_dispatch_update_for_an_older_request_changes_no_state(
     fake_bob: FakeBob,
 ) -> None:

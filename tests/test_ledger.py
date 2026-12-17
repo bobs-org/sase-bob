@@ -150,7 +150,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 2
+    assert ledger.schema_version == SCHEMA_VERSION == 3
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -184,15 +184,15 @@ def test_a_later_migration_applies_on_top_and_keeps_rows(tmp_path: Path) -> None
     first = Ledger.connect(path)
     first.claim_notification("launch-failed:abc")
     first.close()
-    v3 = (3, ("ALTER TABLE trips ADD COLUMN source TEXT",))
+    v4 = (4, ("ALTER TABLE trips ADD COLUMN source TEXT",))
     conn = sqlite3.connect(path, isolation_level=None)
-    assert migrate(conn, (*MIGRATIONS, v3)) == 3
-    assert schema_version(conn) == 3
+    assert migrate(conn, (*MIGRATIONS, v4)) == 4
+    assert schema_version(conn) == 4
     assert conn.execute("SELECT key FROM notifications").fetchall() == [
         ("launch-failed:abc",)
     ]
     # Already current: nothing to do.
-    assert migrate(conn, (*MIGRATIONS, v3)) == 3
+    assert migrate(conn, (*MIGRATIONS, v4)) == 4
     conn.close()
 
 
@@ -223,7 +223,7 @@ def test_v2_upgrades_a_v1_ledger_and_marks_claimed_notes(tmp_path: Path) -> None
         )
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == 2
+    assert ledger.schema_version == SCHEMA_VERSION
     notes = {r.request_id: r.note_state for r in ledger.requests()}
     assert notes == {
         "r-claimed": "claimed",
@@ -235,6 +235,23 @@ def test_v2_upgrades_a_v1_ledger_and_marks_claimed_notes(tmp_path: Path) -> None
     assert claimed is not None
     assert claimed.gates_staged == 0 and claimed.gate_state is None
     assert claimed.launch_submitted_at is None and claimed.bead_settled is None
+    assert all(not request.enforced for request in ledger.requests())
+    ledger.close()
+
+
+def test_v3_adds_enforced_defaulting_to_off(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:2])
+    assert schema_version(conn) == 2
+    names = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+    assert "enforced" not in names
+    conn.close()
+    ledger = Ledger.connect(path)
+    assert ledger.schema_version == 3
+    conn = _raw(ledger)
+    columns = {row[1]: row[4] for row in conn.execute("PRAGMA table_info(requests)")}
+    assert "enforced" in columns
     ledger.close()
 
 
@@ -251,7 +268,7 @@ def test_a_newer_ledger_refuses(tmp_path: Path) -> None:
 def test_a_failed_migration_leaves_the_old_schema(tmp_path: Path) -> None:
     path = tmp_path / "dispatch.sqlite"
     Ledger.connect(path).close()
-    broken = (3, ("CREATE TABLE extra (x TEXT)", "THIS IS NOT SQL"))
+    broken = (4, ("CREATE TABLE extra (x TEXT)", "THIS IS NOT SQL"))
     conn = sqlite3.connect(path, isolation_level=None)
     with pytest.raises(LedgerSchemaError, match="migrating the dispatch ledger"):
         migrate(conn, (*MIGRATIONS, broken))

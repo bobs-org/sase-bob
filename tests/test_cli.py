@@ -487,3 +487,43 @@ def test_doctor_reports_dispatch_checks(
     assert "✓ dispatch.intake" in out
     assert "✓ dispatch.routine" in out
     assert "✓ dispatch.writer" in out
+    assert "✓ enforcement.sase" in out
+    assert "enforcement is off" in out
+
+
+def test_doctor_errors_when_enforcement_is_on_without_sase(fake_bob: FakeBob) -> None:
+    from bob_sase.bob_client import BobClient
+    from bob_sase.config import parse_config
+    from bob_sase.enforcement import EnforcementSupport
+    from bob_sase.health import collect
+
+    fake_bob.modern()
+    report = collect(
+        parse_config({"enforcement": {"enabled": True}}, source="test"),
+        client=BobClient(),
+        support=EnforcementSupport(bead_return=False, host_completion=False),
+    )
+    check = next(item for item in report.checks if item.id == "enforcement.sase")
+    assert check.status == "error"
+    assert "`sase bead return`" in check.summary
+    assert "`sase.agent.host_completion`" in check.summary
+    assert report.worst == "error"
+
+
+def test_doctor_is_ok_when_enforcement_is_on_and_sase_is_ready(
+    fake_bob: FakeBob,
+) -> None:
+    from bob_sase.bob_client import BobClient
+    from bob_sase.config import parse_config
+    from bob_sase.enforcement import EnforcementSupport
+    from bob_sase.health import collect
+
+    fake_bob.modern()
+    report = collect(
+        parse_config({"enforcement": {"enabled": True}}, source="test"),
+        client=BobClient(),
+        support=EnforcementSupport(bead_return=True, host_completion=True),
+    )
+    check = next(item for item in report.checks if item.id == "enforcement.sase")
+    assert check.status == "ok"
+    assert "host_completion" in check.summary

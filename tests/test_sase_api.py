@@ -531,6 +531,91 @@ def test_bead_record_carries_description_and_in_progress() -> None:
     assert rec.description == "body [[no]]"
     assert rec.in_progress
     assert rec.close_provenance == {"host": "athena"}
+    assert rec.closed_done is False
+    assert rec.return_record is None
+
+
+def test_bead_record_reads_a_return_and_a_done_close() -> None:
+    from bob_sase.sase_api import BeadReturnFacts
+
+    recorded = SimpleNamespace(
+        outcome="done",
+        summary="Fixed it",
+        verify="Look",
+        evidence=("abc1234",),
+        no_evidence=None,
+    )
+    issue = SimpleNamespace(
+        id="x",
+        status="closed",
+        task_type="bob",
+        external_ref="r",
+        task_type_fields={},
+        title="T",
+        size="medium",
+        description="",
+        close_provenance=None,
+        resolution="done",
+        return_record=recorded,
+    )
+    rec = BeadRecord.of(issue)
+    assert rec.closed_done is True
+    assert rec.return_record == BeadReturnFacts(
+        outcome="done",
+        summary="Fixed it",
+        verify="Look",
+        evidence=("abc1234",),
+    )
+    assert rec.return_record.evidence_payload() == ["abc1234"]
+
+
+def test_sase_host_completion_copies_the_sase_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sase.agent.host_completion as host_completion
+
+    from bob_sase.sase_api import HostCompletionRecord, SaseHostCompletion
+
+    record = host_completion.HostCompletion(
+        verdict="settled",
+        outcome="completed",
+        commits=("abc1234",),
+        artifacts=("done.json",),
+        host="athena",
+        model="opus",
+        launched_at="2026-12-14T18:33:00+00:00",
+        ended_at=1_766_000_000.0,
+        latest_turn="sase-x",
+    )
+    monkeypatch.setattr(host_completion, "lookup", lambda name: record)
+    found = SaseHostCompletion().lookup("bob-cli-1")
+    assert found == HostCompletionRecord(
+        verdict="settled",
+        outcome="completed",
+        commits=("abc1234",),
+        artifacts=("done.json",),
+        host="athena",
+        model="opus",
+        launched_at="2026-12-14T18:33:00+00:00",
+        ended_at=1_766_000_000.0,
+        latest_turn="sase-x",
+    )
+
+
+def test_sase_host_completion_unknown_on_lookup_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sase.agent.host_completion as host_completion
+
+    from bob_sase.sase_api import HostCompletionRecord, SaseHostCompletion
+
+    def boom(name: str) -> Any:
+        raise RuntimeError("unreadable")
+
+    monkeypatch.setattr(host_completion, "lookup", boom)
+    assert SaseHostCompletion().lookup("bob-cli-1") == HostCompletionRecord(
+        verdict="unknown"
+    )
 
 
 def test_named_agent_waiting_sees_pending_question_json(tmp_path: Path) -> None:

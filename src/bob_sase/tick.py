@@ -49,6 +49,7 @@ from bob_sase.sase_api import (
     Agents,
     Beads,
     Gates,
+    HostCompletionLookup,
     Launcher,
     Notifier,
     SaseAgents,
@@ -121,6 +122,7 @@ class TickContext:
     launcher: Launcher
     agents: Agents
     notifier: Notifier
+    host_completion: HostCompletionLookup | None = None
 
 
 StageRun = Callable[[TickContext], Mapping[str, int]]
@@ -187,6 +189,7 @@ def _harvest_stage(ctx: TickContext) -> Mapping[str, int]:
         gates=ctx.gates,
         agents=ctx.agents,
         notifier=ctx.notifier,
+        host_completion=ctx.host_completion,
     )
 
 
@@ -255,6 +258,7 @@ def run_tick(
     launcher: Launcher | None = None,
     agents: Agents | None = None,
     notifier: Notifier | None = None,
+    host_completion: HostCompletionLookup | None = None,
     stages: Sequence[Stage] | None = None,
 ) -> TickResult:
     """Run one tick under the ledger's writer lock (or report ``busy``)."""
@@ -270,6 +274,7 @@ def run_tick(
                 launcher=launcher or SaseLauncher(),
                 agents=agents or SaseAgents(),
                 notifier=notifier or SaseNotifier(),
+                host_completion=host_completion,
             )
             return _run_stages(ctx, default_stages() if stages is None else stages)
     except LedgerBusyError:

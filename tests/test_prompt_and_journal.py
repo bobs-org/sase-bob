@@ -41,6 +41,21 @@ def test_bound_prompt_quotes_the_task_and_asks_for_a_return() -> None:
     assert text.endswith("`no_evidence: <reason>`.\n\n")
 
 
+def test_an_enforced_prompt_asks_for_sase_bead_return() -> None:
+    text = render_prompt_part(
+        locator="bob:gkeep-images",
+        request=_request(),
+        vault=Path("/vault"),
+        bound_as="bob-cli-k3",
+        ask_return=True,
+        enforced=True,
+    )
+    assert "bob-return" not in text
+    assert "sase bead return bob-cli-k3 -o done" in text
+    assert "-n '<reason>'" in text
+    assert "Outcomes are done, partial, or declined." in text
+
+
 def test_unbound_prompt_has_no_return_instructions() -> None:
     text = render_prompt_part(
         locator="bob:gkeep-images",

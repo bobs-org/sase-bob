@@ -162,6 +162,9 @@ bob agents update --agent <bead> --run <request-id> --state <state> \
   `--host`, `--launched-at`, `--ended-at`, `--model`, `--host-outcome`
   (`completed` / `failed` / `unknown`), `--host-commits`, and `--host-artifacts`
   (comma-separated non-dot names from the artifacts dir). The launch gate omits them.
+  For an enforced generation with a recorded bead return, harvest also passes
+  `--outcome`, `--summary`, `--verify`, and `--evidence-json @file` (a list of
+  strings or `{"no_evidence": "<reason>"}`), the same flags the `#bob` macro uses.
 
 The launch gate also probes the writer pin with a no-op `bob agents anchor` replay of
 the claimed line, passing the line's current `intent_digest`, `note_revision`, and

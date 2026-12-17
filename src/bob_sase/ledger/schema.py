@@ -143,7 +143,12 @@ _V2: Final = (
     "CREATE INDEX requests_by_gate ON requests (gate_request_id)",
 )
 
-MIGRATIONS: Final[tuple[Migration, ...]] = ((1, _V1), (2, _V2))
+#: v3 (the return contract): whether this generation was drafted under
+#: ``bob_sase.enforcement.enabled``. In-flight rows stay 0, so they keep
+#: epic 2's best-effort Review after the switch flips.
+_V3: Final = ("ALTER TABLE requests ADD COLUMN enforced INTEGER NOT NULL DEFAULT 0",)
+
+MIGRATIONS: Final[tuple[Migration, ...]] = ((1, _V1), (2, _V2), (3, _V3))
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 
 
