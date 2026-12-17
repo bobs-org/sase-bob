@@ -35,6 +35,9 @@ _FEEDBACK_FIELD_SURFACE = re.compile(
 )
 _FEEDBACK_SURFACE = re.compile(r"(change_request\.feedback|redo\.feedback|^feedback)$")
 _FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+# Bob persists the change request in the agent vault note; the `- **feedback:**`
+# line is the source feedback field. Feedback anywhere else in a note is a leak.
+_NOTE_FEEDBACK_LINE = re.compile(r"^-\s+\*\*feedback:\*\*\s")
 
 
 def _is_description_surface(surface: str) -> bool:
@@ -149,6 +152,22 @@ def scan_text(surface: str, text: str) -> list[MarkerHit]:
                 ):
                     hits.append(MarkerHit(f"{surface}/requested-changes", marker))
         return hits
+    if surface.startswith("note:"):
+        # The source change-request feedback field lives in the agent note:
+        # allow the feedback marker only on its exact `- **feedback:**` line.
+        note_hits: list[MarkerHit] = []
+        for line in text.splitlines():
+            allowed = (
+                frozenset({FEEDBACK_MARKER})
+                if _NOTE_FEEDBACK_LINE.match(line)
+                else frozenset()
+            )
+            note_hits.extend(_scan_text(surface, line, allowed))
+        unique: list[MarkerHit] = []
+        for hit in note_hits:
+            if hit not in unique:
+                unique.append(hit)
+        return unique
     return _scan_text(surface, text, _allowances(surface))
 
 

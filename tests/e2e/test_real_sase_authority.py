@@ -111,9 +111,17 @@ def test_approved_path_grants_once_and_admission_submits_each_request_once(
     )
     assert report["pending_gates"] == []
     grants = report["owned_grants"]
-    assert len(grants) == 1
-    grant = grants[0]
     second = report["second_request"]
+    # One fresh owned grant for the second request; the gate-launched first
+    # request keeps its own replayed grant row, so the total is two.
+    matching = [
+        row
+        for row in grants
+        if row.get("request_id") == second["request_id"]
+        and row.get("bead_id") == second["bead_id"]
+    ]
+    assert len(matching) == 1, f"expected one owned grant, got {grants}"
+    grant = matching[0]
     assert grant["via"] == "bob-tag"
     assert grant["by"] == "bridge:bob_sase"
     assert grant["project"] == second["project"]
@@ -126,9 +134,13 @@ def test_approved_path_grants_once_and_admission_submits_each_request_once(
     ]
     if cli_rows:
         assert cli_rows[0]["count"] == report["daily_count"]
+    after_admit = report["reservation_after_admit"]
+    assert after_admit is not None
+    assert after_admit["state"] in {"submitted", "launched", "reserved"}
     reservation = report["reservation"]
     assert reservation is not None
-    assert reservation["state"] in {"submitted", "launched", "reserved"}
+    # Worker proof plus the replay passes consumed the launch.
+    assert reservation["state"] == "released"
     assert report["submits_by_bead"][report["first_request"]["bead_id"]] == 1
     assert report["submits_by_bead"][second["bead_id"]] == 1
 

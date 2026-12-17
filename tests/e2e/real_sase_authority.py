@@ -685,6 +685,7 @@ def scenario_grant_admission(world: RealSaseWorld) -> dict[str, Any]:
         "admission": admitted,
         "replay_ticks": replay_ticks,
         "replay_admission": replay_admit,
+        "reservation_after_admit": submitted_res,
         "reservation": reservation,
         "submit_attempts": final_submits,
         "submits_by_bead": by_bead,
@@ -721,6 +722,9 @@ def _continue_after_interrupt(world: RealSaseWorld, expected: str) -> dict[str, 
     if applied.get("authority") != "approved":
         raise AssertionError(f"retry apply failed: {applied}")
     _reload_approved_launch_flag(True)
+    # Pin the first request before the second exists: after admission the
+    # first may be consumed, so requests()[0] no longer names it.
+    first_bead = str(world.requests()[0].bead_id or "")
     second = grant_next_request(world, SECOND_TITLE, SECOND_BLOCK)
     admitted = run_admission(world)
     by_bead: dict[str, int] = {}
@@ -728,7 +732,6 @@ def _continue_after_interrupt(world: RealSaseWorld, expected: str) -> dict[str, 
         bead_id = str(attempt["bead_id"])
         by_bead[bead_id] = by_bead.get(bead_id, 0) + 1
     # Exact ordered attempts by project and bead mapped to request IDs.
-    first_bead = str(world.requests()[0].bead_id or "")
     _assert_ordered_submits(world, [first_bead, str(second.bead_id)])
     return {
         "surviving_authority": authority,
