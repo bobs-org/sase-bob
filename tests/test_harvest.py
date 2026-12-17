@@ -23,6 +23,8 @@ from bob_sase.harvest import (
     TRIP_SETTLEMENT,
     UNPROVEN,
     WAITING_REASON,
+    _artifact_count,
+    _rfc3339,
     dispatch_status,
     load_last_tick,
     pause_dispatch,
@@ -372,8 +374,7 @@ def test_done_json_settles_review_with_end_facts(h: Harness, tmp_path: Path) -> 
     facts = h.vault.facts(req.bead_id)
     assert facts["host_outcome"] == "completed"
     assert facts["host_commits"] == "3"
-    assert "report.md" in facts["host_artifacts"]
-    assert "done.json" in facts["host_artifacts"]
+    assert facts["host_artifacts"] == "3"
     assert facts["ended_at"]
     assert facts["model"] == "opus"
     assert facts["launched_at"] == "2026-12-14T18:33:00+00:00"
@@ -801,3 +802,19 @@ def test_dispatch_status_json_is_counts_only() -> None:
     assert data["budget"]["cap"] == 12
     assert data["counts"] == {}
     assert data["last_tick"] is None
+
+
+def test_rfc3339_normalizes_artifact_timestamps() -> None:
+    assert _rfc3339("20261215170002") == "2026-12-15T17:00:02+00:00"
+    assert _rfc3339("2026-12-14T18:33:00+00:00") == "2026-12-14T18:33:00+00:00"
+    assert _rfc3339("not a date") is None
+    assert _rfc3339(None) is None
+    assert _rfc3339("") is None
+
+
+def test_artifact_count_counts_visible_files(tmp_path: Path) -> None:
+    assert _artifact_count(None) is None
+    assert _artifact_count(tmp_path / "missing") is None
+    (tmp_path / "a.json").write_text("{}", encoding="utf-8")
+    (tmp_path / ".hidden").write_text("x", encoding="utf-8")
+    assert _artifact_count(tmp_path) == "1"

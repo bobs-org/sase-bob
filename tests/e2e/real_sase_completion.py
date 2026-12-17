@@ -146,6 +146,19 @@ def materialize_enforced_completion(
         json.dumps(done, sort_keys=True) + "\n", encoding="utf-8"
     )
 
+    from sase.agent.names._lookup_artifacts import projects_root
+    from sase.core.agent_scan_facade import (
+        default_agent_artifact_index_path,
+        upsert_agent_artifact_index_row,
+    )
+
+    try:
+        upsert_agent_artifact_index_row(
+            default_agent_artifact_index_path(), projects_root(), artifacts
+        )
+    except Exception as exc:
+        raise AssertionError(f"artifact index upsert failed: {exc}") from exc
+
     from sase.agent.names import find_named_agent
 
     try:
@@ -212,6 +225,19 @@ def materialize_legacy_completion(
     (artifacts / "done.json").write_text(
         json.dumps(done, sort_keys=True) + "\n", encoding="utf-8"
     )
+
+    from sase.agent.names._lookup_artifacts import projects_root
+    from sase.core.agent_scan_facade import (
+        default_agent_artifact_index_path,
+        upsert_agent_artifact_index_row,
+    )
+
+    try:
+        upsert_agent_artifact_index_row(
+            default_agent_artifact_index_path(), projects_root(), artifacts
+        )
+    except Exception as exc:
+        raise AssertionError(f"legacy artifact index upsert failed: {exc}") from exc
 
     from sase.agent.names import find_named_agent
 

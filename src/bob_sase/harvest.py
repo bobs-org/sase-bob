@@ -1037,14 +1037,40 @@ def _completion_facts(
         ended = datetime.fromtimestamp(float(completion.ended_at), UTC).isoformat()
     facts.update(
         host=completion.host or facts.get("host"),
-        launched_at=completion.launched_at or facts.get("launched_at"),
+        launched_at=_rfc3339(completion.launched_at)
+        or _rfc3339(facts.get("launched_at")),
         model=completion.model or facts.get("model"),
         ended_at=ended,
         host_outcome=completion.outcome,
         host_commits=str(len(commits)) if commits else None,
-        host_artifacts=",".join(completion.artifacts) if completion.artifacts else None,
+        host_artifacts=str(len(completion.artifacts)) if completion.artifacts else None,
     )
     return facts
+
+
+def _rfc3339(value: object) -> str | None:
+    """Return *value* as RFC3339, converting a 14-digit artifact timestamp."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if len(text) == 14 and text.isdigit():
+        try:
+            stamp = datetime.strptime(text, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+        except ValueError:
+            return None
+        return stamp.isoformat()
+    # Already RFC3339 (or bob's `YYYY-MM-DD HH:MM TZ`) → normalize when possible.
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%d %H:%M %Z"):
+        try:
+            parsed = datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.isoformat()
+    if "T" in text and ("+" in text or text.endswith("Z")):
+        return text
+    return None
 
 
 def _end_facts(
@@ -1066,12 +1092,23 @@ def _end_facts(
         host_outcome = "unknown"
     commits = getattr(end, "commits", 0) or 0
     facts.update(
-        ended_at=getattr(end, "finished_at", None),
+        ended_at=_rfc3339(getattr(end, "finished_at", None)),
         host_outcome=host_outcome,
         host_commits=str(commits) if commits else None,
-        host_artifacts=_artifact_names(agent.artifacts_dir),
+        host_artifacts=_artifact_count(agent.artifacts_dir),
     )
     return facts
+
+
+def _artifact_count(artifacts_dir: Path | None) -> str | None:
+    if artifacts_dir is None or not artifacts_dir.is_dir():
+        return None
+    count = sum(
+        1
+        for path in artifacts_dir.iterdir()
+        if path.name and not path.name.startswith(".")
+    )
+    return str(count) if count else None
 
 
 def _artifact_names(artifacts_dir: Path | None) -> str | None:
