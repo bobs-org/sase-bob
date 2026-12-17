@@ -192,12 +192,13 @@ class Suite:
     # Setup
     # ------------------------------------------------------------------ #
 
-    def setup(self) -> None:
-        self.root.mkdir()
+    def setup(self, *, run_baseline: bool = True) -> None:
+        """Create the isolated vault and optionally run the fake baseline tick."""
+        self.root.mkdir(exist_ok=True)
         self.vault.mkdir()
-        self.home.mkdir()
-        self.sase_home.mkdir()
-        self.sandbox.mkdir()
+        self.home.mkdir(exist_ok=True)
+        self.sase_home.mkdir(exist_ok=True)
+        self.sandbox.mkdir(exist_ok=True)
         (self.vault / "areas").mkdir()
         (self.vault / "img").mkdir()
         (self.vault / "mail" / "2026").mkdir(parents=True)
@@ -214,7 +215,8 @@ class Suite:
         self._write_config(WRITER)
         self._apply_env()
         self.write_note(tagged=False)
-        self.tick()  # first-enable baseline, no tags
+        if run_baseline:
+            self.tick()  # first-enable baseline, no tags
 
     def _write_config(self, writer: str) -> None:
         (self.root / "bob-config.yml").write_text(f"agents:\n  writer: {writer}\n")
@@ -652,11 +654,12 @@ class Suite:
         assert request.destination.key == PROJECT_KEY
         assert request.destination.name == PROJECT_NAME
         assert request.bead_id
-        bead = self.beads.get(request.bead_id)
+        bead = self.beads.bead(PROJECT_KEY, request.bead_id)
+        assert bead is not None
         assert bead.external_ref == request.external_ref
         assert bead.fields["request_digest"] == request.digest12
         assert bead.fields["generation"] == str(request.generation)
-        assert len(self.beads.all()) == 1
+        assert len(self.beads.issues(PROJECT_KEY)) == 1
         note = self.read_note()
         match = LINK_RE.search(note)
         assert match is not None, note
@@ -668,7 +671,7 @@ class Suite:
         assert note.count("picked up") == 1
         assert SENTINEL_SIBLING in note
         if request.gate_request_id:
-            assert request.gate_request_id in self.gates.specs
+            assert self.gates.state(request.gate_request_id) != "missing"
             shown = " ".join(self.gates.presentation(request.gate_request_id))
             assert PROJECT_NAME in shown
         if worker:

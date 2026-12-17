@@ -1,0 +1,38 @@
+# Source-backed dispatch e2e
+
+The marked suite defaults to fake SASE adapters and skips the real-binary cases
+unless `BOB_E2E_BIN` names an absolute debug Bob executable. The explicit e2e
+lane runs source SASE, the matching `sase-core` binding, this `sase-bob`
+checkout, and the debug Bob binary. It never falls back to a `bob` found on
+`PATH`.
+
+Open the SASE, `sase-core`, and `bob-cli` checkouts through `/sase_repo`. From
+this `sase-bob` checkout, install the source environment and build Bob:
+
+```bash
+SASE_PYTHON_PATH=<sase-source-checkout> \
+SASE_RUST_CORE_PATH=<sase-core-checkout> just install-venv
+```
+
+```bash
+# In the opened bob-cli checkout:
+cargo build --locked --bin bob
+```
+
+Then run the suite here, using the absolute debug executable path:
+
+```bash
+BOB_E2E_BIN=<bob-cli-checkout>/target/debug/bob \
+SASE_PYTHON_PATH=<sase-source-checkout> \
+SASE_RUST_CORE_PATH=<sase-core-checkout> just e2e
+```
+
+Each real-SASE case launches a fresh `python -I` process with an explicit
+environment and a pytest-owned sandbox. It registers a local Git fixture with
+source `sase project add`, initializes and reads its bead store through the
+source CLI, and keeps the Bob vault, SASE state, Git identity, XDG roots, and
+dispatch ledger inside that sandbox. The visibility cache is seeded with a
+synthetic private result. The child PATH exposes the venv and a sandbox-local
+`git` shim, with no `gh` client, so project probing cannot reach GitHub. The
+only mocked service is the worker submit boundary; each call is recorded
+durably and receives a unique proc acknowledgement without starting a worker.
