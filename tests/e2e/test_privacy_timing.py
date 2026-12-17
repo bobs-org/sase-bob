@@ -4,18 +4,36 @@ from __future__ import annotations
 
 import pytest
 
-from bob_sase.draft import SNAPSHOT_REQ_CHARS, SNAPSHOT_REQ_LIMIT, VAULT_INSTRUCTIONS
+from bob_sase.draft import (
+    SNAPSHOT_REQ_CHARS,
+    SNAPSHOT_REQ_LIMIT,
+    VAULT_INSTRUCTIONS,
+    WorkerSnapshot,
+    bead_redo_description,
+)
 from bob_sase.returns import FENCE_INFO
+from bob_sase.sase_api import BeadReturnFacts
 from e2e.harness import (
     BLOCK,
     LINK_RE,
     PROJECT_KEY,
     PROJECT_NAME,
     SENTINEL_MAIL,
+    SENTINEL_NOTE,
     SENTINELS,
     SETTLE,
     CrashInjected,
     Suite,
+)
+from e2e.privacy import (
+    FEEDBACK_MARKER,
+    PRIVACY_FEEDBACK,
+    SNAPSHOT_MARKER,
+    MarkerHit,
+    format_hits,
+    inject_marker,
+    scan_text,
+    split_description,
 )
 
 pytestmark = pytest.mark.e2e
@@ -60,14 +78,15 @@ def test_worker_read_is_the_cleaned_snapshot(e2e: Suite) -> None:
     quoted = [
         line[2:] for line in draft.description.splitlines() if line.startswith("- ")
     ]
-    assert "Attach the signed copy today" in quoted
+    assert f"Attach the signed copy {SNAPSHOT_MARKER} today" in quoted
+    assert SNAPSHOT_MARKER in draft.description
     assert len(quoted) <= SNAPSHOT_REQ_LIMIT
     assert all(len(req) <= SNAPSHOT_REQ_CHARS for req in quoted)
     rendered = e2e.render_worker_read(draft)
     e2e.scan_outputs(rendered)
     compact = " ".join(rendered.split())
     assert "Water the ferns" in compact
-    assert "Attach the signed copy today" in compact
+    assert f"Attach the signed copy {SNAPSHOT_MARKER} today" in compact
     assert " ".join(VAULT_INSTRUCTIONS.split()) in compact
     assert f"```{FENCE_INFO}" in rendered
     for key in ("outcome:", "summary:", "verify:", "evidence:", "no_evidence:"):
@@ -103,3 +122,56 @@ def test_tag_to_link_within_two_minutes(e2e: Suite) -> None:
     e2e.assert_joined(req)
     e2e.assert_control_untouched()
     assert f"^{BLOCK}" in e2e.tagged_line()
+
+
+def test_scanner_negative_control_names_surface_and_marker(e2e: Suite) -> None:
+    e2e.write_note(tagged=True)
+    e2e.assert_sentinels_in_vault()
+    e2e.tick()
+    e2e.scan_outputs()
+    hits = scan_text("negative.control", inject_marker("captured-ok", SENTINEL_NOTE))
+    assert format_hits(hits) == [str(MarkerHit("negative.control", SENTINEL_NOTE))]
+
+
+def test_snapshot_and_redo_feedback_stay_in_their_sections(e2e: Suite) -> None:
+    e2e.write_note(tagged=True)
+    e2e.tick()
+    e2e.advance(SETTLE)
+    e2e.tick()
+    draft = e2e.worker_draft()
+    assert SNAPSHOT_MARKER in draft.description
+    for sentinel in SENTINELS:
+        assert sentinel not in draft.description
+    redo = bead_redo_description(
+        WorkerSnapshot(
+            title=draft.title,
+            reqs=(f"Attach the signed copy {SNAPSHOT_MARKER} today",),
+        ),
+        PRIVACY_FEEDBACK,
+    )
+    head, tail = split_description(redo)
+    assert SNAPSHOT_MARKER in head
+    assert tail is not None and FEEDBACK_MARKER in tail
+    assert FEEDBACK_MARKER not in head
+    e2e.scan_outputs(redo)
+    leak_hits = scan_text(
+        "bead.payload.description", draft.description + PRIVACY_FEEDBACK
+    )
+    assert any(hit.marker == FEEDBACK_MARKER for hit in leak_hits)
+    req = e2e.request()
+    assert req.bead_id
+    e2e.beads.close_done(
+        req.bead_id,
+        return_record=BeadReturnFacts(
+            outcome="done",
+            summary="Watered",
+            verify="look",
+            evidence=("abcdef1",),
+        ),
+    )
+    e2e.scan_outputs()
+    shown = " ".join(e2e.gates.presentation(req.gate_request_id or ""))
+    assert PROJECT_NAME in shown
+    assert PROJECT_KEY not in shown
+    assert SNAPSHOT_MARKER not in shown
+    assert FEEDBACK_MARKER not in shown

@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 from bob_sase.bob_client import BobClient
 from bob_sase.config import BobSaseConfig, parse_config
+from bob_sase.draft import VAULT_INSTRUCTIONS
 from bob_sase.journal import journal_path
 from bob_sase.launch_gate import LAUNCH, GateOutcome, answer_gate
 from bob_sase.ledger import Ledger, LedgerState, Request, ledger_path
@@ -28,6 +29,13 @@ from bob_sase.sase_api import BeadDraft, draft_in_store
 from bob_sase.sase_client import SaseProject
 from bob_sase.tick import TickResult, run_tick
 from bob_sase.visibility import StoreVisibility
+from e2e.privacy import (
+    REQUESTED_CHANGES,
+    SNAPSHOT_MARKER,
+    assert_clean,
+    scan_blobs,
+    skip_bob_argv,
+)
 from fakes.fake_agents import FakeAgents, FakeNotifier
 from fakes.fake_beads import FakeBeads
 from fakes.fake_gates import FakeGates, FakeLauncher
@@ -290,7 +298,8 @@ class Suite:
                 f"- [ ] #task {title} [[{SENTINEL_LINKED}|secret]] #agent{block_bit}\n"
                 f"  - {SENTINEL_NOTE} see https://{SENTINEL_EMBEDDED}/n\n"
                 f"  - [x] {SENTINEL_CHILD}\n"
-                f"  - [ ] Attach the signed copy [[mail/2026/{SENTINEL_MAIL}]] today\n"
+                f"  - [ ] Attach the signed copy [[mail/2026/{SENTINEL_MAIL}]] "
+                f"{SNAPSHOT_MARKER} today\n"
                 f"  - ![[img/{SENTINEL_IMAGE}]]"
             )
         else:
@@ -765,40 +774,86 @@ class Suite:
         assert proc.returncode == 0, proc.stderr
         return proc.stdout
 
-    def scan_outputs(self, *extra: object) -> None:
-        """Fail if a privacy sentinel appears on a SASE output surface."""
-        blobs: list[tuple[str, str]] = []
-        for i, payload in enumerate(self.beads.payloads):
-            blobs.append((f"bead.payload[{i}]", _blob(payload[2])))
-        for bead in self.beads.all():
-            blobs.append((f"bead.{bead.id}", _blob(bead)))
-        for i, spec in enumerate(self.gates.payloads):
-            blobs.append((f"gate.spec[{i}]", _blob(spec)))
+    def output_blobs(self, *extra: object) -> list[tuple[str, object]]:
+        """Named SASE output surfaces for the privacy scanner."""
+        blobs: list[tuple[str, object]] = []
+        payloads = getattr(self.beads, "payloads", None)
+        if isinstance(payloads, list):
+            for i, payload in enumerate(payloads):
+                draft = (
+                    payload[2]
+                    if isinstance(payload, tuple) and len(payload) > 2
+                    else payload
+                )
+                if draft is None:
+                    continue
+                blobs.append((f"bead.payload[{i}].title", getattr(draft, "title", "")))
+                blobs.append(
+                    (
+                        f"bead.payload[{i}].description",
+                        getattr(draft, "description", ""),
+                    )
+                )
+                blobs.append(
+                    (f"bead.payload[{i}].fields", getattr(draft, "fields", {}))
+                )
+        if hasattr(self.beads, "all"):
+            for bead in self.beads.all():
+                blobs.extend(self._bead_blobs(bead))
+        gate_payloads = getattr(self.gates, "payloads", None)
+        if isinstance(gate_payloads, list):
+            for i, spec in enumerate(gate_payloads):
+                blobs.append((f"gate.spec[{i}]", spec))
         for path in self.agent_notes():
             blobs.append((f"note:{path.name}", path.read_text()))
-        blobs.append(("ledger", _blob(self.dump_ledger())))
+        blobs.append(("ledger", self.dump_ledger()))
         journal = journal_path(self.env)
         if journal.is_file():
             blobs.append(("journal", journal.read_text()))
-        blobs.append(("ticks", _blob([tick.to_json() for tick in self.ticks])))
-        blobs.append(("gates", _blob([g.to_json() for g in self.gate_results])))
-        blobs.append(("notify", _blob(self.notifier.posts)))
-        blobs.append(("launcher", _blob(self.launcher.submits)))
+        blobs.append(("ticks", [tick.to_json() for tick in self.ticks]))
+        blobs.append(("gates", [g.to_json() for g in self.gate_results]))
+        blobs.append(("notify", getattr(self.notifier, "posts", [])))
+        blobs.append(("launcher", getattr(self.launcher, "submits", [])))
+        logs = self.root / "logs"
+        if logs.is_dir():
+            for path in sorted(logs.rglob("*")):
+                if path.is_file():
+                    blobs.append((f"log:{path.name}", path.read_text(errors="replace")))
         for i, entry in enumerate(self.bob_calls):
-            argv = " ".join(str(part) for part in entry["argv"])
-            if " requests" in f" {argv}":
-                continue  # bob's own vault readback; inspected separately
-            blobs.append((f"bob[{i}].stdout", str(entry.get("stdout") or "")))
+            if skip_bob_argv(entry.get("argv")):
+                continue
+            payload = entry.get("payload")
+            if isinstance(payload, dict):
+                blobs.append((f"bob[{i}].payload", payload))
+            else:
+                blobs.append((f"bob[{i}].stdout", str(entry.get("stdout") or "")))
             blobs.append((f"bob[{i}].stderr", str(entry.get("stderr") or "")))
         for i, item in enumerate(extra):
-            blobs.append((f"extra[{i}]", _blob(item)))
-        hits = [
-            f"{where}: {sentinel}"
-            for where, text in blobs
-            for sentinel in SENTINELS
-            if sentinel in text
+            surface = (
+                f"worker_read[{i}]"
+                if isinstance(item, str) and _looks_like_worker_read(item)
+                else f"extra[{i}]"
+            )
+            blobs.append((surface, item))
+        return blobs
+
+    def _bead_blobs(self, bead: object) -> list[tuple[str, object]]:
+        bead_id = str(getattr(bead, "id", "unknown"))
+        blobs: list[tuple[str, object]] = [
+            (f"bead.{bead_id}.title", getattr(bead, "title", "")),
+            (f"bead.{bead_id}.description", getattr(bead, "description", "")),
+            (f"bead.{bead_id}.fields", getattr(bead, "fields", {})),
+            (f"bead.{bead_id}.status", getattr(bead, "status", "")),
+            (f"bead.{bead_id}.external_ref", getattr(bead, "external_ref", "")),
         ]
-        assert hits == [], hits
+        returned = getattr(bead, "return_record", None)
+        if returned is not None:
+            blobs.append((f"bead.{bead_id}.return", returned))
+        return blobs
+
+    def scan_outputs(self, *extra: object) -> None:
+        """Fail if a privacy sentinel appears on a SASE output surface."""
+        assert_clean(scan_blobs(self.output_blobs(*extra)))
 
     def assert_sentinels_in_vault(self) -> None:
         text = "\n".join(
@@ -821,6 +876,17 @@ class Suite:
         drafts = [item[2] for item in self.beads.payloads if item[2] is not None]
         assert drafts, "no bead draft payload captured"
         return drafts[0]
+
+
+def _looks_like_worker_read(text: str) -> bool:
+    """CLI bead-read may wrap vault instructions; match the compact form."""
+    compact = " ".join(text.split())
+    return (
+        " ".join(VAULT_INSTRUCTIONS.split()) in compact
+        or "This task lives in Bryan's Bob vault" in compact
+        or "Open requirements:" in compact
+        or REQUESTED_CHANGES in compact
+    )
 
 
 def _blob(value: object) -> str:

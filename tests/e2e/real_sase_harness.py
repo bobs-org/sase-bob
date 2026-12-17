@@ -27,6 +27,7 @@ from bob_sase.sase_api import (
 )
 from bob_sase.sase_client import SaseClient
 from e2e.harness import PROJECT_NAME, SETTLE, Suite
+from e2e.privacy import dump_sqlite, parse_json
 
 
 class _ProcessEnvironment:
@@ -64,6 +65,7 @@ class RealSaseWorld(Suite):
         self._submit_path = self.sase_home / "bob_sase" / "submit_attempts.json"
         self._submit_original: Any | None = None
         self.directory = None
+        self.log_lines: list[str] = []
 
     @property
     def beads_dir(self) -> Path:
@@ -410,6 +412,51 @@ class RealSaseWorld(Suite):
         resolved = path.resolve()
         if not resolved.is_relative_to(self.root.resolve()):
             raise AssertionError(f"fixture write path escaped the sandbox: {resolved}")
+
+    def output_blobs(self, *extra: object) -> list[tuple[str, object]]:
+        """Real-store surfaces: beads, returns, CLI, sqlite, gates, logs."""
+        blobs = super().output_blobs(*extra)
+        for issue in self.beads.issues(self.project.key):
+            bead_id = str(issue.get("id") or "")
+            if not bead_id:
+                continue
+            record = self.beads.bead(self.project.key, bead_id)
+            if record is not None:
+                blobs.extend(self._bead_blobs(record))
+            blobs.append((f"bead.{bead_id}.issue", issue))
+        for i, call in enumerate(self._cli_calls):
+            blobs.append((f"cli[{i}].argv", call.get("argv")))
+            stdout = str(call.get("stdout") or "")
+            parsed = parse_json(stdout)
+            blobs.append((f"cli[{i}].stdout", parsed if parsed is not None else stdout))
+            blobs.append((f"cli[{i}].stderr", call.get("stderr") or ""))
+        blobs.append(("submit", self.submit_attempts))
+        from sase.bead.approved_launch import approved_launch_journal_path
+        from sase.notification_gates.paths import interaction_requests_dir
+        from sase.notifications.store import notifications_file_path
+
+        journal = approved_launch_journal_path()
+        if journal.is_file():
+            blobs.append(("approved_launch.sqlite", dump_sqlite(journal)))
+        blobs.append(("ledger.sqlite", dump_sqlite(ledger_path(self.env))))
+        notify_path = notifications_file_path()
+        if notify_path.is_file():
+            blobs.append(("notifications", notify_path.read_text(encoding="utf-8")))
+        gates_root = interaction_requests_dir()
+        if gates_root.is_dir():
+            for path in sorted(gates_root.rglob("*")):
+                if path.is_file():
+                    text = path.read_text(errors="replace")
+                    parsed = parse_json(text)
+                    blobs.append(
+                        (
+                            f"gate.file:{path.name}",
+                            parsed if parsed is not None else text,
+                        )
+                    )
+        if self.log_lines:
+            blobs.append(("logging", "\n".join(self.log_lines)))
+        return blobs
 
     def fixture_report(self) -> dict[str, Any]:
         """Run baseline, observe, settle, draft, and claim against real SASE."""

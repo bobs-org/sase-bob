@@ -21,6 +21,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "close",
         "completion",
         "redo",
+        "privacy",
     }:
         raise ValueError(f"unsupported e2e driver mode: {mode!r}")
     world = Path(source_env["E2E_WORLD_ROOT"]).resolve()
@@ -213,6 +214,11 @@ def main() -> int:
 
             suite.setup(run_baseline=False, enforcement=True)
             report = run_redo_proofs(suite)
+        elif mode == "privacy":
+            from e2e.real_sase_privacy import run_privacy_proofs
+
+            suite.setup(run_baseline=False, enforcement=True)
+            report = run_privacy_proofs(suite)
         else:
             suite.setup(run_baseline=False)
             if mode == "gate":

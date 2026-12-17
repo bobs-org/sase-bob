@@ -474,7 +474,7 @@ def scenario_reopen_approved(world: RealSaseWorld) -> dict[str, Any]:
     }
 
 
-def _grant_next_request(world: RealSaseWorld, title: str, block: str) -> Any:
+def grant_next_request(world: RealSaseWorld, title: str, block: str) -> Any:
     before = {request.request_id for request in world.requests()}
     add_tagged_task(world, title, block)
     settle_new_tag(world)
@@ -514,7 +514,7 @@ def scenario_grant_admission(world: RealSaseWorld) -> dict[str, Any]:
         raise AssertionError("gate-launched request has no bead")
     set_bead_in_progress(world, first_bead)
 
-    second = _grant_next_request(world, SECOND_TITLE, SECOND_BLOCK)
+    second = grant_next_request(world, SECOND_TITLE, SECOND_BLOCK)
     if _pending_gates(world):
         raise AssertionError(f"approved path created gates: {_pending_gates(world)}")
     status_cli = approved_launch_cli(world, "status", "--json")
@@ -617,7 +617,7 @@ def _continue_after_interrupt(world: RealSaseWorld, expected: str) -> dict[str, 
     if applied.get("authority") != "approved":
         raise AssertionError(f"retry apply failed: {applied}")
     _reload_approved_launch_flag(True)
-    second = _grant_next_request(world, SECOND_TITLE, SECOND_BLOCK)
+    second = grant_next_request(world, SECOND_TITLE, SECOND_BLOCK)
     admitted = run_admission(world)
     by_bead: dict[str, int] = {}
     for attempt in world.submit_attempts:
@@ -649,7 +649,7 @@ def scenario_lost_ack(world: RealSaseWorld) -> dict[str, Any]:
     enable_approved_launch(world)
     applied = handoff_cli(world, "apply")
     _require_ok(applied, action="apply")
-    second = _grant_next_request(world, SECOND_TITLE, SECOND_BLOCK)
+    second = grant_next_request(world, SECOND_TITLE, SECOND_BLOCK)
     lost = lost_ack_admission(world)
     reservation = SaseAdmission().reservation(second.destination.key, second.request_id)
     if reservation is None or reservation.get("state") != "reserved":
@@ -689,7 +689,7 @@ def scenario_rollback(world: RealSaseWorld) -> dict[str, Any]:
         raise AssertionError("gate-launched request has no bead")
     set_bead_in_progress(world, first.bead_id)
 
-    consumed = _grant_next_request(world, SECOND_TITLE, SECOND_BLOCK)
+    consumed = grant_next_request(world, SECOND_TITLE, SECOND_BLOCK)
     admitted = run_admission(world)
     if not consumed.bead_id:
         raise AssertionError("consumed grant has no bead")
@@ -699,7 +699,7 @@ def scenario_rollback(world: RealSaseWorld) -> dict[str, Any]:
     )
     if consumed_reservation is None or consumed_reservation.get("state") != "launched":
         raise AssertionError(f"consumed grant was not launched: {consumed_reservation}")
-    outstanding = _grant_next_request(world, THIRD_TITLE, THIRD_BLOCK)
+    outstanding = grant_next_request(world, THIRD_TITLE, THIRD_BLOCK)
 
     paused = pause_cli(world)
     tripped = world.tick()
@@ -749,7 +749,7 @@ def scenario_fenced_reservation(world: RealSaseWorld) -> dict[str, Any]:
     enable_approved_launch(world)
     applied = handoff_cli(world, "apply")
     _require_ok(applied, action="apply")
-    second = _grant_next_request(world, SECOND_TITLE, SECOND_BLOCK)
+    second = grant_next_request(world, SECOND_TITLE, SECOND_BLOCK)
     lost = lost_ack_admission(world)
     reservation = SaseAdmission().reservation(second.destination.key, second.request_id)
     if reservation is None or reservation.get("state") not in {"reserved", "submitted"}:
@@ -811,6 +811,7 @@ def run_authority_scenario(world: RealSaseWorld, name: str) -> dict[str, Any]:
 __all__ = [
     "INTERRUPT_EXIT",
     "SCENARIOS",
+    "grant_next_request",
     "handoff_cli",
     "interrupt_path",
     "prove_launched",

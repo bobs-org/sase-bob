@@ -1,0 +1,270 @@
+"""Privacy-sentinel scanner for fake and real dispatch e2e surfaces.
+
+Private vault markers must never appear on a SASE output. The cleaned task
+snapshot marker may appear only on snapshot surfaces (bead title, the quoted
+snapshot section of a description or worker read). Redo feedback may appear
+only in N+1's ``Requested changes`` section and in Bob's own change-request
+payloads (vault inputs). A leak in any other field of the same payload fails.
+
+Failure messages name only the surface and marker ID.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sqlite3
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
+
+SNAPSHOT_MARKER: Final = "ZX9Q_SNAPSHOT_ALLOWED"
+FEEDBACK_MARKER: Final = "ZX9Q_REDO_FEEDBACK_PRIV"
+PRIVACY_FEEDBACK: Final = (
+    f"{FEEDBACK_MARKER}: tighten the watering schedule for the ferns"
+)
+REQUESTED_CHANGES: Final = "Requested changes"
+_BOB_REQUESTS_ARGV = re.compile(r"(^| )requests( |$)")
+_TITLE_SURFACE = re.compile(r"(^|[./:])title$")
+_FEEDBACK_SURFACE = re.compile(
+    r"(change_request([./:]feedback)?|redo[./:]feedback|^feedback)$"
+)
+_BOB_VAULT_SURFACE = re.compile(r"^bob\[\d+\]\.(change_request|payload)")
+
+
+def _is_description_surface(surface: str) -> bool:
+    name = surface.rsplit(".", 1)[-1]
+    return name.startswith("description") or name.startswith("worker_read")
+
+
+@dataclass(frozen=True)
+class MarkerHit:
+    """One forbidden marker on one named surface."""
+
+    surface: str
+    marker: str
+
+    def __str__(self) -> str:
+        return f"{self.surface}: {self.marker}"
+
+
+def private_markers() -> tuple[str, ...]:
+    """Epic-2 private sentinels; imported lazily to avoid a harness cycle."""
+    from e2e.harness import SENTINELS
+
+    return SENTINELS
+
+
+def all_markers() -> tuple[str, ...]:
+    return (*private_markers(), SNAPSHOT_MARKER, FEEDBACK_MARKER)
+
+
+def format_hits(hits: Sequence[MarkerHit]) -> list[str]:
+    return [str(hit) for hit in hits]
+
+
+def assert_clean(hits: Sequence[MarkerHit]) -> None:
+    """Fail with surface and marker ID only."""
+    assert list(hits) == [], format_hits(hits)
+
+
+def split_description(text: str) -> tuple[str, str | None]:
+    """Snapshot body vs the optional Requested-changes tail."""
+    if REQUESTED_CHANGES not in text:
+        return text, None
+    head, tail = text.split(REQUESTED_CHANGES, 1)
+    return head, REQUESTED_CHANGES + tail
+
+
+def _allowances(surface: str) -> frozenset[str]:
+    if surface.startswith("note:"):
+        return frozenset({FEEDBACK_MARKER})
+    if _FEEDBACK_SURFACE.search(surface) or _BOB_VAULT_SURFACE.search(surface):
+        return frozenset({FEEDBACK_MARKER})
+    if _TITLE_SURFACE.search(surface):
+        return frozenset({SNAPSHOT_MARKER})
+    return frozenset()
+
+
+def _scan_text(surface: str, text: str, allowed: frozenset[str]) -> list[MarkerHit]:
+    hits: list[MarkerHit] = []
+    for marker in all_markers():
+        if marker in allowed:
+            continue
+        if marker in text:
+            hits.append(MarkerHit(surface, marker))
+    return hits
+
+
+def scan_text(surface: str, text: str) -> list[MarkerHit]:
+    """Scan one named blob with field/section rules."""
+    if _is_description_surface(surface):
+        head, tail = split_description(text)
+        hits = _scan_text(f"{surface}/snapshot", head, frozenset({SNAPSHOT_MARKER}))
+        if tail is not None:
+            hits.extend(
+                _scan_text(
+                    f"{surface}/requested-changes",
+                    tail,
+                    frozenset({FEEDBACK_MARKER}),
+                )
+            )
+        return hits
+    return _scan_text(surface, text, _allowances(surface))
+
+
+def walk_values(prefix: str, value: object) -> Iterator[tuple[str, str]]:
+    """Yield ``(surface, text)`` leaves so a leak in one field is visible."""
+    if value is None:
+        return
+    if isinstance(value, str):
+        yield prefix, value
+        return
+    if isinstance(value, Path):
+        yield prefix, str(value)
+        return
+    if isinstance(value, bytes):
+        yield prefix, value.decode("utf-8", "replace")
+        return
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            yield from walk_values(f"{prefix}.{key}", item)
+        return
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        for index, item in enumerate(value):
+            yield from walk_values(f"{prefix}[{index}]", item)
+        return
+    if hasattr(value, "__dict__") and not isinstance(value, type):
+        try:
+            yield from walk_values(prefix, vars(value))
+            return
+        except TypeError:
+            pass
+    yield prefix, str(value)
+
+
+def scan_value(surface: str, value: object) -> list[MarkerHit]:
+    hits: list[MarkerHit] = []
+    for name, text in walk_values(surface, value):
+        hits.extend(scan_text(name, text))
+    return hits
+
+
+def scan_blobs(blobs: Iterable[tuple[str, object]]) -> list[MarkerHit]:
+    hits: list[MarkerHit] = []
+    for surface, value in blobs:
+        hits.extend(scan_value(surface, value))
+    return hits
+
+
+def inject_marker(text: str, marker: str) -> str:
+    """Negative-control helper: plant ``marker`` in captured data."""
+    return f"{text}\n{marker}\n"
+
+
+def dump_sqlite(path: Path) -> dict[str, list[dict[str, object]]]:
+    """Read every row of a sqlite file as JSON-safe dicts."""
+    if not path.is_file():
+        return {}
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        names = [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            )
+        ]
+        out: dict[str, list[dict[str, object]]] = {}
+        for name in names:
+            rows = conn.execute(f"SELECT * FROM {name}").fetchall()
+            out[name] = [dict(row) for row in rows]
+        return out
+    finally:
+        conn.close()
+
+
+def skip_bob_argv(argv: object) -> bool:
+    """Bob's own vault ``requests`` readback is a vault input, not a SASE output."""
+    joined = " ".join(str(part) for part in argv) if argv else ""
+    return bool(_BOB_REQUESTS_ARGV.search(f" {joined} "))
+
+
+class LogCapture(logging.Handler):
+    """Collect logging records from the current process (and handlers it owns)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[str] = []
+        self._attached: list[logging.Logger] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(self.format(record))
+
+    def attach(self) -> None:
+        self.setFormatter(logging.Formatter("%(name)s %(levelname)s %(message)s"))
+        root = logging.getLogger()
+        root.addHandler(self)
+        self._attached.append(root)
+
+    def detach(self) -> None:
+        for logger in self._attached:
+            logger.removeHandler(self)
+        self._attached.clear()
+
+    def text(self) -> str:
+        return "\n".join(self.records)
+
+
+def parse_json(text: str) -> object | None:
+    raw = text.strip()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+
+
+def blob(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if hasattr(value, "__dict__") and not isinstance(value, dict):
+        try:
+            return json.dumps(vars(value), default=str, ensure_ascii=False)
+        except TypeError:
+            return str(value)
+    try:
+        return json.dumps(value, default=str, ensure_ascii=False)
+    except TypeError:
+        return str(value)
+
+
+__all__ = [
+    "FEEDBACK_MARKER",
+    "PRIVACY_FEEDBACK",
+    "REQUESTED_CHANGES",
+    "SNAPSHOT_MARKER",
+    "LogCapture",
+    "MarkerHit",
+    "all_markers",
+    "assert_clean",
+    "blob",
+    "dump_sqlite",
+    "format_hits",
+    "inject_marker",
+    "parse_json",
+    "private_markers",
+    "scan_blobs",
+    "scan_text",
+    "scan_value",
+    "skip_bob_argv",
+    "split_description",
+    "walk_values",
+]
