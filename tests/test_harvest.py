@@ -31,6 +31,7 @@ from bob_sase.harvest import (
     UNPROVEN,
     WAITING_REASON,
     _artifact_count,
+    _completion_facts,
     _rfc3339,
     dispatch_status,
     load_last_tick,
@@ -592,6 +593,33 @@ def test_enforced_failed_uses_the_host_reason(h: Harness) -> None:
     h.host_completion.seed(req.bead_id, "failed", outcome="timeout")
     h.harvest()
     assert h.vault.note(req.bead_id) == ("failed", "timeout")
+    assert h.vault.facts(req.bead_id)["host_outcome"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("verdict", "outcome", "expected"),
+    [
+        ("failed", "plan_rejected", "failed"),
+        ("failed", "rejected", "failed"),
+        ("failed", "killed", "failed"),
+        ("failed", "timeout", "failed"),
+        ("failed", "lost", "failed"),
+        ("finalizer_failed", "completed", "failed"),
+        ("settled", "completed", "completed"),
+        ("unknown", "custom", "unknown"),
+        ("running", None, None),
+    ],
+)
+def test_completion_facts_normalizes_host_outcome_for_bob_cli(
+    verdict: str, outcome: str | None, expected: str | None
+) -> None:
+    facts = _completion_facts(
+        HostCompletionRecord(verdict=verdict, outcome=outcome),
+        None,
+        host="athena",
+        now="2026-12-18T00:00:00+00:00",
+    )
+    assert facts["host_outcome"] == expected
 
 
 def test_enforced_unknown_or_missing_lookup_is_checking(h: Harness) -> None:

@@ -114,3 +114,20 @@ SASE_PYTHON_PATH=<sase-source-checkout> \
 SASE_RUST_CORE_PATH=<sase-core-checkout> \
 just e2e tests/e2e/test_real_sase_capture.py
 ```
+
+The plan-mode proofs (`E2E_DRIVER_MODE=plans`) drive `#agent_plan` in the
+enforced mixed sandbox through real `PlanApproval` and `EpicApproval` gate
+turns, `<base>--code` tale delivery, `work_from_plan_file` child epic creation
+with two phases, sparse `Epic · X/2` progress and waiting land states, opt-in
+delegated parent closure (`delegated work landed`) verified by reopening the
+store, the non-opted-in `bug` control, missing-return withholding, canceled
+epics, and failed land finalization. Run just the plan cases with the following
+command.
+
+```bash
+BOB_E2E_BIN=<bob-cli-checkout>/target/debug/bob \
+SASE_PYTHON_PATH=<sase-source-checkout> \
+SASE_RUST_CORE_PATH=<sase-core-checkout> \
+just e2e tests/e2e/test_real_sase_plans.py
+```
+

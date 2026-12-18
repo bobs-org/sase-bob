@@ -1707,11 +1707,33 @@ def _completion_facts(
         or _rfc3339(facts.get("launched_at")),
         model=completion.model or facts.get("model"),
         ended_at=ended,
-        host_outcome=completion.outcome,
+        host_outcome=_normalized_host_outcome(completion),
         host_commits=str(len(commits)) if commits else None,
         host_artifacts=str(len(completion.artifacts)) if completion.artifacts else None,
     )
     return facts
+
+
+def _normalized_host_outcome(completion: HostCompletionRecord) -> str | None:
+    """Map SASE host completion verdicts/outcomes to ``completed|failed|unknown``."""
+    raw = (completion.outcome or "").strip().casefold()
+    if completion.verdict in {"failed", "finalizer_failed"} or raw in {
+        "failed",
+        "killed",
+        "timeout",
+        "lost",
+        "plan_rejected",
+        "rejected",
+        "error",
+    }:
+        return "failed"
+    if raw in {"completed", "unknown"}:
+        return raw
+    if completion.verdict == "settled":
+        return "completed"
+    if raw or completion.ended_at is not None:
+        return "unknown"
+    return None
 
 
 def _rfc3339(value: object) -> str | None:

@@ -26,6 +26,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "sandbox-reopen",
         "research",
         "capture",
+        "plans",
     }:
         raise ValueError(f"unsupported e2e driver mode: {mode!r}")
     world = Path(source_env["E2E_WORLD_ROOT"]).resolve()
@@ -50,7 +51,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         raise AssertionError("the isolated git shim is not a symlink")
     else:
         git_link.symlink_to(git_bin)
-    if mode in {"sandbox", "sandbox-reopen", "research", "capture"}:
+    if mode in {"sandbox", "sandbox-reopen", "research", "capture", "plans"}:
         # A prior sandbox run in this world leaves its responder behind;
         # drop it before the ambient check, then reinstall it per run.
         (tools_bin / "gh").unlink(missing_ok=True)
@@ -110,6 +111,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "E2E_RESEARCH_SCENARIO",
         "E2E_RESEARCH_LINKER",
         "E2E_CAPTURE_URL_RESULT",
+        "E2E_PLANS_SCENARIO",
         "BOB_E2E_RESEARCH_CAPTURE",
     ):
         value = source_env.get(key, "").strip()
@@ -258,6 +260,12 @@ def main() -> int:
             from e2e.real_sase_capture import run_capture_driver
 
             report, owned = run_capture_driver(world, bob_bin)
+            suite.close()
+            suite = owned
+        elif mode == "plans":
+            from e2e.real_sase_plans import run_plans_driver
+
+            report, owned = run_plans_driver(world, bob_bin)
             suite.close()
             suite = owned
         elif mode == "sandbox-reopen":
