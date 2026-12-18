@@ -31,7 +31,9 @@ _SETUP = (
     "just e2e needs BOB_E2E_BIN set to an absolute debug bob executable. "
     "From the bob-cli checkout: cargo build --locked --bin bob && "
     'BOB_E2E_BIN="$(pwd)/target/debug/bob" just e2e '
-    "(run just e2e from the sase-bob checkout). It never falls back to PATH."
+    "(run just e2e from the sase-bob checkout). "
+    "If CARGO_TARGET_DIR is set, use $CARGO_TARGET_DIR/debug/bob. "
+    "It never falls back to PATH."
 )
 
 _SOURCE_SETUP = (
@@ -74,6 +76,12 @@ def bob_e2e_bin() -> Path:
     if not path.is_file() or not os.access(path, os.X_OK):
         which = shutil.which("bob")
         extra = f" (PATH has {which})" if which else ""
+        cargo_dir = os.environ.get("CARGO_TARGET_DIR", "").strip()
+        if cargo_dir:
+            extra += (
+                f" CARGO_TARGET_DIR is {cargo_dir}; debug bob lands at "
+                f"{Path(cargo_dir) / 'debug' / 'bob'}."
+            )
         _fail_setup(f"BOB_E2E_BIN is not an executable file: {path}{extra}.")
     help_proc = subprocess.run(
         [str(path), "agents", "--help"],

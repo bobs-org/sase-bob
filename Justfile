@@ -83,14 +83,23 @@ test *args: _setup
 e2e *args: _setup
     @set -eu; \
     bin="${BOB_E2E_BIN:-}"; \
-    if [ -z "$bin" ] || [ ! -x "$bin" ]; then \
+    cargo_dir="${CARGO_TARGET_DIR:-}"; \
+    cargo_bob=""; \
+    if [ -n "$cargo_dir" ]; then \
+        cargo_bob="$cargo_dir/debug/bob"; \
+    fi; \
+    if [ -z "$bin" ]; then \
         printf '%s\n' \
             'just e2e needs BOB_E2E_BIN set to an absolute debug bob executable.' \
             'Build it from the bob-cli checkout (debug profile, so fault points exist):' \
             '  cargo build --locked --bin bob' \
             '  BOB_E2E_BIN="$(pwd)/target/debug/bob" just e2e' \
+            'If CARGO_TARGET_DIR is set, use "$CARGO_TARGET_DIR/debug/bob" instead of target/debug/bob.' \
             '(run `just e2e` from the sase-bob checkout). It never falls back to PATH.' \
             >&2; \
+        if [ -n "$cargo_bob" ] && [ -x "$cargo_bob" ]; then \
+            printf '%s\n' "Found a debug bob at $cargo_bob; set BOB_E2E_BIN to that path." >&2; \
+        fi; \
         exit 2; \
     fi; \
     case "$bin" in \
@@ -100,6 +109,14 @@ e2e *args: _setup
             exit 2; \
             ;; \
     esac; \
+    if [ ! -x "$bin" ]; then \
+        printf '%s\n' "BOB_E2E_BIN is not an executable file: $bin" >&2; \
+        if [ -n "$cargo_bob" ]; then \
+            printf '%s\n' "CARGO_TARGET_DIR is $cargo_dir; cargo put the debug binary at $cargo_bob." >&2; \
+        fi; \
+        exit 2; \
+    fi; \
+    printf '%s\n' "using BOB_E2E_BIN=$bin"; \
     {{ venv_bin }}/pytest -m e2e {{ args }}
 
 # Agents must run guarded tools through `sase tool run` (sase docs/tool.md).
