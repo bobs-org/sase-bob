@@ -52,7 +52,15 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         raise AssertionError("the isolated git shim is not a symlink")
     else:
         git_link.symlink_to(git_bin)
-    if mode in {"sandbox", "sandbox-reopen", "research", "capture", "plans", "routes"}:
+    if mode in {
+        "privacy",
+        "sandbox",
+        "sandbox-reopen",
+        "research",
+        "capture",
+        "plans",
+        "routes",
+    }:
         # A prior sandbox run in this world leaves its responder behind;
         # drop it before the ambient check, then reinstall it per run.
         (tools_bin / "gh").unlink(missing_ok=True)
@@ -239,9 +247,16 @@ def main() -> int:
             report = run_redo_proofs(suite)
         elif mode == "privacy":
             from e2e.real_sase_privacy import run_privacy_proofs
+            from e2e.real_sase_sandbox import MixedSaseWorld
 
-            suite.setup(run_baseline=False, enforcement=True)
-            report = run_privacy_proofs(suite)
+            mixed = MixedSaseWorld(world, bob_bin)
+            try:
+                mixed.setup_mixed(enforcement=True)
+                report = run_privacy_proofs(mixed)
+            finally:
+                mixed.close()
+            suite.close()
+            suite = mixed
         elif mode == "sandbox":
             from e2e.real_sase_sandbox import MixedSaseWorld, run_sandbox_proofs
 

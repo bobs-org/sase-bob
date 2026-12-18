@@ -60,7 +60,7 @@ MemberState = Literal[
     "finalizer_failed",
 ]
 
-SIDECAR_ROLES = ("plans", "beads", "research")
+SIDECAR_ROLES = ("plans", "beads", "research", "agents")
 _EXPLICIT_REF_RE = re.compile(r"^ref:\s*(file:explicit:[^\s]+)\s*$", re.MULTILINE)
 
 
@@ -193,8 +193,10 @@ os.execvp(verb, [verb, bare])
 
 def setup_research_sidecars(
     mixed: MixedSaseWorld,
+    *,
+    include_agents: bool = False,
 ) -> dict[str, dict[str, Path]]:
-    """Materialize local bare + cloned plans/beads/research sidecars in sandbox."""
+    """Materialize research sidecars, optionally including a private agent store."""
     from sase.bead.config import get_default_config
     from sase.core import bead_mutation_facade as rust_beads
     from sase.sdd._bead_ignore import ensure_bead_store_gitignore
@@ -211,6 +213,7 @@ def setup_research_sidecars(
     ssh_shim = _install_git_ssh_shim(mixed, repo_map_path)
     repo_map: dict[str, str] = {}
     sidecar_paths: dict[str, dict[str, Path]] = {}
+    roles = tuple(role for role in SIDECAR_ROLES if include_agents or role != "agents")
 
     gitconfig = mixed.root / "gitconfig"
     existing_cfg = (
@@ -246,6 +249,11 @@ def setup_research_sidecars(
             shutil.rmtree(old_sdd)
         sase_cfg = checkout / "sase" / "sase.yml"
         sase_cfg.parent.mkdir(parents=True, exist_ok=True)
+        agent_store_config = (
+            "      agents:\n        description: Private agent prompts and archives.\n"
+            if include_agents
+            else ""
+        )
         sase_cfg.write_text(
             "is_sase_managed: true\n"
             "default_linked_repos: false\n"
@@ -258,13 +266,13 @@ def setup_research_sidecars(
             "      research:\n"
             "        description: Durable SASE research reports.\n"
             "        ref:\n"
-            "          use: sase-research-artifacts@research\n",
+            "          use: sase-research-artifacts@research\n" + agent_store_config,
             encoding="utf-8",
         )
 
         role_paths: dict[str, Path] = {}
         sidecars: dict[str, SddSidecar] = {}
-        for role in SIDECAR_ROLES:
+        for role in roles:
             bare = bares_root / key / f"{role}.git"
             _seed_bare_sidecar(
                 mixed,
@@ -343,7 +351,7 @@ def setup_research_sidecars(
         if isinstance(loaded, dict):
             payload.update(loaded)
     repos = payload.setdefault("repos", {})
-    for role in SIDECAR_ROLES:
+    for role in roles:
         repos[f"{BODY_SLUG}--{role}"] = {"visibility": "private", "checked_at": now}
         repos[f"{SASE_SLUG}--{role}"] = {"visibility": "public", "checked_at": now}
     cache.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")

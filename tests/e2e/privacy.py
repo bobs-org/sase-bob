@@ -6,6 +6,10 @@ snapshot section of a description or worker read). Redo feedback may appear
 only in N+1's ``Requested changes`` section and in Bob's own change-request
 payloads (vault inputs). A leak in any other field of the same payload fails.
 
+The mixed-project privacy proof also uses ``scan_strict_blobs``. It scans
+public stores and shared output with no implicit title, description, or note
+allowances; any private destination must be named by an exact field path.
+
 Failure messages name only the surface and marker ID.
 """
 
@@ -25,15 +29,36 @@ FEEDBACK_MARKER: Final = "ZX9Q_REDO_FEEDBACK_PRIV"
 PRIVACY_FEEDBACK: Final = (
     f"{FEEDBACK_MARKER}: tighten the watering schedule for the ferns"
 )
+PRIVATE_TITLE_MARKERS: Final = {
+    "direct": "ZX9Q_PRIVATE_TITLE_DIRECT",
+    "plan": "ZX9Q_PRIVATE_TITLE_PLAN",
+    "research": "ZX9Q_PRIVATE_TITLE_RESEARCH",
+}
+PRIVATE_REQUIREMENT_MARKERS: Final = {
+    "direct": "ZX9Q_PRIVATE_OPEN_REQ_DIRECT",
+    "plan": "ZX9Q_PRIVATE_OPEN_REQ_PLAN",
+    "research": "ZX9Q_PRIVATE_OPEN_REQ_RESEARCH",
+}
+PRIVATE_EXCLUDED_MARKERS: Final = {
+    "direct": "ZX9Q_PRIVATE_EXCLUDED_DIRECT",
+    "plan": "ZX9Q_PRIVATE_EXCLUDED_PLAN",
+    "research": "ZX9Q_PRIVATE_EXCLUDED_RESEARCH",
+}
+PRIVATE_IMAGE_MARKERS: Final = {
+    "direct": "zx9q-private-direct.png",
+    "plan": "zx9q-private-plan.png",
+    "research": "zx9q-private-research.png",
+}
+PRIVATE_PLAN_MARKER: Final = "ZX9Q_PRIVATE_PLAN_CONTENT"
+PRIVATE_REPORT_MARKER: Final = "ZX9Q_PRIVATE_CANONICAL_REPORT"
+PRIVATE_SOURCE_MARKER: Final = "ZX9Q_PRIVATE_SOURCE_REFUSAL"
+PUBLIC_CONTROL_MARKER: Final = "ZX9Q_PUBLIC_CONTROL"
 REQUESTED_CHANGES: Final = "Requested changes"
 _BOB_REQUESTS_ARGV = re.compile(r"(^| )requests( |$)")
-# Exact allowed destinations: only a bead title may carry the clean snapshot.
-_BEAD_TITLE_SURFACE = re.compile(r"^bead\.[^.]+\.title$")
 # Exact feedback field and its Bob readback: change_request.feedback only.
 _FEEDBACK_FIELD_SURFACE = re.compile(
     r"^bob\[\d+\]\.(payload\.)?change_request\.feedback$"
 )
-_FEEDBACK_SURFACE = re.compile(r"(change_request\.feedback|redo\.feedback|^feedback)$")
 _FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 # Bob persists the change request in the agent vault note; the `- **feedback:**`
 # line is the source feedback field. Feedback anywhere else in a note is a leak.
@@ -60,7 +85,16 @@ def private_markers() -> tuple[str, ...]:
     """Epic-2 private sentinels; imported lazily to avoid a harness cycle."""
     from e2e.harness import SENTINELS
 
-    return SENTINELS
+    return (
+        *SENTINELS,
+        *PRIVATE_TITLE_MARKERS.values(),
+        *PRIVATE_REQUIREMENT_MARKERS.values(),
+        *PRIVATE_EXCLUDED_MARKERS.values(),
+        *PRIVATE_IMAGE_MARKERS.values(),
+        PRIVATE_PLAN_MARKER,
+        PRIVATE_REPORT_MARKER,
+        PRIVATE_SOURCE_MARKER,
+    )
 
 
 def all_markers() -> tuple[str, ...]:
@@ -87,12 +121,10 @@ def split_description(text: str) -> tuple[str, str | None]:
 def _allowances(surface: str) -> frozenset[str]:
     # Exact destinations only: no whole-note or whole-payload exceptions, no
     # suffix-only title rules. Only the source change-request feedback field
-    # and its Bob readback may carry feedback; only a bead title may carry
-    # the clean snapshot. Epic-2 private sentinels are never allowed.
-    if _FEEDBACK_FIELD_SURFACE.search(surface) or _FEEDBACK_SURFACE.search(surface):
+    # and its Bob readback may carry feedback. Private titles never receive a
+    # global allowance. Epic-2 private sentinels are never allowed.
+    if _FEEDBACK_FIELD_SURFACE.fullmatch(surface):
         return frozenset({FEEDBACK_MARKER})
-    if _BEAD_TITLE_SURFACE.search(surface):
-        return frozenset({SNAPSHOT_MARKER})
     return frozenset()
 
 
@@ -215,6 +247,28 @@ def scan_blobs(blobs: Iterable[tuple[str, object]]) -> list[MarkerHit]:
     return hits
 
 
+def scan_strict_blobs(
+    blobs: Iterable[tuple[str, object]],
+    *,
+    allowed_fields: Mapping[str, Iterable[str]] | None = None,
+) -> list[MarkerHit]:
+    """Scan every leaf with only caller-supplied exact field allowances.
+
+    This bypasses the legacy snapshot-section rules in ``scan_text``. Use it
+    for public repositories and shared output where private content has no
+    implicit exemption.
+    """
+    allowances = {
+        surface: frozenset(markers)
+        for surface, markers in (allowed_fields or {}).items()
+    }
+    hits: list[MarkerHit] = []
+    for surface, value in blobs:
+        for name, text in walk_values(surface, value):
+            hits.extend(_scan_text(name, text, allowances.get(name, frozenset())))
+    return hits
+
+
 def inject_marker(text: str, marker: str) -> str:
     """Negative-control helper: plant ``marker`` in captured data."""
     return f"{text}\n{marker}\n"
@@ -305,6 +359,14 @@ def blob(value: object) -> str:
 __all__ = [
     "FEEDBACK_MARKER",
     "PRIVACY_FEEDBACK",
+    "PRIVATE_EXCLUDED_MARKERS",
+    "PRIVATE_IMAGE_MARKERS",
+    "PRIVATE_PLAN_MARKER",
+    "PRIVATE_REPORT_MARKER",
+    "PRIVATE_REQUIREMENT_MARKERS",
+    "PRIVATE_SOURCE_MARKER",
+    "PRIVATE_TITLE_MARKERS",
+    "PUBLIC_CONTROL_MARKER",
     "REQUESTED_CHANGES",
     "SNAPSHOT_MARKER",
     "LogCapture",
@@ -318,6 +380,7 @@ __all__ = [
     "parse_json",
     "private_markers",
     "scan_blobs",
+    "scan_strict_blobs",
     "scan_text",
     "scan_value",
     "skip_bob_argv",

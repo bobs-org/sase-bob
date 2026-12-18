@@ -53,10 +53,16 @@ the child process is the only place those helpers load.
 The redo proof runs the debug `bob agents redo` command against a completed
 Review, retries the same change request, interrupts the real bead-link write
 after bead creation, reopens the stores, and follows the repaired generation
-through its Launch gate and completion. The privacy proof reuses those
-helpers, plants snapshot and redo-feedback markers, and scans returns,
-grants, journals, CLI streams, notifications and logs. Run either alone
-with the same source checkouts and debug binary:
+through its Launch gate and completion. The privacy proof uses the mixed
+private `body` and public `sase` fixture. It dispatches real direct, plan and
+research tasks, captures `sase bead work` output with only the final spawn
+intercepted, completes and harvests the direct task, and replays redo feedback.
+Its strict scan covers the public primary and beads/plans/research/agents
+repositories (working trees and reachable commits), shared SQLite tables and
+WAL bytes, gate and notification records, raw CLI streams, captured logging,
+proc/hook logs, submissions, and driver output. It also proves that a private
+source under a farther public route refuses before a public store changes. Run
+either alone with the same source checkouts and debug binary:
 
 ```bash
 BOB_E2E_BIN=<bob-cli-checkout>/target/debug/bob \

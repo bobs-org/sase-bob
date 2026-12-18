@@ -8,8 +8,17 @@ from typing import Any
 
 import pytest
 
-from e2e.harness import SENTINEL_NOTE
-from e2e.privacy import FEEDBACK_MARKER, SNAPSHOT_MARKER
+from e2e.privacy import (
+    FEEDBACK_MARKER,
+    PRIVATE_EXCLUDED_MARKERS,
+    PRIVATE_IMAGE_MARKERS,
+    PRIVATE_PLAN_MARKER,
+    PRIVATE_REPORT_MARKER,
+    PRIVATE_REQUIREMENT_MARKERS,
+    PRIVATE_SOURCE_MARKER,
+    PRIVATE_TITLE_MARKERS,
+    all_markers,
+)
 from e2e.real_sase_support import run_real_sase_case
 
 pytestmark = pytest.mark.e2e
@@ -32,28 +41,36 @@ def test_real_privacy_sentinels_cover_return_redo_grants_and_logs(
     report: dict[str, Any] = json.loads(proc.stdout)
 
     assert report["driver_mode"] == "privacy"
-    assert report["snapshot_in_vault"] is True
-    assert report["snapshot_in_worker_read"] is True
-    assert report["feedback_in_n1"] is True
-    assert report["close_refusal"]["returncode"] == 2
-    assert report["finish"]["status"] == "closed"
-    assert report["stored_return"]["outcome"] == "done"
-    assert SNAPSHOT_MARKER not in json.dumps(report["stored_return"])
-    assert FEEDBACK_MARKER not in json.dumps(report["stored_return"])
+    assert report["private_modes"] == ["direct", "plan", "research"]
+    assert report["launch_output_redacted"] is True
+    assert report["private_plan_present"] is True
+    assert report["private_report_present"] is True
+    assert report["finish_status"] == "closed"
+    assert report["return_outcome"] == "done"
+    assert FEEDBACK_MARKER not in json.dumps(report)
     assert report["redo_changed"] is True
     assert report["redo_retry_changed"] is False
-    assert report["handoff_check"] == "busy"
-    assert report["handoff_apply"] == "ok"
-    assert report["dry_run_exit"] == 0
-    assert report["status_exit"] == 0
-    assert report["dry_run_decisions"] >= 1
-    assert report["admission_counters"] is not None
-    assert report["reservation_state"] in {"reserved", "submitted", "launched"}
-    assert report["granted_state"] in {"granted", "admitted"}
-    assert report["surfaces_scanned"] >= 4
-    assert report["negative_control"] == [f"negative.control: {SENTINEL_NOTE}"]
-    assert report["cli_call_count"] >= 3
+    assert report["private_source"]["refusal"] == "private_source"
+    assert report["private_source"]["public_stores_unchanged"] is True
+    assert report["private_source"]["no_submit"] is True
+    assert report["negative_controls_detected"] is True
+    assert len(report["scan_stages"]) >= 8
+    assert all(stage["private_marker_hits"] == 0 for stage in report["scan_stages"])
+    assert all(stage["public_store_count"] == 5 for stage in report["scan_stages"])
+    assert not any(marker in proc.stdout + proc.stderr for marker in all_markers())
+    assert not any(
+        marker in proc.stdout + proc.stderr
+        for marker in (
+            *PRIVATE_TITLE_MARKERS.values(),
+            *PRIVATE_REQUIREMENT_MARKERS.values(),
+            *PRIVATE_EXCLUDED_MARKERS.values(),
+            *PRIVATE_IMAGE_MARKERS.values(),
+            PRIVATE_PLAN_MARKER,
+            PRIVATE_REPORT_MARKER,
+            PRIVATE_SOURCE_MARKER,
+        )
+    )
     for path in report["resolved_paths"]:
         assert Path(path).resolve().is_relative_to(world)
-    assert Path(report["source_modules"]["binding"]).is_file()
+    assert Path(report["source_modules"]["sase_cli"]).is_file()
     assert report["source_modules"]["gh_available"] is False
