@@ -54,25 +54,20 @@ def _artifact_dir(suite: Any, timestamp: str) -> Path:
     return resolved
 
 
-def materialize_enforced_completion(
-    suite: Any,
-    bead_id: str,
+def seal_finalizer_files(
+    artifacts: Path,
     *,
-    timestamp: str,
+    run_id: str,
     finalizer_status: str,
+    started_at: float | None = None,
+    allow_empty_failed_instances: bool = False,
 ) -> dict[str, Any]:
-    """Write real host records for one bead; return lookup facts.
-
-    Uses the current producer's real plan serialization so the digest,
-    instance results, names, timestamps and done markers stay current.
-    ``finalizer_status`` is ``failed`` or ``success``.
-    """
+    """Resolve/seal finalizer JSON markers and return the agent_meta summary."""
     import time as _time
 
     from sase.finalizers.plan import resolve_and_persist_finalizer_plan
     from sase.macro.directives import PromptDirectives
 
-    artifacts = _artifact_dir(suite, timestamp)
     resolve_and_persist_finalizer_plan(PromptDirectives(), artifacts_dir=str(artifacts))
     plan_path = artifacts / "finalizer_plan.json"
     try:
@@ -89,8 +84,7 @@ def materialize_enforced_completion(
     if not isinstance(entries, list):
         raise AssertionError(f"sealed plan entries are not a list: {plan}")
 
-    now = _time.time()
-    run_id = f"e2e-completion-{timestamp}"
+    now = _time.time() if started_at is None else started_at
     if finalizer_status == "failed":
         failed_instances = [
             {"instance_id": str(entry.get("instance_id")), "status": "failed"}
@@ -98,7 +92,9 @@ def materialize_enforced_completion(
             if isinstance(entry, dict) and entry.get("instance_id")
         ]
         if not failed_instances:
-            raise AssertionError(f"sealed plan has no instance IDs: {plan}")
+            if not allow_empty_failed_instances:
+                raise AssertionError(f"sealed plan has no instance IDs: {plan}")
+            failed_instances = [{"instance_id": "finalizer:0", "status": "failed"}]
         result: dict[str, Any] = {
             "status": "failed",
             "instances": failed_instances,
@@ -122,6 +118,52 @@ def materialize_enforced_completion(
     (artifacts / "finalizer_result.json").write_text(
         json.dumps(result, sort_keys=True) + "\n", encoding="utf-8"
     )
+    return {
+        "phase": "settled",
+        "status": finalizer_status,
+        "run_id": run_id,
+        "plan_digest": digest,
+        "started_at": now,
+    }
+
+
+def upsert_agent_index_row(
+    artifacts: Path, *, context: str = "artifact index upsert"
+) -> None:
+    """Upsert *artifacts* into the host agent artifact index."""
+    from sase.agent.names._lookup_artifacts import projects_root
+    from sase.core.agent_scan_facade import (
+        default_agent_artifact_index_path,
+        upsert_agent_artifact_index_row,
+    )
+
+    try:
+        upsert_agent_artifact_index_row(
+            default_agent_artifact_index_path(), projects_root(), artifacts
+        )
+    except Exception as exc:
+        raise AssertionError(f"{context} failed: {exc}") from exc
+
+
+def materialize_enforced_completion(
+    suite: Any,
+    bead_id: str,
+    *,
+    timestamp: str,
+    finalizer_status: str,
+) -> dict[str, Any]:
+    """Write real host records for one bead; return lookup facts.
+
+    Uses the current producer's real plan serialization so the digest,
+    instance results, names, timestamps and done markers stay current.
+    ``finalizer_status`` is ``failed`` or ``success``.
+    """
+    artifacts = _artifact_dir(suite, timestamp)
+    run_id = f"e2e-completion-{timestamp}"
+    finalizer_summary = seal_finalizer_files(
+        artifacts, run_id=run_id, finalizer_status=finalizer_status
+    )
+    now = float(finalizer_summary["started_at"])
 
     meta = {
         "name": bead_id,
@@ -129,13 +171,7 @@ def materialize_enforced_completion(
         "source_machine": "athena",
         "hostname": "athena",
         "started_at": "2026-12-15T17:00:00+00:00",
-        "finalizer_status": {
-            "phase": "settled",
-            "status": finalizer_status,
-            "run_id": run_id,
-            "plan_digest": digest,
-            "started_at": now,
-        },
+        "finalizer_status": finalizer_summary,
     }
     (artifacts / "agent_meta.json").write_text(
         json.dumps(meta, sort_keys=True) + "\n", encoding="utf-8"
@@ -151,18 +187,7 @@ def materialize_enforced_completion(
         json.dumps(done, sort_keys=True) + "\n", encoding="utf-8"
     )
 
-    from sase.agent.names._lookup_artifacts import projects_root
-    from sase.core.agent_scan_facade import (
-        default_agent_artifact_index_path,
-        upsert_agent_artifact_index_row,
-    )
-
-    try:
-        upsert_agent_artifact_index_row(
-            default_agent_artifact_index_path(), projects_root(), artifacts
-        )
-    except Exception as exc:
-        raise AssertionError(f"artifact index upsert failed: {exc}") from exc
+    upsert_agent_index_row(artifacts, context="artifact index upsert")
 
     from sase.agent.names import find_named_agent
 
@@ -194,7 +219,7 @@ def materialize_enforced_completion(
     return {
         "artifacts_dir": str(artifacts.resolve()),
         "timestamp": timestamp,
-        "plan_digest": digest,
+        "plan_digest": str(finalizer_summary["plan_digest"]),
         "run_id": run_id,
         "verdict": verdict,
         "outcome": outcome,
@@ -231,18 +256,7 @@ def materialize_legacy_completion(
         json.dumps(done, sort_keys=True) + "\n", encoding="utf-8"
     )
 
-    from sase.agent.names._lookup_artifacts import projects_root
-    from sase.core.agent_scan_facade import (
-        default_agent_artifact_index_path,
-        upsert_agent_artifact_index_row,
-    )
-
-    try:
-        upsert_agent_artifact_index_row(
-            default_agent_artifact_index_path(), projects_root(), artifacts
-        )
-    except Exception as exc:
-        raise AssertionError(f"legacy artifact index upsert failed: {exc}") from exc
+    upsert_agent_index_row(artifacts, context="legacy artifact index upsert")
 
     from sase.agent.names import find_named_agent
 

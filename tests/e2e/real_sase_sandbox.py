@@ -127,7 +127,12 @@ class MixedSaseWorld(RealSaseWorld):
         self._install_gh_responder()
         self._open_mixed_adapters()
 
-    def _write_mixed_config(self, *, enforcement: bool = True) -> None:
+    def _write_mixed_config(
+        self,
+        *,
+        enforcement: bool = True,
+        research_linker: bool = False,
+    ) -> None:
         config_dir = self.home / ".config" / "sase"
         config_dir.mkdir(parents=True, exist_ok=True)
         raw = {
@@ -140,12 +145,19 @@ class MixedSaseWorld(RealSaseWorld):
                 "dispatch": {"enabled": True, "settle_seconds": 60},
                 "enforcement": {"enabled": bool(enforcement)},
                 "modes": {"plan": True, "research": True},
-                "research": {"linker": False},
+                "research": {"linker": bool(research_linker)},
                 "writer": "athena",
                 "approved_launch": {"enabled": True},
             }
         }
         (config_dir / "sase.yml").write_text(json.dumps(raw) + "\n", encoding="utf-8")
+
+    def set_research_linker(self, enabled: bool, *, enforcement: bool = True) -> None:
+        """Rewrite bob_sase config to toggle research.linker for the world."""
+        self._write_mixed_config(
+            enforcement=enforcement,
+            research_linker=enabled,
+        )
 
     def _create_mixed_checkouts(self) -> None:
         self.seed_root.mkdir(exist_ok=True)

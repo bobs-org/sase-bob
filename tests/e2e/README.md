@@ -80,3 +80,17 @@ SASE_PYTHON_PATH=<sase-source-checkout> \
 SASE_RUST_CORE_PATH=<sase-core-checkout> \
 just e2e tests/e2e/test_real_sase_sandbox.py
 ```
+
+The research delivery and refusal proofs (`E2E_DRIVER_MODE=research`) build on
+`MixedSaseWorld` with local `plans`/`beads`/`research` sidecars, installed
+`sase-research-artifacts`, and sealed host/index clan state (`cdx`, `cld`,
+`final`, `linker`). Each scenario runs in a separate world across approved launch
+and compatibility Launch gates for both default and linker research clans,
+plus negative/refusal histories:
+
+```bash
+BOB_E2E_BIN=<bob-cli-checkout>/target/debug/bob \
+SASE_PYTHON_PATH=<sase-source-checkout> \
+SASE_RUST_CORE_PATH=<sase-core-checkout> \
+just e2e tests/e2e/test_real_sase_research.py
+```
