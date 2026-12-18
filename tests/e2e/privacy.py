@@ -19,7 +19,7 @@ import json
 import logging
 import re
 import sqlite3
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -54,7 +54,6 @@ PRIVATE_REPORT_MARKER: Final = "ZX9Q_PRIVATE_CANONICAL_REPORT"
 PRIVATE_SOURCE_MARKER: Final = "ZX9Q_PRIVATE_SOURCE_REFUSAL"
 PUBLIC_CONTROL_MARKER: Final = "ZX9Q_PUBLIC_CONTROL"
 REQUESTED_CHANGES: Final = "Requested changes"
-_BOB_REQUESTS_ARGV = re.compile(r"(^| )requests( |$)")
 # Exact feedback field and its Bob readback: change_request.feedback only.
 _FEEDBACK_FIELD_SURFACE = re.compile(
     r"^bob\[\d+\]\.(payload\.)?change_request\.feedback$"
@@ -79,6 +78,241 @@ class MarkerHit:
 
     def __str__(self) -> str:
         return f"{self.surface}: {self.marker}"
+
+
+@dataclass(frozen=True)
+class BobRequestExpectation:
+    """Private source fields expected on one Bob request identity."""
+
+    label: str
+    mode: str
+    title: str | None = None
+    requirement: str | None = None
+    excluded_note: str | None = None
+    image: str | None = None
+
+
+def bob_request_kind(argv: object) -> str | None:
+    """Return the request envelope kind for exact ``agents requests`` argv."""
+    if not isinstance(argv, Sequence) or isinstance(argv, (str, bytes)):
+        return None
+    if len(argv) < 3 or tuple(argv[1:3]) != ("agents", "requests"):
+        return None
+    if not all(isinstance(part, str) for part in argv):
+        return None
+    options = argv[3:]
+    has_task = "--task" in options
+    has_note = "--note" in options
+    if has_task and has_note:
+        return None
+    return "targeted" if has_task or has_note else "bulk"
+
+
+def collect_bob_request_blobs(
+    calls: Sequence[Mapping[str, object]],
+    *,
+    expected_requests: Mapping[tuple[str, str], BobRequestExpectation],
+    validate_response: Callable[[str, Mapping[str, object]], bool] | None = None,
+) -> tuple[list[tuple[str, object]], dict[str, tuple[str, ...]], dict[str, object]]:
+    """Collect every Bob call and allow only expected request snapshot leaves.
+
+    The whole parsed response, argv, and stderr remain scan inputs. A request
+    allowance requires a successful exact ``agents requests`` command, a valid
+    envelope, optional caller schema validation, and a match on residence,
+    intent digest, and mode. Locators are intentionally excluded because Bob
+    changes them when it anchors a task.
+    """
+    blobs: list[tuple[str, object]] = []
+    allowed: dict[str, tuple[str, ...]] = {}
+    seen_fields: set[str] = set()
+    seen_fields_by_kind: dict[str, set[str]] = {
+        "bulk": set(),
+        "targeted": set(),
+    }
+    counts = {
+        "response_calls": 0,
+        "stderr_calls": 0,
+        "bulk_calls": 0,
+        "bulk_records": 0,
+        "targeted_calls": 0,
+        "targeted_records": 0,
+    }
+
+    def response_for(call: Mapping[str, object]) -> object:
+        payload = call.get("payload")
+        if payload is not None:
+            return payload
+        stdout = call.get("stdout")
+        raw = stdout if isinstance(stdout, str) else str(stdout or "")
+        parsed = parse_json(raw)
+        return parsed if parsed is not None else raw
+
+    def envelope_records(
+        kind: str, response: object
+    ) -> list[tuple[str, Mapping[str, object]]] | None:
+        if not isinstance(response, Mapping):
+            return None
+        if type(response.get("schema_version")) is not int:
+            return None
+        warnings = response.get("warnings", [])
+        if not isinstance(warnings, list) or not all(
+            isinstance(warning, str) for warning in warnings
+        ):
+            return None
+        if kind == "bulk":
+            raw_records = response.get("requests")
+            if "request" in response or not isinstance(raw_records, list):
+                return None
+            if not all(isinstance(record, Mapping) for record in raw_records):
+                return None
+            return [
+                (f"requests[{index}]", record)
+                for index, record in enumerate(raw_records)
+            ]
+        raw_record = response.get("request")
+        if "requests" in response or not isinstance(raw_record, Mapping):
+            return None
+        return [("request", raw_record)]
+
+    def snapshot_leaves(
+        prefix: str, record: Mapping[str, object], expectation: BobRequestExpectation
+    ) -> list[tuple[str, str, str]]:
+        snapshot = record.get("snapshot")
+        if not isinstance(snapshot, Mapping):
+            return []
+        candidates: list[tuple[str, str, str]] = []
+        if expectation.title is not None:
+            value = snapshot.get("title")
+            if isinstance(value, str):
+                candidates.append(("title", f"{prefix}.snapshot.title", value))
+        if expectation.requirement is not None:
+            reqs = snapshot.get("reqs")
+            if isinstance(reqs, list):
+                for index, req in enumerate(reqs):
+                    if isinstance(req, str):
+                        candidates.append(
+                            ("requirement", f"{prefix}.snapshot.reqs[{index}]", req)
+                        )
+                    elif isinstance(req, Mapping) and isinstance(req.get("text"), str):
+                        candidates.append(
+                            (
+                                "requirement",
+                                f"{prefix}.snapshot.reqs[{index}].text",
+                                str(req["text"]),
+                            )
+                        )
+        if expectation.excluded_note is not None:
+            notes = snapshot.get("notes")
+            if isinstance(notes, list):
+                for index, note in enumerate(notes):
+                    if isinstance(note, str):
+                        candidates.append(
+                            (
+                                "excluded_note",
+                                f"{prefix}.snapshot.notes[{index}]",
+                                note,
+                            )
+                        )
+                    elif isinstance(note, Mapping) and isinstance(
+                        note.get("text"), str
+                    ):
+                        candidates.append(
+                            (
+                                "excluded_note",
+                                f"{prefix}.snapshot.notes[{index}].text",
+                                str(note["text"]),
+                            )
+                        )
+        if expectation.image is not None:
+            images = snapshot.get("images")
+            if isinstance(images, list):
+                for index, image in enumerate(images):
+                    if isinstance(image, str):
+                        candidates.append(
+                            ("image", f"{prefix}.snapshot.images[{index}]", image)
+                        )
+        return candidates
+
+    for index, call in enumerate(calls):
+        prefix = f"shared.bob_cli[{index}]"
+        response = response_for(call)
+        stdout = call.get("stdout")
+        raw = stdout if isinstance(stdout, str) else str(stdout or "")
+        counts["response_calls"] += 1
+        counts["stderr_calls"] += 1
+        blobs.extend(
+            (
+                (f"{prefix}.argv", call.get("argv")),
+                (f"{prefix}.response", response if response is not None else raw),
+                (f"{prefix}.stderr", call.get("stderr") or ""),
+            )
+        )
+
+        kind = bob_request_kind(call.get("argv"))
+        if kind is None or call.get("returncode") != 0:
+            continue
+        records = envelope_records(kind, response)
+        if records is None or not isinstance(response, Mapping):
+            continue
+        if validate_response is not None:
+            try:
+                if not validate_response(kind, response):
+                    continue
+            except Exception:
+                continue
+        counts[f"{kind}_calls"] += 1
+        counts[f"{kind}_records"] += len(records)
+        for relative, record in records:
+            residence = record.get("residence")
+            digest = record.get("intent_digest")
+            mode = record.get("mode")
+            if not all(isinstance(value, str) for value in (residence, digest, mode)):
+                continue
+            expectation = expected_requests.get((str(residence), str(digest)))
+            if expectation is None or expectation.mode != mode:
+                continue
+            record_prefix = f"{prefix}.response.{relative}"
+            expected_markers = {
+                "title": expectation.title,
+                "requirement": expectation.requirement,
+                "excluded_note": expectation.excluded_note,
+                "image": expectation.image,
+            }
+            leaves = snapshot_leaves(record_prefix, record, expectation)
+            for field, marker in expected_markers.items():
+                if marker is None:
+                    continue
+                matches = [
+                    (surface, text)
+                    for leaf_field, surface, text in leaves
+                    if leaf_field == field and marker in text
+                ]
+                if len(matches) == 1:
+                    surface, _text = matches[0]
+                    allowed[surface] = (marker,)
+                    field_id = f"{expectation.label}.{field}"
+                    seen_fields.add(field_id)
+                    seen_fields_by_kind[kind].add(field_id)
+
+    expected_fields = sorted(
+        f"{expectation.label}.{field}"
+        for expectation in expected_requests.values()
+        for field, marker in (
+            ("title", expectation.title),
+            ("requirement", expectation.requirement),
+            ("excluded_note", expectation.excluded_note),
+            ("image", expectation.image),
+        )
+        if marker is not None
+    )
+    coverage: dict[str, object] = {
+        **counts,
+        "expected_private_fields": expected_fields,
+        "seen_private_fields": sorted(seen_fields),
+        "seen_private_fields_bulk": sorted(seen_fields_by_kind["bulk"]),
+        "seen_private_fields_targeted": sorted(seen_fields_by_kind["targeted"]),
+    }
+    return blobs, allowed, coverage
 
 
 def private_markers() -> tuple[str, ...]:
@@ -298,8 +532,7 @@ def dump_sqlite(path: Path) -> dict[str, list[dict[str, object]]]:
 
 def skip_bob_argv(argv: object) -> bool:
     """Bob's own vault ``requests`` readback is a vault input, not a SASE output."""
-    joined = " ".join(str(part) for part in argv) if argv else ""
-    return bool(_BOB_REQUESTS_ARGV.search(f" {joined} "))
+    return bob_request_kind(argv) is not None
 
 
 class LogCapture(logging.Handler):
@@ -369,11 +602,14 @@ __all__ = [
     "PUBLIC_CONTROL_MARKER",
     "REQUESTED_CHANGES",
     "SNAPSHOT_MARKER",
+    "BobRequestExpectation",
     "LogCapture",
     "MarkerHit",
     "all_markers",
     "assert_clean",
     "blob",
+    "bob_request_kind",
+    "collect_bob_request_blobs",
     "dump_sqlite",
     "format_hits",
     "inject_marker",

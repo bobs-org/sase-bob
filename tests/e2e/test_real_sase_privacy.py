@@ -17,7 +17,10 @@ from e2e.privacy import (
     PRIVATE_REQUIREMENT_MARKERS,
     PRIVATE_SOURCE_MARKER,
     PRIVATE_TITLE_MARKERS,
+    BobRequestExpectation,
     all_markers,
+    collect_bob_request_blobs,
+    scan_strict_blobs,
 )
 from e2e.real_sase_support import run_real_sase_case
 
@@ -60,10 +63,49 @@ def test_real_privacy_sentinels_cover_return_redo_grants_and_logs(
     assert report["redo_changed"] is True
     assert report["redo_retry_changed"] is False
     assert report["private_source"]["refusal"] == "private_source"
+    assert report["private_source"]["observation_refused"] is True
+    assert report["private_source"]["observation_request_absent"] is True
+    assert report["private_source"]["matching_request_count"] == 0
     assert report["private_source"]["public_stores_unchanged"] is True
     assert report["private_source"]["no_submit"] is True
+    assert report["private_source"]["no_new_grants"] is True
+    assert report["private_source"]["no_new_reservations"] is True
+    assert report["private_source"]["grant_identity_count"] > 0
+    assert report["private_source"]["reservation_identity_count"] > 0
     assert report["negative_controls_detected"] is True
-    assert len(report["negative_control_surfaces"]) == 4
+    assert set(report["negative_control_surfaces"]) == {
+        "public_store",
+        "approved_launch_sqlite",
+        "shared_sase_cli",
+        "generation2_feedback_fence",
+        "bob_request_warning",
+        "bob_request_unrelated_field",
+        "bob_public_request_row",
+        "bob_request_stderr",
+    }
+    assert all(
+        isinstance(surface, str) and surface.startswith("shared.bob_cli[")
+        for control, surface in report["negative_control_surfaces"].items()
+        if control.startswith("bob_")
+    )
+    request_coverage = report["bob_request_coverage"]
+    assert request_coverage["response_calls"] > 0
+    assert request_coverage["stderr_calls"] > 0
+    assert request_coverage["bulk_calls"] > 0
+    assert request_coverage["bulk_records"] > 0
+    assert request_coverage["targeted_calls"] > 0
+    assert request_coverage["targeted_records"] > 0
+    expected_private_fields = {
+        f"{mode}.{field}"
+        for mode in ("direct", "plan", "research")
+        for field in ("title", "requirement", "excluded_note", "image")
+    } | {"private_source.title"}
+    assert set(request_coverage["expected_private_fields"]) == expected_private_fields
+    assert set(request_coverage["seen_private_fields"]) == expected_private_fields
+    assert set(request_coverage["seen_private_fields_bulk"]) == expected_private_fields
+    assert "private_source.title" in set(
+        request_coverage["seen_private_fields_targeted"]
+    )
     assert len(report["scan_stages"]) >= 8
     assert all(stage["private_marker_hits"] == 0 for stage in report["scan_stages"])
     assert all(stage["public_store_count"] == 5 for stage in report["scan_stages"])
@@ -110,3 +152,142 @@ def test_real_privacy_sentinels_cover_return_redo_grants_and_logs(
         assert Path(path).resolve().is_relative_to(world)
     assert Path(report["source_modules"]["sase_cli"]).is_file()
     assert report["source_modules"]["gh_available"] is False
+
+
+def test_bob_request_collection_scans_warnings_and_unrelated_commands() -> None:
+    title = PRIVATE_TITLE_MARKERS["direct"]
+    requirement = PRIVATE_REQUIREMENT_MARKERS["direct"]
+    excluded = PRIVATE_EXCLUDED_MARKERS["direct"]
+    image = PRIVATE_IMAGE_MARKERS["direct"]
+    identity = ("areas/body-lab.md", "intent-123")
+    record = {
+        "locator": "areas/body-lab.md#task-1",
+        "digest": "digest-123",
+        "lane": "open",
+        "line": 6,
+        "blocked_reason": None,
+        "eligible": True,
+        "mode": "agent",
+        "residence": identity[0],
+        "parent_chain": [],
+        "snapshot": {
+            "title": f"private task {title}",
+            "reqs": [{"n": 1, "text": f"open requirement {requirement}"}],
+            "notes": [{"text": f"excluded context {excluded}"}],
+            "images": [f"img/{image}"],
+        },
+        "flags": {"gmail": False, "recurring": False, "prj_line": False},
+        "agent_links": [],
+        "occurrence": 0,
+        "note_revision": "a" * 16,
+        "intent_digest": identity[1],
+    }
+    bulk = {
+        "schema_version": 1,
+        "requests": [record],
+        "warnings": [title],
+    }
+    targeted = {"schema_version": 1, "request": record, "warnings": []}
+    calls = [
+        {
+            "argv": ["/tmp/bob", "agents", "requests", "-f", "json"],
+            "returncode": 0,
+            "stdout": json.dumps(bulk),
+            "stderr": "",
+            "payload": bulk,
+        },
+        {
+            "argv": [
+                "/tmp/bob",
+                "agents",
+                "requests",
+                "--task",
+                "areas/body-lab.md#task-1",
+                "-f",
+                "json",
+            ],
+            "returncode": 0,
+            "stdout": json.dumps(targeted),
+            "stderr": "",
+            "payload": targeted,
+        },
+        {
+            "argv": ["/tmp/bob", "agents", "show", "--agent", "requests"],
+            "returncode": 0,
+            "stdout": json.dumps({"warnings": [title]}),
+            "stderr": "",
+            "payload": {"warnings": [title]},
+        },
+        {
+            "argv": ["/tmp/bob", "agents", "show", "--agent", "other"],
+            "returncode": 0,
+            "stdout": json.dumps({"warnings": [title]}),
+            "stderr": "",
+            "payload": {"warnings": [title]},
+        },
+        {
+            "argv": ["/tmp/bob", "agents", "requests", "-f", "json"],
+            "returncode": 1,
+            "stdout": json.dumps(bulk),
+            "stderr": "",
+            "payload": bulk,
+        },
+        {
+            "argv": ["/tmp/bob", "agents", "requests", "-f", "json"],
+            "returncode": 0,
+            "stdout": json.dumps({"schema_version": 1, "requests": "bad"}),
+            "stderr": "",
+            "payload": {"schema_version": 1, "requests": "bad"},
+        },
+        {
+            "argv": ["/tmp/bob", "agents", "requests", "-f", "json"],
+            "returncode": 0,
+            "stdout": f'{{"warnings":["{title}"],',
+            "stderr": "",
+            "payload": None,
+        },
+    ]
+    expectation = BobRequestExpectation(
+        label="direct",
+        mode="agent",
+        title=title,
+        requirement=requirement,
+        excluded_note=excluded,
+        image=image,
+    )
+    blobs, allowances, coverage = collect_bob_request_blobs(
+        calls,
+        expected_requests={identity: expectation},
+    )
+    hits = scan_strict_blobs(blobs, allowed_fields=allowances)
+    expected_surfaces = {
+        "shared.bob_cli[0].response.warnings[0]",
+        "shared.bob_cli[2].response.warnings[0]",
+        "shared.bob_cli[3].response.warnings[0]",
+        "shared.bob_cli[6].response",
+        "shared.bob_cli[4].response.warnings[0]",
+        "shared.bob_cli[4].response.requests[0].snapshot.title",
+        "shared.bob_cli[4].response.requests[0].snapshot.reqs[0].text",
+        "shared.bob_cli[4].response.requests[0].snapshot.notes[0].text",
+        "shared.bob_cli[4].response.requests[0].snapshot.images[0]",
+    }
+    if {hit.surface for hit in hits} != expected_surfaces:
+        raise AssertionError("Bob request scanner missed a planted surface")
+    if coverage["bulk_calls"] != 1 or coverage["targeted_calls"] != 1:
+        raise AssertionError("Bob request collection did not count both envelopes")
+    if coverage["bulk_records"] != 1 or coverage["targeted_records"] != 1:
+        raise AssertionError("Bob request collection did not count both records")
+    if set(coverage["seen_private_fields_bulk"]) != set(
+        coverage["expected_private_fields"]
+    ):
+        raise AssertionError("bulk response omitted expected private fields")
+    if set(coverage["seen_private_fields_targeted"]) != set(
+        coverage["expected_private_fields"]
+    ):
+        raise AssertionError("targeted response omitted expected private fields")
+    if any(
+        surface.startswith("shared.bob_cli[4].response")
+        or surface.startswith("shared.bob_cli[5].response")
+        for surface in allowances
+    ):
+        raise AssertionError("failed or malformed requests received allowances")

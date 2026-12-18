@@ -57,18 +57,23 @@ through its Launch gate and completion. The privacy proof uses the mixed
 private `body` and public `sase` fixture. It dispatches real direct, plan and
 research tasks, captures `sase bead work` output with only the final spawn
 intercepted, completes and harvests the direct task, and replays redo feedback.
-Its strict scan covers the public primary and beads/plans/research/agents
-repositories (working trees and reachable commits), shared SQLite tables and
-WAL bytes, gate and notification records, raw CLI streams, captured logging,
-proc/hook logs, submissions, and driver output. It also proves that a private
-source under a farther public route refuses before a public store changes. Run
-either alone with the same source checkouts and debug binary:
+Its strict scan covers public repositories (working trees and reachable
+commits), shared SQLite tables and WAL bytes, gate and notification records,
+raw CLI streams, captured logging, proc/hook logs, submissions, and driver
+output. It scans each successful `bob agents requests` response by residence
+and intent identity, including warnings and targeted request envelopes, while
+keeping unrelated fields, public rows, argv, and stderr strict. The
+private-source case checks the persisted refusal observation and confirms
+neither a matching request nor a new approved-launch grant or reservation
+appears across either tick. Captured-call leak controls plant markers in
+warnings, unrelated metadata, a public request row, and stderr. Run the privacy
+proof alone with the same source checkouts and debug binary:
 
 ```bash
 BOB_E2E_BIN=<bob-cli-checkout>/target/debug/bob \
+BOB_E2E_RESEARCH_CAPTURE=<chezmoi-checkout>/home/bin/executable_bob_research_capture \
 SASE_PYTHON_PATH=<sase-source-checkout> \
 SASE_RUST_CORE_PATH=<sase-core-checkout> \
-just e2e tests/e2e/test_real_sase_redo.py
 just e2e tests/e2e/test_real_sase_privacy.py
 ```
 

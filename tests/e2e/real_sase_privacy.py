@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -220,7 +221,9 @@ def _shared_blobs(
     *,
     log_records: list[str],
     extra: object | None = None,
-) -> tuple[list[tuple[str, object]], dict[str, tuple[str, ...]]]:
+    expected_bob_requests: Mapping[tuple[str, str], Any] | None = None,
+    bob_calls: list[dict[str, Any]] | None = None,
+) -> tuple[list[tuple[str, object]], dict[str, tuple[str, ...]], dict[str, object]]:
     from sase.bead.approved_launch import approved_launch_journal_path
     from sase.file_hooks.audit import file_hooks_root
     from sase.notification_gates.paths import interaction_requests_dir
@@ -230,7 +233,8 @@ def _shared_blobs(
 
     from bob_sase.journal import journal_path
     from bob_sase.ledger.rows import ledger_path
-    from e2e.privacy import dump_sqlite, parse_json, skip_bob_argv
+    from bob_sase.models import AgentRequest, RequestsReport
+    from e2e.privacy import collect_bob_request_blobs, dump_sqlite, parse_json
 
     blobs: list[tuple[str, object]] = []
     allowed: dict[str, tuple[str, ...]] = {}
@@ -251,43 +255,46 @@ def _shared_blobs(
                 (f"shared.work_cli[{index}].stderr", stream.get("stderr") or ""),
             ]
         )
-    for i, call in enumerate(mixed.bob_calls):
-        argv = call.get("argv")
-        if skip_bob_argv(argv):
-            blobs.append((f"shared.bob_cli[{i}].stderr", call.get("stderr") or ""))
-            continue
-        payload = call.get("payload")
-        if isinstance(payload, dict):
-            blobs.append((f"shared.bob_cli[{i}].payload", payload))
-            if isinstance(payload.get("change_request"), dict):
-                allowed[f"shared.bob_cli[{i}].payload.change_request.feedback"] = (
-                    FEEDBACK_MARKER,
-                )
-            agent_note = payload.get("agent_note")
-            if isinstance(agent_note, dict) and isinstance(
-                agent_note.get("change_request"), dict
-            ):
-                allowed[
-                    f"shared.bob_cli[{i}].payload.agent_note.change_request.feedback"
-                ] = (FEEDBACK_MARKER,)
-            agents = payload.get("agents")
-            if isinstance(agents, list):
-                for agent_index, agent in enumerate(agents):
-                    if isinstance(agent, dict) and isinstance(
-                        agent.get("change_request"), dict
-                    ):
-                        allowed[
-                            f"shared.bob_cli[{i}].payload.agents[{agent_index}].change_request.feedback"
-                        ] = (FEEDBACK_MARKER,)
+    calls = mixed.bob_calls if bob_calls is None else bob_calls
+
+    def validate_request_response(kind: str, response: Mapping[str, object]) -> bool:
+        version = response.get("schema_version")
+        if type(version) is not int:
+            return False
+        if kind == "bulk":
+            RequestsReport.from_json(response, version)
         else:
-            parsed = parse_json(str(call.get("stdout") or ""))
-            blobs.append(
-                (
-                    f"shared.bob_cli[{i}].stdout",
-                    parsed if parsed is not None else call.get("stdout") or "",
-                )
-            )
-        blobs.append((f"shared.bob_cli[{i}].stderr", call.get("stderr") or ""))
+            AgentRequest.from_json(response.get("request"), "request")
+        return True
+
+    bob_blobs, bob_allowed, bob_coverage = collect_bob_request_blobs(
+        calls,
+        expected_requests=expected_bob_requests or {},
+        validate_response=validate_request_response,
+    )
+    blobs.extend(bob_blobs)
+    allowed.update(bob_allowed)
+    for i, call in enumerate(calls):
+        payload = call.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        prefix = f"shared.bob_cli[{i}].response"
+        if isinstance(payload.get("change_request"), dict):
+            allowed[f"{prefix}.change_request.feedback"] = (FEEDBACK_MARKER,)
+        agent_note = payload.get("agent_note")
+        if isinstance(agent_note, dict) and isinstance(
+            agent_note.get("change_request"), dict
+        ):
+            allowed[f"{prefix}.agent_note.change_request.feedback"] = (FEEDBACK_MARKER,)
+        agents = payload.get("agents")
+        if isinstance(agents, list):
+            for agent_index, agent in enumerate(agents):
+                if isinstance(agent, dict) and isinstance(
+                    agent.get("change_request"), dict
+                ):
+                    allowed[
+                        f"{prefix}.agents[{agent_index}].change_request.feedback"
+                    ] = (FEEDBACK_MARKER,)
 
     blobs.append(("shared.submissions", mixed.submit_attempts))
     blobs.append(("shared.launch_captures", mixed._launch_captures))
@@ -342,7 +349,7 @@ def _shared_blobs(
             ):
                 blobs.append((f"{label}_path[{index}]", str(path.relative_to(root))))
                 blobs.append((f"{label}[{index}]", path.read_bytes()))
-    return blobs, allowed
+    return blobs, allowed, bob_coverage
 
 
 def _surface_coverage(
@@ -410,18 +417,25 @@ def _scan_stage(
     log_records: list[str],
     stage: str,
     allowed_fields: dict[str, tuple[str, ...]] | None = None,
+    expected_bob_requests: Mapping[tuple[str, str], Any] | None = None,
     extra: object | None = None,
 ) -> dict[str, Any]:
-    from e2e.privacy import format_hits, scan_strict_blobs
+    from e2e.privacy import scan_strict_blobs
 
     public, public_counts = _public_blobs(public_roots)
-    shared, shared_allowances = _shared_blobs(
-        mixed, log_records=log_records, extra=extra
+    shared, shared_allowances, bob_request_coverage = _shared_blobs(
+        mixed,
+        log_records=log_records,
+        extra=extra,
+        expected_bob_requests=expected_bob_requests,
     )
     allowances = {**shared_allowances, **(allowed_fields or {})}
     hits = scan_strict_blobs((*public, *shared), allowed_fields=allowances)
     if hits:
-        raise AssertionError(f"{stage}: {format_hits(hits)}")
+        surfaces = sorted({hit.surface for hit in hits})
+        raise AssertionError(
+            f"{stage}: privacy scan found {len(hits)} hit(s) on {surfaces!r}"
+        )
     return {
         "stage": stage,
         "public_store_count": len(public_counts),
@@ -429,6 +443,7 @@ def _scan_stage(
         "shared_surface_count": len(shared),
         "private_marker_hits": 0,
         "surface_coverage": _surface_coverage(public_counts, shared),
+        "bob_request_coverage": bob_request_coverage,
     }
 
 
@@ -616,10 +631,17 @@ def _public_store_fingerprints(roots: dict[str, Path]) -> dict[str, str]:
     }
 
 
-def _prove_private_source_refusal(mixed: Any, roots: dict[str, Path]) -> dict[str, Any]:
-    from bob_sase.ledger.rows import ledger_path
+def _prove_private_source_refusal(
+    mixed: Any,
+    roots: dict[str, Path],
+    *,
+    expected_bob_requests: dict[tuple[str, str], Any],
+    existing_request_id: str,
+) -> dict[str, Any]:
+    from bob_sase.intake import refusal_row, row_text
     from bob_sase.sase_client import SaseClient
-    from e2e.privacy import PRIVATE_SOURCE_MARKER, dump_sqlite
+    from e2e.privacy import PRIVATE_SOURCE_MARKER, BobRequestExpectation
+    from e2e.real_sase_authority import journal_status
     from e2e.real_sase_sandbox import SASE_KEY
 
     config_path = mixed.home / ".config" / "sase" / "sase.yml"
@@ -660,6 +682,22 @@ def _prove_private_source_refusal(mixed: Any, roots: dict[str, Path]) -> dict[st
     if not locator:
         raise AssertionError("private source task has no locator")
     request = mixed.bob().request_for_task(locator)
+    child_residence = child.relative_to(mixed.vault).as_posix()
+    if (
+        request.residence != child_residence
+        or request.mode != "agent"
+        or not request.intent_digest
+        or PRIVATE_SOURCE_MARKER not in request.snapshot.title
+    ):
+        raise AssertionError("private source request identity or title was incomplete")
+    source_identity = (request.residence, request.intent_digest)
+    if source_identity in expected_bob_requests:
+        raise AssertionError("private source request identity was not unique")
+    expected_bob_requests[source_identity] = BobRequestExpectation(
+        label="private_source",
+        mode="agent",
+        title=PRIVATE_SOURCE_MARKER,
+    )
     projects = list(
         SaseClient(sase_bin=mixed.env["SASE_BIN"], env=mixed.env).projects()
     )
@@ -674,11 +712,65 @@ def _prove_private_source_refusal(mixed: Any, roots: dict[str, Path]) -> dict[st
     if [refusal.code for refusal in refusals] != ["private_source"]:
         raise AssertionError("private source exposure did not refuse exactly")
 
+    def authority_identities(
+        snapshot: dict[str, Any], family: str
+    ) -> set[tuple[str, str]]:
+        rows = snapshot.get(family)
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise AssertionError("approved-launch identity snapshot was unreadable")
+        identities: set[tuple[str, str]] = set()
+        for row in rows:
+            project = row.get("project")
+            request_id = row.get("request_id")
+            if not isinstance(project, str) or not isinstance(request_id, str):
+                raise AssertionError("approved-launch identity fields were incomplete")
+            identities.add((project, request_id))
+        return identities
+
+    before_authority = journal_status()
+    grant_ids_before = authority_identities(before_authority, "grants")
+    reservation_ids_before = authority_identities(before_authority, "reservations")
+    if not any(request_id == existing_request_id for _, request_id in grant_ids_before):
+        raise AssertionError("generation-two grant was absent before private refusal")
+    if not any(
+        request_id == existing_request_id for _, request_id in reservation_ids_before
+    ):
+        raise AssertionError(
+            "generation-two reservation was absent before private refusal"
+        )
     before = _public_store_fingerprints(roots)
     submitted_before = len(mixed.submit_attempts)
     first = mixed.tick()
+    after_first_authority = journal_status()
+    grant_ids_after_first = authority_identities(after_first_authority, "grants")
+    reservation_ids_after_first = authority_identities(
+        after_first_authority, "reservations"
+    )
+    if (
+        grant_ids_after_first != grant_ids_before
+        or reservation_ids_after_first != reservation_ids_before
+    ):
+        raise AssertionError("first private refusal tick changed grant identities")
     mixed.advance(61)
+    before_settled_authority = journal_status()
+    if (
+        authority_identities(before_settled_authority, "grants")
+        != grant_ids_after_first
+        or authority_identities(before_settled_authority, "reservations")
+        != reservation_ids_after_first
+    ):
+        raise AssertionError("authority identities changed before refusal settled")
     settled = mixed.tick()
+    after_settled_authority = journal_status()
+    grant_ids_after_settled = authority_identities(after_settled_authority, "grants")
+    reservation_ids_after_settled = authority_identities(
+        after_settled_authority, "reservations"
+    )
+    if (
+        grant_ids_after_settled != grant_ids_after_first
+        or reservation_ids_after_settled != reservation_ids_after_first
+    ):
+        raise AssertionError("settled private refusal tick changed grant identities")
     after = _public_store_fingerprints(roots)
     if before != after:
         raise AssertionError("private source refusal changed a public store")
@@ -688,10 +780,31 @@ def _prove_private_source_refusal(mixed: Any, roots: dict[str, Path]) -> dict[st
         raise AssertionError("private source refusal tick failed")
     if first.counts.get("rows_written", 0) + settled.counts.get("rows_written", 0) < 1:
         raise AssertionError("private source refusal was not recorded")
-    db = dump_sqlite(ledger_path(mixed.env))
-    serialized = json.dumps(db, sort_keys=True)
-    if "private source" not in serialized:
-        raise AssertionError("private source refusal reason was not persisted")
+    expected_reason = row_text(*refusal_row(refusals[0], request))
+    ledger = mixed.peek()
+    try:
+        matching_observations = [
+            observation
+            for observation in ledger.observations()
+            if (observation.residence, observation.intent_digest) == source_identity
+        ]
+        matching_requests = [
+            stored
+            for stored in ledger.requests()
+            if (stored.residence, stored.intent_digest) == source_identity
+        ]
+        matching_live = ledger.live_requests_matching(*source_identity)
+    finally:
+        ledger.close()
+    if len(matching_observations) != 1:
+        raise AssertionError("private source refusal observation was not unique")
+    observation = matching_observations[0]
+    if observation.state.value != "refused" or observation.reason != expected_reason:
+        raise AssertionError("private source observation did not persist its refusal")
+    if observation.request_id is not None:
+        raise AssertionError("private source refusal observation has a request id")
+    if matching_requests or matching_live:
+        raise AssertionError("private source identity created a request or fallback")
     if any(mixed.beads.issues(SASE_KEY)):
         # A public control bead already exists; ensure the refused marker was
         # not copied by reading every current public issue below.
@@ -707,8 +820,15 @@ def _prove_private_source_refusal(mixed: Any, roots: dict[str, Path]) -> dict[st
         "route": route.project.name,
         "refusal": refusals[0].code,
         "refusal_count": settled.counts.get("refused", 0),
+        "observation_refused": True,
+        "observation_request_absent": True,
+        "matching_request_count": len(matching_requests),
         "public_stores_unchanged": True,
         "no_submit": True,
+        "no_new_grants": True,
+        "no_new_reservations": True,
+        "grant_identity_count": len(grant_ids_after_settled),
+        "reservation_identity_count": len(reservation_ids_after_settled),
     }
 
 
@@ -724,9 +844,10 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         PRIVATE_TITLE_MARKERS,
         PUBLIC_CONTROL_MARKER,
         SNAPSHOT_MARKER,
+        BobRequestExpectation,
         LogCapture,
         blob,
-        format_hits,
+        bob_request_kind,
         scan_strict_blobs,
     )
     from e2e.real_sase_research import (
@@ -767,6 +888,7 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
     logging.getLogger("e2e.privacy").warning("privacy coverage checkpoint")
     scans: list[dict[str, Any]] = []
     worker_allowances: dict[str, tuple[str, ...]] = {}
+    expected_bob_requests: dict[tuple[str, str], BobRequestExpectation] = {}
     approved_launch_active = False
 
     def scan_stage(stage: str, *, extra: object | None = None) -> dict[str, Any]:
@@ -777,6 +899,7 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             log_records=logs.records,
             stage=stage,
             allowed_fields=worker_allowances,
+            expected_bob_requests=expected_bob_requests,
             extra=extra,
         )
         if approved_launch_active:
@@ -823,6 +946,27 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             )
         if len(public_requests) != 1 or public_requests[0].mode != "direct":
             raise AssertionError("public control task did not dispatch")
+        body_residence = fixtures["body_note"].relative_to(mixed.vault).as_posix()
+        bob_modes = {
+            "direct": "agent",
+            "plan": "agent_plan",
+            "research": "agent_research",
+        }
+        for request in private_requests:
+            mode = str(request.mode)
+            identity = (str(request.residence), str(request.intent_digest))
+            if identity[0] != body_residence or not identity[1]:
+                raise AssertionError("private request identity missed its source")
+            if identity in expected_bob_requests:
+                raise AssertionError("private request identities were not unique")
+            expected_bob_requests[identity] = BobRequestExpectation(
+                label=mode,
+                mode=bob_modes[mode],
+                title=PRIVATE_TITLE_MARKERS[mode],
+                requirement=PRIVATE_REQUIREMENT_MARKERS[mode],
+                excluded_note=PRIVATE_EXCLUDED_MARKERS[mode],
+                image=PRIVATE_IMAGE_MARKERS[mode],
+            )
         scan_stage("tasks drafted")
 
         bead_ids: dict[str, str] = {}
@@ -1335,12 +1479,41 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
 
         # A source marker under a private ancestor still routes toward public
         # Sase Lab, where exposure must refuse before any durable bead or submit.
-        refusal = _prove_private_source_refusal(mixed, public_roots)
-        scan_stage("private source refused")
+        refusal = _prove_private_source_refusal(
+            mixed,
+            public_roots,
+            expected_bob_requests=expected_bob_requests,
+            existing_request_id=gen2_admitted.request_id,
+        )
+        refusal_stage = scan_stage("private source refused")
+        bob_coverage = refusal_stage["bob_request_coverage"]
+        expected_private_fields = {
+            f"{mode}.{field}"
+            for mode in ("direct", "plan", "research")
+            for field in ("title", "requirement", "excluded_note", "image")
+        } | {"private_source.title"}
+        if (
+            bob_coverage.get("bulk_calls", 0) <= 0
+            or bob_coverage.get("bulk_records", 0) <= 0
+            or bob_coverage.get("targeted_calls", 0) <= 0
+            or bob_coverage.get("targeted_records", 0) <= 0
+            or set(bob_coverage.get("expected_private_fields", []))
+            != expected_private_fields
+            or set(bob_coverage.get("seen_private_fields", []))
+            != expected_private_fields
+            or set(bob_coverage.get("seen_private_fields_bulk", []))
+            != expected_private_fields
+            or "private_source.title"
+            not in set(bob_coverage.get("seen_private_fields_targeted", []))
+        ):
+            raise AssertionError("Bob request response coverage was incomplete")
 
         public_blobs, _ = _public_blobs(public_roots)
-        shared_blobs, _ = _shared_blobs(
-            mixed, log_records=logs.records, extra={"stage": "captured copies"}
+        shared_blobs, _, _ = _shared_blobs(
+            mixed,
+            log_records=logs.records,
+            extra={"stage": "captured copies"},
+            expected_bob_requests=expected_bob_requests,
         )
 
         def assert_captured_copy_leak(
@@ -1361,11 +1534,8 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             surface, value = selected
             mutated_copy = f"{blob(value)}\n{marker}\n"
             hits = scan_strict_blobs([(surface, mutated_copy)])
-            expected = [f"{surface}: {marker}"]
-            if format_hits(hits) != expected:
-                raise AssertionError(
-                    f"captured-copy control mismatch: {format_hits(hits)!r}"
-                )
+            if len(hits) != 1 or hits[0].surface != surface or hits[0].marker != marker:
+                raise AssertionError("captured-copy leak control missed its surface")
             return surface
 
         public_control_surface = assert_captured_copy_leak(
@@ -1385,18 +1555,166 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             "bead.generation2.description",
             f"{gen2_tail}\n{FEEDBACK_MARKER}\n",
         )
-        if format_hits(outside_fence) != [
-            f"bead.generation2.description/requested-changes: {FEEDBACK_MARKER}"
-        ]:
-            raise AssertionError(
-                f"generation 2 fence control mismatch: {format_hits(outside_fence)!r}"
+        if (
+            len(outside_fence) != 1
+            or outside_fence[0].surface
+            != "bead.generation2.description/requested-changes"
+            or outside_fence[0].marker != FEEDBACK_MARKER
+        ):
+            raise AssertionError("generation-two fence leak control missed its surface")
+
+        import copy
+
+        def find_bulk_call(
+            *, require_private: tuple[str, str], require_public: bool
+        ) -> tuple[int, dict[str, Any]]:
+            for call_index in range(len(mixed.bob_calls) - 1, -1, -1):
+                call = mixed.bob_calls[call_index]
+                if bob_request_kind(call.get("argv")) != "bulk":
+                    continue
+                if call.get("returncode") != 0:
+                    continue
+                payload = call.get("payload")
+                if not isinstance(payload, dict) or not isinstance(
+                    payload.get("requests"), list
+                ):
+                    continue
+                records = payload["requests"]
+                private_found = any(
+                    isinstance(record, dict)
+                    and (record.get("residence"), record.get("intent_digest"))
+                    == require_private
+                    for record in records
+                )
+                public_found = not require_public or any(
+                    isinstance(record, dict)
+                    and isinstance(record.get("snapshot"), dict)
+                    and PUBLIC_CONTROL_MARKER
+                    in str(record["snapshot"].get("title", ""))
+                    for record in records
+                )
+                if private_found and public_found:
+                    return call_index, call
+            raise AssertionError("no captured Bob request call matched a leak control")
+
+        direct_identity = next(
+            identity
+            for identity, expectation in expected_bob_requests.items()
+            if expectation.label == "direct"
+        )
+        bulk_index, bulk_call = find_bulk_call(
+            require_private=direct_identity, require_public=True
+        )
+        bulk_payload = bulk_call.get("payload")
+        assert isinstance(bulk_payload, dict)
+        public_record_index = next(
+            index
+            for index, record in enumerate(bulk_payload["requests"])
+            if isinstance(record, dict)
+            and isinstance(record.get("snapshot"), dict)
+            and PUBLIC_CONTROL_MARKER in str(record["snapshot"].get("title", ""))
+        )
+
+        def assert_bob_call_leak(
+            control_id: str,
+            calls: list[dict[str, Any]],
+            expected_surface: str,
+            marker: str,
+        ) -> str:
+            shared_copy, allowances, _coverage = _shared_blobs(
+                mixed,
+                log_records=logs.records,
+                extra={"stage": "captured Bob call copy"},
+                expected_bob_requests=expected_bob_requests,
+                bob_calls=calls,
             )
-        negative_control_surfaces = [
-            public_control_surface,
-            sqlite_control_surface,
-            cli_control_surface,
-            "bead.generation2.description/requested-changes",
-        ]
+            hits = scan_strict_blobs(shared_copy, allowed_fields=allowances)
+            if (
+                len(hits) != 1
+                or hits[0].surface != expected_surface
+                or hits[0].marker != marker
+            ):
+                raise AssertionError(
+                    f"Bob leak control {control_id} missed its surface"
+                )
+            return expected_surface
+
+        def mutated_bulk_call(control_id: str) -> list[dict[str, Any]]:
+            calls = copy.deepcopy(mixed.bob_calls)
+            payload_copy = calls[bulk_index].get("payload")
+            assert isinstance(payload_copy, dict)
+            if control_id == "bob_request_warning":
+                payload_copy.setdefault("warnings", []).append(
+                    PRIVATE_TITLE_MARKERS["direct"]
+                )
+            elif control_id == "bob_request_unrelated_field":
+                payload_copy["unrelated_metadata"] = PRIVATE_TITLE_MARKERS["direct"]
+            elif control_id == "bob_public_request_row":
+                public_record = payload_copy["requests"][public_record_index]
+                assert isinstance(public_record, dict)
+                snapshot = public_record.get("snapshot")
+                assert isinstance(snapshot, dict)
+                snapshot["title"] = (
+                    str(snapshot.get("title", ""))
+                    + " "
+                    + (PRIVATE_TITLE_MARKERS["direct"])
+                )
+            elif control_id == "bob_request_stderr":
+                calls[bulk_index]["stderr"] = (
+                    str(calls[bulk_index].get("stderr", ""))
+                    + PRIVATE_TITLE_MARKERS["direct"]
+                )
+            else:
+                raise AssertionError("unknown Bob leak control")
+            return calls
+
+        bob_control_surfaces = {
+            "bob_request_warning": assert_bob_call_leak(
+                "bob_request_warning",
+                mutated_bulk_call("bob_request_warning"),
+                f"shared.bob_cli[{bulk_index}].response.warnings[0]",
+                PRIVATE_TITLE_MARKERS["direct"],
+            ),
+            "bob_request_unrelated_field": assert_bob_call_leak(
+                "bob_request_unrelated_field",
+                mutated_bulk_call("bob_request_unrelated_field"),
+                f"shared.bob_cli[{bulk_index}].response.unrelated_metadata",
+                PRIVATE_TITLE_MARKERS["direct"],
+            ),
+            "bob_public_request_row": assert_bob_call_leak(
+                "bob_public_request_row",
+                mutated_bulk_call("bob_public_request_row"),
+                f"shared.bob_cli[{bulk_index}].response.requests[{public_record_index}].snapshot.title",
+                PRIVATE_TITLE_MARKERS["direct"],
+            ),
+            "bob_request_stderr": assert_bob_call_leak(
+                "bob_request_stderr",
+                mutated_bulk_call("bob_request_stderr"),
+                f"shared.bob_cli[{bulk_index}].stderr",
+                PRIVATE_TITLE_MARKERS["direct"],
+            ),
+        }
+        required_control_ids = {
+            "public_store",
+            "approved_launch_sqlite",
+            "shared_sase_cli",
+            "generation2_feedback_fence",
+            "bob_request_warning",
+            "bob_request_unrelated_field",
+            "bob_public_request_row",
+            "bob_request_stderr",
+        }
+        negative_control_surfaces = {
+            "public_store": public_control_surface,
+            "approved_launch_sqlite": sqlite_control_surface,
+            "shared_sase_cli": cli_control_surface,
+            "generation2_feedback_fence": (
+                "bead.generation2.description/requested-changes"
+            ),
+            **bob_control_surfaces,
+        }
+        if set(negative_control_surfaces) != required_control_ids:
+            raise AssertionError("privacy leak control identities were incomplete")
 
         report: dict[str, Any] = {
             "driver_mode": "privacy",
@@ -1436,8 +1754,10 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             "approved_launch_admission": admission,
             "approved_launch_replay": replay_admission,
             "private_source": refusal,
+            "bob_request_coverage": bob_coverage,
             "scan_stages": scans,
-            "negative_controls_detected": len(negative_control_surfaces) == 4,
+            "negative_controls_detected": set(negative_control_surfaces)
+            == required_control_ids,
             "negative_control_surfaces": negative_control_surfaces,
             "surface_coverage": {},
             "resolved_paths": [str(path) for path in mixed.resolved_write_paths()],
