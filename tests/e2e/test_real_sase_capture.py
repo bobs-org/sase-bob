@@ -82,8 +82,13 @@ def test_research_highlights_captures_only_canonical_adds_once(
 
     assert report["driver_mode"] == "capture"
     assert report["canonical_report_artifact"].startswith("file:explicit:")
-    assert report["final_ledger"]["report_artifact"] == report["canonical_report_artifact"]
-    assert report["final_bob_note"]["report_artifact"] == report["canonical_report_artifact"]
+    assert (
+        report["final_ledger"]["report_artifact"] == report["canonical_report_artifact"]
+    )
+    assert (
+        report["final_bob_note"]["report_artifact"]
+        == report["canonical_report_artifact"]
+    )
 
     capture = report["capture"]
     assert capture["script"] == str(script)
@@ -96,7 +101,9 @@ def test_research_highlights_captures_only_canonical_adds_once(
     draft = next(row for row in hooks if row["agent_name"].endswith(".cdx"))
     assert draft["outcome"] == "no_match"
     if linker:
-        intermediate = next(row for row in hooks if row["rel_path"].endswith("__final.md"))
+        intermediate = next(
+            row for row in hooks if row["rel_path"].endswith("__final.md")
+        )
         assert intermediate["outcome"] == "no_match"
 
     canonical = next(row for row in hooks if row["captures"] == 1)
@@ -107,7 +114,9 @@ def test_research_highlights_captures_only_canonical_adds_once(
     assert len(canonical["ref_create_args"]) == 1
 
     expected_publisher = (
-        f"{report['work_research']['clan']}.linker" if linker else report["work_research"]["lead_name"]
+        f"{report['work_research']['clan']}.linker"
+        if linker
+        else report["work_research"]["lead_name"]
     )
     expected_credit = (
         report["work_research"]["lead_name"]
@@ -143,4 +152,3 @@ def test_research_highlights_captures_only_canonical_adds_once(
             assert expected_credit == expected_publisher
     else:
         assert url_calls == []
-

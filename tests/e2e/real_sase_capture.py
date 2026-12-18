@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import shlex
 import sys
+from pathlib import Path
 from typing import Any
 
 
@@ -20,10 +20,18 @@ class ResearchCaptureProof:
         script: Path,
         url_result: str,
     ) -> None:
-        if not script.is_absolute() or not script.is_file() or not os.access(script, os.X_OK):
-            raise AssertionError(f"missing executable research capture script: {script}")
+        if (
+            not script.is_absolute()
+            or not script.is_file()
+            or not os.access(script, os.X_OK)
+        ):
+            raise AssertionError(
+                f"missing executable research capture script: {script}"
+            )
         if url_result not in {"success", "failure"}:
-            raise AssertionError(f"unsupported controlled agent URL result: {url_result!r}")
+            raise AssertionError(
+                f"unsupported controlled agent URL result: {url_result!r}"
+            )
         self.mixed = mixed
         self.script = script.resolve()
         self.url_result = url_result
@@ -217,7 +225,9 @@ class ResearchCaptureProof:
                 replay.outcome != "batch_already_present"
                 or replay.batch_path != result.batch_path
             ):
-                raise AssertionError(f"finalizer replay did not reuse the batch: {replay}")
+                raise AssertionError(
+                    f"finalizer replay did not reuse the batch: {replay}"
+                )
 
             old_path = os.environ.get("PATH")
             os.environ["PATH"] = str(self.capture_bin)
@@ -285,7 +295,9 @@ class ResearchCaptureProof:
     def _read_jsonl(path: Path) -> list[dict[str, Any]]:
         if not path.is_file():
             return []
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        return [
+            json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+        ]
 
     def report(
         self,
@@ -305,24 +317,31 @@ class ResearchCaptureProof:
         ]
         artifact_audits = [audit for audit in audits if audit.producer == "artifact"]
         if any(audit.outcome != "no_match" for audit in artifact_audits):
-            raise AssertionError(f"artifact creation matched a commit hook: {artifact_audits}")
+            raise AssertionError(
+                f"artifact creation matched a commit hook: {artifact_audits}"
+            )
         expected_artifacts = 2 if linker else 1
         if len(artifact_audits) != expected_artifacts:
             raise AssertionError(
-                f"expected {expected_artifacts} artifact no-match audits, got {artifact_audits}"
+                f"expected {expected_artifacts} artifact no-match audits, "
+                f"got {artifact_audits}"
             )
 
         successful = [row for row in self.results if row["captures"] == 1]
         if len(successful) != 1:
             raise AssertionError(f"expected one canonical capture, got {self.results}")
         create_args = successful[0]["ref_create_args"][0]
-        expected_credit = lead_name if (not linker or self.url_result == "success") else (
-            f"{lead_name.rsplit('.', 1)[0]}.linker"
+        expected_credit = (
+            lead_name
+            if (not linker or self.url_result == "success")
+            else (f"{lead_name.rsplit('.', 1)[0]}.linker")
         )
         try:
             credit_index = create_args.index("-g") + 1
         except ValueError as exc:
-            raise AssertionError(f"capture omitted producer credit: {create_args}") from exc
+            raise AssertionError(
+                f"capture omitted producer credit: {create_args}"
+            ) from exc
         if create_args[credit_index] != expected_credit:
             raise AssertionError(
                 f"capture credit {create_args[credit_index]!r} != {expected_credit!r}"
@@ -339,13 +358,18 @@ class ResearchCaptureProof:
                 or args[3] != "--cwd"
             ):
                 raise AssertionError(f"unexpected agent URL lookup command: {args}")
-            if self.url_result == "success":
-                if "-u" not in create_args or create_args[create_args.index("-u") + 1] != (
-                    "https://agents.example.invalid/research/final"
-                ):
-                    raise AssertionError(f"successful lookup URL was not credited: {create_args}")
+            if self.url_result == "success" and (
+                "-u" not in create_args
+                or create_args[create_args.index("-u") + 1]
+                != "https://agents.example.invalid/research/final"
+            ):
+                raise AssertionError(
+                    f"successful lookup URL was not credited: {create_args}"
+                )
         elif url_calls:
-            raise AssertionError(f"default lead capture should not look up a URL: {url_calls}")
+            raise AssertionError(
+                f"default lead capture should not look up a URL: {url_calls}"
+            )
 
         note = mixed.bob().show_agent(bead_id)
         if note.report_artifact != canonical_report_artifact:
@@ -380,7 +404,11 @@ def run_capture_driver(world_root: Path, bob_bin: Path) -> tuple[dict[str, Any],
             "BOB_E2E_RESEARCH_CAPTURE is required for the explicit capture e2e lane"
         )
     script = Path(raw_script)
-    if not script.is_absolute() or not script.is_file() or not os.access(script, os.X_OK):
+    if (
+        not script.is_absolute()
+        or not script.is_file()
+        or not os.access(script, os.X_OK)
+    ):
         raise AssertionError(
             "BOB_E2E_RESEARCH_CAPTURE must name the executable chezmoi "
             f"capture script, got {raw_script!r}"

@@ -46,7 +46,6 @@ from e2e.real_sase_completion import (
 from e2e.real_sase_sandbox import (
     BODY_KEY,
     BODY_SLUG,
-    SASE_DISPLAY,
     SASE_KEY,
     SASE_SLUG,
     MixedSaseWorld,
