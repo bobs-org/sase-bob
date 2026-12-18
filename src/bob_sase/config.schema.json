@@ -1,0 +1,87 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "sase-bob configuration",
+  "description": "Configuration for the sase-bob plugin.",
+  "type": "object",
+  "properties": {
+    "bob_sase": {
+      "type": "object",
+      "description": "sase-bob settings for Bob access, routing, dispatch, and research.",
+      "additionalProperties": false,
+      "properties": {
+        "bob_bin": {
+          "type": "string",
+          "description": "Bob executable name or path; a bare name is resolved through PATH.",
+          "minLength": 1,
+          "pattern": "\\S",
+          "default": "bob"
+        },
+        "public_ok": {
+          "type": "array",
+          "description": "SASE projects whose public bead stores may receive Bob task text.",
+          "items": {"type": "string", "description": "A SASE project name.", "minLength": 1, "pattern": "\\S"},
+          "default": []
+        },
+        "routes": {
+          "type": "object",
+          "description": "Overrides mapping Bob note stems to SASE project names.",
+          "propertyNames": {"minLength": 1, "pattern": "\\S"},
+          "additionalProperties": {"type": "string", "description": "The target SASE project name.", "minLength": 1, "pattern": "\\S"},
+          "default": {}
+        },
+        "dispatch_ok": {
+          "type": "array",
+          "description": "SASE projects open for #agent dispatch; empty means none.",
+          "items": {"type": "string", "description": "A SASE project name.", "minLength": 1, "pattern": "\\S"},
+          "default": []
+        },
+        "private_sources": {
+          "type": "array",
+          "description": "Bob note stems whose subtree must never route to a public project.",
+          "items": {"type": "string", "description": "A Bob note stem.", "minLength": 1, "pattern": "\\S"},
+          "default": []
+        },
+        "dispatch": {
+          "type": "object",
+          "description": "Athena-local #agent dispatch intake and safety limits.",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean", "description": "Enable dispatch intake.", "default": false},
+            "daily_cap": {"type": "integer", "description": "Maximum request generations reserved per New York day.", "minimum": 0, "default": 12},
+            "tick_launch_cap": {"type": "integer", "description": "Maximum launches executed in one dispatch tick.", "minimum": 0, "default": 5},
+            "unreviewed_hold": {"type": "integer", "description": "Hold intake while this many review notes await review.", "minimum": 1, "default": 8},
+            "batch_gate_over": {"type": "integer", "description": "Claim count above which one batch approval gate is required.", "minimum": 0, "default": 5},
+            "settle_seconds": {"type": "integer", "description": "Seconds a tag must settle before it becomes a request.", "minimum": 0, "default": 60},
+            "held_revoke_hours": {"type": "integer", "description": "Hours before a held request returns to ordinary triage.", "minimum": 1, "default": 24},
+            "max_failed_launches": {"type": "integer", "description": "Failed launches allowed before a request returns to ordinary triage.", "minimum": 1, "default": 2}
+          }
+        },
+        "enforcement": {
+          "type": "object",
+          "description": "Controls the Bob return contract and honest Review enforcement.",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean", "description": "Require the dispatch return contract and Review evidence.", "default": false}
+          }
+        },
+        "modes": {
+          "type": "object",
+          "description": "Opt-in dispatch modes beyond plain #agent dispatch.",
+          "additionalProperties": false,
+          "properties": {
+            "plan": {"type": "boolean", "description": "Enable plan-mode dispatch.", "default": false},
+            "research": {"type": "boolean", "description": "Enable research-mode dispatch.", "default": false}
+          }
+        },
+        "research": {
+          "type": "object",
+          "description": "Options for #agent_research swarms.",
+          "additionalProperties": false,
+          "properties": {
+            "linker": {"type": "boolean", "description": "Enable a separate linker agent for research reports.", "default": false}
+          }
+        }
+      }
+    }
+  }
+}

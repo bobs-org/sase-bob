@@ -146,3 +146,100 @@ def test_installed_sase_merges_the_plugin_defaults(tmp_path: Path) -> None:
         "research": {"linker": False},
         "issues": [],
     }
+
+
+@pytest.mark.contract
+def test_installed_sase_composes_and_uses_the_plugin_config_schema(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    config_dir = home / ".config" / "sase"
+    config_dir.mkdir(parents=True)
+    (config_dir / "sase.yml").write_text(
+        """bob_sase:
+  public_ok: [sase]
+  routes: {gkeep: sase}
+  dispatch_ok: [sase]
+  private_sources: [health]
+  dispatch: {enabled: true}
+  enforcement: {enabled: true}
+""",
+        encoding="utf-8",
+    )
+    (config_dir / "sase_test.yml").write_text(
+        """bob_sase:
+  routes: {journal: sase}
+  modes: {plan: true}
+""",
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "SASE_HOME": str(tmp_path / "sase-home"),
+        "SASE_DISABLE_PLUGIN_CONFIG": "",
+        "SASE_DISABLE_PLUGINS": "",
+    }
+    code = """
+import json
+from sase.config.edit import ConfigEditOp, plan_config_edit
+from sase.config.inventory import build_config_inventory, load_config_schema
+
+schema = load_config_schema()
+assert "bob_sase" in schema["properties"]
+inventory = build_config_inventory()
+errors = [item for item in inventory.diagnostics if item.severity == "error"]
+assert errors == [], errors
+core_edit = plan_config_edit(
+    inventory, "llm_provider.model_aliases.builtin.medium", "user",
+    ConfigEditOp.set_value("contract-model"), use_chezmoi=False,
+)
+plugin_edit = plan_config_edit(
+    inventory, "bob_sase.bob_bin", "user",
+    ConfigEditOp.set_value("bob-test"), use_chezmoi=False,
+)
+assert core_edit.is_valid, core_edit.diagnostics
+assert plugin_edit.is_valid, plugin_edit.diagnostics
+print(json.dumps({"schema_has_bob_sase": True, "errors": []}))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        check=True,
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env=env,
+    )
+    assert json.loads(proc.stdout.strip().splitlines()[-1]) == {
+        "schema_has_bob_sase": True,
+        "errors": [],
+    }
+
+    schema_path = subprocess.run(
+        ["sase", "path", "config-schema"],
+        check=True,
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env=env,
+    ).stdout.strip()
+    schema = json.loads(Path(schema_path).read_text(encoding="utf-8"))
+    from jsonschema import Draft7Validator
+    from jsonschema.exceptions import ValidationError
+
+    validator = Draft7Validator(schema)
+    validator.validate(
+        {
+            "bob_sase": {
+                "public_ok": ["sase"],
+                "routes": {"gkeep": "sase"},
+                "dispatch_ok": ["sase"],
+                "private_sources": ["health"],
+                "dispatch": {"enabled": True},
+                "enforcement": {"enabled": True},
+            }
+        }
+    )
+    with pytest.raises(ValidationError):
+        validator.validate({"bob_sase": {"unknown": True}})

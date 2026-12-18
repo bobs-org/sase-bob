@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from importlib import resources
 
 import pytest
 import yaml
+from jsonschema import Draft7Validator
+from jsonschema.exceptions import ValidationError
 
 from bob_sase import config as config_mod
 from bob_sase.config import (
@@ -78,6 +81,81 @@ def test_default_config_declares_exactly_the_known_keys() -> None:
     assert tuple(raw["bob_sase"]["enforcement"]) == ENFORCEMENT_KEYS
     assert tuple(raw["bob_sase"]["modes"]) == MODES_KEYS
     assert tuple(raw["bob_sase"]["research"]) == RESEARCH_KEYS
+
+
+def test_packaged_config_schema_matches_the_config_contract() -> None:
+    schema_text = resources.files("bob_sase").joinpath("config.schema.json").read_text()
+    schema = json.loads(schema_text)
+    Draft7Validator.check_schema(schema)
+    bob_schema = schema["properties"]["bob_sase"]
+    properties = bob_schema["properties"]
+    assert set(properties) == set(KNOWN_KEYS)
+    assert set(properties["dispatch"]["properties"]) == set(DISPATCH_KEYS)
+    assert set(properties["enforcement"]["properties"]) == set(ENFORCEMENT_KEYS)
+    assert set(properties["modes"]["properties"]) == set(MODES_KEYS)
+    assert set(properties["research"]["properties"]) == set(RESEARCH_KEYS)
+
+    defaults_text = (
+        resources.files("bob_sase").joinpath("default_config.yml").read_text()
+    )
+    defaults = yaml.safe_load(defaults_text)
+    validator = Draft7Validator(bob_schema)
+    validator.validate(defaults["bob_sase"])
+    validator.validate(
+        {
+            **defaults["bob_sase"],
+            "public_ok": ["sase", "bob-cli"],
+            "routes": {"gkeep": "bob-cli"},
+            "dispatch_ok": ["sase"],
+            "private_sources": ["health"],
+            "dispatch": {**defaults["bob_sase"]["dispatch"], "enabled": True},
+            "enforcement": {"enabled": True},
+            "modes": {"plan": True, "research": False},
+            "research": {"linker": True},
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("typo",), True),
+        (("dispatch", "enabeld"), True),
+        (("bob_bin",), "  "),
+        (("public_ok",), [""]),
+        (("routes",), {"": "sase"}),
+        (("routes",), {"stem": "  "}),
+        (("dispatch", "unreviewed_hold"), 0),
+        (("dispatch", "daily_cap"), -1),
+        (("dispatch", "held_revoke_hours"), 0),
+        (("dispatch", "max_failed_launches"), 0),
+    ],
+)
+def test_config_schema_rejects_invalid_plugin_values(
+    path: tuple[str, ...], value: object
+) -> None:
+    schema = json.loads(
+        resources.files("bob_sase").joinpath("config.schema.json").read_text()
+    )["properties"]["bob_sase"]
+    config: dict[str, object] = {
+        "bob_bin": "bob",
+        "public_ok": [],
+        "routes": {},
+        "dispatch_ok": [],
+        "private_sources": [],
+        "dispatch": dict(INERT_DISPATCH),
+        "enforcement": dict(INERT_ENFORCEMENT),
+        "modes": dict(INERT_MODES),
+        "research": dict(INERT_RESEARCH),
+    }
+    target = config
+    for key in path[:-1]:
+        child = target[key]
+        assert isinstance(child, dict)
+        target = child
+    target[path[-1]] = value
+    with pytest.raises(ValidationError):
+        Draft7Validator(schema).validate(config)
 
 
 def test_custom_values() -> None:

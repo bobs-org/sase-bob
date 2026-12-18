@@ -94,7 +94,9 @@ JSON shapes.
 ## Configuration
 
 Defaults ship in [`src/bob_sase/default_config.yml`](src/bob_sase/default_config.yml)
-through the `sase_config` entry point. Override them in `~/.config/sase/sase.yml`:
+through the `sase_config` entry point. The package also ships
+`src/bob_sase/config.schema.json` for SASE config validation, Config Center browsing,
+and YAML LSP completion. Override the defaults in `~/.config/sase/sase.yml`:
 
 ```yaml
 bob_sase:
