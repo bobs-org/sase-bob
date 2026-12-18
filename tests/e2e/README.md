@@ -131,3 +131,27 @@ SASE_RUST_CORE_PATH=<sase-core-checkout> \
 just e2e tests/e2e/test_real_sase_plans.py
 ```
 
+The routes proofs (`E2E_DRIVER_MODE=routes`) run mounted `sase bob preview`
+and `sase bob area-check` through the source venv CLI against debug Bob and
+real SASE inventory in the enforced mixed sandbox with research sidecars and a
+routes-local `agents` sidecar, so every output store resolves through its own
+slug. The `preview_parity` scenario compares `preview --note PATH --line N`
+against `preview --task LOCATOR` on the corresponding real locator for every
+mode and both projects, proves the vault bytes are unchanged, and checks the
+exact route, project, visibility, tag, size, and eligibility fields against
+subsequent dispatch. The `preview_refusals` scenario checks disabled modes,
+an unknown required store, and a blocked (`[?]`) task against matching
+in-process refusals with no unintended delegation. The `area_check_clean`
+scenario requires exit 0 with five private stores and `sentinels_clean` for
+`Body Lab`, while `area_check_matrix` varies each store through public and
+unknown against a primed private cache (plus attachments absent, private, and
+public), asserting fresh `gh` queries, the failing store, and no sentinel
+bytes in the output. Run just the routes cases with the following command.
+
+```bash
+BOB_E2E_BIN=<bob-cli-checkout>/target/debug/bob \
+SASE_PYTHON_PATH=<sase-source-checkout> \
+SASE_RUST_CORE_PATH=<sase-core-checkout> \
+just e2e tests/e2e/test_real_sase_routes.py
+```
+
