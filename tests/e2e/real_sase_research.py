@@ -46,6 +46,7 @@ from e2e.real_sase_completion import (
 from e2e.real_sase_sandbox import (
     BODY_KEY,
     BODY_SLUG,
+    SASE_DISPLAY,
     SASE_KEY,
     SASE_SLUG,
     MixedSaseWorld,
@@ -191,7 +192,11 @@ os.execvp(verb, [verb, bare])
     return ssh_shim
 
 
-def setup_research_sidecars(mixed: MixedSaseWorld) -> dict[str, dict[str, Path]]:
+def setup_research_sidecars(
+    mixed: MixedSaseWorld,
+    *,
+    capture_command: str | None = None,
+) -> dict[str, dict[str, Path]]:
     """Materialize local bare + cloned plans/beads/research sidecars in sandbox."""
     from sase.bead.config import get_default_config
     from sase.core import bead_mutation_facade as rust_beads
@@ -256,7 +261,14 @@ def setup_research_sidecars(mixed: MixedSaseWorld) -> dict[str, dict[str, Path]]
             "      research:\n"
             "        description: Durable SASE research reports.\n"
             "        ref:\n"
-            "          use: sase-research-artifacts@research\n",
+            "          use: sase-research-artifacts@research\n"
+            + (
+                "file_hooks:\n"
+                "  - use: sase-research-artifacts@research-highlights\n"
+                f"    command: {json.dumps(capture_command)}\n"
+                if capture_command is not None and key == SASE_KEY
+                else ""
+            ),
             encoding="utf-8",
         )
 
@@ -1145,6 +1157,8 @@ def run_delivery_scenario(
     *,
     authority: Literal["approved", "gate"],
     linker: bool,
+    capture_script: Path | None = None,
+    capture_url_result: str = "failure",
 ) -> tuple[dict[str, Any], MixedSaseWorld]:
     """Run one end-to-end research delivery scenario in an isolated world."""
     from sase.agent.host_completion import lookup_research_clan
@@ -1152,7 +1166,19 @@ def run_delivery_scenario(
     mixed = MixedSaseWorld(world_root, bob_bin)
     mixed.setup_mixed(enforcement=True)
     mixed.set_research_linker(linker, enforcement=True)
-    sidecars = setup_research_sidecars(mixed)
+    capture_proof = None
+    if capture_script is not None:
+        from e2e.real_sase_capture import ResearchCaptureProof
+
+        capture_proof = ResearchCaptureProof(
+            mixed,
+            script=capture_script,
+            url_result=capture_url_result,
+        )
+    sidecars = setup_research_sidecars(
+        mixed,
+        capture_command=(capture_proof.command if capture_proof is not None else None),
+    )
 
     dispatched = _dispatch_research_request(
         mixed,
@@ -1282,6 +1308,14 @@ def run_delivery_scenario(
     ).strip("_")
     topic = f"{safe_slug}_cache"
     published: list[dict[str, Any]] = []
+    if capture_proof is not None:
+        capture_proof.add_researcher_draft(
+            checkout=sidecars[SASE_KEY]["research"],
+            project_file=proj_file,
+            workspace_dir=ws_dir,
+            topic=topic,
+            clan=clan,
+        )
 
     if not linker:
         lead_pub = _publish_and_register_report(
@@ -1295,6 +1329,13 @@ def run_delivery_scenario(
             bead_id=bead_id,
         )
         published.append(lead_pub)
+        if capture_proof is not None:
+            capture_proof.capture_published_report(
+                published=lead_pub,
+                project_file=proj_file,
+                workspace_dir=ws_dir,
+                expected_match=True,
+            )
         canonical_pub = lead_pub
         materialize_clan_member(
             mixed,
@@ -1325,6 +1366,13 @@ def run_delivery_scenario(
             expect_canonical=False,
         )
         published.append(lead_pub)
+        if capture_proof is not None:
+            capture_proof.capture_published_report(
+                published=lead_pub,
+                project_file=proj_file,
+                workspace_dir=ws_dir,
+                expected_match=False,
+            )
         if lead_pub["canonical_match"]:
             raise AssertionError(
                 f"__final.md unexpectedly flagged canonical: {lead_pub}"
@@ -1378,6 +1426,13 @@ def run_delivery_scenario(
             bead_id=None,
         )
         published.append(linker_pub)
+        if capture_proof is not None:
+            capture_proof.capture_published_report(
+                published=linker_pub,
+                project_file=proj_file,
+                workspace_dir=ws_dir,
+                expected_match=True,
+            )
         canonical_pub = linker_pub
         materialize_clan_member(
             mixed,
@@ -1440,6 +1495,18 @@ def run_delivery_scenario(
     if trips["active"] or trips["total_count"] > 0:
         raise AssertionError(f"unexpected trip history: {trips}")
 
+    capture_report = (
+        capture_proof.report(
+            mixed=mixed,
+            linker=linker,
+            lead_name=lead_name,
+            bead_id=bead_id,
+            canonical_report_artifact=explicit_id,
+        )
+        if capture_proof is not None
+        else None
+    )
+
     mixed.assert_paths_isolated()
     return (
         {
@@ -1462,6 +1529,7 @@ def run_delivery_scenario(
                 "evidence_items": list(bob_final.evidence_items),
             },
             "trips": trips,
+            "capture": capture_report,
             "sidecars": {
                 k: {r: str(p) for r, p in v.items()} for k, v in sidecars.items()
             },

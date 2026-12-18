@@ -94,3 +94,17 @@ SASE_PYTHON_PATH=<sase-source-checkout> \
 SASE_RUST_CORE_PATH=<sase-core-checkout> \
 just e2e tests/e2e/test_real_sase_research.py
 ```
+
+The capture proof (`E2E_DRIVER_MODE=capture`) adds the installed
+`research-highlights` hook and runs the read-only chezmoi capture script against
+synthetic research commits. It uses debug Bob in an isolated vault and a local
+`sase agent url` responder for controlled HTTPS success and lookup failure. Open
+chezmoi with `/sase_repo` to get the capture script path, then run:
+
+```bash
+BOB_E2E_BIN=<bob-cli-checkout>/target/debug/bob \
+BOB_E2E_RESEARCH_CAPTURE=<chezmoi-checkout>/home/bin/executable_bob_research_capture \
+SASE_PYTHON_PATH=<sase-source-checkout> \
+SASE_RUST_CORE_PATH=<sase-core-checkout> \
+just e2e tests/e2e/test_real_sase_capture.py
+```
