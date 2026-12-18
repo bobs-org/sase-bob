@@ -46,18 +46,20 @@ def test_routes_preview_parity_matches_dispatch(
         "gh_e2e-org__body-lab",
         "gh_e2e-org__sase-lab",
     }
-    for project_key, case in report["parity"].items():
+    for _project_key, case in report["parity"].items():
         assert set(case["modes"]) == {"direct", "plan", "research"}
-        for mode, row in case["modes"].items():
+        for _mode, row in case["modes"].items():
             assert row["eligible"] is True
             assert row["locator"]
         assert case["vault_files"] > 0
-    assert report["parity"]["gh_e2e-org__body-lab"]["modes"]["direct"][
-        "visibility"
-    ] == "private"
-    assert report["parity"]["gh_e2e-org__sase-lab"]["modes"]["direct"][
-        "visibility"
-    ] == "public"
+    assert (
+        report["parity"]["gh_e2e-org__body-lab"]["modes"]["direct"]["visibility"]
+        == "private"
+    )
+    assert (
+        report["parity"]["gh_e2e-org__sase-lab"]["modes"]["direct"]["visibility"]
+        == "public"
+    )
     dispatched = report["dispatched"]
     assert set(dispatched) == {"gh_e2e-org__body-lab", "gh_e2e-org__sase-lab"}
     for info in dispatched.values():
@@ -126,7 +128,7 @@ def test_routes_area_check_matrix_fails_each_store_closed(
         for value in ("public", "unknown")
     }
     for key, row in stores.items():
-        store, _, value = key.partition("=")
+        _store, _, value = key.partition("=")
         assert row["visibility"] == value, key
         assert row["fresh_queries"] > 0, key
     assert report["attachments"]["absent"] == {"present": False, "ok": True}

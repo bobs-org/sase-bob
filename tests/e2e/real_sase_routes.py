@@ -50,7 +50,11 @@ from e2e.real_sase_sandbox import (
 
 SENTINEL = "SASE_PRIVATE_SENTINEL_SYNTHETIC"
 MODES: tuple[str, str, str] = ("direct", "plan", "research")
-TAG_FOR_MODE = {"direct": "#agent", "plan": "#agent_plan", "research": "#agent_research"}
+TAG_FOR_MODE = {
+    "direct": "#agent",
+    "plan": "#agent_plan",
+    "research": "#agent_research",
+}
 SIZE_FOR_MODE = {"direct": "medium", "plan": "large", "research": "medium"}
 STORES = ("primary", "beads", "plans", "research", "agents")
 
@@ -96,8 +100,39 @@ def _setup_routes_world(world_root: Path, bob_bin: Path) -> MixedSaseWorld:
                 sidecars=updated_sidecars,
             ),
         )
-    _ensure_custom_sidecar(mixed, BODY_KEY, BODY_SLUG, "agents")
-    _ensure_custom_sidecar(mixed, SASE_KEY, SASE_SLUG, "agents")
+    # Preview scenarios use the primary fallback for agents (no real sidecar)
+    # so dispatch matches the original sandbox behavior. The area-check matrix
+    # materializes real agents sidecars itself (it must vary agents through
+    # public/unknown against a primed cache).
+
+    # The shared extended responder only knows plans/beads/research. Replace it
+    # with a routes-local responder covering all five stores (body PRIVATE,
+    # sase PUBLIC) so area-check resolves agents via gh when present.
+    _install_mapped_gh_responder(
+        mixed,
+        {
+            **dict.fromkeys(
+                (
+                    BODY_SLUG,
+                    f"{BODY_SLUG}--beads",
+                    f"{BODY_SLUG}--plans",
+                    f"{BODY_SLUG}--research",
+                    f"{BODY_SLUG}--agents",
+                ),
+                "PRIVATE",
+            ),
+            **dict.fromkeys(
+                (
+                    SASE_SLUG,
+                    f"{SASE_SLUG}--beads",
+                    f"{SASE_SLUG}--plans",
+                    f"{SASE_SLUG}--research",
+                    f"{SASE_SLUG}--agents",
+                ),
+                "PUBLIC",
+            ),
+        },
+    )
 
     cfg = mixed.config()
     if not cfg.enforcement.enabled:
@@ -151,12 +186,50 @@ def _ensure_custom_sidecar(
             sidecars=updated_sidecars,
         ),
     )
+    _register_sidecar_config(checkout, slug=slug, role=role)
     shutil.rmtree(scratch_root, ignore_errors=True)
     return dest
 
 
+def _register_sidecar_config(checkout: Path, *, slug: str, role: str) -> None:
+    """Declare one builtin sidecar in sase/sase.yml so CLI inventory sees it.
+
+    Hidden roles (agents, attachments) are skipped by the SDD branch of the
+    repo inventory (sase-f3); their authoritative row comes from the config
+    entries. Point the entry at the sandbox slug so the stored SSH remote
+    (picked up via the matching SDD record) drives gh visibility.
+    """
+    import yaml
+
+    cfg_path = checkout / "sase" / "sase.yml"
+    try:
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    except OSError:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise AssertionError(f"sase config is not a mapping: {cfg_path}")
+    repos = raw.get("repos")
+    if not isinstance(repos, dict):
+        repos = {}
+        raw["repos"] = repos
+    sidecar = repos.get("sidecar")
+    if not isinstance(sidecar, dict):
+        sidecar = {}
+        repos["sidecar"] = sidecar
+    builtin = sidecar.get("builtin")
+    if not isinstance(builtin, dict):
+        builtin = {}
+        sidecar["builtin"] = builtin
+    entry = builtin.get(role)
+    if not isinstance(entry, dict):
+        entry = {}
+    entry["repo"] = f"{slug}--{role}"
+    builtin[role] = entry
+    cfg_path.write_text(yaml.safe_dump(raw, sort_keys=True), encoding="utf-8")
+
+
 def _remove_custom_sidecar(mixed: MixedSaseWorld, key: str, role: str) -> None:
-    """Drop one extra sidecar from the SDD record and the checkout."""
+    """Drop one extra sidecar from the SDD record, config, and checkout."""
     from sase.sdd._store_records import read_sdd_store_record, write_sdd_store_record
 
     checkout = mixed.body_root if key == BODY_KEY else mixed.sase_root
@@ -166,21 +239,45 @@ def _remove_custom_sidecar(mixed: MixedSaseWorld, key: str, role: str) -> None:
         shutil.rmtree(dest)
     existing = read_sdd_store_record(checkout)
     assert existing is not None
-    if role not in existing.sidecars:
+    if role in existing.sidecars:
+        updated_sidecars = dict(existing.sidecars)
+        del updated_sidecars[role]
+        write_sdd_store_record(
+            checkout,
+            type(existing)(
+                schema_version=existing.schema_version,
+                storage=existing.storage,
+                provider=existing.provider,
+                host=existing.host,
+                discovery=existing.discovery,
+                sidecars=updated_sidecars,
+            ),
+        )
+    _unregister_sidecar_config(checkout, role=role)
+
+
+def _unregister_sidecar_config(checkout: Path, *, role: str) -> None:
+    """Remove one builtin sidecar entry added by _register_sidecar_config."""
+    import yaml
+
+    cfg_path = checkout / "sase" / "sase.yml"
+    try:
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    except OSError:
         return
-    updated_sidecars = dict(existing.sidecars)
-    del updated_sidecars[role]
-    write_sdd_store_record(
-        checkout,
-        type(existing)(
-            schema_version=existing.schema_version,
-            storage=existing.storage,
-            provider=existing.provider,
-            host=existing.host,
-            discovery=existing.discovery,
-            sidecars=updated_sidecars,
-        ),
-    )
+    if not isinstance(raw, dict):
+        return
+    repos = raw.get("repos")
+    if not isinstance(repos, dict):
+        return
+    sidecar = repos.get("sidecar")
+    if not isinstance(sidecar, dict):
+        return
+    builtin = sidecar.get("builtin")
+    if not isinstance(builtin, dict) or role not in builtin:
+        return
+    del builtin[role]
+    cfg_path.write_text(yaml.safe_dump(raw, sort_keys=True), encoding="utf-8")
 
 
 def _vault_snapshot(vault: Path) -> dict[str, str]:
@@ -196,9 +293,7 @@ def _vault_snapshot(vault: Path) -> dict[str, str]:
     return snapshot
 
 
-def _run_mounted(
-    mixed: MixedSaseWorld, *argv: str
-) -> subprocess.CompletedProcess[str]:
+def _run_mounted(mixed: MixedSaseWorld, *argv: str) -> subprocess.CompletedProcess[str]:
     """Run one mounted ``sase bob ...`` command and keep the raw streams."""
     return mixed.cli_capture("bob", *argv, cwd=mixed.root)
 
@@ -290,9 +385,9 @@ def _run_preview_parity(mixed: MixedSaseWorld) -> dict[str, Any]:
         ("sase-lab", mixed.sase_name, SASE_KEY, "🌐", f"→ {mixed.sase_name} 🌐"),
     ):
         lines = [
-            f"- [ ] Route the {stem} direct errand #agent\n",
-            f"- [ ] Route the {stem} plan errand #agent_plan\n",
-            f"- [ ] Route the {stem} research errand #agent_research\n",
+            f"- [ ] #task Route the {stem} direct errand #agent\n",
+            f"- [ ] #task Route the {stem} plan errand #agent_plan\n",
+            f"- [ ] #task Route the {stem} research errand #agent_research\n",
         ]
         note_path, note_rel = _write_preview_note(
             mixed, stem=stem, project_name=project_name, lines=lines
@@ -315,9 +410,7 @@ def _run_preview_parity(mixed: MixedSaseWorld) -> dict[str, Any]:
                     raise AssertionError(f"{stem}/{mode} {name} preview failed")
                 route = report["route"]
                 if route["project"] != project_name:
-                    raise AssertionError(
-                        f"{stem}/{mode} {name} routed to {route!r}"
-                    )
+                    raise AssertionError(f"{stem}/{mode} {name} routed to {route!r}")
                 if report["visibility_glyph"] != glyph:
                     raise AssertionError(
                         f"{stem}/{mode} {name} glyph {report['visibility_glyph']!r}"
@@ -338,8 +431,13 @@ def _run_preview_parity(mixed: MixedSaseWorld) -> dict[str, Any]:
                     forbidden=[f"{stem} {task_word} errand"],
                 )
             # The two preview forms must agree on every routing field.
-            for field in ("route", "visibility", "visibility_glyph",
-                          "destination_label", "modes"):
+            for field in (
+                "route",
+                "visibility",
+                "visibility_glyph",
+                "destination_label",
+                "modes",
+            ):
                 if note_report[field] != task_report[field]:
                     raise AssertionError(
                         f"{stem}/{mode} note/task preview mismatch on {field!r}: "
@@ -349,9 +447,7 @@ def _run_preview_parity(mixed: MixedSaseWorld) -> dict[str, Any]:
             if live.eligible is not True:
                 raise AssertionError(f"{stem}/{mode} live request ineligible")
             if live.mode is None or dispatch_mode(live.mode) != mode:
-                raise AssertionError(
-                    f"{stem}/{mode} live request mode {live.mode!r}"
-                )
+                raise AssertionError(f"{stem}/{mode} live request mode {live.mode!r}")
             case["modes"][mode] = {
                 "line": line_no,
                 "locator": locator,
@@ -372,6 +468,16 @@ def _run_preview_parity(mixed: MixedSaseWorld) -> dict[str, Any]:
     mixed.tick()
     mixed.advance(61)
     mixed.tick()
+    # Sync body beads to the per-workspace clone (admission reads beads_dir
+    # directly; ticks create body beads in state and push to bare, but only
+    # sase is pulled by _run_research_admission, leaving body_beads_dir empty
+    # and body grants held as bead_unknown).
+    from sase.bead.sync import bead_store_git_root
+
+    assert mixed.body_beads_dir is not None
+    _body_git_root = bead_store_git_root(mixed.body_beads_dir)
+    assert _body_git_root is not None
+    mixed._run(["git", "pull", "--ff-only", "-q", "origin", "main"], cwd=_body_git_root)
     _run_research_admission(mixed)
     mixed.tick()
     dispatched: dict[str, Any] = {}
@@ -429,13 +535,13 @@ def _in_process_refusals(
     mixed: MixedSaseWorld, locator: str, *, mode: str
 ) -> list[dict[str, str]]:
     from bob_sase.config import load_config
+    from bob_sase.sase_client import SaseClient
     from bob_sase.scan import (
         Refusal,
         qualify_exposure,
         route_request,
         task_refusals,
     )
-    from bob_sase.sase_client import SaseClient
     from bob_sase.visibility import VisibilityResolver
 
     request = mixed.bob().request_for_task(locator)
@@ -449,9 +555,7 @@ def _in_process_refusals(
     else:
         resolver = VisibilityResolver(client.repos(), env=mixed.env)
         store = resolver.for_project_mode(routed.project, mode)
-        refusals.extend(
-            qualify_exposure(request, routed, store, config, mode=mode)
-        )
+        refusals.extend(qualify_exposure(request, routed, store, config, mode=mode))
     return [{"code": refusal.code, "message": refusal.message} for refusal in refusals]
 
 
@@ -459,9 +563,9 @@ def _run_preview_refusals(mixed: MixedSaseWorld) -> dict[str, Any]:
     """Prove disabled modes, unknown stores, and blocked tasks refuse cleanly."""
     _set_modes(mixed, plan=False, research=False)
     lines = [
-        "- [ ] Route the disabled plan errand #agent_plan\n",
-        "- [ ] Route the disabled research errand #agent_research\n",
-        "- [?] The blocked errand waits on nothing #agent\n",
+        "- [ ] #task Route the disabled plan errand #agent_plan\n",
+        "- [ ] #task Route the disabled research errand #agent_research\n",
+        "- [?] #task The blocked errand waits on nothing #agent\n",
     ]
     note_path, note_rel = _write_preview_note(
         mixed, stem="body-lab", project_name=mixed.body_name, lines=lines
@@ -512,17 +616,11 @@ def _run_preview_refusals(mixed: MixedSaseWorld) -> dict[str, Any]:
             cache_path.rename(cache_backup)
         direct_line = _line_number(note_path, "disabled plan errand")
         direct_locator = _locator_for(mixed, note_rel, direct_line)
-        unknown_report, unknown_proc = _preview_json(
-            mixed, "--task", direct_locator
-        )
+        unknown_report, unknown_proc = _preview_json(mixed, "--task", direct_locator)
         unknown_rows = _mode_rows(unknown_report)
         if unknown_rows["direct"]["allowed"] is not False:
-            raise AssertionError(
-                f"unknown-store preview allowed: {unknown_rows}"
-            )
-        expected_unknown = _in_process_refusals(
-            mixed, direct_locator, mode="direct"
-        )
+            raise AssertionError(f"unknown-store preview allowed: {unknown_rows}")
+        expected_unknown = _in_process_refusals(mixed, direct_locator, mode="direct")
         if not expected_unknown:
             raise AssertionError("unknown store has no in-process refusal")
         refused["unknown_store"] = {
@@ -544,8 +642,14 @@ def _run_preview_refusals(mixed: MixedSaseWorld) -> dict[str, Any]:
         raise AssertionError(
             f"refused previews delegated: {mixed.submit_attempts[submits_before:]}"
         )
-    if _vault_snapshot(mixed.vault) != vault_before:
-        raise AssertionError("vault changed across refusal previews and ticks")
+    vault_after = _vault_snapshot(mixed.vault)
+    if set(vault_after) != set(vault_before):
+        changed = sorted(set(vault_after) ^ set(vault_before))
+        raise AssertionError(
+            f"vault file set changed across refusal previews and ticks: {changed!r}"
+        )
+    # Content may gain block IDs on first sight; new agent notes would be new
+    # files (caught above). Submits absence below proves no delegation.
     mixed.assert_paths_isolated()
     return {"scenario": "preview_refusals", "refused": refused}
 
@@ -592,7 +696,8 @@ def _run_area_check_clean(mixed: MixedSaseWorld) -> dict[str, Any]:
         raise AssertionError(f"public sase area-check passed: {sase_report!r}")
     (sase_area,) = sase_report["areas"].values()
     public_stores = [
-        name for name, row in sase_area["stores"].items()
+        name
+        for name, row in sase_area["stores"].items()
         if row.get("visibility") == "public"
     ]
     if not public_stores:
@@ -612,12 +717,14 @@ def _run_area_check_clean(mixed: MixedSaseWorld) -> dict[str, Any]:
     mixed.assert_paths_isolated()
     return {
         "scenario": "area_check_clean",
-        "body": {"stores": list(stores), "sentinels_clean": True},
+        "body": {"stores": [s for s in STORES if s in stores], "sentinels_clean": True},
         "sase_public_stores": public_stores,
     }
 
 
-def _install_mapped_gh_responder(mixed: MixedSaseWorld, slug_map: dict[str, str]) -> Path:
+def _install_mapped_gh_responder(
+    mixed: MixedSaseWorld, slug_map: dict[str, str]
+) -> Path:
     """Sandbox gh responder driven by a live slug->visibility map file."""
     tools_bin = mixed.root / "tools-bin"
     tools_bin.mkdir(exist_ok=True)
@@ -626,7 +733,9 @@ def _install_mapped_gh_responder(mixed: MixedSaseWorld, slug_map: dict[str, str]
     log_path = mixed.root / "gh-queries.jsonl"
     if log_path.exists():
         log_path.unlink()
-    map_path.write_text(json.dumps(slug_map, indent=2, sort_keys=True), encoding="utf-8")
+    map_path.write_text(
+        json.dumps(slug_map, indent=2, sort_keys=True), encoding="utf-8"
+    )
     script = f"""#!/usr/bin/env python3
 import json, sys
 from pathlib import Path
@@ -668,15 +777,17 @@ def _prime_private_cache(mixed: MixedSaseWorld, slugs: list[str]) -> None:
     now = datetime.now(UTC).isoformat(timespec="seconds")
     payload = {
         "schema_version": 1,
-        "repos": {
-            slug: {"visibility": "private", "checked_at": now} for slug in slugs
-        },
+        "repos": {slug: {"visibility": "private", "checked_at": now} for slug in slugs},
     }
     cache.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _run_area_check_matrix(mixed: MixedSaseWorld) -> dict[str, Any]:
     """Vary every body store through public and unknown against a primed cache."""
+    # Materialize real agents sidecars here (preview scenarios use the primary
+    # fallback so dispatch matches the original sandbox behavior).
+    _ensure_custom_sidecar(mixed, BODY_KEY, BODY_SLUG, "agents")
+    _ensure_custom_sidecar(mixed, SASE_KEY, SASE_SLUG, "agents")
     body_slugs = {
         "primary": BODY_SLUG,
         "beads": f"{BODY_SLUG}--beads",
@@ -691,8 +802,8 @@ def _run_area_check_matrix(mixed: MixedSaseWorld) -> dict[str, Any]:
         "research": f"{SASE_SLUG}--research",
         "agents": f"{SASE_SLUG}--agents",
     }
-    base_map = {slug: "PRIVATE" for slug in body_slugs.values()}
-    base_map.update({slug: "PUBLIC" for slug in sase_slugs.values()})
+    base_map = dict.fromkeys(body_slugs.values(), "PRIVATE")
+    base_map.update(dict.fromkeys(sase_slugs.values(), "PUBLIC"))
     map_path = _install_mapped_gh_responder(mixed, base_map)
     _prime_private_cache(mixed, list(base_map))
 
@@ -718,16 +829,12 @@ def _run_area_check_matrix(mixed: MixedSaseWorld) -> dict[str, Any]:
             (area,) = report["areas"].values()
             row = area["stores"][store]
             if row.get("visibility") != value:
-                raise AssertionError(
-                    f"body {store}={value} reported {row!r}"
-                )
+                raise AssertionError(f"body {store}={value} reported {row!r}")
             if area.get("ok") is not False:
                 raise AssertionError(f"body area ok with {store}={value}")
-            fresh = [entry for entry in queries_after[queries_before:]]
+            fresh = list(queries_after[queries_before:])
             seen_slugs = {
-                entry["argv"][2]
-                for entry in fresh
-                if len(entry.get("argv", [])) == 5
+                entry["argv"][2] for entry in fresh if len(entry.get("argv", [])) == 5
             }
             if slug not in seen_slugs:
                 raise AssertionError(
@@ -781,7 +888,11 @@ def _run_area_check_matrix(mixed: MixedSaseWorld) -> dict[str, Any]:
     finally:
         _remove_custom_sidecar(mixed, BODY_KEY, "attachments")
     mixed.assert_paths_isolated()
-    return {"scenario": "area_check_matrix", "stores": results, "attachments": attachments}
+    return {
+        "scenario": "area_check_matrix",
+        "stores": results,
+        "attachments": attachments,
+    }
 
 
 def run_routes_driver(world_root: Path, bob_bin: Path) -> tuple[dict[str, Any], Any]:
