@@ -8,6 +8,7 @@ import shlex
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 
 class ResearchCaptureProof:
@@ -35,6 +36,9 @@ class ResearchCaptureProof:
         self.mixed = mixed
         self.script = script.resolve()
         self.url_result = url_result
+        # An empty library gives Bob's real unknown_reference response. A missing
+        # ref directory is a configuration error, even on the first capture.
+        (mixed.vault / "ref").mkdir(exist_ok=True)
         self.capture_bin = mixed.root / "capture-bin"
         self.capture_bin.mkdir(parents=True, exist_ok=True)
         self.bob_log = mixed.root / "capture-bob-calls.jsonl"
@@ -47,6 +51,8 @@ class ResearchCaptureProof:
         if not python_link.exists():
             python_link.symlink_to(Path(sys.executable).resolve())
 
+        # Use debug Bob for lookup and flag discovery. Record the actual create
+        # request at the renderer boundary so this never launches PDF tooling.
         bob_wrapper = self.capture_bin / "bob"
         bob_wrapper.write_text(
             f"#!{sys.executable}\n"
@@ -57,7 +63,10 @@ class ResearchCaptureProof:
             "args = sys.argv[1:]\n"
             "with log.open('a', encoding='utf-8') as stream:\n"
             "    stream.write(json.dumps({'argv': args}) + '\\n')\n"
-            "os.execv(real, [real, *args])\n",
+            "if args == ['ref', 'create', '--help'] or args[:2] == ['ref', 'show']:\n"
+            "    os.execv(real, [real, *args])\n"
+            "if args[:2] != ['ref', 'create']:\n"
+            "    raise SystemExit('unexpected Bob hook invocation')\n",
             encoding="utf-8",
         )
         bob_wrapper.chmod(0o755)
@@ -157,6 +166,7 @@ class ResearchCaptureProof:
         try:
             assert self.mixed.sase_root is not None
             os.chdir(self.mixed.sase_root)
+            spawn = Mock()
             result = produce_commit_file_hooks(
                 repo_root=checkout,
                 commit_sha=commit_sha,
@@ -166,23 +176,25 @@ class ResearchCaptureProof:
                 workspace_dir=workspace_dir,
                 producer="commit",
                 # Persist the batch, then run it deterministically below.
-                popen=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
+                popen=spawn,
             )
             from e2e.real_sase_sandbox import SASE_DISPLAY
 
             if result.project != SASE_DISPLAY or result.sidecar_role != "research":
                 raise AssertionError(f"wrong capture context: {result}")
+            if len(result.events) != 1:
+                raise AssertionError(f"expected one commit ADD: {result}")
+            event = result.events[0]
+            if event.get("op") != "ADD" or event.get("rel_path") != expected_path:
+                raise AssertionError(f"wrong commit ADD event: {event}")
             if expected_match:
                 if result.outcome != "batch_dispatched":
                     raise AssertionError(f"canonical report did not dispatch: {result}")
                 if result.matched_hook_names != ("research-highlights",):
                     raise AssertionError(f"unexpected hook matches: {result}")
-                if len(result.events) != 1:
-                    raise AssertionError(f"expected one canonical ADD: {result.events}")
-                event = result.events[0]
-                if event.get("op") != "ADD" or event.get("rel_path") != expected_path:
-                    raise AssertionError(f"wrong canonical ADD event: {event}")
+                spawn.assert_called_once()
             else:
+                spawn.assert_not_called()
                 if result.outcome != "no_match" or result.matched_hook_names:
                     raise AssertionError(f"excluded commit matched a hook: {result}")
                 if result.batch_path is not None:
@@ -210,8 +222,10 @@ class ResearchCaptureProof:
                 or run.get("rel_path") != expected_path
                 or run.get("op") != "ADD"
                 or run.get("hook_name") != "research-highlights"
+                or run.get("source_layer") != "user"
+                or run.get("command") != self.command
             ):
-                raise AssertionError(f"capture batch lost publisher identity: {run}")
+                raise AssertionError(f"unexpected capture batch: {run}")
 
             replay = reconcile_commit_file_hooks(
                 repo_root=checkout,
@@ -220,7 +234,9 @@ class ResearchCaptureProof:
                 sidecar_role="research",
                 agent_name=agent_name,
                 workspace_dir=workspace_dir,
+                popen=spawn,
             )
+            spawn.assert_called_once()
             if (
                 replay.outcome != "batch_already_present"
                 or replay.batch_path != result.batch_path
@@ -267,11 +283,12 @@ class ResearchCaptureProof:
                 raise AssertionError("capture script did not probe debug Bob help")
             entry = {
                 "commit_sha": commit_sha,
-                "agent_name": agent_name,
-                "rel_path": expected_path,
+                "agent_name": run["agent_name"],
+                "agent_url": run["agent_url"],
+                "rel_path": run["rel_path"],
                 "outcome": result.outcome,
-                "matched_adds": 1,
-                "captures": 1,
+                "matched_adds": len(runs),
+                "captures": len(creates),
                 "batch_id": result.batch_id,
                 "replay_outcome": replay.outcome,
                 "execute_exit": final_run.get("exit_code"),
@@ -389,9 +406,7 @@ class ResearchCaptureProof:
             "url_result": self.url_result,
             "bob_calls": self._bob_calls(),
             "sase_calls": url_calls,
-            "canonical_publisher": (
-                f"{lead_name.rsplit('.', 1)[0]}.linker" if linker else lead_name
-            ),
+            "canonical_publisher": successful[0]["agent_name"],
             "agent_note_report_identity": note.report_artifact,
         }
 

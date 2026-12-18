@@ -6,12 +6,14 @@ lane runs source SASE, the matching `sase-core` binding, this `sase-bob`
 checkout, and the debug Bob binary. It never falls back to a `bob` found on
 `PATH`.
 
-Open the SASE, `sase-core`, and `bob-cli` checkouts through `/sase_repo`. From
-this `sase-bob` checkout, install the source environment and build Bob:
+Open the SASE, `sase-core`, `bob-cli`, `sase-research-artifacts`, and `chezmoi`
+checkouts through `/sase_repo`. From this `sase-bob` checkout, install the source
+environment and the research provider.
 
 ```bash
 SASE_PYTHON_PATH=<sase-source-checkout> \
 SASE_RUST_CORE_PATH=<sase-core-checkout> just install-venv
+uv pip install --python .venv/bin/python --no-deps <sase-research-artifacts-checkout>
 ```
 
 ```bash
@@ -19,10 +21,12 @@ SASE_RUST_CORE_PATH=<sase-core-checkout> just install-venv
 cargo build --locked --bin bob
 ```
 
-Then run the suite here, using the absolute debug executable path:
+Then run the suite here, using the absolute debug executable path. If
+`CARGO_TARGET_DIR` is set, use `$CARGO_TARGET_DIR/debug/bob` for `BOB_E2E_BIN`.
 
 ```bash
 BOB_E2E_BIN=<bob-cli-checkout>/target/debug/bob \
+BOB_E2E_RESEARCH_CAPTURE=<chezmoi-checkout>/home/bin/executable_bob_research_capture \
 SASE_PYTHON_PATH=<sase-source-checkout> \
 SASE_RUST_CORE_PATH=<sase-core-checkout> just e2e
 ```
@@ -95,11 +99,13 @@ SASE_RUST_CORE_PATH=<sase-core-checkout> \
 just e2e tests/e2e/test_real_sase_research.py
 ```
 
-The capture proof (`E2E_DRIVER_MODE=capture`) adds the installed
-`research-highlights` hook and runs the read-only chezmoi capture script against
-synthetic research commits. It uses debug Bob in an isolated vault and a local
-`sase agent url` responder for controlled HTTPS success and lookup failure. Open
-chezmoi with `/sase_repo` to get the capture script path, then run:
+The capture proof (`E2E_DRIVER_MODE=capture`) loads the installed
+`research-highlights` hook from the sandbox user's config, as chezmoi does.
+The real capture script runs against synthetic commits. Debug Bob handles
+`ref show` and `ref create --help` in an isolated vault. A wrapper records the
+create request without rendering a PDF. A local `sase agent url` responder
+controls HTTPS success and lookup failure. Run just the capture cases with
+the following command.
 
 ```bash
 BOB_E2E_BIN=<bob-cli-checkout>/target/debug/bob \

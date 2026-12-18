@@ -193,8 +193,6 @@ os.execvp(verb, [verb, bare])
 
 def setup_research_sidecars(
     mixed: MixedSaseWorld,
-    *,
-    capture_command: str | None = None,
 ) -> dict[str, dict[str, Path]]:
     """Materialize local bare + cloned plans/beads/research sidecars in sandbox."""
     from sase.bead.config import get_default_config
@@ -260,14 +258,7 @@ def setup_research_sidecars(
             "      research:\n"
             "        description: Durable SASE research reports.\n"
             "        ref:\n"
-            "          use: sase-research-artifacts@research\n"
-            + (
-                "file_hooks:\n"
-                "  - use: sase-research-artifacts@research-highlights\n"
-                f"    command: {json.dumps(capture_command)}\n"
-                if capture_command is not None and key == SASE_KEY
-                else ""
-            ),
+            "          use: sase-research-artifacts@research\n",
             encoding="utf-8",
         )
 
@@ -876,6 +867,10 @@ def _exercise_work_research(
     expected_vcs_prefix = vcs_launch_prefix(vcs_ctx.vcs_workflow, vcs_ctx.project_name)
     for owner, seg in by_owner.items():
         prompt = str(seg["prompt"])
+        if Path(seg["project_file"]).parent.name != SASE_KEY:
+            raise AssertionError(
+                f"segment {owner} routed to the wrong project: {seg['project_file']}"
+            )
         if not prompt.startswith(f"{expected_vcs_prefix}\n"):
             raise AssertionError(
                 f"segment {owner} missing routed VCS prefix {expected_vcs_prefix!r}: "
@@ -1000,9 +995,14 @@ def _publish_and_register_report(
 
     label = f"research:{rel_path.as_posix()}"
     cmd = ["sase", "artifact", "create", "-p", str(target_file), "-l", label]
+    # Artifact hooks resolve the owning project from the publisher's launch
+    # context. The research sidecar's own Git remote identifies a different repo.
+    meta = json.loads((publisher_artifacts_dir / "agent_meta.json").read_text())
     extra = {
         "SASE_AGENT": "1",
         "SASE_ARTIFACTS_DIR": str(publisher_artifacts_dir),
+        "SASE_AGENT_PROJECT_FILE": meta["project_file"],
+        "SASE_PROJECT_DIR": meta["workspace_dir"],
     }
     if bead_id:
         extra["SASE_BEAD_ID"] = bead_id
@@ -1164,7 +1164,6 @@ def run_delivery_scenario(
 
     mixed = MixedSaseWorld(world_root, bob_bin)
     mixed.setup_mixed(enforcement=True)
-    mixed.set_research_linker(linker, enforcement=True)
     capture_proof = None
     if capture_script is not None:
         from e2e.real_sase_capture import ResearchCaptureProof
@@ -1174,10 +1173,11 @@ def run_delivery_scenario(
             script=capture_script,
             url_result=capture_url_result,
         )
-    sidecars = setup_research_sidecars(
-        mixed,
+    mixed.configure_research(
+        linker=linker,
         capture_command=(capture_proof.command if capture_proof is not None else None),
     )
+    sidecars = setup_research_sidecars(mixed)
 
     dispatched = _dispatch_research_request(
         mixed,
@@ -1551,7 +1551,7 @@ def run_refusal_scenario(
     }
     mixed = MixedSaseWorld(world_root, bob_bin)
     mixed.setup_mixed(enforcement=True)
-    mixed.set_research_linker(linker, enforcement=True)
+    mixed.configure_research(linker=linker)
     setup_research_sidecars(mixed)
 
     dispatched = _dispatch_research_request(

@@ -124,6 +124,20 @@ def test_research_highlights_captures_only_canonical_adds_once(
         else expected_publisher
     )
     create_args = canonical["ref_create_args"][0]
+    publication = report["published"][-1]
+    target = Path(publication["checkout"]) / publication["relpath"]
+    assert canonical["commit_sha"] == publication["commit_sha"]
+    assert canonical["rel_path"] == publication["relpath"]
+    assert canonical["agent_name"] == publication["publisher"] == expected_publisher
+    assert publication["artifact_id"] == report["canonical_report_artifact"]
+    assert [call["argv"] for call in canonical["bob_calls"]] == [
+        ["ref", "show", target.stem, "-f", "json"],
+        ["ref", "create", "--help"],
+        create_args,
+    ]
+    assert create_args[:3] == ["ref", "create", str(target)]
+    assert create_args[create_args.index("-N") + 1] == target.stem
+    assert create_args[create_args.index("-P") + 1] == "Sase Lab"
     assert create_args[create_args.index("-g") + 1] == expected_credit
     assert capture["canonical_publisher"] == expected_publisher
     assert capture["agent_note_report_identity"] == report["canonical_report_artifact"]
@@ -131,24 +145,30 @@ def test_research_highlights_captures_only_canonical_adds_once(
     expected_artifact_creates = 2 if linker else 1
     assert len(capture["artifact_audits"]) == expected_artifact_creates
     assert all(audit["outcome"] == "no_match" for audit in capture["artifact_audits"])
-    for audit in capture["artifact_audits"]:
-        assert audit["events"]
-        assert all(event["op"] == "ADD" for event in audit["events"])
+    assert all(len(audit["events"]) == 1 for audit in capture["artifact_audits"])
+    events = [audit["events"][0] for audit in capture["artifact_audits"]]
+    assert all(e["op"] == "ADD" and e["sidecar_role"] == "research" for e in events)
+    assert {(e["rel_path"], e["agent_name"]) for e in events} == {
+        (p["relpath"], p["publisher"]) for p in report["published"]
+    }
 
     url_calls = capture["sase_calls"]
     if linker:
         assert len(url_calls) == 1
-        assert url_calls[0]["argv"][:3] == [
+        assert url_calls[0]["argv"] == [
             "agent",
             "url",
             report["work_research"]["lead_name"],
+            "--cwd",
+            str(target.parent),
         ]
-        assert url_calls[0]["argv"][3] == "--cwd"
         if url_result == "success":
             assert create_args[create_args.index("-u") + 1] == (
                 "https://agents.example.invalid/research/final"
             )
+        elif canonical["agent_url"]:
+            assert create_args[create_args.index("-u") + 1] == canonical["agent_url"]
         else:
-            assert expected_credit == expected_publisher
+            assert "-u" not in create_args
     else:
         assert url_calls == []

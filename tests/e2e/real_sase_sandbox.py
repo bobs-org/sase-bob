@@ -132,10 +132,11 @@ class MixedSaseWorld(RealSaseWorld):
         *,
         enforcement: bool = True,
         research_linker: bool = False,
+        capture_command: str | None = None,
     ) -> None:
         config_dir = self.home / ".config" / "sase"
         config_dir.mkdir(parents=True, exist_ok=True)
-        raw = {
+        raw: dict[str, Any] = {
             "bob_sase": {
                 "bob_bin": str(self.bob_bin),
                 "dispatch_ok": [self.body_name, self.sase_name],
@@ -150,13 +151,24 @@ class MixedSaseWorld(RealSaseWorld):
                 "approved_launch": {"enabled": True},
             }
         }
+        if capture_command is not None:
+            # Chezmoi installs this in the user's config. A checkout-local command
+            # would require a separate interactive trust acknowledgment.
+            raw["file_hooks"] = [
+                {
+                    "use": "sase-research-artifacts@research-highlights",
+                    "command": capture_command,
+                }
+            ]
         (config_dir / "sase.yml").write_text(json.dumps(raw) + "\n", encoding="utf-8")
 
-    def set_research_linker(self, enabled: bool, *, enforcement: bool = True) -> None:
-        """Rewrite bob_sase config to toggle research.linker for the world."""
+    def configure_research(
+        self, *, linker: bool, capture_command: str | None = None
+    ) -> None:
+        """Configure research delivery and optional capture in this sandbox."""
         self._write_mixed_config(
-            enforcement=enforcement,
-            research_linker=enabled,
+            research_linker=linker,
+            capture_command=capture_command,
         )
 
     def _create_mixed_checkouts(self) -> None:
