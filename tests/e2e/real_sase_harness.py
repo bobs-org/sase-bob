@@ -270,7 +270,10 @@ class RealSaseWorld(Suite):
         task_launch.submit_task_launch_for_project = self._record_submit
         merged = load_merged_config()
         block = merged.get("bob_sase")
-        if not isinstance(block, Mapping) or block.get("dispatch_ok") != [PROJECT_NAME]:
+        dispatch_ok = block.get("dispatch_ok") if isinstance(block, Mapping) else None
+        if not isinstance(block, Mapping) or not isinstance(dispatch_ok, list):
+            raise AssertionError("the real merged Bob dispatch config is not active")
+        if PROJECT_NAME not in dispatch_ok:
             raise AssertionError("the real merged Bob dispatch config is not active")
 
     def config(self) -> Any:

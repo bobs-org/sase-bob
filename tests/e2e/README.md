@@ -61,3 +61,22 @@ SASE_RUST_CORE_PATH=<sase-core-checkout> \
 just e2e tests/e2e/test_real_sase_redo.py
 just e2e tests/e2e/test_real_sase_privacy.py
 ```
+
+The mixed-mode sandbox (`E2E_DRIVER_MODE=sandbox`) builds distinct private
+`body` and public `sase` projects with real primaries, bead stores and
+separate operation contexts. Visibility resolves per store through a
+sandbox-only `gh` responder restricted to the expected
+`gh repo view … --json visibility` calls, with a query log and no
+forwarding. One recorded submit replays through the real
+`sase bead work` task handler with its final spawn intercepted, proving
+matching acknowledgements and no duplicate durable submission. The
+`real_sase_sandbox` helpers are reusable for research, plan and privacy.
+Per-store visibility overrides travel as
+`E2E_SANDBOX_VISIBILITY_JSON`:
+
+```bash
+BOB_E2E_BIN=<bob-cli-checkout>/target/debug/bob \
+SASE_PYTHON_PATH=<sase-source-checkout> \
+SASE_RUST_CORE_PATH=<sase-core-checkout> \
+just e2e tests/e2e/test_real_sase_sandbox.py
+```

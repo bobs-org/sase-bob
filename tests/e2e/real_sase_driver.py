@@ -22,6 +22,8 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "completion",
         "redo",
         "privacy",
+        "sandbox",
+        "sandbox-reopen",
     }:
         raise ValueError(f"unsupported e2e driver mode: {mode!r}")
     world = Path(source_env["E2E_WORLD_ROOT"]).resolve()
@@ -46,6 +48,10 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         raise AssertionError("the isolated git shim is not a symlink")
     else:
         git_link.symlink_to(git_bin)
+    if mode in {"sandbox", "sandbox-reopen"}:
+        # A prior sandbox run in this world leaves its responder behind;
+        # drop it before the ambient check, then reinstall it per run.
+        (tools_bin / "gh").unlink(missing_ok=True)
     python_path = Path(os.path.abspath(sys.executable))
     private_path = os.pathsep.join((str(python_path.parent), str(tools_bin)))
     if shutil.which("gh", path=private_path) is not None:
@@ -96,6 +102,10 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
     completion_scenario = source_env.get("E2E_COMPLETION_SCENARIO", "").strip()
     if completion_scenario:
         env["E2E_COMPLETION_SCENARIO"] = completion_scenario
+    for key in ("E2E_SANDBOX_VISIBILITY_JSON", "E2E_SANDBOX_SCENARIO"):
+        value = source_env.get(key, "").strip()
+        if value:
+            env[key] = value
     os.environ.clear()
     os.environ.update(env)
     return world, bob_bin, sase_source, core_source, bob_source, dropped, mode
@@ -219,6 +229,26 @@ def main() -> int:
 
             suite.setup(run_baseline=False, enforcement=True)
             report = run_privacy_proofs(suite)
+        elif mode == "sandbox":
+            from e2e.real_sase_sandbox import MixedSaseWorld, run_sandbox_proofs
+
+            mixed = MixedSaseWorld(world, bob_bin)
+            try:
+                report = run_sandbox_proofs(mixed)
+            finally:
+                mixed.close()
+            suite.close()
+            suite = mixed
+        elif mode == "sandbox-reopen":
+            from e2e.real_sase_sandbox import MixedSaseWorld, run_sandbox_reopen_check
+
+            mixed = MixedSaseWorld(world, bob_bin)
+            try:
+                report = run_sandbox_reopen_check(mixed)
+            finally:
+                mixed.close()
+            suite.close()
+            suite = mixed
         else:
             suite.setup(run_baseline=False)
             if mode == "gate":
