@@ -13,8 +13,12 @@ from bob_sase.config import (
     DISPATCH_KEYS,
     ENFORCEMENT_KEYS,
     KNOWN_KEYS,
+    MODES_KEYS,
+    RESEARCH_KEYS,
     DispatchConfig,
     EnforcementConfig,
+    ModesConfig,
+    ResearchConfig,
     load_config,
     load_packaged_defaults,
     parse_config,
@@ -31,6 +35,8 @@ INERT_DISPATCH = {
     "max_failed_launches": 2,
 }
 INERT_ENFORCEMENT = {"enabled": False}
+INERT_MODES = {"plan": False, "research": False}
+INERT_RESEARCH = {"linker": False}
 
 
 def test_packaged_defaults_are_clean_and_fail_closed() -> None:
@@ -51,6 +57,13 @@ def test_packaged_dispatch_defaults_are_inert() -> None:
     assert defaults.enforcement == EnforcementConfig()
     assert defaults.enforcement.enabled is False
     assert defaults.enforcement.summary() == INERT_ENFORCEMENT
+    assert defaults.modes == ModesConfig()
+    assert defaults.modes.plan is False
+    assert defaults.modes.research is False
+    assert defaults.modes.summary() == INERT_MODES
+    assert defaults.research == ResearchConfig()
+    assert defaults.research.linker is False
+    assert defaults.research.summary() == INERT_RESEARCH
 
 
 def test_default_config_declares_exactly_the_known_keys() -> None:
@@ -63,6 +76,8 @@ def test_default_config_declares_exactly_the_known_keys() -> None:
     assert tuple(raw["bob_sase"]) == KNOWN_KEYS
     assert tuple(raw["bob_sase"]["dispatch"]) == DISPATCH_KEYS
     assert tuple(raw["bob_sase"]["enforcement"]) == ENFORCEMENT_KEYS
+    assert tuple(raw["bob_sase"]["modes"]) == MODES_KEYS
+    assert tuple(raw["bob_sase"]["research"]) == RESEARCH_KEYS
 
 
 def test_custom_values() -> None:
@@ -87,6 +102,8 @@ def test_custom_values() -> None:
         "private_sources": [],
         "dispatch": INERT_DISPATCH,
         "enforcement": INERT_ENFORCEMENT,
+        "modes": INERT_MODES,
+        "research": INERT_RESEARCH,
         "issues": [],
     }
 
@@ -204,6 +221,54 @@ def test_custom_enforcement_values() -> None:
     typo = parse_config({"enforcement": {"enabeld": True}}, source="test")
     assert typo.enforcement.enabled is False
     assert "bob_sase.enforcement.enabeld" in typo.issues[0]
+
+
+def test_custom_modes_and_research_values() -> None:
+    config = parse_config(
+        {
+            "modes": {"plan": True, "research": True},
+            "research": {"linker": True},
+        },
+        source="test",
+    )
+    assert config.issues == ()
+    assert config.modes == ModesConfig(plan=True, research=True)
+    assert config.research == ResearchConfig(linker=True)
+    assert config.summary()["modes"] == {"plan": True, "research": True}
+    assert config.summary()["research"] == {"linker": True}
+
+    partial = parse_config({"modes": {"research": True}}, source="test")
+    assert partial.issues == ()
+    assert partial.modes == ModesConfig(plan=False, research=True)
+
+    bad_modes = parse_config(
+        {"modes": {"plan": "yes", "research": 1, "researh": True}}, source="test"
+    )
+    assert bad_modes.modes == ModesConfig()
+    assert len(bad_modes.issues) == 3
+    assert any("bob_sase.modes.plan" in issue for issue in bad_modes.issues)
+    assert any("bob_sase.modes.research" in issue for issue in bad_modes.issues)
+    assert any("did you mean `research`?" in issue for issue in bad_modes.issues)
+
+    flat_modes = parse_config({"modes": True}, source="test")
+    assert flat_modes.modes == ModesConfig()
+    assert flat_modes.issues == (
+        "bob_sase.modes: expected a mapping, got bool; using the defaults",
+    )
+
+    bad_research = parse_config(
+        {"research": {"linker": "true", "linkr": True}}, source="test"
+    )
+    assert bad_research.research == ResearchConfig()
+    assert len(bad_research.issues) == 2
+    assert any("bob_sase.research.linker" in issue for issue in bad_research.issues)
+    assert any("did you mean `linker`?" in issue for issue in bad_research.issues)
+
+    flat_research = parse_config({"research": ["linker"]}, source="test")
+    assert flat_research.research == ResearchConfig()
+    assert flat_research.issues == (
+        "bob_sase.research: expected a mapping, got list; using the defaults",
+    )
 
 
 def test_unknown_keys_suggest_a_fix() -> None:

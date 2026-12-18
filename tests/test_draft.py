@@ -23,6 +23,7 @@ from bob_sase.draft import (
     WorkerSnapshot,
     bead_description,
     clean_line,
+    leaks_links,
     run_claim,
     run_draft,
 )
@@ -811,3 +812,86 @@ def test_redo_generations_skip_normal_draft_and_claim(h: Harness) -> None:
     assert counts.get("claimed", 0) == 0
     assert h.request().state is S.DRAFTED
     assert len(h.vault.claims) == claims_before
+
+
+# --------------------------------------------------------------------------- #
+# Research mode intake, draft, claim, and drift
+# --------------------------------------------------------------------------- #
+
+
+def test_research_mode_intake_draft_and_claim_default_and_linker(h: Harness) -> None:
+    h.intake(advance=0)
+    # Default off -> refuses with later_epic after settle.
+    h.vault.add("bob.md", tagged("Compare storage engines", mode="agent_research"))
+    h.intake()
+    h.intake()
+    assert h.vault.task("bob.md").row is not None
+    assert "later epic" in h.vault.task("bob.md").row
+
+    # modes.research=true without enforcement -> refuses enforcement_required.
+    h.block["modes"] = {"research": True}
+    h.intake()
+    h.intake()
+    assert h.vault.task("bob.md").row is not None
+    assert "research mode needs enforcement enabled" in h.vault.task("bob.md").row
+
+    # Turn on enforcement -> clears refusal, settles, reserves, drafts, claims!
+    h.block["enforcement"] = {"enabled": True}
+    h.tick()
+    h.tick()
+    request = h.request()
+    assert request.state is S.CLAIMED
+    assert request.mode == "research"
+    assert request.enforced is True
+    assert request.bead_id is not None
+
+    bead = h.beads.get(request.bead_id)
+    assert bead.size == "medium"
+    assert bead.fields["mode"] == "research"
+    assert "research_linker" not in bead.fields
+    assert "sase artifact create" in bead.description
+    assert "file:explicit:<id>" in bead.description
+    assert not leaks_links(bead.description)
+
+    claim = h.vault.claims[request.bead_id]
+    assert claim["mode"] == "research"
+    assert claim["size"] == "medium"
+
+    # Linker-enabled config stamps research_linker="true" on new research beads.
+    h.block["research"] = {"linker": True}
+    h.vault.add("bob.md", tagged("Audit backup strategy", mode="agent_research"))
+    h.tick()
+    h.tick()
+    claimed = [req for req in h.ledger.requests(S.CLAIMED) if req.bead_id != bead.id]
+    assert len(claimed) == 1
+    linker_bead = h.beads.get(claimed[0].bead_id or "")
+    assert linker_bead.fields["mode"] == "research"
+    assert linker_bead.fields["research_linker"] == "true"
+    assert ".linker" in linker_bead.description
+    assert not leaks_links(linker_bead.description)
+
+
+def test_research_reclaim_recognizes_restored_research_tag(h: Harness) -> None:
+    h.block["enforcement"] = {"enabled": True}
+    h.block["modes"] = {"research": True}
+    h.intake(advance=0)
+    task = h.vault.add("bob.md", tagged("Compare caches", mode="agent_research"))[0]
+    h.tick()
+    h.tick()
+    request = h.request()
+    assert request.state is S.CLAIMED
+    assert task.mode is None
+    assert h.tick()["forgotten"] == 1
+    # Sync restores pre-claim #agent_research line -> joins and reclaims cleanly.
+    task.mode, task.lane, task.links, task.pickups = (
+        "agent_research",
+        "ready",
+        [],
+        0,
+    )
+    h.tick()
+    counts = h.tick()
+    assert counts["joined"] == 1 and counts["reclaimed"] == 1
+    assert task.mode is None
+    assert h.request().state is S.CLAIMED
+    assert h.request().mode == "research"

@@ -28,6 +28,7 @@ from typing import Final, Literal, cast
 from bob_sase.bob_client import BobClient
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import DRAFT_COUNT_KEYS, run_claim, run_draft
+from bob_sase.enforcement import ResearchSupport
 from bob_sase.errors import BobSaseError
 from bob_sase.harvest import (
     HARVEST_COUNT_KEYS,
@@ -55,6 +56,7 @@ from bob_sase.sase_api import (
     HostCompletionLookup,
     Launcher,
     Notifier,
+    ResearchClanLookup,
     SaseAdmission,
     SaseAgents,
     SaseBeads,
@@ -62,8 +64,8 @@ from bob_sase.sase_api import (
     SaseLauncher,
     SaseNotifier,
 )
-from bob_sase.sase_client import SaseClient, SaseProject
-from bob_sase.visibility import StoreVisibility, VisibilityResolver
+from bob_sase.sase_client import SaseClient
+from bob_sase.visibility import VisibilityLookup, VisibilityResolver
 
 #: The axe routine and job that run the tick (``default_config.yml``).
 ROUTINE_NAME: Final = "bob_dispatch"
@@ -137,6 +139,8 @@ class TickContext:
     agents: Agents
     notifier: Notifier
     host_completion: HostCompletionLookup | None = None
+    research_clan: ResearchClanLookup | None = None
+    research_support: ResearchSupport | None = None
     admission: Admission | None = None
     report_failed: bool = False
 
@@ -221,6 +225,8 @@ def _harvest_stage(ctx: TickContext) -> Mapping[str, int]:
         agents=ctx.agents,
         notifier=ctx.notifier,
         host_completion=ctx.host_completion,
+        research_clan=ctx.research_clan,
+        research_support=ctx.research_support,
         admission=ctx.admission,
         directory=ctx.directory,
         launcher=ctx.launcher,
@@ -294,6 +300,8 @@ def run_tick(
     agents: Agents | None = None,
     notifier: Notifier | None = None,
     host_completion: HostCompletionLookup | None = None,
+    research_clan: ResearchClanLookup | None = None,
+    research_support: ResearchSupport | None = None,
     admission: Admission | None = None,
     stages: Sequence[Stage] | None = None,
 ) -> TickResult:
@@ -311,6 +319,8 @@ def run_tick(
                 agents=agents or SaseAgents(),
                 notifier=notifier or SaseNotifier(),
                 host_completion=host_completion,
+                research_clan=research_clan,
+                research_support=research_support,
                 admission=admission or SaseAdmission(),
             )
             return _run_stages(ctx, default_stages() if stages is None else stages)
@@ -448,8 +458,8 @@ def default_directory(env: Mapping[str, str] | None = None) -> SaseDirectory:
     """Projects and store visibility from the ``sase`` CLI, read lazily."""
     sase = SaseClient(env=env)
 
-    def visibility() -> Callable[[SaseProject], StoreVisibility]:
-        return VisibilityResolver(sase.repos(), env=env).for_project
+    def visibility() -> VisibilityLookup:
+        return VisibilityResolver(sase.repos(), env=env).for_project_mode
 
     return SaseDirectory(sase.projects, visibility)
 

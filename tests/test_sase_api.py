@@ -322,7 +322,7 @@ def test_a_store_that_is_not_the_leased_one_refuses(store: Path) -> None:
 
 @pytest.mark.contract
 def test_bad_fields_refuse_before_any_store_opens(store: Path) -> None:
-    bad = _draft(fields={"request_digest": "XYZ", "mode": "plan", "generation": "x"})
+    bad = _draft(fields={"request_digest": "XYZ", "mode": "bogus", "generation": "x"})
     with (
         _opener_for(store) as (opener, calls),
         pytest.raises(FieldProblemError) as excinfo,
@@ -846,3 +846,153 @@ def test_gate_presentation_reads_title_and_notes(
         "Water",
         "→ bob 🔒",
     )
+
+
+def test_bead_record_reads_optional_assignee() -> None:
+    issue = SimpleNamespace(
+        id="bob-cli-1",
+        status="in_progress",
+        task_type="bob",
+        external_ref=REF,
+        task_type_fields={"mode": "research"},
+        assignee="research.bob_cli_1.final",
+    )
+    record = BeadRecord.of(issue)
+    assert record.assignee == "research.bob_cli_1.final"
+
+    unassigned = SimpleNamespace(
+        id="bob-cli-2",
+        status="open",
+        task_type="bob",
+        external_ref=REF,
+        task_type_fields={},
+        assignee="  ",
+    )
+    assert BeadRecord.of(unassigned).assignee is None
+
+
+def test_sase_research_clan_adapts_host_completion_types(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sase.agent.host_completion as hc
+
+    from bob_sase.sase_api import (
+        FakeResearchClan,
+        HostCompletionRecord,
+        ResearchReportFacts,
+        SaseHostCompletion,
+        SaseResearchClan,
+    )
+
+    lead = hc.HostCompletion(
+        verdict="unknown",
+        waiting=True,
+        host="athena",
+        model="opus",
+        launched_at="20261217120000",
+    )
+    cdx = hc.HostCompletion(verdict="running", host="athena", model="gpt-5")
+    report = hc.ResearchReportRecord(
+        artifact_id="abc123",
+        ref="file:explicit:abc123",
+        label="research:202612/topic/topic.md",
+        agent_name="research.bob_cli_1.final",
+        source_path="/tmp/topic.md",
+    )
+    clan_status = hc.ResearchClanStatus(
+        clan="research.bob_cli_1",
+        lead_name="research.bob_cli_1.final",
+        lead=lead,
+        linker_name="research.bob_cli_1.linker",
+        linker=hc.HostCompletion(verdict="settled", outcome="completed"),
+        researchers={"research.bob_cli_1.cdx": cdx},
+        canonical_report=report,
+    )
+    monkeypatch.setattr(hc, "lookup", lambda name: lead)
+    monkeypatch.setattr(hc, "lookup_research_clan", lambda clan: clan_status)
+    monkeypatch.setattr(hc, "lookup_research_report", lambda agent: (report,))
+
+    host_record = SaseHostCompletion().lookup("research.bob_cli_1.final")
+    assert host_record is not None
+    assert host_record.verdict == "unknown"
+    assert host_record.waiting is True
+
+    adapter = SaseResearchClan()
+    adapted = adapter.lookup_clan("research.bob_cli_1")
+    assert adapted is not None
+    assert adapted.clan == "research.bob_cli_1"
+    assert adapted.lead_name == "research.bob_cli_1.final"
+    assert adapted.lead is not None and adapted.lead.waiting is True
+    assert adapted.linker_name == "research.bob_cli_1.linker"
+    assert adapted.linker is not None and adapted.linker.verdict == "settled"
+    assert adapted.researchers["research.bob_cli_1.cdx"].verdict == "running"
+    assert adapted.canonical_report == ResearchReportFacts(
+        artifact_id="abc123",
+        ref="file:explicit:abc123",
+        label="research:202612/topic/topic.md",
+        agent_name="research.bob_cli_1.final",
+        source_path="/tmp/topic.md",
+    )
+    assert adapter.lookup_report("research.bob_cli_1.final") == (
+        adapted.canonical_report,
+    )
+
+    # None miss passes through cleanly.
+    monkeypatch.setattr(hc, "lookup_research_clan", lambda clan: None)
+    assert adapter.lookup_clan("research.missing") is None
+
+    # Untyped / broken payloads degrade to unknown without raising.
+    monkeypatch.setattr(hc, "lookup_research_clan", lambda clan: {"not": "typed"})
+    degraded = adapter.lookup_clan("research.broken")
+    assert degraded is not None and degraded.lead is not None
+    assert degraded.lead.verdict == "unknown"
+
+    monkeypatch.setattr(
+        hc,
+        "lookup_research_clan",
+        lambda clan: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    errored = adapter.lookup_clan("research.boom")
+    assert errored is not None and errored.lead is not None
+    assert errored.lead.verdict == "unknown"
+
+    monkeypatch.setattr(
+        hc,
+        "lookup_research_report",
+        lambda agent: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    assert adapter.lookup_report("research.boom.final") == ()
+
+    # FakeResearchClan helpers round-trip cleanly.
+    fake = FakeResearchClan()
+    seeded = fake.seed_clan(
+        "research.x",
+        lead=HostCompletionRecord(verdict="settled"),
+        canonical_report=ResearchReportFacts(
+            artifact_id="id1",
+            ref="file:explicit:id1",
+            label="research:202612/x/x.md",
+            agent_name="research.x.final",
+        ),
+    )
+    assert fake.lookup_clan("research.x") == seeded
+    fake.seed_report("research.x.final", seeded.canonical_report)  # type: ignore[arg-type]
+    assert len(fake.lookup_report("research.x.final")) == 1
+    fake.miss("research.x")
+    assert fake.lookup_clan("research.x") is None
+    fake.unavailable = True
+    unavail = fake.lookup_clan("research.x")
+    assert unavail is not None and unavail.lead is not None
+    assert unavail.lead.verdict == "unknown"
+    assert fake.lookup_report("research.x.final") == ()
+
+
+def test_sase_research_clan_without_module_degrades_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bob_sase.sase_api import SaseResearchClan
+
+    monkeypatch.setitem(sys.modules, "sase.agent.host_completion", None)
+    adapter = SaseResearchClan()
+    assert adapter.lookup_clan("research.x") is None
+    assert adapter.lookup_report("research.x.final") == ()

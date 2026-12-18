@@ -32,6 +32,7 @@ from typing import Final, Protocol
 
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import bead_redo_draft
+from bob_sase.enforcement import research_lead_name
 from bob_sase.errors import BobCommandError, BobSaseError
 from bob_sase.intake import DIRECT_MODE, UNREVIEWED_STATES
 from bob_sase.launch_gate import journal_rows, lookup_owned_grant, read_admission_status
@@ -42,8 +43,8 @@ from bob_sase.sase_api import Admission, Beads, Gates, SaseApiError
 from bob_sase.sase_api import Agents as SaseAgents
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import recheck_destination
-from bob_sase.task_types import BOB_DEFAULT_SIZE, BOB_TASK_TYPE
-from bob_sase.visibility import StoreVisibility
+from bob_sase.task_types import BOB_TASK_TYPE, mode_size
+from bob_sase.visibility import StoreVisibility, resolve_store_visibility
 
 S = LedgerState
 
@@ -262,8 +263,15 @@ class Reactor:
             bead_error = True
         if bead is not None and bead.in_progress:
             return True
+        agent_name = (
+            (bead.assignee if bead is not None and bead.assignee else None)
+            or request.lead_agent
+            or research_lead_name(request.bead_id)
+            if request.mode == "research"
+            else request.bead_id
+        )
         try:
-            lookup = self.agents.lookup(request.bead_id)
+            lookup = self.agents.lookup(agent_name)
         except Exception:
             return None
         if lookup.unavailable:
@@ -476,6 +484,7 @@ class Reactor:
                 projects=projects,
                 config=self.config,
                 visibility=self.directory.visibility,
+                mode=request.mode,
             )
             project = next(
                 (item for item in projects if item.key == request.destination.key),
@@ -483,7 +492,12 @@ class Reactor:
             )
             if project is None:
                 return None, "route unavailable"
-            if self.directory.visibility(project).visibility != request.visibility:
+            if (
+                resolve_store_visibility(
+                    self.directory.visibility, project, request.mode
+                ).visibility
+                != request.visibility
+            ):
                 return None, "visibility changed"
         except Exception:
             return None, "route unavailable"
@@ -543,7 +557,15 @@ class Reactor:
         if line is None:
             return False
         enforced = self.config.enforcement.enabled
-        draft = bead_redo_draft(made, line, prior.bead_id, feedback, enforced=enforced)
+        use_linker = made.mode == "research" and self.config.research.linker
+        draft = bead_redo_draft(
+            made,
+            line,
+            prior.bead_id,
+            feedback,
+            enforced=enforced,
+            research_linker=use_linker,
+        )
         try:
             found = self.beads.draft(made.destination.key, made.external_ref, draft)
         except SaseApiError:
@@ -560,6 +582,7 @@ class Reactor:
             if (
                 match.task_type != BOB_TASK_TYPE
                 or match.fields.get("request_digest") != made.digest12
+                or match.fields.get("mode", DIRECT_MODE) != made.mode
                 or match.fields.get("generation") != str(made.generation)
             ):
                 self.counts["deferred"] += 1
@@ -607,8 +630,8 @@ class Reactor:
                 request=made.request_id,
                 expect=line.digest,
                 project=made.destination.name,
-                mode=DIRECT_MODE,
-                size=BOB_DEFAULT_SIZE,
+                mode=made.mode,
+                size=mode_size(made.mode),
                 visibility=made.visibility,
                 supersedes=prior.bead_id,
             )
@@ -642,7 +665,7 @@ class Reactor:
             return
         if note.origin is not None and note.origin != "dispatch":
             return
-        want_size = BOB_DEFAULT_SIZE if note.size is None else None
+        want_size = mode_size(request.mode) if note.size is None else None
         want_visibility = request.visibility if note.visibility is None else None
         if want_size is None and want_visibility is None:
             return

@@ -35,7 +35,7 @@ a ``^prj`` line, the route's own refusals, then the exposure checks of
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Final, Literal, cast
@@ -43,7 +43,13 @@ from typing import Any, Final, Literal, cast
 from bob_sase.config import BobSaseConfig
 from bob_sase.models import AgentRequest, ParentChainEntry
 from bob_sase.sase_client import SaseProject
-from bob_sase.visibility import StoreVisibility
+from bob_sase.visibility import (
+    StoreVisibility,
+    VisibilityLookup,
+    VisibilityResolver,
+    dispatch_mode,
+    resolve_store_visibility,
+)
 
 SCAN_SCHEMA_VERSION: Final = 1
 #: Every dispatch in the coming #agent loop defaults to this bead size.
@@ -255,19 +261,43 @@ def residence_stem(request: AgentRequest) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def task_refusals(request: AgentRequest) -> list[Refusal]:
+def task_refusals(
+    request: AgentRequest,
+    config: BobSaseConfig | None = None,
+    *,
+    mode: str | None = None,
+) -> list[Refusal]:
     """Refusals that come from the task itself, before any routing."""
     refusals: list[Refusal] = []
     if not request.eligible or request.lane == "blocked":
         reason = request.blocked_reason or "unknown"
         refusals.append(Refusal("blocked", f"derived Blocked ({reason})"))
-    if request.mode in LATER_MODES:
+    effective_mode = request.mode if mode is None else mode
+    canonical_mode = (
+        dispatch_mode(effective_mode) if effective_mode is not None else None
+    )
+    if canonical_mode == "plan":
         refusals.append(
             Refusal(
                 "later_epic",
-                f"{LATER_MODES[request.mode]} is supported in a later epic",
+                f"{LATER_MODES['agent_plan']} is supported in a later epic",
             )
         )
+    elif canonical_mode == "research":
+        if config is None or not config.modes.research:
+            refusals.append(
+                Refusal(
+                    "later_epic",
+                    f"{LATER_MODES['agent_research']} is supported in a later epic",
+                )
+            )
+        elif not config.enforcement.enabled:
+            refusals.append(
+                Refusal(
+                    "enforcement_required",
+                    "research mode needs enforcement enabled",
+                )
+            )
     if request.flags.gmail:
         refusals.append(Refusal("gmail", "Gmail-derived task"))
     if request.flags.recurring:
@@ -289,13 +319,15 @@ def private_source(request: AgentRequest, config: BobSaseConfig) -> str | None:
 def qualify_exposure(
     request: AgentRequest,
     route: Route,
-    store: StoreVisibility,
+    store: StoreVisibility | VisibilityResolver,
     config: BobSaseConfig,
+    *,
+    mode: str | None = None,
 ) -> tuple[Refusal, ...]:
     """Every exposure refusal for ``request`` routed to ``route`` (fail closed).
 
     1. The destination must be in ``bob_sase.dispatch_ok`` (``not_dispatchable``).
-    2. Its bead store must be readable: unknown visibility, including an
+    2. Its output store(s) must be readable: unknown visibility, including an
        expired cache whose refresh failed, holds (``store_unknown``). Unknown
        is never treated as public, so ``public_ok`` cannot open it.
     3. A 🌐 store never takes a task from the subtree of a note listed in
@@ -303,6 +335,14 @@ def qualify_exposure(
        ancestor (``private_source``). ``public_ok`` cannot lift this.
     4. A 🌐 store must also be in ``bob_sase.public_ok`` (``public_store``).
     """
+    resolved = (
+        store.for_project_mode(
+            route.project,
+            dispatch_mode(request.mode if mode is None else mode),
+        )
+        if isinstance(store, VisibilityResolver)
+        else store
+    )
     refusals: list[Refusal] = []
     project = route.project
     if not any(project.answers_to(name) for name in config.dispatch_ok):
@@ -313,8 +353,8 @@ def qualify_exposure(
                 "remove the tag",
             )
         )
-    if store.visibility == "unknown":
-        why = f": {store.detail}" if store.detail else ""
+    if resolved.visibility == "unknown":
+        why = f": {resolved.detail}" if resolved.detail else ""
         refusals.append(
             Refusal(
                 "store_unknown",
@@ -322,7 +362,7 @@ def qualify_exposure(
                 "can be read",
             )
         )
-    note = private_source(request, config) if store.treated_public else None
+    note = private_source(request, config) if resolved.treated_public else None
     if note is not None:
         refusals.append(
             Refusal(
@@ -331,16 +371,20 @@ def qualify_exposure(
                 "remove the tag",
             )
         )
-    if store.visibility == "public" and not any(
+    if resolved.visibility == "public" and not any(
         project.answers_to(name) for name in config.public_ok
     ):
-        refusals.append(
-            Refusal(
-                "public_store",
-                f"public bead store {store.repo} · add {project.name} to "
-                "bob_sase.public_ok",
+        if resolved.detail:
+            msg = (
+                f"public store {resolved.repo} ({resolved.detail}) · add "
+                f"{project.name} to bob_sase.public_ok"
             )
-        )
+        else:
+            msg = (
+                f"public bead store {resolved.repo} · add {project.name} to "
+                "bob_sase.public_ok"
+            )
+        refusals.append(Refusal("public_store", msg))
     return tuple(refusals)
 
 
@@ -349,9 +393,11 @@ def classify(
     *,
     projects: Sequence[SaseProject],
     config: BobSaseConfig,
-    visibility: Callable[[SaseProject], StoreVisibility],
+    visibility: VisibilityLookup,
+    mode: str | None = None,
 ) -> ScanItem:
-    refusals = task_refusals(request)
+    effective_mode = request.mode if mode is None else mode
+    refusals = task_refusals(request, config, mode=effective_mode)
     routed = route_request(request, projects, config.routes)
     route: Route | None = None
     store: StoreVisibility | None = None
@@ -359,8 +405,10 @@ def classify(
         refusals.append(routed)
     else:
         route = routed
-        store = visibility(route.project)
-        refusals.extend(qualify_exposure(request, route, store, config))
+        store = resolve_store_visibility(visibility, route.project, effective_mode)
+        refusals.extend(
+            qualify_exposure(request, route, store, config, mode=effective_mode)
+        )
     return ScanItem(request, route, store, tuple(refusals))
 
 
@@ -370,7 +418,8 @@ def recheck_destination(
     *,
     projects: Sequence[SaseProject],
     config: BobSaseConfig,
-    visibility: Callable[[SaseProject], StoreVisibility],
+    visibility: VisibilityLookup,
+    mode: str | None = None,
 ) -> tuple[Refusal, ...]:
     """Re-route ``request`` and re-qualify it against a persisted destination.
 
@@ -379,7 +428,13 @@ def recheck_destination(
     destination still passes every exposure check; a different route refuses
     with ``destination_changed``.
     """
-    item = classify(request, projects=projects, config=config, visibility=visibility)
+    item = classify(
+        request,
+        projects=projects,
+        config=config,
+        visibility=visibility,
+        mode=mode,
+    )
     if item.route is not None and item.route.project.key != destination.key:
         moved = Refusal(
             "destination_changed",
@@ -395,7 +450,7 @@ def scan(
     *,
     projects: Sequence[SaseProject],
     config: BobSaseConfig,
-    visibility: Callable[[SaseProject], StoreVisibility],
+    visibility: VisibilityLookup,
     warnings: Iterable[str] = (),
 ) -> ScanReport:
     """Classify every request; pure apart from ``visibility`` lookups."""

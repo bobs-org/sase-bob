@@ -20,15 +20,17 @@ including an expired cached answer whose refresh failed.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
 import shutil
 import subprocess
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Final, Literal
+from types import MappingProxyType
+from typing import Any, Final, Literal, cast
 
 from bob_sase.journal import state_dir
 from bob_sase.sase_client import SaseProject, SaseRepo
@@ -42,6 +44,32 @@ CACHE_TTL: Final = timedelta(days=1)
 GH_TIMEOUT_SECONDS: Final = 20.0
 #: The bead store sidecar's name in ``sase repo list``.
 BEADS_REPO: Final = "beads"
+#: Required output stores per dispatch mode (every store must be private for 🔒).
+MODE_STORES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        "direct": ("beads", "agents", "primary"),
+        "plan": ("beads", "plans", "agents", "primary"),
+        "research": ("beads", "research", "agents"),
+    }
+)
+_REQUEST_TO_DISPATCH_MODE: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "agent": "direct",
+        "agent_plan": "plan",
+        "agent_research": "research",
+        "direct": "direct",
+        "plan": "plan",
+        "research": "research",
+    }
+)
+
+
+def dispatch_mode(mode: str | None) -> str:
+    """Normalize a Bob tag mode or ``bob`` bead mode into ``direct|plan|research``."""
+    if mode is None:
+        return "direct"
+    return _REQUEST_TO_DISPATCH_MODE.get(mode, mode)
+
 
 _GITHUB_REMOTE = re.compile(
     r"^(?:git@github\.com:|ssh://git@github\.com/|https?://github\.com/)"
@@ -106,11 +134,71 @@ class VisibilityResolver:
         self._expired: set[str] = set()
         self._cache = self._load_cache()
         self._resolved: dict[str, StoreVisibility] = {}
+        self._resolved_stores: dict[tuple[str, str], StoreVisibility] = {}
+        self._resolved_modes: dict[tuple[str, str], StoreVisibility] = {}
 
     def for_project(self, project: SaseProject) -> StoreVisibility:
         if project.key not in self._resolved:
             self._resolved[project.key] = self._resolve(project)
         return self._resolved[project.key]
+
+    def for_store(
+        self, project: SaseProject, store: str, *, fresh: bool = False
+    ) -> StoreVisibility:
+        """Resolve one output store (beads, plans, research, agents, primary)."""
+        key = (project.key, store)
+        if not fresh and key in self._resolved_stores:
+            return self._resolved_stores[key]
+        resolved = self._resolve_store(project, store, fresh=fresh)
+        self._resolved_stores[key] = resolved
+        return resolved
+
+    def for_project_mode(
+        self, project: SaseProject, mode: str = "direct"
+    ) -> StoreVisibility:
+        """Fail-closed visibility across every output store required by ``mode``.
+
+        - ``private`` ONLY when every required store is proven ``private``.
+        - ``unknown`` when ANY required store is ``unknown`` (naming which store
+          failed in ``detail``).
+        - ``public`` when none is ``unknown`` and at least one is ``public``
+          (naming every public store in ``detail``).
+        """
+        canonical = dispatch_mode(mode)
+        stores = MODE_STORES.get(canonical)
+        if stores is None:
+            return StoreVisibility(None, "unknown", "none", f"unknown mode {mode!r}")
+        key = (project.key, canonical)
+        if key in self._resolved_modes:
+            return self._resolved_modes[key]
+        resolved = [(name, self.for_store(project, name)) for name in stores]
+        unknowns = [
+            (name, vis) for name, vis in resolved if vis.visibility == "unknown"
+        ]
+        if unknowns:
+            detail = "; ".join(
+                f"{name}: {vis.detail}" if vis.detail else f"{name} visibility unknown"
+                for name, vis in unknowns
+            )
+            result = StoreVisibility(
+                unknowns[0][1].repo, "unknown", unknowns[0][1].source, detail
+            )
+        else:
+            publics = [
+                (name, vis) for name, vis in resolved if vis.visibility == "public"
+            ]
+            if publics:
+                names = ", ".join(name for name, _ in publics)
+                prefix = "public store" if len(publics) == 1 else "public stores"
+                source = _aggregate_source(vis.source for _, vis in publics)
+                result = StoreVisibility(
+                    publics[0][1].repo, "public", source, f"{prefix}: {names}"
+                )
+            else:
+                source = _aggregate_source(vis.source for _, vis in resolved)
+                result = StoreVisibility(resolved[0][1].repo, "private", source, None)
+        self._resolved_modes[key] = result
+        return result
 
     def _resolve(self, project: SaseProject) -> StoreVisibility:
         store = self._store_repo(project)
@@ -133,6 +221,52 @@ class VisibilityResolver:
             )
         return self._lookup(slug)
 
+    def _resolve_store(
+        self, project: SaseProject, store: str, *, fresh: bool = False
+    ) -> StoreVisibility:
+        mine = [repo for repo in self.repos if repo.project_key == project.key]
+        if store == "primary":
+            primary = next((repo for repo in mine if repo.kind == "primary"), None)
+            if primary is not None:
+                declared = _declared(primary.raw)
+                slug = github_slug(primary.remote_url) or _slug_from_key(project.key)
+                if declared is not None:
+                    return StoreVisibility(slug or primary.name, declared, "metadata")
+                if slug is not None:
+                    return self._lookup(slug, fresh=fresh)
+                return StoreVisibility(
+                    primary.name,
+                    "unknown",
+                    "none",
+                    "primary has no GitHub remote",
+                )
+            slug = _slug_from_key(project.key)
+            if slug is None:
+                return StoreVisibility(
+                    None, "unknown", "none", "no GitHub remote for primary"
+                )
+            return self._lookup(slug, fresh=fresh)
+
+        sidecar = next(
+            (repo for repo in mine if repo.kind == "sidecar" and repo.name == store),
+            None,
+        )
+        if sidecar is not None:
+            declared = _declared(sidecar.raw)
+            slug = github_slug(sidecar.remote_url)
+            if declared is not None:
+                return StoreVisibility(slug or sidecar.name, declared, "metadata")
+            if slug is not None:
+                return self._lookup(slug, fresh=fresh)
+            return StoreVisibility(
+                sidecar.name,
+                "unknown",
+                "none",
+                f"the {store} store has no GitHub remote",
+            )
+        # No dedicated sidecar: in-tree storage lives in the primary repo.
+        return self.for_store(project, "primary", fresh=fresh)
+
     def _store_repo(self, project: SaseProject) -> SaseRepo | None:
         mine = [repo for repo in self.repos if repo.project_key == project.key]
         for repo in mine:
@@ -143,8 +277,8 @@ class VisibilityResolver:
                 return repo
         return None
 
-    def _lookup(self, slug: str) -> StoreVisibility:
-        cached = self._cache.get(slug)
+    def _lookup(self, slug: str, *, fresh: bool = False) -> StoreVisibility:
+        cached = None if fresh else self._cache.get(slug)
         if cached is not None:
             return StoreVisibility(slug, cached, "cache")
         gh = shutil.which(self.gh_bin, path=self.env.get("PATH"))
@@ -264,11 +398,65 @@ def _when(value: object) -> datetime | None:
     return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
 
 
+def _aggregate_source(sources: Iterable[VisibilitySource]) -> VisibilitySource:
+    seen = set(sources)
+    for candidate in ("gh", "cache", "metadata"):
+        if candidate in seen:
+            return cast(VisibilitySource, candidate)
+    return "none"
+
+
+def _accepts_mode(fn: Callable[..., StoreVisibility]) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    positional = 0
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+        elif param.kind is inspect.Parameter.KEYWORD_ONLY and param.name == "mode":
+            return True
+    return positional >= 2
+
+
+type VisibilityLookup = (
+    Callable[[SaseProject], StoreVisibility]
+    | Callable[[SaseProject, str], StoreVisibility]
+    | VisibilityResolver
+)
+
+
+def resolve_store_visibility(
+    visibility: VisibilityLookup,
+    project: SaseProject,
+    mode: str | None = None,
+) -> StoreVisibility:
+    """Call a resolver or callable with ``mode`` when supported, else ``(project,)``."""
+    canonical = dispatch_mode(mode)
+    if isinstance(visibility, VisibilityResolver):
+        return visibility.for_project_mode(project, canonical)
+    if _accepts_mode(visibility):
+        return cast(Callable[[SaseProject, str], StoreVisibility], visibility)(
+            project, canonical
+        )
+    return cast(Callable[[SaseProject], StoreVisibility], visibility)(project)
+
+
 __all__ = [
     "CACHE_FILE",
     "CACHE_TTL",
+    "MODE_STORES",
     "StoreVisibility",
     "Visibility",
+    "VisibilityLookup",
     "VisibilityResolver",
+    "dispatch_mode",
     "github_slug",
+    "resolve_store_visibility",
 ]

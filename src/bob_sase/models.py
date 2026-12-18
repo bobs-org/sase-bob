@@ -432,6 +432,10 @@ class AgentNote:
     next: str | None = None
     #: A pending redo change request (``bob agents redo``), if any.
     change_request: ChangeRequest | None = None
+    #: Sparse one-line dispatch progress (e.g. ``Epic · 2/5``) and canonical
+    #: report artifact ref (``file:explicit:<id>``), absent on older bob builds.
+    progress: str | None = None
+    report_artifact: str | None = None
 
     @property
     def is_active(self) -> bool:
@@ -486,6 +490,8 @@ class AgentNote:
             visibility=_opt_str(data, "visibility", context),
             next=_opt_str(data, "next", context),
             change_request=change,
+            progress=_opt_str(data, "progress", context),
+            report_artifact=_opt_str(data, "report_artifact", context),
         )
 
 

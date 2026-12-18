@@ -167,12 +167,23 @@ _V4: Final = (
 #: reuses the generation that already carries it.
 _V5: Final = ("ALTER TABLE requests ADD COLUMN redo_change_id TEXT",)
 
+#: v6 (real-mix modes): per-generation dispatch mode (``direct``, ``plan``,
+#: ``research``), bound research lead agent name, sparse progress text, and
+#: canonical ``report_artifact`` reference.
+_V6: Final = (
+    "ALTER TABLE requests ADD COLUMN mode TEXT NOT NULL DEFAULT 'direct'",
+    "ALTER TABLE requests ADD COLUMN lead_agent TEXT",
+    "ALTER TABLE requests ADD COLUMN note_progress TEXT",
+    "ALTER TABLE requests ADD COLUMN report_artifact TEXT",
+)
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     (1, _V1),
     (2, _V2),
     (3, _V3),
     (4, _V4),
     (5, _V5),
+    (6, _V6),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 

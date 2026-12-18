@@ -41,8 +41,13 @@ from bob_sase.draft import leaks_links
 from bob_sase.enforcement import (
     REASON_NO_RETURN,
     EnforcementSupport,
+    ResearchSupport,
     detect_enforcement_support,
+    detect_research_support,
     map_enforced_note,
+    map_research_note,
+    research_clan_from_lead,
+    research_lead_name,
 )
 from bob_sase.errors import BobCommandError, BobSaseError
 from bob_sase.intake import CHANGED, Directory, NotWriterError
@@ -85,8 +90,11 @@ from bob_sase.sase_api import (
     Launcher,
     NamedAgentRecord,
     Notifier,
+    ResearchClanLookup,
+    ResearchClanRecord,
     SaseApiError,
     SaseHostCompletion,
+    SaseResearchClan,
 )
 
 S = LedgerState
@@ -165,6 +173,8 @@ class HarvestBob(GateBob, Protocol):
         summary: str | None = None,
         verify: str | None = None,
         evidence: object | None = None,
+        progress: str | None = None,
+        report_artifact: str | None = None,
     ) -> UpdateResult: ...
 
 
@@ -185,10 +195,12 @@ class Harvest:
     agents: Agents
     notifier: Notifier
     host_completion: HostCompletionLookup | None = None
+    research_clan: ResearchClanLookup | None = None
     admission: Admission | None = None
     directory: Directory | None = None
     launcher: Launcher | None = None
     support: EnforcementSupport | None = None
+    research_support: ResearchSupport | None = None
     counts: Counter[str] = field(default_factory=Counter)
     _tripped: bool = False
     _grant_decisions: dict[tuple[str, str], dict[str, object]] | None = None
@@ -217,19 +229,34 @@ class Harvest:
         # state untouched while that cleanup is pending.
         if request.note_state == "dropped":
             return
-        if request.bead_id is None:
+        bead_id = request.bead_id
+        if bead_id is None:
             if self._closed_before_launch(request, live=False):
                 self._drop_closed(request)
             return
 
-        lookup = self.agents.lookup(request.bead_id)
-        if lookup.unavailable:
-            return
+        if request.mode == "research":
+            bead = self.beads.bead(request.destination.key, bead_id)
+            lead_name = _research_lead_for(request, bead)
+            if request.lead_agent != lead_name:
+                request = self.ledger.annotate(
+                    request.request_id,
+                    expect=request.state,
+                    lead_agent=lead_name,
+                )
+            lookup = self.agents.lookup(lead_name)
+            if lookup.unavailable:
+                return
+        else:
+            lookup = self.agents.lookup(bead_id)
+            if lookup.unavailable:
+                return
+            bead = None
 
         if request.state is S.REVOKED:
             self._notify(
                 f"revoked:{request.request_id}",
-                f"{request.bead_id} handed to triage",
+                f"{bead_id} handed to triage",
                 "The bridge revoked this request after 24 h or two failed launches.",
                 request_id=request.request_id,
             )
@@ -238,7 +265,8 @@ class Harvest:
             self._trip(TRIP_DUPLICATE)
             return
 
-        bead = self.beads.bead(request.destination.key, request.bead_id)
+        if request.mode != "research":
+            bead = self.beads.bead(request.destination.key, bead_id)
         if self._privacy_leak(request, bead):
             self._trip(TRIP_PRIVACY)
             return
@@ -325,7 +353,12 @@ class Harvest:
                 except SaseApiError:
                     skipped.add(project)
                     continue
-            lookup = self.agents.lookup(request.bead_id)
+            lookup_name = (
+                request.lead_agent or research_lead_name(request.bead_id)
+                if request.mode == "research"
+                else request.bead_id
+            )
+            lookup = self.agents.lookup(lookup_name)
             proofs.append(
                 {
                     "project": project,
@@ -584,6 +617,10 @@ class Harvest:
         self._map_note(self._fresh(request), lookup, bead)
 
     def _map_note(self, request: Request, lookup: AgentLookup, bead: object) -> None:
+        if request.mode == "research":
+            record = bead if isinstance(bead, BeadRecord) else None
+            self._map_research(request, lookup, record)
+            return
         if request.enforced:
             record = bead if isinstance(bead, BeadRecord) else None
             self._map_enforced(request, lookup, record)
@@ -665,15 +702,127 @@ class Harvest:
                 request_id=request.request_id,
             )
 
+    def _map_research(
+        self,
+        request: Request,
+        lookup: AgentLookup,
+        bead: BeadRecord | None,
+    ) -> None:
+        if (
+            not request.enforced
+            or not self._enforcement_ready()
+            or not self._research_ready()
+        ):
+            self._write_checking(request)
+            return
+        lead_name = _research_lead_for(request, bead)
+        clan_name = research_clan_from_lead(lead_name, request.bead_id or "")
+        clan = self._research().lookup_clan(clan_name)
+        linker_expected = bool(
+            bead is not None and bead.fields.get("research_linker") == "true"
+        )
+        use_linker = bool(
+            linker_expected
+            or (
+                clan is not None
+                and (clan.linker_name is not None or clan.linker is not None)
+            )
+        )
+        publisher_name = (
+            (
+                clan.linker_name
+                if clan is not None and clan.linker_name
+                else f"{clan_name}.linker"
+            )
+            if use_linker
+            else (clan.lead_name if clan is not None else lead_name)
+        )
+        publisher = (
+            (clan.linker if use_linker else clan.lead) if clan is not None else None
+        )
+        reports = (
+            self._research().lookup_report(publisher_name)
+            if clan is not None
+            and publisher is not None
+            and publisher.verdict == "settled"
+            else ()
+        )
+        mapped = map_research_note(
+            clan, bead, reports=reports, linker_expected=linker_expected
+        )
+        if mapped.checking:
+            self._write_checking(request)
+            return
+        assert mapped.state is not None
+        if mapped.state in REVIEW_NOTES and (
+            clan is None
+            or publisher is None
+            or publisher.verdict != "settled"
+            or bead is None
+            or bead.return_record is None
+            or not mapped.report_artifact
+        ):
+            self._trip(TRIP_FALSE_REVIEW)
+            return
+        request = self._ensure_launched(request)
+        target = _ledger_state(mapped.state)
+        if request.state in (S.LAUNCHED, S.REVOKED, S.LAUNCHING) and target is not None:
+            self.ledger.transition(
+                request.request_id,
+                expect=request.state,
+                to=target,
+                reason=mapped.reason if target in (S.FAILED, S.HELD) else None,
+            )
+            request = self._fresh(request)
+        facts = _research_facts(
+            clan,
+            publisher,
+            lookup.agent,
+            active=mapped.state in ("running", "needs_you"),
+            host=host_slug(),
+            now=iso(self.ledger.now()),
+        )
+        recorded = None if bead is None else bead.return_record
+        returning = _return_write(recorded, write=mapped.write_return)
+        self._write_note(
+            request,
+            mapped.state,
+            mapped.reason,
+            facts=facts,
+            outcome=returning.outcome,
+            summary=returning.summary,
+            verify=returning.verify,
+            evidence=returning.evidence,
+            report_artifact=mapped.report_artifact,
+        )
+        self.counts["harvested"] += 1
+        if mapped.state == "failed":
+            self._notify(
+                f"launch_failed:{request.request_id}",
+                f"Launch of {request.bead_id} failed",
+                mapped.reason or REASON_NO_RETURN,
+                request_id=request.request_id,
+            )
+
     def _enforcement_ready(self) -> bool:
         if self.support is None:
             self.support = detect_enforcement_support()
         return self.support.ready
 
+    def _research_ready(self) -> bool:
+        if self.research_support is None:
+            self.research_support = detect_research_support()
+        return self.research_support.ready
+
     def _host(self) -> HostCompletionLookup:
         if self.host_completion is None:
             self.host_completion = SaseHostCompletion()
         return self.host_completion
+
+    def _research(self) -> ResearchClanLookup:
+        if self.research_clan is None:
+            self.research_clan = SaseResearchClan()
+        return self.research_clan
 
     def _write_checking(self, request: Request) -> None:
         state = request.note_state
@@ -818,6 +967,8 @@ class Harvest:
         summary: str | None = None,
         verify: str | None = None,
         evidence: object | None = None,
+        progress: str | None = None,
+        report_artifact: str | None = None,
     ) -> None:
         if request.bead_id is None or not request.has_note:
             return
@@ -827,10 +978,17 @@ class Harvest:
         returning = any(
             value is not None for value in (outcome, summary, verify, evidence)
         )
+        extra_changed = (
+            progress is not None and (progress or None) != request.note_progress
+        ) or (
+            report_artifact is not None
+            and (report_artifact or None) != request.report_artifact
+        )
         if (
             (state, reason) == (request.note_state, request.note_reason)
             and not payload
             and not returning
+            and not extra_changed
         ):
             return
         kwargs: dict[str, object] = {
@@ -851,6 +1009,10 @@ class Harvest:
             "verify": verify,
             "evidence": evidence,
         }
+        if progress is not None:
+            kwargs["progress"] = progress
+        if report_artifact is not None:
+            kwargs["report_artifact"] = report_artifact
         try:
             result = self.bob.dispatch_update(**kwargs)  # type: ignore[arg-type]
         except TypeError:
@@ -876,11 +1038,18 @@ class Harvest:
         if not dropping and _reports_closed_lane(result):
             self._trip(TRIP_SETTLEMENT)
             return
+        annotations: dict[str, object] = {
+            "note_state": state,
+            "note_reason": reason,
+        }
+        if progress is not None:
+            annotations["note_progress"] = progress or None
+        if report_artifact is not None:
+            annotations["report_artifact"] = report_artifact or None
         self.ledger.annotate(
             request.request_id,
             expect=request.state,
-            note_state=state,
-            note_reason=reason,
+            **annotations,
         )
         self.counts["notes"] += 1
 
@@ -1021,6 +1190,74 @@ def _live_facts(
     }
 
 
+def _research_lead_for(request: Request, bead: BeadRecord | None) -> str:
+    if bead is not None and bead.assignee and bead.assignee.strip():
+        return bead.assignee.strip()
+    if request.lead_agent and request.lead_agent.strip():
+        return request.lead_agent.strip()
+    assert request.bead_id is not None
+    return research_lead_name(request.bead_id)
+
+
+def _research_facts(
+    clan: ResearchClanRecord | None,
+    publisher: HostCompletionRecord | None,
+    agent: NamedAgentRecord | None,
+    *,
+    active: bool,
+    host: str,
+    now: str,
+) -> dict[str, str | None]:
+    lead = None if clan is None else clan.lead
+    if active:
+        meta = (
+            read_agent_meta(agent.artifacts_dir)
+            if agent is not None and agent.artifacts_dir
+            else {}
+        )
+        facts = _live_facts(meta, host=host, now=now)
+        launched = _rfc3339(lead.launched_at) if lead is not None else None
+        if launched is None and clan is not None:
+            for member in clan.researchers.values():
+                launched = _rfc3339(member.launched_at)
+                if launched is not None:
+                    break
+        facts.update(
+            host=(lead.host if lead is not None else None)
+            or (publisher.host if publisher is not None else None)
+            or facts.get("host"),
+            launched_at=launched or _rfc3339(facts.get("launched_at")),
+            model=(lead.model if lead is not None else None)
+            or (publisher.model if publisher is not None else None)
+            or facts.get("model"),
+        )
+        return facts
+    source: HostCompletionRecord | None = None
+    if publisher is not None and publisher.verdict in (
+        "settled",
+        "failed",
+        "finalizer_failed",
+    ):
+        source = publisher
+    elif lead is not None and lead.verdict in ("failed", "finalizer_failed"):
+        source = lead
+    elif clan is not None:
+        source = next(
+            (
+                member
+                for member in clan.researchers.values()
+                if member.verdict in ("failed", "finalizer_failed")
+            ),
+            lead,
+        )
+    facts = _completion_facts(source, agent, host=host, now=now)
+    if lead is not None:
+        facts["host"] = facts.get("host") or lead.host
+        facts["model"] = facts.get("model") or lead.model
+        facts["launched_at"] = _rfc3339(lead.launched_at) or facts.get("launched_at")
+    return facts
+
+
 def _completion_facts(
     completion: HostCompletionRecord | None,
     agent: NamedAgentRecord | None,
@@ -1148,7 +1385,9 @@ def run_harvest(
     agents: Agents,
     notifier: Notifier,
     host_completion: HostCompletionLookup | None = None,
+    research_clan: ResearchClanLookup | None = None,
     support: EnforcementSupport | None = None,
+    research_support: ResearchSupport | None = None,
     admission: Admission | None = None,
     directory: Directory | None = None,
     launcher: Launcher | None = None,
@@ -1163,7 +1402,9 @@ def run_harvest(
         agents=agents,
         notifier=notifier,
         host_completion=host_completion,
+        research_clan=research_clan,
         support=support,
+        research_support=research_support,
         admission=admission,
         directory=directory,
         launcher=launcher,

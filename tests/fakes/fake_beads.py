@@ -50,6 +50,7 @@ class StoredBead:
     close_reason: str = ""
     resolution: str = ""
     return_record: BeadReturnFacts | None = None
+    assignee: str | None = None
     #: Evaluator edges ``(issue_id, depends_on_id)``; harvest lists them as-is.
     dependencies: list[tuple[str, str]] = field(default_factory=list)
 
@@ -65,6 +66,7 @@ class StoredBead:
             description=self.description,
             resolution=self.resolution or None,
             return_record=self.return_record,
+            assignee=self.assignee,
         )
 
     def evaluator_dict(self) -> dict[str, Any]:
@@ -171,10 +173,14 @@ class FakeBeads:
     def get(self, bead_id: str) -> StoredBead:
         return next(bead for bead in self.all() if bead.id == bead_id)
 
-    def set_status(self, bead_id: str, status: str) -> StoredBead:
+    def set_status(
+        self, bead_id: str, status: str, *, assignee: str | None = None
+    ) -> StoredBead:
         """Move a stored bead's status (``in_progress`` after an accepted launch)."""
         bead = self.get(bead_id)
         bead.status = status
+        if assignee is not None:
+            bead.assignee = assignee
         return bead
 
     def close_done(

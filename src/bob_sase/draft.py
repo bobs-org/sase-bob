@@ -73,10 +73,12 @@ from bob_sase.sase_api import (
 )
 from bob_sase.scan import recheck_destination
 from bob_sase.task_types import (
-    BOB_DEFAULT_SIZE,
     BOB_TASK_TYPE,
     bob_task_fields,
+    mode_size,
+    request_tag_mode,
 )
+from bob_sase.visibility import resolve_store_visibility
 
 S = LedgerState
 
@@ -199,35 +201,114 @@ class WorkerSnapshot:
         return cls(title=title, reqs=tuple(reqs))
 
 
-def bead_description(snapshot: WorkerSnapshot, *, enforced: bool = False) -> str:
+def _research_delivery_instructions(*, research_linker: bool = False) -> list[str]:
+    """Bead-bound delivery reminders for ``#agent_research`` swarms.
+
+    Deliberately free of Markdown/wikilink/autolink syntax so ``leaks_links``
+    stays clean.
+    """
+    lines = [
+        "Research mode delivery (mandatory canonical artifact registration):",
+    ]
+    if research_linker:
+        lines.extend(
+            [
+                "- The lead (.final) writes and registers "
+                "`<YYYYMM>/<name>/<name>__final.md` for .linker and keeps "
+                "this bead open.",
+                "- The linker (.linker) publishes canonical "
+                "`<YYYYMM>/<name>/<name>.md`, registers it with "
+                '`sase artifact create -p "<absolute-report-path>" '
+                '-l "research:<YYYYMM>/<name>/<name>.md"`, records '
+                "`sase bead return` citing both the returned "
+                "`file:explicit:<id>` and `research:<YYYYMM>/<name>/<name>.md`, "
+                "and closes this bead.",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "- Register the canonical plain-Markdown report "
+                "`<YYYYMM>/<name>/<name>.md` with `sase artifact create` "
+                "(never `--move`):",
+                '  `sase artifact create -p "<absolute-report-path>" '
+                '-l "research:<YYYYMM>/<name>/<name>.md"`',
+                "- Cite both the printed `file:explicit:<id>` reference and "
+                "`research:<YYYYMM>/<name>/<name>.md` in `sase bead return` "
+                "(never `--no-evidence` when a report exists) before closing "
+                "this bead.",
+            ]
+        )
+    lines.append(
+        "- Missing or non-canonical explicit artifact registration is treated as "
+        "Failed (`report not registered`), never Review."
+    )
+    return lines
+
+
+def bead_description(
+    snapshot: WorkerSnapshot,
+    *,
+    enforced: bool = False,
+    mode: str = DIRECT_MODE,
+    research_linker: bool = False,
+) -> str:
     """The stored description a ``bob`` bead's worker reads."""
     quoted = [snapshot.title]
     if snapshot.reqs:
         quoted += ["", "Open requirements:", *(f"- {req}" for req in snapshot.reqs)]
     lines = [VAULT_INSTRUCTIONS, "", QUOTE_LEAD_IN, ""]
     lines += [*quote("\n".join(quoted)), ""]
+    if mode == "research":
+        lines += _research_delivery_instructions(research_linker=research_linker)
+        lines.append("")
     lines += return_instructions(enforced=enforced)
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
+def _creation_reason(mode: str) -> str:
+    if mode == "research":
+        return "Bob #agent_research request"
+    if mode == "plan":
+        return "Bob #agent_plan request"
+    return "Bob #agent request"
+
+
 def bead_draft(
-    request: Request, line: AgentRequest, *, enforced: bool = False
+    request: Request,
+    line: AgentRequest,
+    *,
+    enforced: bool = False,
+    research_linker: bool = False,
 ) -> BeadDraft:
     """The ``bob`` bead one request drafts, from its line's current snapshot."""
     snapshot = WorkerSnapshot.of(line.snapshot)
+    mode = request.mode
+    use_linker = mode == "research" and research_linker
     return BeadDraft(
         title=snapshot.title,
-        description=bead_description(snapshot, enforced=enforced),
+        description=bead_description(
+            snapshot, enforced=enforced, mode=mode, research_linker=use_linker
+        ),
         external_ref=request.external_ref,
         fields=bob_task_fields(
-            request_digest=request.digest12, generation=request.generation
+            request_digest=request.digest12,
+            generation=request.generation,
+            mode=mode,
+            research_linker=use_linker,
         ),
-        size=BOB_DEFAULT_SIZE,
+        size=mode_size(mode),
+        creation_reason=_creation_reason(mode),
     )
 
 
 def bead_redo_description(
-    snapshot: WorkerSnapshot, feedback: str, *, enforced: bool = False
+    snapshot: WorkerSnapshot,
+    feedback: str,
+    *,
+    enforced: bool = False,
+    mode: str = DIRECT_MODE,
+    research_linker: bool = False,
 ) -> str:
     """A redo generation's description: the snapshot plus inert feedback.
 
@@ -235,7 +316,9 @@ def bead_redo_description(
     inside its own fenced block under "Requested changes" (nothing inside is
     an instruction to run), the same way the snapshot is quoted as data.
     """
-    base = bead_description(snapshot, enforced=enforced).rstrip("\n")
+    base = bead_description(
+        snapshot, enforced=enforced, mode=mode, research_linker=research_linker
+    ).rstrip("\n")
     cleaned = " ".join(feedback.split())
     lines = [
         base,
@@ -255,17 +338,30 @@ def bead_redo_draft(
     feedback: str,
     *,
     enforced: bool = False,
+    research_linker: bool = False,
 ) -> BeadDraft:
     """The ``bob`` bead for generation N+1 of a redo, with lineage."""
     snapshot = WorkerSnapshot.of(line.snapshot)
+    mode = request.mode
+    use_linker = mode == "research" and research_linker
     return BeadDraft(
         title=snapshot.title,
-        description=bead_redo_description(snapshot, feedback, enforced=enforced),
+        description=bead_redo_description(
+            snapshot,
+            feedback,
+            enforced=enforced,
+            mode=mode,
+            research_linker=use_linker,
+        ),
         external_ref=request.external_ref,
         fields=bob_task_fields(
-            request_digest=request.digest12, generation=request.generation
+            request_digest=request.digest12,
+            generation=request.generation,
+            mode=mode,
+            research_linker=use_linker,
         ),
-        size=BOB_DEFAULT_SIZE,
+        size=mode_size(mode),
+        creation_reason=_creation_reason(mode),
         derives_from=prior_bead_id,
     )
 
@@ -317,7 +413,12 @@ class Drafter:
         draft = (
             None
             if drifted or line is None
-            else bead_draft(request, line, enforced=enforced)
+            else bead_draft(
+                request,
+                line,
+                enforced=enforced,
+                research_linker=self.config.research.linker,
+            )
         )
         found = self.beads.draft(request.destination.key, request.external_ref, draft)
         bead, reason = self._bead_of(request, found)
@@ -365,6 +466,8 @@ class Drafter:
         if match.task_type != BOB_TASK_TYPE:
             return None
         if match.fields.get("request_digest") != request.digest12:
+            return None
+        if match.fields.get("mode", DIRECT_MODE) != request.mode:
             return None
         if match.fields.get("generation") != str(request.generation):
             return None
@@ -435,8 +538,8 @@ class Drafter:
             request=request.request_id,
             expect=line.digest,
             project=request.destination.name,
-            mode=DIRECT_MODE,
-            size=BOB_DEFAULT_SIZE,
+            mode=request.mode,
+            size=mode_size(request.mode),
             visibility=request.visibility,
         )
 
@@ -458,7 +561,10 @@ class Drafter:
 
     def _reclaim(self, request: Request) -> bool:
         line = self.bob.request_for_task(request.anchor)
-        if line.mode != "agent" or line.intent_digest != request.intent_digest:
+        if (
+            line.mode != request_tag_mode(request.mode)
+            or line.intent_digest != request.intent_digest
+        ):
             return False
         result = self._bind(request, line)
         if result.changed:
@@ -482,7 +588,8 @@ class Drafter:
     def _drifted(self, request: Request, line: AgentRequest) -> bool:
         claimed = request.bead_id is not None and request.bead_id in line.link_stems
         if not claimed and (
-            line.mode != "agent" or line.intent_digest != request.intent_digest
+            line.mode != request_tag_mode(request.mode)
+            or line.intent_digest != request.intent_digest
         ):
             return True
         projects = self.directory.projects()
@@ -492,6 +599,7 @@ class Drafter:
             projects=projects,
             config=self.config,
             visibility=self.directory.visibility,
+            mode=request.mode,
         )
         if refusals:
             return True
@@ -499,7 +607,9 @@ class Drafter:
         project = next((p for p in projects if p.key == key), None)
         if project is None:  # pragma: no cover - recheck refuses a lost route
             return True
-        store = self.directory.visibility(project)
+        store = resolve_store_visibility(
+            self.directory.visibility, project, request.mode
+        )
         return store.visibility != request.visibility
 
     def _hold(self, request: Request, reason: str) -> bool:

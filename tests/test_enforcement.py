@@ -7,13 +7,29 @@ from types import SimpleNamespace
 from bob_sase.enforcement import (
     REASON_FINALIZER,
     REASON_NO_RETURN,
+    REASON_REPORT_NOT_REGISTERED,
     REASON_RUN_FAILED,
     EnforcementSupport,
+    ResearchSupport,
     detect_enforcement_support,
+    detect_research_support,
     inert_reason,
+    is_canonical_research_label,
+    is_explicit_artifact_ref,
     map_enforced_note,
+    map_research_note,
+    research_clan_from_lead,
+    research_clan_name,
+    research_clan_slug,
+    research_lead_name,
 )
-from bob_sase.sase_api import BeadRecord, BeadReturnFacts, HostCompletionRecord
+from bob_sase.sase_api import (
+    BeadRecord,
+    BeadReturnFacts,
+    HostCompletionRecord,
+    ResearchClanRecord,
+    ResearchReportFacts,
+)
 
 DONE = BeadReturnFacts(
     outcome="done",
@@ -204,3 +220,275 @@ def test_host_completion_record_matches_the_sase_shape() -> None:
         "latest_turn",
     ):
         assert getattr(record, field) == getattr(sase, field)
+
+
+# --------------------------------------------------------------------------- #
+# Research clan mapping and canonical report verification
+# --------------------------------------------------------------------------- #
+
+
+def _research_report(
+    *,
+    artifact_id: str = "rep1",
+    ref: str | None = None,
+    label: str = "research:202612/topic/topic.md",
+    agent_name: str = "research.bob_cli_1.final",
+) -> ResearchReportFacts:
+    return ResearchReportFacts(
+        artifact_id=artifact_id,
+        ref=ref or f"file:explicit:{artifact_id}",
+        label=label,
+        agent_name=agent_name,
+    )
+
+
+def test_research_naming_and_canonical_label_helpers() -> None:
+    assert research_clan_slug("sase-1yx.8.1") == "sase-1yx_8_1"
+    assert research_clan_name("sase-1yx.8.1") == "research.sase-1yx_8_1"
+    assert research_lead_name("sase-1yx.8.1") == "research.sase-1yx_8_1.final"
+    assert (
+        research_clan_from_lead("research.custom_slug.final", "sase-1")
+        == "research.custom_slug"
+    )
+    assert research_clan_from_lead("research.final", "sase-1") == "research.sase-1"
+    assert research_clan_from_lead("other", "sase-1") == "research.sase-1"
+
+    assert is_canonical_research_label("research:202612/topic/topic.md") is True
+    assert is_canonical_research_label("research:202612/topic/topic__final.md") is False
+    assert is_canonical_research_label("research:202612/topic/topic__cdx.md") is False
+    assert is_canonical_research_label("research:202612/topic/other.md") is False
+    assert (
+        is_canonical_research_label("research:202612/topic_assets/topic_assets.md")
+        is False
+    )
+    assert is_canonical_research_label("research:202612/_assets/a.md") is False
+    assert is_canonical_research_label("research:2026/topic/topic.md") is False
+    assert is_canonical_research_label(None) is False
+
+    assert is_explicit_artifact_ref("file:explicit:abc123") is True
+    assert is_explicit_artifact_ref("explicit:abc123") is False
+    assert is_explicit_artifact_ref("file:explicit:") is False
+    assert is_explicit_artifact_ref(None) is False
+
+
+def test_detect_research_support_uses_injected_probes() -> None:
+    partial = detect_research_support(
+        has_lookup_clan=lambda: True, has_lookup_report=lambda: False
+    )
+    assert partial == ResearchSupport(lookup_clan=True, lookup_report=False)
+    assert partial.ready is False
+    ready = detect_research_support(
+        has_lookup_clan=lambda: True, has_lookup_report=lambda: True
+    )
+    assert ready.ready is True
+    # Live probe against installed source sase succeeds.
+    assert detect_research_support().ready is True
+
+
+def test_map_research_note_active_waiting_and_needs_you() -> None:
+    assert map_research_note(None, _bead()).checking is True
+
+    # Pending gate on a researcher -> Needs you.
+    needs_researcher = ResearchClanRecord(
+        clan="research.bob_cli_1",
+        lead_name="research.bob_cli_1.final",
+        lead=HostCompletionRecord(verdict="unknown", waiting=True),
+        researchers={
+            "research.bob_cli_1.cdx": HostCompletionRecord(verdict="needs_you"),
+            "research.bob_cli_1.cld": HostCompletionRecord(verdict="running"),
+        },
+    )
+    mapped = map_research_note(needs_researcher, _bead(closed=False))
+    assert mapped.state == "needs_you" and mapped.reason == "waiting"
+
+    # Lead waiting while researchers run -> Running.
+    running_clan = ResearchClanRecord(
+        clan="research.bob_cli_1",
+        lead_name="research.bob_cli_1.final",
+        lead=HostCompletionRecord(verdict="unknown", waiting=True),
+        researchers={
+            "research.bob_cli_1.cdx": HostCompletionRecord(verdict="running"),
+            "research.bob_cli_1.cld": HostCompletionRecord(verdict="settled"),
+        },
+    )
+    running = map_research_note(running_clan, _bead(closed=False))
+    assert running.state == "running" and running.reason is None
+
+    # Bare waiting lead with no running member -> Checking.
+    bare_wait = ResearchClanRecord(
+        clan="research.bob_cli_1",
+        lead_name="research.bob_cli_1.final",
+        lead=HostCompletionRecord(verdict="unknown", waiting=True),
+        researchers={
+            "research.bob_cli_1.cdx": HostCompletionRecord(verdict="settled"),
+        },
+    )
+    assert map_research_note(bare_wait, _bead(closed=False)).checking is True
+
+
+def test_map_research_note_failures() -> None:
+    # Publisher finalizer failed.
+    fin_fail = ResearchClanRecord(
+        clan="research.bob_cli_1",
+        lead_name="research.bob_cli_1.final",
+        lead=HostCompletionRecord(verdict="finalizer_failed"),
+    )
+    res = map_research_note(fin_fail, _bead())
+    assert res.state == "failed" and res.reason == REASON_FINALIZER
+
+    # Publisher failed with outcome.
+    pub_fail = ResearchClanRecord(
+        clan="research.bob_cli_1",
+        lead_name="research.bob_cli_1.final",
+        lead=HostCompletionRecord(verdict="failed", outcome="timeout"),
+    )
+    res2 = map_research_note(pub_fail, _bead())
+    assert res2.state == "failed" and res2.reason == "timeout"
+
+    # Awaited researcher failed while lead never started.
+    peer_fail = ResearchClanRecord(
+        clan="research.bob_cli_1",
+        lead_name="research.bob_cli_1.final",
+        lead=HostCompletionRecord(verdict="unknown", waiting=True),
+        researchers={
+            "research.bob_cli_1.cdx": HostCompletionRecord(verdict="failed"),
+            "research.bob_cli_1.cld": HostCompletionRecord(verdict="settled"),
+        },
+    )
+    res3 = map_research_note(peer_fail, _bead(closed=False))
+    assert res3.state == "failed" and res3.reason == REASON_RUN_FAILED
+
+    # Linker path: lead failed before linker settled.
+    lead_fail_linker = ResearchClanRecord(
+        clan="research.bob_cli_1",
+        lead_name="research.bob_cli_1.final",
+        lead=HostCompletionRecord(verdict="failed", outcome="killed"),
+        linker_name="research.bob_cli_1.linker",
+        linker=HostCompletionRecord(verdict="unknown", waiting=True),
+    )
+    res4 = map_research_note(
+        lead_fail_linker, _bead(closed=False), linker_expected=True
+    )
+    assert res4.state == "failed" and res4.reason == "killed"
+
+
+def test_map_research_note_default_path_requires_canonical_explicit_registration() -> (
+    None
+):
+    report = _research_report(
+        artifact_id="rep1", agent_name="research.bob_cli_1.final--2"
+    )
+    clan = ResearchClanRecord(
+        clan="research.bob_cli_1",
+        lead_name="research.bob_cli_1.final",
+        lead=HostCompletionRecord(verdict="settled", outcome="completed"),
+        canonical_report=report,
+    )
+    ret = BeadReturnFacts(
+        outcome="done",
+        summary="Consolidated report published",
+        verify="Checked sources",
+        evidence=("file:explicit:rep1", "research:202612/topic/topic.md"),
+    )
+    ok = map_research_note(clan, _bead(recorded=ret))
+    assert ok.state == "review"
+    assert ok.reason is None
+    assert ok.write_return is True
+    assert ok.report_artifact == "file:explicit:rep1"
+
+    # Declined return maps to declined.
+    dec = map_research_note(clan, _bead(recorded=DECLINED))
+    assert dec.state == "declined" and dec.write_return is True
+
+    # Open bead or missing return -> Failed · ended without a return.
+    no_ret = map_research_note(clan, _bead(closed=True, recorded=None))
+    assert no_ret.state == "failed" and no_ret.reason == REASON_NO_RETURN
+
+    # Missing canonical registration (no_evidence) -> Failed · report not registered.
+    no_reg = map_research_note(
+        ResearchClanRecord(
+            clan="research.bob_cli_1",
+            lead_name="research.bob_cli_1.final",
+            lead=HostCompletionRecord(verdict="settled", outcome="completed"),
+        ),
+        _bead(recorded=THIN),
+    )
+    assert no_reg.state == "failed"
+    assert no_reg.reason == REASON_REPORT_NOT_REGISTERED
+    assert no_reg.report_artifact is None
+
+    # Registered ref absent from return_record.evidence -> report not registered.
+    uncited = map_research_note(clan, _bead(recorded=DONE))
+    assert uncited.state == "failed"
+    assert uncited.reason == REASON_REPORT_NOT_REGISTERED
+
+    # Non-canonical draft label (__final.md) -> Failed · report not registered.
+    draft_report = _research_report(
+        artifact_id="draft1",
+        label="research:202612/topic/topic__final.md",
+        agent_name="research.bob_cli_1.final",
+    )
+    draft_clan = ResearchClanRecord(
+        clan="research.bob_cli_1",
+        lead_name="research.bob_cli_1.final",
+        lead=HostCompletionRecord(verdict="settled", outcome="completed"),
+        canonical_report=draft_report,
+    )
+    draft_ret = BeadReturnFacts(
+        outcome="done",
+        summary="Draft only",
+        evidence=("file:explicit:draft1",),
+    )
+    bad_label = map_research_note(draft_clan, _bead(recorded=draft_ret))
+    assert bad_label.state == "failed"
+    assert bad_label.reason == REASON_REPORT_NOT_REGISTERED
+
+
+def test_map_research_note_linker_path_requires_linker_owned_artifact() -> None:
+    lead_report = _research_report(
+        artifact_id="leadrep",
+        label="research:202612/topic/topic.md",
+        agent_name="research.bob_cli_1.final",
+    )
+    linker_report = _research_report(
+        artifact_id="linkrep",
+        label="research:202612/topic/topic.md",
+        agent_name="research.bob_cli_1.linker",
+    )
+    clan = ResearchClanRecord(
+        clan="research.bob_cli_1",
+        lead_name="research.bob_cli_1.final",
+        lead=HostCompletionRecord(verdict="settled", outcome="completed"),
+        linker_name="research.bob_cli_1.linker",
+        linker=HostCompletionRecord(verdict="settled", outcome="completed"),
+        canonical_report=None,
+    )
+    # Trying to cite .final's artifact when linker is the publisher fails closed!
+    wrong_owner_ret = BeadReturnFacts(
+        outcome="done",
+        summary="Cited lead",
+        evidence=("file:explicit:leadrep", "research:202612/topic/topic.md"),
+    )
+    wrong = map_research_note(
+        clan,
+        _bead(recorded=wrong_owner_ret),
+        reports=(lead_report,),
+        linker_expected=True,
+    )
+    assert wrong.state == "failed"
+    assert wrong.reason == REASON_REPORT_NOT_REGISTERED
+
+    # Linker's own canonical explicit registration succeeds via reports fallback.
+    right_ret = BeadReturnFacts(
+        outcome="done",
+        summary="Linker published",
+        evidence=("file:explicit:linkrep", "research:202612/topic/topic.md"),
+    )
+    right = map_research_note(
+        clan,
+        _bead(recorded=right_ret),
+        reports=(linker_report,),
+        linker_expected=True,
+    )
+    assert right.state == "review"
+    assert right.report_artifact == "file:explicit:linkrep"

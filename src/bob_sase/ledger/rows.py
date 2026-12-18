@@ -89,15 +89,15 @@ def maybe_state_of(text: str | None) -> LedgerState | None:
     return None if text is None else state_of(text)
 
 
-def _maybe_redo_change_id(row: sqlite3.Row) -> str | None:
-    """The v5 ``redo_change_id`` column, or ``None`` on older ledgers."""
-    from typing import cast
-
+def _maybe_column(
+    row: sqlite3.Row, name: str, default: str | None = None
+) -> str | None:
+    """Read an optional migrated text column, returning ``default`` if absent."""
     try:
-        value = row["redo_change_id"]
+        value = row[name]
     except (IndexError, KeyError):
-        return None
-    return None if value is None else cast(str, value)
+        return default
+    return default if value is None else cast(str, value)
 
 
 def utc_now() -> datetime:
@@ -224,6 +224,14 @@ class Request:
     #: Redo change-request UUID that minted this generation (schema v5);
     #: NULL for generations intake reserved.
     redo_change_id: str | None = None
+    #: Dispatch mode (``direct``, ``plan``, ``research``; schema v6).
+    mode: str = "direct"
+    #: Bound lead agent name for research clans (``research.<slug>.final``; v6).
+    lead_agent: str | None = None
+    #: Sparse progress text last written to the agent note (schema v6).
+    note_progress: str | None = None
+    #: Canonical ``file:explicit:<id>`` report artifact written on review (v6).
+    report_artifact: str | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -296,7 +304,11 @@ class Request:
             enforced=bool(row["enforced"]),
             grant_state=row["grant_state"],
             granted_at=maybe_when(row["granted_at"]),
-            redo_change_id=_maybe_redo_change_id(row),
+            redo_change_id=_maybe_column(row, "redo_change_id"),
+            mode=_maybe_column(row, "mode", "direct") or "direct",
+            lead_agent=_maybe_column(row, "lead_agent"),
+            note_progress=_maybe_column(row, "note_progress"),
+            report_artifact=_maybe_column(row, "report_artifact"),
         )
 
 

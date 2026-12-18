@@ -987,3 +987,73 @@ def test_redo_under_gate_and_approved_claims_for_gates_stage(h: Harness) -> None
     h.react()
     nxt = h.ledger.current_request(request.anchor)
     assert nxt is not None and nxt.state is S.CLAIMED
+
+
+# --------------------------------------------------------------------------- #
+# Research mode redo and drop
+# --------------------------------------------------------------------------- #
+
+
+def test_research_redo_preserves_mode_size_linker_and_derives_from(
+    h: Harness,
+) -> None:
+    h.block["enforcement"] = {"enabled": True}
+    h.block["modes"] = {"research": True}
+    h.block["research"] = {"linker": True}
+    h.intake(advance=0)
+    h.vault.add("bob.md", tagged("Compare SQLite engines", mode="agent_research"))
+    h.intake()
+    h.intake()
+    h.draft_and_claim()
+    claimed = h.ledger.requests(S.CLAIMED)
+    assert len(claimed) == 1
+    first = h.to_review(claimed[0])
+    assert first.mode == "research"
+    assert first.bead_id is not None
+
+    h.vault.set_note_state(first.bead_id, "review")
+    h.vault.set_change_request(first.bead_id, "chg-research-1", "Include WAL stats")
+    counts = h.react()
+    assert counts["redo_reserved"] == 1
+    assert counts["redo_drafted"] == 1
+    assert counts["redo_claimed"] == 1
+
+    nxt = h.ledger.current_request(first.anchor)
+    assert nxt is not None and nxt.state is S.CLAIMED
+    assert nxt.mode == "research"
+    assert nxt.generation == 2
+    assert nxt.bead_id is not None and nxt.bead_id != first.bead_id
+
+    bead = h.beads.get(nxt.bead_id)
+    assert bead.fields["mode"] == "research"
+    assert bead.fields["research_linker"] == "true"
+    assert bead.size == "medium"
+    assert bead.derives_from == first.bead_id
+    assert "Include WAL stats" in bead.description
+    assert h.vault.claims[nxt.bead_id]["mode"] == "research"
+    assert h.vault.claims[nxt.bead_id]["size"] == "medium"
+
+
+def test_research_drop_checks_lead_agent_live_status(h: Harness) -> None:
+    h.block["enforcement"] = {"enabled": True}
+    h.block["modes"] = {"research": True}
+    h.intake(advance=0)
+    h.vault.add("bob.md", tagged("Survey vector stores", mode="agent_research"))
+    h.intake()
+    h.intake()
+    h.draft_and_claim()
+    req = h.ledger.requests(S.CLAIMED)[0]
+    assert req.bead_id is not None
+    lead_name = f"research.{req.bead_id.replace('.', '_')}.final"
+    h.ledger.annotate(req.request_id, expect=S.CLAIMED, lead_agent=lead_name)
+    h.agents.seed(lead_name, is_live=True)
+    h.vault.set_note_state(req.bead_id, "dropped")
+    counts = h.react()
+    # A live lead leaves the bead open (`left_open`) instead of closing it.
+    assert counts["dropped"] == 1
+    assert h.agents.finds == [lead_name]
+    updated = h.ledger.request(req.request_id)
+    assert updated is not None
+    assert updated.state is S.DROPPED
+    assert updated.bead_settled == "left_open"
+    assert h.beads.get(req.bead_id).status == "open"

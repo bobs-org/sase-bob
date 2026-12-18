@@ -527,3 +527,57 @@ def test_doctor_is_ok_when_enforcement_is_on_and_sase_is_ready(
     check = next(item for item in report.checks if item.id == "enforcement.sase")
     assert check.status == "ok"
     assert "host_completion" in check.summary
+
+
+def test_doctor_checks_research_and_plan_mode_prerequisites(
+    fake_bob: FakeBob,
+) -> None:
+    from bob_sase.bob_client import BobClient
+    from bob_sase.config import parse_config
+    from bob_sase.enforcement import EnforcementSupport, ResearchSupport
+    from bob_sase.health import collect
+
+    fake_bob.modern()
+    # Modes off by default.
+    off = collect(parse_config({}, source="test"), client=BobClient())
+    off_check = next(item for item in off.checks if item.id == "modes.research")
+    assert off_check.status == "ok"
+    assert "off" in off_check.summary
+
+    # Research/plan on without enforcement -> error checks (Rule 10).
+    no_enf = collect(
+        parse_config({"modes": {"research": True, "plan": True}}, source="test"),
+        client=BobClient(),
+    )
+    res_err = next(item for item in no_enf.checks if item.id == "modes.research")
+    plan_err = next(item for item in no_enf.checks if item.id == "modes.plan")
+    assert res_err.status == "error" and "enforcement is off" in res_err.summary
+    assert plan_err.status == "error" and "enforcement is off" in plan_err.summary
+
+    # Research on with enforcement but missing sase helpers -> error.
+    no_helpers = collect(
+        parse_config(
+            {"enforcement": {"enabled": True}, "modes": {"research": True}},
+            source="test",
+        ),
+        client=BobClient(),
+        support=EnforcementSupport(bead_return=True, host_completion=True),
+        research_support=ResearchSupport(lookup_clan=False, lookup_report=False),
+    )
+    helper_err = next(item for item in no_helpers.checks if item.id == "modes.research")
+    assert helper_err.status == "error"
+    assert "lookup_research_clan" in helper_err.summary
+    assert "lookup_research_report" in helper_err.summary
+
+    # Research on with enforcement + ready helpers -> ok.
+    ready = collect(
+        parse_config(
+            {"enforcement": {"enabled": True}, "modes": {"research": True}},
+            source="test",
+        ),
+        client=BobClient(),
+        support=EnforcementSupport(bead_return=True, host_completion=True),
+        research_support=ResearchSupport(lookup_clan=True, lookup_report=True),
+    )
+    ready_check = next(item for item in ready.checks if item.id == "modes.research")
+    assert ready_check.status == "ok"

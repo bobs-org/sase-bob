@@ -92,7 +92,7 @@ class FakeVault:
         self.fail_next: dict[str, str] = {}
         self.project = project
         #: Claimed agent notes by agent (bead) name: request, bead, and task.
-        self.claims: dict[str, dict[str, str]] = {}
+        self.claims: dict[str, dict[str, Any]] = {}
         #: When True, a dispatch update reports a closed task lane (trip).
         self.closed_lane = False
         #: Extra ``bob agents list`` rows (bind-refresh tests set origin).
@@ -200,6 +200,13 @@ class FakeVault:
         path, task = self.resolve(locator)
         return AgentRequest.from_json(self.record(path, task))
 
+    def request_for_note_line(self, note: str, line: int) -> AgentRequest:
+        self.calls.append(("requests", "--note", note, "--line", str(line)))
+        tasks = self.notes.get(note)
+        if not tasks or line < 1 or line > len(tasks):
+            raise self._error("requests", "task_not_found", f"no task {note}:{line}")
+        return AgentRequest.from_json(self.record(note, tasks[line - 1]))
+
     def list_agents(self) -> AgentList:
         self.calls.append(("list",))
         agents = list(self.listed)
@@ -224,6 +231,9 @@ class FakeVault:
                 "project",
                 "task",
                 "reason",
+                "progress",
+                "report_artifact",
+                "mode",
             ):
                 if note.get(key) is not None:
                     row[key] = note[key]
@@ -450,6 +460,8 @@ class FakeVault:
         evidence: object | None = None,
         size: str | None = None,
         visibility: str | None = None,
+        progress: str | None = None,
+        report_artifact: str | None = None,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch`` on a claimed note."""
         facts = {
@@ -477,11 +489,15 @@ class FakeVault:
         before = (note.get("state", "claimed"), note.get("reason", ""))
         older = note["request"] != request
         recorded = {key: value for key, value in returning.items() if value is not None}
-        sparse = {
+        sparse: dict[str, Any] = {
             key: value
             for key, value in (("size", size), ("visibility", visibility))
             if value is not None
         }
+        if progress is not None:
+            sparse["progress"] = progress or None
+        if report_artifact is not None:
+            sparse["report_artifact"] = report_artifact or None
         changed = not older and (
             before != (state, reason or "")
             or bool(recorded)
@@ -492,20 +508,29 @@ class FakeVault:
             note["state"], note["reason"] = state, reason or ""
             note["facts"] = {key: value for key, value in facts.items() if value}
             note["return"] = recorded
-            note.update(sparse)
-        data = {
+            for key, value in sparse.items():
+                if value is None:
+                    note.pop(key, None)
+                else:
+                    note[key] = value
+        agent_note: dict[str, Any] = {
+            "stem": agent,
+            "state": note.get("state", "claimed"),
+            "origin": "dispatch",
+            "request": note["request"],
+            "bead": agent,
+            "run": note["request"],
+        }
+        if note.get("progress") is not None:
+            agent_note["progress"] = note["progress"]
+        if note.get("report_artifact") is not None:
+            agent_note["report_artifact"] = note["report_artifact"]
+        data: dict[str, Any] = {
             "changed": changed,
             "state": note.get("state", "claimed"),
             "state_before": before[0],
             "stale_run": older,
-            "agent_note": {
-                "stem": agent,
-                "state": note.get("state", "claimed"),
-                "origin": "dispatch",
-                "request": note["request"],
-                "bead": agent,
-                "run": note["request"],
-            },
+            "agent_note": agent_note,
         }
         if getattr(self, "closed_lane", False):
             data["lane"] = "done"

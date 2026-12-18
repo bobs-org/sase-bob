@@ -46,6 +46,15 @@ bob_sase:
   # Rollout-3 sets this true.
   enforcement:
     enabled: false
+  # Opt-in dispatch modes beyond plain `#agent` (direct). Both ship off
+  # until rollout-4 flips them (and both require enforcement.enabled).
+  modes:
+    plan: false
+    research: false
+  # `#agent_research` swarm options. Default off: the lead (.final) writes
+  # and registers the canonical report directly without a separate linker.
+  research:
+    linker: false
 
 # The `#agent` dispatch tick, an axe routine for athena only. Its job ships
 # disabled: enabling it (and bob_sase.dispatch.enabled) is a rollout step.

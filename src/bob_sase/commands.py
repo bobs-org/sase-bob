@@ -243,7 +243,7 @@ def run_scan(
         requests.requests,
         projects=projects,
         config=config,
-        visibility=resolver.for_project,
+        visibility=resolver.for_project_mode,
         warnings=(*config.issues, *requests.warnings),
     )
     if fmt == "json":

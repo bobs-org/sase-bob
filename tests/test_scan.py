@@ -638,6 +638,7 @@ def scan_world(
     fake_sase.respond(["project", "list", "--json"], json_data=PROJECTS)
     fake_sase.respond(["repo", "list", "--all", "--json"], json_data=REPOS)
     _gh_answers(fake_gh, "bobs-org/bob-cli--beads", "PRIVATE")
+    _gh_answers(fake_gh, "bobs-org/bob-cli", "PRIVATE")
 
     def run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
         code = main(["scan", *argv], prog="sase bob")
@@ -790,3 +791,256 @@ def test_scan_fails_cleanly_when_sase_does(
     assert code == 1
     assert data["ok"] is False
     assert "no config" in data["error"]["message"]
+
+
+# --------------------------------------------------------------------------- #
+# Multi-store visibility and research mode gating
+# --------------------------------------------------------------------------- #
+
+
+def _sidecar_project() -> SaseProject:
+    return SaseProject.from_json(
+        project_row("gh_bobs-org__life-area", "life-area"), "p"
+    )
+
+
+def _sidecar_repo(
+    name: str,
+    *,
+    kind: str = "sidecar",
+    visibility: str | None = None,
+    remote: str | None = None,
+) -> SaseRepo:
+    extra: dict[str, Any] = {}
+    if visibility is not None:
+        extra["visibility"] = visibility
+    row = repo_row(
+        "life-area",
+        "gh_bobs-org__life-area",
+        name=name,
+        kind=kind,
+        remote_url=remote,
+        **extra,
+    )
+    return SaseRepo.from_json(row, name)
+
+
+def test_for_project_mode_checks_required_stores_and_fails_closed() -> None:
+    project = _sidecar_project()
+    # Private beads + private research + private agents + PUBLIC primary:
+    # research only touches beads/research/agents -> private!
+    # direct and plan also touch primary -> public!
+    repos = [
+        _sidecar_repo("life-area", kind="primary", visibility="public"),
+        _sidecar_repo("beads", visibility="private"),
+        _sidecar_repo("research", visibility="private"),
+        _sidecar_repo("agents", visibility="private"),
+        _sidecar_repo("plans", visibility="private"),
+    ]
+    resolver = VisibilityResolver(repos)
+    res_vis = resolver.for_project_mode(project, "research")
+    assert res_vis.visibility == "private"
+    assert res_vis.detail is None
+
+    direct_vis = resolver.for_project_mode(project, "direct")
+    assert direct_vis.visibility == "public"
+    assert direct_vis.detail == "public store: primary"
+
+    plan_vis = resolver.for_project_mode(project, "plan")
+    assert plan_vis.visibility == "public"
+    assert plan_vis.detail == "public store: primary"
+
+
+def test_for_project_mode_private_beads_with_nonprivate_sidecar_fails_closed() -> None:
+    project = _sidecar_project()
+    # Private beads, PUBLIC research sidecar -> research mode is public!
+    resolver_pub = VisibilityResolver(
+        [
+            _sidecar_repo("life-area", kind="primary", visibility="private"),
+            _sidecar_repo("beads", visibility="private"),
+            _sidecar_repo("agents", visibility="private"),
+            _sidecar_repo("research", visibility="public"),
+        ]
+    )
+    vis = resolver_pub.for_project_mode(project, "research")
+    assert vis.visibility == "public"
+    assert vis.treated_public is True
+    assert "research" in (vis.detail or "")
+
+    # Private beads, UNKNOWN research sidecar (no remote, no metadata) -> unknown!
+    resolver_unk = VisibilityResolver(
+        [
+            _sidecar_repo("life-area", kind="primary", visibility="private"),
+            _sidecar_repo("beads", visibility="private"),
+            _sidecar_repo("agents", visibility="private"),
+            _sidecar_repo("research", remote=None),
+        ]
+    )
+    unk = resolver_unk.for_project_mode(project, "research")
+    assert unk.visibility == "unknown"
+    assert unk.treated_public is True
+    assert "research" in (unk.detail or "")
+
+    # Private beads + public plans -> plan mode fails closed as public.
+    resolver_plan = VisibilityResolver(
+        [
+            _sidecar_repo("life-area", kind="primary", visibility="private"),
+            _sidecar_repo("beads", visibility="private"),
+            _sidecar_repo("agents", visibility="private"),
+            _sidecar_repo("plans", visibility="public"),
+        ]
+    )
+    plan_vis = resolver_plan.for_project_mode(project, "plan")
+    assert plan_vis.visibility == "public"
+    assert "plans" in (plan_vis.detail or "")
+
+    # Private beads + unknown agents -> all modes fail closed as unknown.
+    resolver_agents = VisibilityResolver(
+        [
+            _sidecar_repo("life-area", kind="primary", visibility="private"),
+            _sidecar_repo("beads", visibility="private"),
+            _sidecar_repo("research", visibility="private"),
+            _sidecar_repo("agents", remote=None),
+        ]
+    )
+    for mode in ("direct", "plan", "research"):
+        got = resolver_agents.for_project_mode(project, mode)
+        assert got.visibility == "unknown"
+        assert "agents" in (got.detail or "")
+
+
+def test_for_project_mode_missing_sidecar_falls_back_to_primary() -> None:
+    project = _sidecar_project()
+    # Only beads sidecar + primary (no research/agents sidecars):
+    # research/agents fall back to primary.
+    resolver = VisibilityResolver(
+        [
+            _sidecar_repo("life-area", kind="primary", visibility="public"),
+            _sidecar_repo("beads", visibility="private"),
+        ]
+    )
+    got = resolver.for_project_mode(project, "research")
+    assert got.visibility == "public"
+    assert "research" in (got.detail or "")
+    assert "agents" in (got.detail or "")
+
+    # Unknown mode fails closed.
+    bad = resolver.for_project_mode(project, "bogus")
+    assert bad.visibility == "unknown"
+
+
+def test_qualify_exposure_and_recheck_destination_respect_mode_visibility() -> None:
+    project = _sidecar_project()
+    resolver = VisibilityResolver(
+        [
+            _sidecar_repo("life-area", kind="primary", visibility="public"),
+            _sidecar_repo("beads", visibility="private"),
+            _sidecar_repo("research", visibility="private"),
+            _sidecar_repo("agents", visibility="private"),
+        ]
+    )
+    config = parse_config(
+        {
+            "dispatch_ok": ["life-area"],
+            "enforcement": {"enabled": True},
+            "modes": {"research": True},
+        },
+        source="test",
+    )
+    req_research = _request(
+        mode="agent_research",
+        chain=[("life", (), "life-area")],
+    )
+    route = route_request(req_research, [project], config.routes)
+    assert isinstance(route, Route)
+    # Research passes because beads, research, agents are all private.
+    assert (
+        qualify_exposure(
+            req_research,
+            route,
+            resolver,
+            config,
+            mode="research",
+        )
+        == ()
+    )
+    # Direct fails because primary is public and life-area is not in public_ok.
+    direct_refusals = qualify_exposure(
+        _request(mode="agent", chain=[("life", (), "life-area")]),
+        route,
+        resolver,
+        config,
+        mode="direct",
+    )
+    assert [r.code for r in direct_refusals] == ["public_store"]
+    assert "public store: primary" in direct_refusals[0].message
+
+    # recheck_destination accepts explicit mode (e.g. after claim stripped the tag).
+    claimed_line = _request(mode=None, chain=[("life", (), "life-area")])
+    rechecked = recheck_destination(
+        claimed_line,
+        route.destination,
+        projects=[project],
+        visibility=resolver,
+        config=config,
+        mode="research",
+    )
+    assert rechecked == ()
+    # Same claimed line in direct mode fails because primary is public.
+    rechecked_direct = recheck_destination(
+        claimed_line,
+        route.destination,
+        projects=[project],
+        visibility=resolver,
+        config=config,
+        mode="direct",
+    )
+    assert [r.code for r in rechecked_direct] == ["public_store"]
+
+
+def test_research_mode_gating_off_without_enforcement_and_enabled() -> None:
+    project = _sidecar_project()
+    research_req = _request(mode="agent_research", chain=[("life", (), "life-area")])
+
+    # Default off -> later_epic refusal.
+    off_cfg = parse_config({"dispatch_ok": ["life-area"]}, source="test")
+    off_item = classify(
+        research_req,
+        projects=[project],
+        visibility=lambda _p: PRIVATE,
+        config=off_cfg,
+    )
+    assert [r.code for r in off_item.refusals] == ["later_epic"]
+
+    # modes.research=true without enforcement -> enforcement_required refusal.
+    no_enf_cfg = parse_config(
+        {"dispatch_ok": ["life-area"], "modes": {"research": True}},
+        source="test",
+    )
+    no_enf = classify(
+        research_req,
+        projects=[project],
+        visibility=lambda _p: PRIVATE,
+        config=no_enf_cfg,
+    )
+    assert [r.code for r in no_enf.refusals] == ["enforcement_required"]
+    assert "research mode needs enforcement enabled" in no_enf.refusals[0].message
+
+    # modes.research=true + enforcement.enabled=true -> launchable, medium size.
+    on_cfg = parse_config(
+        {
+            "dispatch_ok": ["life-area"],
+            "enforcement": {"enabled": True},
+            "modes": {"research": True},
+        },
+        source="test",
+    )
+    on_item = classify(
+        research_req,
+        projects=[project],
+        visibility=lambda _p: PRIVATE,
+        config=on_cfg,
+    )
+    assert on_item.launchable is True
+    assert on_item.refusals == ()
+    assert on_item.size == "medium"

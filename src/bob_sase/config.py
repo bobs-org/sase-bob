@@ -32,6 +32,8 @@ KNOWN_KEYS = (
     "private_sources",
     "dispatch",
     "enforcement",
+    "modes",
+    "research",
 )
 #: Keys of the ``bob_sase.dispatch:`` block, in ``default_config.yml`` order.
 DISPATCH_KEYS = (
@@ -46,6 +48,10 @@ DISPATCH_KEYS = (
 )
 #: Keys of the ``bob_sase.enforcement:`` block, in ``default_config.yml`` order.
 ENFORCEMENT_KEYS = ("enabled",)
+#: Keys of the ``bob_sase.modes:`` block, in ``default_config.yml`` order.
+MODES_KEYS = ("plan", "research")
+#: Keys of the ``bob_sase.research:`` block, in ``default_config.yml`` order.
+RESEARCH_KEYS = ("linker",)
 
 
 def _empty_routes() -> Mapping[str, str]:
@@ -96,6 +102,27 @@ class EnforcementConfig:
 
 
 @dataclass(frozen=True)
+class ModesConfig:
+    """The ``bob_sase.modes:`` block: default-off switches for plan/research."""
+
+    plan: bool = False
+    research: bool = False
+
+    def summary(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ResearchConfig:
+    """The ``bob_sase.research:`` block: ``#agent_research`` swarm options."""
+
+    linker: bool = False
+
+    def summary(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class BobSaseConfig:
     """Effective ``bob_sase:`` settings plus any problems found reading them."""
 
@@ -106,6 +133,8 @@ class BobSaseConfig:
     private_sources: tuple[str, ...] = ()
     dispatch: DispatchConfig = field(default_factory=DispatchConfig)
     enforcement: EnforcementConfig = field(default_factory=EnforcementConfig)
+    modes: ModesConfig = field(default_factory=ModesConfig)
+    research: ResearchConfig = field(default_factory=ResearchConfig)
     source: str = "defaults"
     issues: tuple[str, ...] = ()
 
@@ -120,6 +149,8 @@ class BobSaseConfig:
             "private_sources": list(self.private_sources),
             "dispatch": self.dispatch.summary(),
             "enforcement": self.enforcement.summary(),
+            "modes": self.modes.summary(),
+            "research": self.research.summary(),
             "issues": list(self.issues),
         }
 
@@ -147,6 +178,8 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
     private_sources = _read(block, "private_sources", no_names, _as_stem_list, issues)
     dispatch = _read_dispatch(block.get("dispatch"), issues)
     enforcement = _read_enforcement(block.get("enforcement"), issues)
+    modes = _read_modes(block.get("modes"), issues)
+    research = _read_research(block.get("research"), issues)
     return BobSaseConfig(
         bob_bin=bob_bin,
         public_ok=public_ok,
@@ -155,6 +188,8 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
         private_sources=private_sources,
         dispatch=dispatch,
         enforcement=enforcement,
+        modes=modes,
+        research=research,
         source=source,
         issues=tuple(issues),
     )
@@ -198,6 +233,45 @@ def _read_enforcement(block: object, issues: list[str]) -> EnforcementConfig:
             issues.append(_unknown_key_issue(str(key), ENFORCEMENT_KEYS, where))
     enabled = _read(block, "enabled", defaults.enabled, _as_bool, issues, where=where)
     return replace(defaults, enabled=enabled)
+
+
+def _read_modes(block: object, issues: list[str]) -> ModesConfig:
+    """Validate ``bob_sase.modes:``; bad values fall back to ``False``."""
+    defaults = ModesConfig()
+    if block is None:
+        return defaults
+    where = f"{CONFIG_KEY}.modes"
+    if not isinstance(block, Mapping):
+        issues.append(
+            f"{where}: expected a mapping, got {_type_name(block)}; using the defaults"
+        )
+        return defaults
+    for key in block:
+        if key not in MODES_KEYS:
+            issues.append(_unknown_key_issue(str(key), MODES_KEYS, where))
+    plan = _read(block, "plan", defaults.plan, _as_bool, issues, where=where)
+    research = _read(
+        block, "research", defaults.research, _as_bool, issues, where=where
+    )
+    return replace(defaults, plan=plan, research=research)
+
+
+def _read_research(block: object, issues: list[str]) -> ResearchConfig:
+    """Validate ``bob_sase.research:``; bad values fall back to ``False``."""
+    defaults = ResearchConfig()
+    if block is None:
+        return defaults
+    where = f"{CONFIG_KEY}.research"
+    if not isinstance(block, Mapping):
+        issues.append(
+            f"{where}: expected a mapping, got {_type_name(block)}; using the defaults"
+        )
+        return defaults
+    for key in block:
+        if key not in RESEARCH_KEYS:
+            issues.append(_unknown_key_issue(str(key), RESEARCH_KEYS, where))
+    linker = _read(block, "linker", defaults.linker, _as_bool, issues, where=where)
+    return replace(defaults, linker=linker)
 
 
 def load_config(root: Mapping[str, Any] | None = None) -> BobSaseConfig:
@@ -338,9 +412,13 @@ __all__ = [
     "DISPATCH_KEYS",
     "ENFORCEMENT_KEYS",
     "KNOWN_KEYS",
+    "MODES_KEYS",
+    "RESEARCH_KEYS",
     "BobSaseConfig",
     "DispatchConfig",
     "EnforcementConfig",
+    "ModesConfig",
+    "ResearchConfig",
     "load_config",
     "load_packaged_defaults",
     "parse_config",

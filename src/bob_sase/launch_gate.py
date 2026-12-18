@@ -92,6 +92,7 @@ from bob_sase.sase_api import (
 )
 from bob_sase.scan import recheck_destination
 from bob_sase.task_types import BOB_TASK_TYPE
+from bob_sase.visibility import resolve_store_visibility
 
 S = LedgerState
 
@@ -875,13 +876,19 @@ class LaunchDesk:
             projects=projects,
             config=self.config,
             visibility=self.directory.visibility,
+            mode=request.mode,
         ):
             return True
         key = request.destination.key
         project = next((p for p in projects if p.key == key), None)
         if project is None:  # pragma: no cover - recheck refuses a lost route
             return True
-        return self.directory.visibility(project).visibility != request.visibility
+        return (
+            resolve_store_visibility(
+                self.directory.visibility, project, request.mode
+            ).visibility
+            != request.visibility
+        )
 
     def _writer_check(self, request: Request, line: AgentRequest) -> str | None:
         """bob's writer pin, probed by replaying the anchor (a no-op write)."""
@@ -916,6 +923,7 @@ class LaunchDesk:
             and bead.task_type == BOB_TASK_TYPE
             and bead.external_ref == request.external_ref
             and bead.fields.get("request_digest") == request.digest12
+            and bead.fields.get("mode", "direct") == request.mode
             and bead.fields.get("generation") == str(request.generation)
         )
 

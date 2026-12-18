@@ -164,7 +164,27 @@ def test_agent_note_evidence_must_be_a_count() -> None:
 def test_agent_note_empty_strings_read_as_null() -> None:
     data = fixture_json("agents_show.json")["agent_note"]
     data["summary"] = ""
-    assert AgentNote.from_json(data).summary is None
+    data["progress"] = ""
+    data["report_artifact"] = ""
+    note = AgentNote.from_json(data)
+    assert note.summary is None
+    assert note.progress is None
+    assert note.report_artifact is None
+
+
+def test_agent_note_parses_progress_and_report_artifact() -> None:
+    data = fixture_json("agents_show.json")["agent_note"]
+    base = AgentNote.from_json(data)
+    assert base.progress is None
+    assert base.report_artifact is None
+    enriched = dict(
+        data,
+        progress="2/4",
+        report_artifact="file:explicit:99ab",
+    )
+    note = AgentNote.from_json(enriched)
+    assert note.progress == "2/4"
+    assert note.report_artifact == "file:explicit:99ab"
 
 
 def test_bind_and_update_results() -> None:

@@ -125,6 +125,8 @@ class BeadRecord:
     resolution: str | None = None
     #: The worker's return, when ``sase bead return`` recorded one.
     return_record: BeadReturnFacts | None = None
+    #: Assigned agent name (e.g. ``research.<slug>.final``), when populated.
+    assignee: str | None = None
 
     @property
     def is_closed(self) -> bool:
@@ -161,6 +163,7 @@ class BeadRecord:
             close_provenance=_provenance(provenance),
             resolution=None if resolution in (None, "") else str(resolution),
             return_record=_return_facts(getattr(issue, "return_record", None)),
+            assignee=_optional_text(getattr(issue, "assignee", None)),
         )
 
 
@@ -858,12 +861,38 @@ class HostCompletionRecord:
     launched_at: str | None = None
     ended_at: float | None = None
     latest_turn: str | None = None
+    waiting: bool = False
 
 
 class HostCompletionLookup(Protocol):
     """``sase.agent.host_completion.lookup`` as harvest calls it."""
 
     def lookup(self, name: str) -> HostCompletionRecord | None: ...
+
+
+def _copy_host_completion(
+    found: object, expected_cls: type[Any]
+) -> HostCompletionRecord:
+    if not isinstance(found, expected_cls) or not getattr(found, "verdict", None):
+        return HostCompletionRecord(verdict="unknown")
+    ended = getattr(found, "ended_at", None)
+    return HostCompletionRecord(
+        verdict=str(found.verdict),
+        outcome=_optional_text(getattr(found, "outcome", None)),
+        finalizer_status=_optional_text(getattr(found, "finalizer_status", None)),
+        commits=tuple(getattr(found, "commits", ()) or ()),
+        artifacts=tuple(getattr(found, "artifacts", ()) or ()),
+        host=_optional_text(getattr(found, "host", None)),
+        model=_optional_text(getattr(found, "model", None)),
+        launched_at=_optional_text(getattr(found, "launched_at", None)),
+        ended_at=(
+            ended
+            if isinstance(ended, int | float) and not isinstance(ended, bool)
+            else None
+        ),
+        latest_turn=_optional_text(getattr(found, "latest_turn", None)),
+        waiting=getattr(found, "waiting", False) is True,
+    )
 
 
 class SaseHostCompletion:
@@ -881,25 +910,197 @@ class SaseHostCompletion:
             return HostCompletionRecord(verdict="unknown")
         if found is None:
             return None
-        if not isinstance(found, HostCompletion) or not found.verdict:
-            return HostCompletionRecord(verdict="unknown")
-        ended = found.ended_at
-        return HostCompletionRecord(
-            verdict=found.verdict,
-            outcome=_optional_text(found.outcome),
-            finalizer_status=_optional_text(found.finalizer_status),
-            commits=found.commits,
-            artifacts=found.artifacts,
-            host=_optional_text(found.host),
-            model=_optional_text(found.model),
-            launched_at=_optional_text(found.launched_at),
-            ended_at=(
-                ended
-                if isinstance(ended, int | float) and not isinstance(ended, bool)
-                else None
-            ),
-            latest_turn=_optional_text(found.latest_turn),
+        return _copy_host_completion(found, HostCompletion)
+
+
+@dataclass(frozen=True)
+class ResearchReportFacts:
+    """One durable explicit canonical research report owned by an agent."""
+
+    artifact_id: str
+    ref: str
+    label: str
+    agent_name: str
+    source_path: str | None = None
+
+
+@dataclass(frozen=True)
+class ResearchClanRecord:
+    """Host-completion and canonical-report state for one research clan."""
+
+    clan: str
+    lead_name: str
+    lead: HostCompletionRecord | None = None
+    linker_name: str | None = None
+    linker: HostCompletionRecord | None = None
+    researchers: Mapping[str, HostCompletionRecord] = field(default_factory=dict)
+    canonical_report: ResearchReportFacts | None = None
+
+
+class ResearchClanLookup(Protocol):
+    """Typed read adapter over ``sase.agent.host_completion`` research helpers."""
+
+    def lookup_clan(self, clan: str) -> ResearchClanRecord | None: ...
+
+    def lookup_report(self, agent_name: str) -> tuple[ResearchReportFacts, ...]: ...
+
+
+def _copy_research_report(
+    found: object, expected_cls: type[Any]
+) -> ResearchReportFacts | None:
+    if not isinstance(found, expected_cls):
+        return None
+    artifact_id = _optional_text(getattr(found, "artifact_id", None))
+    ref = _optional_text(getattr(found, "ref", None))
+    label = _optional_text(getattr(found, "label", None))
+    agent_name = _optional_text(getattr(found, "agent_name", None))
+    if not (artifact_id and ref and label and agent_name):
+        return None
+    return ResearchReportFacts(
+        artifact_id=artifact_id,
+        ref=ref,
+        label=label,
+        agent_name=agent_name,
+        source_path=_optional_text(getattr(found, "source_path", None)),
+    )
+
+
+class SaseResearchClan:
+    """:class:`ResearchClanLookup` over ``sase.agent.host_completion``."""
+
+    def lookup_clan(self, clan: str) -> ResearchClanRecord | None:
+        try:
+            from sase.agent.host_completion import (
+                HostCompletion,
+                ResearchClanStatus,
+                ResearchReportRecord,
+                lookup_research_clan,
+            )
+        except ImportError:
+            return None
+        lead_fallback = f"{clan}.final"
+        try:
+            found = lookup_research_clan(clan)
+        except Exception:
+            return ResearchClanRecord(
+                clan=clan,
+                lead_name=lead_fallback,
+                lead=HostCompletionRecord(verdict="unknown"),
+            )
+        if found is None:
+            return None
+        if not isinstance(found, ResearchClanStatus):
+            return ResearchClanRecord(
+                clan=clan,
+                lead_name=lead_fallback,
+                lead=HostCompletionRecord(verdict="unknown"),
+            )
+        lead = (
+            _copy_host_completion(found.lead, HostCompletion)
+            if found.lead is not None
+            else None
         )
+        linker = (
+            _copy_host_completion(found.linker, HostCompletion)
+            if found.linker is not None
+            else None
+        )
+        raw_researchers = getattr(found, "researchers", None)
+        researchers: dict[str, HostCompletionRecord] = {}
+        if isinstance(raw_researchers, Mapping):
+            for name, entry in sorted(raw_researchers.items()):
+                if isinstance(name, str) and name:
+                    researchers[name] = _copy_host_completion(entry, HostCompletion)
+        report = (
+            _copy_research_report(found.canonical_report, ResearchReportRecord)
+            if found.canonical_report is not None
+            else None
+        )
+        return ResearchClanRecord(
+            clan=_optional_text(found.clan) or clan,
+            lead_name=_optional_text(found.lead_name) or lead_fallback,
+            lead=lead,
+            linker_name=_optional_text(found.linker_name),
+            linker=linker,
+            researchers=researchers,
+            canonical_report=report,
+        )
+
+    def lookup_report(self, agent_name: str) -> tuple[ResearchReportFacts, ...]:
+        try:
+            from sase.agent.host_completion import (
+                ResearchReportRecord,
+                lookup_research_report,
+            )
+        except ImportError:
+            return ()
+        try:
+            found = lookup_research_report(agent_name)
+        except Exception:
+            return ()
+        copied = [
+            _copy_research_report(item, ResearchReportRecord) for item in (found or ())
+        ]
+        return tuple(item for item in copied if item is not None)
+
+
+@dataclass
+class FakeResearchClan:
+    """In-memory :class:`ResearchClanLookup` for unit tests."""
+
+    clans: dict[str, ResearchClanRecord | None] = field(default_factory=dict)
+    reports: dict[str, tuple[ResearchReportFacts, ...]] = field(default_factory=dict)
+    calls: list[tuple[str, str]] = field(default_factory=list)
+    unavailable: bool = False
+
+    def lookup_clan(self, clan: str) -> ResearchClanRecord | None:
+        self.calls.append(("clan", clan))
+        if self.unavailable:
+            return ResearchClanRecord(
+                clan=clan,
+                lead_name=f"{clan}.final",
+                lead=HostCompletionRecord(verdict="unknown"),
+            )
+        return self.clans.get(clan)
+
+    def lookup_report(self, agent_name: str) -> tuple[ResearchReportFacts, ...]:
+        self.calls.append(("report", agent_name))
+        if self.unavailable:
+            return ()
+        return self.reports.get(agent_name, ())
+
+    def seed_clan(
+        self,
+        clan: str,
+        *,
+        lead_name: str | None = None,
+        lead: HostCompletionRecord | None = None,
+        linker_name: str | None = None,
+        linker: HostCompletionRecord | None = None,
+        researchers: Mapping[str, HostCompletionRecord] | None = None,
+        canonical_report: ResearchReportFacts | None = None,
+    ) -> ResearchClanRecord:
+        record = ResearchClanRecord(
+            clan=clan,
+            lead_name=lead_name or f"{clan}.final",
+            lead=lead,
+            linker_name=linker_name,
+            linker=linker,
+            researchers=dict(researchers or {}),
+            canonical_report=canonical_report,
+        )
+        self.clans[clan] = record
+        return record
+
+    def seed_report(
+        self, agent_name: str, *reports: ResearchReportFacts
+    ) -> tuple[ResearchReportFacts, ...]:
+        stored = tuple(reports)
+        self.reports[agent_name] = stored
+        return stored
+
+    def miss(self, clan: str) -> None:
+        self.clans[clan] = None
 
 
 def _optional_text(value: object) -> str | None:
@@ -1523,6 +1724,7 @@ __all__ = [
     "Beads",
     "DraftResult",
     "FakeAdmission",
+    "FakeResearchClan",
     "FieldProblemError",
     "GateRef",
     "GateState",
@@ -1534,6 +1736,9 @@ __all__ = [
     "LookupUnavailable",
     "NamedAgentRecord",
     "Notifier",
+    "ResearchClanLookup",
+    "ResearchClanRecord",
+    "ResearchReportFacts",
     "SaseAdmission",
     "SaseAgents",
     "SaseApiError",
@@ -1542,6 +1747,7 @@ __all__ = [
     "SaseHostCompletion",
     "SaseLauncher",
     "SaseNotifier",
+    "SaseResearchClan",
     "StoreOpener",
     "bead_in_store",
     "bob_field_problems",

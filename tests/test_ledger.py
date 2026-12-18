@@ -150,7 +150,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 5
+    assert ledger.schema_version == SCHEMA_VERSION == 6
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -184,15 +184,16 @@ def test_a_later_migration_applies_on_top_and_keeps_rows(tmp_path: Path) -> None
     first = Ledger.connect(path)
     first.claim_notification("launch-failed:abc")
     first.close()
-    v5 = (5, ("ALTER TABLE trips ADD COLUMN source TEXT",))
+    next_version = SCHEMA_VERSION + 1
+    extra = (next_version, ("ALTER TABLE trips ADD COLUMN source TEXT",))
     conn = sqlite3.connect(path, isolation_level=None)
-    assert migrate(conn, (*MIGRATIONS, v5)) == 5
-    assert schema_version(conn) == 5
+    assert migrate(conn, (*MIGRATIONS, extra)) == next_version
+    assert schema_version(conn) == next_version
     assert conn.execute("SELECT key FROM notifications").fetchall() == [
         ("launch-failed:abc",)
     ]
     # Already current: nothing to do.
-    assert migrate(conn, (*MIGRATIONS, v5)) == 5
+    assert migrate(conn, (*MIGRATIONS, extra)) == next_version
     conn.close()
 
 
@@ -264,7 +265,7 @@ def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> Non
     assert "grant_state" not in names and "granted_at" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 5
+    assert ledger.schema_version == SCHEMA_VERSION == 6
     assert ledger.launch_authority() == "gate"
     assert ledger.launch_decisions_enabled()
     conn = _raw(ledger)
@@ -284,13 +285,110 @@ def test_v5_adds_redo_change_id_defaulting_to_null(tmp_path: Path) -> None:
     assert "redo_change_id" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 5
+    assert ledger.schema_version == SCHEMA_VERSION == 6
     conn = _raw(ledger)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
     assert "redo_change_id" in columns
     req = _reserved(ledger)
     assert req.redo_change_id is None
     assert ledger.request_for_change("missing") is None
+    ledger.close()
+
+
+def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:5])
+    assert schema_version(conn) == 5
+    names = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+    assert not {"mode", "lead_agent", "note_progress", "report_artifact"} & names
+    at = "2026-12-15T17:00:00.000000+00:00"
+    conn.execute(
+        "INSERT INTO requests (request_id, digest12, anchor, generation, block_id, "
+        "residence, intent_digest, project_key, project_name, visibility, "
+        "fingerprint, budget_day, state, created_at, state_since, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "req-v5",
+            "e" * 12,
+            "bob.md#^old",
+            1,
+            "old",
+            "bob.md",
+            "intent-v5",
+            "gh_bobs-org__bob-cli",
+            "bob-cli",
+            "private",
+            "fp-v5",
+            "2026-12-15",
+            "claimed",
+            at,
+            at,
+            at,
+        ),
+    )
+    conn.close()
+
+    ledger = Ledger.connect(path)
+    assert ledger.schema_version == SCHEMA_VERSION == 6
+    migrated = ledger.request("req-v5")
+    assert migrated is not None
+    assert migrated.mode == "direct"
+    assert migrated.lead_agent is None
+    assert migrated.note_progress is None
+    assert migrated.report_artifact is None
+
+    # Reserve research mode, annotate v6 columns, and verify redo preserves mode.
+    obs = ledger.observe(
+        ObservedLine(
+            locator="bob.md#^research-task",
+            occurrence=0,
+            residence="bob.md",
+            intent_digest="intent-res",
+        )
+    )
+    ledger.transition_observation(obs.id, expect=S.OBSERVED, to=S.SETTLED)
+    ledger.transition_observation(
+        obs.id, expect=S.SETTLED, to=S.ANCHORED, block_id="research-task"
+    )
+    res = ledger.reserve(
+        obs.id,
+        destination=DEST,
+        visibility="private",
+        fingerprint="fp-res",
+        daily_cap=12,
+        mode="research",
+    )
+    assert res.request.mode == "research"
+    annotated = ledger.annotate(
+        res.request.request_id,
+        expect=S.RESERVED,
+        lead_agent="research.bob_cli_1.final",
+        note_progress="1/2",
+        report_artifact="file:explicit:abc123",
+    )
+    assert annotated.lead_agent == "research.bob_cli_1.final"
+    assert annotated.note_progress == "1/2"
+    assert annotated.report_artifact == "file:explicit:abc123"
+
+    terminal = ledger.transition(
+        annotated.request_id, expect=S.RESERVED, to=S.DROPPED, reason="done"
+    )
+    redo = ledger.reserve_redo(
+        terminal,
+        change_id="chg-res-1",
+        destination=DEST,
+        visibility="private",
+        fingerprint="fp-res-2",
+        daily_cap=12,
+    )
+    assert redo.created is True
+    assert redo.request.mode == "research"
+    assert redo.request.generation == 2
+    assert redo.request.lead_agent is None
+    assert redo.request.report_artifact is None
     ledger.close()
 
 
@@ -401,7 +499,7 @@ def test_a_newer_ledger_refuses(tmp_path: Path) -> None:
 def test_a_failed_migration_leaves_the_old_schema(tmp_path: Path) -> None:
     path = tmp_path / "dispatch.sqlite"
     Ledger.connect(path).close()
-    broken = (6, ("CREATE TABLE extra (x TEXT)", "THIS IS NOT SQL"))
+    broken = (SCHEMA_VERSION + 1, ("CREATE TABLE extra (x TEXT)", "THIS IS NOT SQL"))
     conn = sqlite3.connect(path, isolation_level=None)
     with pytest.raises(LedgerSchemaError, match="migrating the dispatch ledger"):
         migrate(conn, (*MIGRATIONS, broken))

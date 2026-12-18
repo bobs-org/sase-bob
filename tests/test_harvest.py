@@ -13,7 +13,13 @@ import pytest
 
 from bob_sase.config import BobSaseConfig, parse_config
 from bob_sase.draft import run_claim, run_draft
-from bob_sase.enforcement import REASON_FINALIZER, REASON_NO_RETURN, EnforcementSupport
+from bob_sase.enforcement import (
+    REASON_FINALIZER,
+    REASON_NO_RETURN,
+    REASON_REPORT_NOT_REGISTERED,
+    EnforcementSupport,
+    ResearchSupport,
+)
 from bob_sase.harvest import (
     LAST_TICK_KEY,
     PAUSED,
@@ -33,7 +39,13 @@ from bob_sase.harvest import (
 )
 from bob_sase.intake import NotWriterError, run_intake
 from bob_sase.ledger import Ledger, LedgerState, Request, ledger_path, open_ledger
-from bob_sase.sase_api import BeadReturnFacts, FakeAdmission
+from bob_sase.sase_api import (
+    BeadReturnFacts,
+    FakeAdmission,
+    FakeResearchClan,
+    HostCompletionRecord,
+    ResearchReportFacts,
+)
 from bob_sase.sase_client import SaseProject
 from bob_sase.tick import run_tick
 from bob_sase.visibility import StoreVisibility
@@ -48,6 +60,7 @@ S = LedgerState
 NOON = datetime(2026, 12, 15, 17, 0, tzinfo=UTC)
 PRIVATE = StoreVisibility("o/r", "private", "gh")
 READY = EnforcementSupport(bead_return=True, host_completion=True)
+RESEARCH_READY = ResearchSupport(lookup_clan=True, lookup_report=True)
 DONE_RETURN = BeadReturnFacts(
     outcome="done",
     summary="Pictures copy into img/",
@@ -103,8 +116,10 @@ class Harness:
         self.agents = FakeAgents()
         self.notifier = FakeNotifier()
         self.host_completion = FakeHostCompletion()
+        self.research_clan = FakeResearchClan()
         self.admission = FakeAdmission()
         self.support = READY
+        self.research_support = RESEARCH_READY
         self.directory = Directory()
         self.block: dict[str, Any] = {
             "dispatch_ok": ["bob-cli", "sase"],
@@ -184,7 +199,9 @@ class Harness:
                 agents=self.agents,
                 notifier=self.notifier,
                 host_completion=self.host_completion,
+                research_clan=self.research_clan,
                 support=self.support,
+                research_support=self.research_support,
                 admission=self.admission,
                 directory=self.directory,
                 launcher=self.launcher,
@@ -818,3 +835,353 @@ def test_artifact_count_counts_visible_files(tmp_path: Path) -> None:
     (tmp_path / "a.json").write_text("{}", encoding="utf-8")
     (tmp_path / ".hidden").write_text("x", encoding="utf-8")
     assert _artifact_count(tmp_path) == "1"
+
+
+# --------------------------------------------------------------------------- #
+# Research mode harvest (default path, linker path, negative proofs)
+# --------------------------------------------------------------------------- #
+
+
+def _launch_research(
+    h: Harness,
+    *,
+    title: str = "Compare cache stores",
+    linker: bool = False,
+    assignee: str | None = None,
+) -> tuple[Request, str, str]:
+    h.block["enforcement"] = {"enabled": True}
+    h.block["modes"] = {"research": True}
+    if linker:
+        h.block["research"] = {"linker": True}
+    h.intake(advance=0)
+    h.vault.add("bob.md", tagged(title, mode="agent_research"))
+    h.intake()
+    h.intake()
+    h.draft_and_claim()
+    req = h.ledger.requests(S.CLAIMED)[0]
+    req = h.to_launching(req, acked=True)
+    assert req.bead_id is not None
+    slug = req.bead_id.replace(".", "_")
+    clan = f"research.{slug}"
+    lead = assignee or f"{clan}.final"
+    h.beads.set_status(req.bead_id, "in_progress", assignee=lead)
+    return req, clan, lead
+
+
+def test_research_harvest_default_path_running_needs_you_and_verified_review(
+    h: Harness,
+) -> None:
+    req, clan, lead = _launch_research(h)
+    assert req.bead_id is not None
+
+    # Multiple researchers live; only lead is looked up -> no duplicate trip!
+    h.agents.seed(f"{clan}.cdx", is_live=True)
+    h.agents.seed(f"{clan}.cld", is_live=True)
+    h.agents.seed(lead, is_live=True)
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=HostCompletionRecord(
+            verdict="unknown",
+            waiting=True,
+            host="athena",
+            model="claude/opus",
+            launched_at="20261215170000",
+        ),
+        researchers={
+            f"{clan}.cdx": HostCompletionRecord(verdict="running", host="athena"),
+            f"{clan}.cld": HostCompletionRecord(verdict="running", host="athena"),
+        },
+    )
+    h.harvest()
+    assert h.ledger.active_trip() is None
+    assert h.vault.note(req.bead_id) == ("running", "")
+    assert h.request(req.bead_id).lead_agent == lead
+    facts = h.vault.facts(req.bead_id)
+    assert facts["host"] == "athena"
+    assert facts["model"] == "claude/opus"
+    assert "ended_at" not in facts
+
+    # Pending gate on one researcher -> Needs you.
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=HostCompletionRecord(verdict="unknown", waiting=True, host="athena"),
+        researchers={
+            f"{clan}.cdx": HostCompletionRecord(verdict="needs_you"),
+            f"{clan}.cld": HostCompletionRecord(verdict="running"),
+        },
+    )
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("needs_you", "waiting")
+
+    # Lead settles with canonical explicit report cited in return_record -> Review!
+    report = ResearchReportFacts(
+        artifact_id="rep001",
+        ref="file:explicit:rep001",
+        label="research:202612/cache/cache.md",
+        agent_name=lead,
+    )
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=HostCompletionRecord(
+            verdict="settled",
+            outcome="completed",
+            host="athena",
+            model="claude/opus",
+            launched_at="20261215170000",
+            ended_at=1_766_000_000.0,
+        ),
+        researchers={
+            f"{clan}.cdx": HostCompletionRecord(verdict="settled", outcome="completed"),
+            f"{clan}.cld": HostCompletionRecord(verdict="settled", outcome="completed"),
+        },
+        canonical_report=report,
+    )
+    h.research_clan.seed_report(lead, report)
+    h.beads.close_done(
+        req.bead_id,
+        return_record=BeadReturnFacts(
+            outcome="done",
+            summary="Cache store tradeoffs documented",
+            verify="Verified report artifact",
+            evidence=("file:explicit:rep001", "research:202612/cache/cache.md"),
+        ),
+    )
+    h.harvest()
+    assert h.ledger.active_trip() is None
+    assert h.request(req.bead_id).state is S.REVIEW
+    assert h.request(req.bead_id).report_artifact == "file:explicit:rep001"
+    assert h.vault.note(req.bead_id) == ("review", "")
+    assert h.vault.claims[req.bead_id]["report_artifact"] == "file:explicit:rep001"
+    assert h.vault.recorded(req.bead_id)["outcome"] == "done"
+
+
+def test_research_harvest_missing_or_draft_registration_fails_closed(
+    h: Harness,
+) -> None:
+    req, clan, lead = _launch_research(h)
+    assert req.bead_id is not None
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=HostCompletionRecord(verdict="settled", outcome="completed"),
+        canonical_report=ResearchReportFacts(
+            artifact_id="draft01",
+            ref="file:explicit:draft01",
+            label="research:202612/cache/cache__final.md",
+            agent_name=lead,
+        ),
+    )
+    h.beads.close_done(
+        req.bead_id,
+        return_record=BeadReturnFacts(
+            outcome="done",
+            summary="Forgot canonical create",
+            verify="None",
+            no_evidence="no canonical artifact",
+        ),
+    )
+    h.harvest()
+    # Must be Failed · report not registered, NEVER review or review_thin!
+    assert h.request(req.bead_id).state is S.FAILED
+    assert h.request(req.bead_id).reason == REASON_REPORT_NOT_REGISTERED
+    assert h.request(req.bead_id).report_artifact is None
+    assert h.vault.note(req.bead_id) == ("failed", REASON_REPORT_NOT_REGISTERED)
+    assert "report_artifact" not in h.vault.claims[req.bead_id]
+    assert len(h.notifier.posts) == 1
+
+
+def test_research_harvest_linker_path_happy_and_wrong_owner_refusal(
+    h: Harness,
+) -> None:
+    req, clan, lead = _launch_research(h, linker=True)
+    assert req.bead_id is not None
+    linker = f"{clan}.linker"
+
+    # Lead finished __final.md (bead stays open); linker is now running -> Running!
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=HostCompletionRecord(
+            verdict="settled",
+            outcome="completed",
+            host="athena",
+            model="claude/opus",
+            launched_at="20261215170000",
+            ended_at=1_766_000_000.0,
+        ),
+        linker_name=linker,
+        linker=HostCompletionRecord(verdict="running", host="athena"),
+    )
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("running", "")
+    # Active linker must not stamp lead's ended_at onto a Running note.
+    assert "ended_at" not in h.vault.facts(req.bead_id)
+
+    # Now linker settles with its own separate canonical explicit registration.
+    linker_report = ResearchReportFacts(
+        artifact_id="link001",
+        ref="file:explicit:link001",
+        label="research:202612/cache/cache.md",
+        agent_name=linker,
+    )
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=HostCompletionRecord(
+            verdict="settled",
+            outcome="completed",
+            host="athena",
+            model="claude/opus",
+            launched_at="20261215170000",
+        ),
+        linker_name=linker,
+        linker=HostCompletionRecord(
+            verdict="settled",
+            outcome="completed",
+            host="athena",
+            ended_at=1_766_000_600.0,
+        ),
+        canonical_report=linker_report,
+    )
+    h.research_clan.seed_report(linker, linker_report)
+    h.beads.close_done(
+        req.bead_id,
+        return_record=BeadReturnFacts(
+            outcome="done",
+            summary="Linked canonical report published",
+            verify="Checked wikilinks",
+            evidence=("file:explicit:link001", "research:202612/cache/cache.md"),
+        ),
+    )
+    h.harvest()
+    assert h.request(req.bead_id).state is S.REVIEW
+    assert h.request(req.bead_id).report_artifact == "file:explicit:link001"
+    assert h.vault.note(req.bead_id) == ("review", "")
+    assert h.vault.claims[req.bead_id]["report_artifact"] == "file:explicit:link001"
+
+
+def test_research_harvest_linker_citing_lead_artifact_fails_closed(h: Harness) -> None:
+    req, clan, lead = _launch_research(h, linker=True)
+    assert req.bead_id is not None
+    linker = f"{clan}.linker"
+    lead_only = ResearchReportFacts(
+        artifact_id="lead99",
+        ref="file:explicit:lead99",
+        label="research:202612/cache/cache.md",
+        agent_name=lead,
+    )
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=HostCompletionRecord(verdict="settled", outcome="completed"),
+        linker_name=linker,
+        linker=HostCompletionRecord(verdict="settled", outcome="completed"),
+        canonical_report=None,
+    )
+    h.research_clan.seed_report(linker, lead_only)
+    h.beads.close_done(
+        req.bead_id,
+        return_record=BeadReturnFacts(
+            outcome="done",
+            summary="Tried to reuse lead artifact",
+            evidence=("file:explicit:lead99", "research:202612/cache/cache.md"),
+        ),
+    )
+    h.harvest()
+    assert h.request(req.bead_id).state is S.FAILED
+    assert h.request(req.bead_id).reason == REASON_REPORT_NOT_REGISTERED
+    assert h.vault.note(req.bead_id) == ("failed", REASON_REPORT_NOT_REGISTERED)
+
+
+def test_research_harvest_checking_on_unavailable_index_and_missing_support(
+    h: Harness,
+) -> None:
+    req, _clan, _lead = _launch_research(h)
+    assert req.bead_id is not None
+    h.vault.set_note_state(req.bead_id, "running")
+    h.ledger.annotate(req.request_id, expect=S.LAUNCHED, note_state="running")
+
+    # Incomplete clan index -> Checking (refreshes observed_at, keeps running).
+    h.research_clan.unavailable = True
+    h.harvest()
+    assert h.request(req.bead_id).state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == ("running", "")
+    assert "observed_at" in h.vault.facts(req.bead_id)
+
+    # Missing research support helpers -> Checking (never falls back to epic 2).
+    h.research_clan.unavailable = False
+    h.research_support = ResearchSupport(lookup_clan=False, lookup_report=False)
+    h.harvest()
+    assert h.request(req.bead_id).state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == ("running", "")
+
+
+def test_research_harvest_grant_proof_and_declined_via_tick(
+    h: Harness, tmp_path: Path
+) -> None:
+    h.block["enforcement"] = {"enabled": True}
+    h.block["modes"] = {"research": True}
+    h.intake(advance=0)
+    h.vault.add("bob.md", tagged("Evaluate databases", mode="agent_research"))
+    h.intake()
+    h.intake()
+    h.draft_and_claim()
+    req = h.ledger.requests(S.CLAIMED)[0]
+    assert req.bead_id is not None
+    clan = f"research.{req.bead_id.replace('.', '_')}"
+    lead = f"{clan}.final"
+
+    # Seed an approved grant and prove launch via the live lead agent!
+    h.admission.seed_grant(
+        project=req.destination.key,
+        bead_id=req.bead_id,
+        request_id=req.request_id,
+        generation=req.generation,
+    )
+    h.ledger.annotate(
+        req.request_id,
+        expect=S.CLAIMED,
+        grant_state="granted",
+        granted_at=h.clock.now,
+    )
+    h.agents.seed(lead, is_live=True)
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=HostCompletionRecord(verdict="running", host="athena"),
+    )
+    h.harvest()
+    assert h.request(req.bead_id).state is S.LAUNCHED
+    assert h.request(req.bead_id).lead_agent == lead
+    assert h.vault.note(req.bead_id) == ("running", "")
+
+    # Declined return settles cleanly as Declined.
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=HostCompletionRecord(verdict="settled", outcome="completed"),
+    )
+    h.beads.close_done(req.bead_id, return_record=DECLINED_RETURN)
+    h.harvest()
+    assert h.request(req.bead_id).state is S.DECLINED
+    assert h.vault.note(req.bead_id) == ("declined", "out of scope")
+
+    # run_tick forwards research_clan and research_support cleanly.
+    result = run_tick(
+        h.config,
+        bob=h.vault,
+        directory=h.directory,
+        beads=h.beads,
+        gates=h.gates,
+        launcher=h.launcher,
+        agents=h.agents,
+        notifier=h.notifier,
+        host_completion=h.host_completion,
+        research_clan=h.research_clan,
+        research_support=h.research_support,
+        admission=h.admission,
+    )
+    assert result.outcome in {"ok", "no_op"}

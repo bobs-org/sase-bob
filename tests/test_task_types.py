@@ -9,9 +9,14 @@ import pytest
 from bob_sase.ledger import request_digest
 from bob_sase.task_types import (
     BOB_DEFAULT_SIZE,
+    BOB_MODES,
+    BOB_PLAN_SIZE,
     BOB_TASK_TYPE,
     BOB_TASK_TYPES,
+    RESEARCH_LINKER_VALUES,
     bob_task_fields,
+    mode_size,
+    request_tag_mode,
     task_type_spec,
 )
 
@@ -30,10 +35,13 @@ def test_fields_hold_only_bridge_set_data() -> None:
     fields = {
         field["name"]: field for field in task_type_spec(enforcement=False)["fields"]
     }
-    assert set(fields) == {"request_digest", "mode", "generation"}
-    assert all(field["required"] for field in fields.values())
+    assert set(fields) == {"request_digest", "mode", "generation", "research_linker"}
+    for name in ("request_digest", "mode", "generation"):
+        assert fields[name]["required"] is True
+    assert fields["research_linker"]["required"] is False
+    assert fields["research_linker"]["values"] == list(RESEARCH_LINKER_VALUES)
     assert all(field["role"] == ["data"] for field in fields.values())
-    assert fields["mode"]["values"] == ["direct"]
+    assert fields["mode"]["values"] == list(BOB_MODES) == ["direct", "plan", "research"]
     assert fields["generation"]["type"] == "integer"
     # Nothing that could carry a note path, a block ID, or vault text.
     assert not {"path", "locator", "block_id", "title", "snapshot"} & set(fields)
@@ -42,7 +50,7 @@ def test_fields_hold_only_bridge_set_data() -> None:
 def test_each_call_returns_a_fresh_copy() -> None:
     spec = task_type_spec(enforcement=False)
     spec["fields"].clear()
-    assert len(task_type_spec(enforcement=False)["fields"]) == 3
+    assert len(task_type_spec(enforcement=False)["fields"]) == 4
 
 
 def test_the_hook_returns_the_spec() -> None:
@@ -57,10 +65,18 @@ def test_enforcement_off_is_byte_identical_to_epic_2() -> None:
 
 def test_enforcement_on_requires_evidence_and_otherwise_matches_epic_2() -> None:
     off = task_type_spec(enforcement=False)
-    on = task_type_spec(enforcement=True)
+    on = task_type_spec(enforcement=True, delegated_parent_close=False)
     assert on["close"] == {"require_evidence": True}
     without_close = {key: value for key, value in on.items() if key != "close"}
     assert without_close == off
+
+    delegated = task_type_spec(enforcement=True, delegated_parent_close=True)
+    assert delegated["close"] == {
+        "require_evidence": True,
+        "delegated_parent_close": True,
+    }
+    # Enforcement off omits close even if delegated_parent_close is requested.
+    assert "close" not in task_type_spec(enforcement=False, delegated_parent_close=True)
 
 
 def test_bob_task_fields() -> None:
@@ -70,6 +86,40 @@ def test_bob_task_fields() -> None:
         "mode": "direct",
         "generation": "2",
     }
+    assert bob_task_fields(request_digest=digest, generation=1, mode="research") == {
+        "request_digest": digest,
+        "mode": "research",
+        "generation": "1",
+    }
+    assert bob_task_fields(
+        request_digest=digest, generation=1, mode="research", research_linker=True
+    ) == {
+        "request_digest": digest,
+        "mode": "research",
+        "generation": "1",
+        "research_linker": "true",
+    }
+    # Non-research modes omit research_linker even if True is passed.
+    assert bob_task_fields(
+        request_digest=digest, generation=1, mode="direct", research_linker=True
+    ) == {
+        "request_digest": digest,
+        "mode": "direct",
+        "generation": "1",
+    }
+    assert bob_task_fields(request_digest=digest, generation=1, mode="plan") == {
+        "request_digest": digest,
+        "mode": "plan",
+        "generation": "1",
+    }
+    with pytest.raises(ValueError, match="unknown bob dispatch mode"):
+        bob_task_fields(request_digest=digest, generation=1, mode="bogus")
+    assert mode_size("direct") == BOB_DEFAULT_SIZE == "medium"
+    assert mode_size("research") == BOB_DEFAULT_SIZE == "medium"
+    assert mode_size("plan") == BOB_PLAN_SIZE == "large"
+    assert request_tag_mode("direct") == "agent"
+    assert request_tag_mode("plan") == "agent_plan"
+    assert request_tag_mode("research") == "agent_research"
 
 
 # --------------------------------------------------------------------------- #
@@ -82,9 +132,16 @@ def test_installed_sase_accepts_the_spec() -> None:
     from sase.task_types import validate_task_type_spec
 
     digest = validate_task_type_spec(task_type_spec(enforcement=False))
-    enforced = validate_task_type_spec(task_type_spec(enforcement=True))
+    enforced = validate_task_type_spec(
+        task_type_spec(enforcement=True, delegated_parent_close=False)
+    )
+    delegated = validate_task_type_spec(
+        task_type_spec(enforcement=True, delegated_parent_close=True)
+    )
     assert isinstance(enforced, str) and len(enforced) == 64
+    assert isinstance(delegated, str) and len(delegated) == 64
     assert enforced != digest
+    assert delegated != enforced
     assert isinstance(digest, str) and len(digest) == 64
 
 
@@ -95,11 +152,26 @@ def test_installed_sase_validates_the_bridge_fields() -> None:
     spec = task_type_spec(enforcement=False)
     good = bob_task_fields(request_digest="0123456789ab", generation=1)
     assert task_type_field_problems(spec, good) == []
-    bad = {"request_digest": "XYZ", "mode": "plan", "generation": "two"}
+    good_research = bob_task_fields(
+        request_digest="0123456789ab",
+        generation=1,
+        mode="research",
+        research_linker=True,
+    )
+    assert task_type_field_problems(spec, good_research) == []
+    good_plan = bob_task_fields(
+        request_digest="0123456789ab", generation=1, mode="plan"
+    )
+    assert task_type_field_problems(spec, good_plan) == []
+    bad = {"request_digest": "XYZ", "mode": "bogus", "generation": "two"}
     assert [name for name, _ in task_type_field_problems(spec, bad)] == [
         "request_digest",
         "mode",
         "generation",
+    ]
+    bad_linker = {**good_research, "research_linker": "maybe"}
+    assert [name for name, _ in task_type_field_problems(spec, bad_linker)] == [
+        "research_linker"
     ]
     assert [name for name, _ in task_type_field_problems(spec, {})] == [
         "request_digest",

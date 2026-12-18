@@ -167,6 +167,23 @@ def test_request_for_task_bad_locator(fake_bob: FakeBob) -> None:
     assert excinfo.value.error_code == "invalid_locator"
 
 
+def test_request_for_note_line_sends_note_and_line(fake_bob: FakeBob) -> None:
+    single = fixture_json("agents_requests_task.json")
+    fake_bob.respond(["agents", "requests"], stdout=json.dumps(single))
+    request = _client().request_for_note_line("bob.md", 10)
+    assert request.locator == "bob.md#^gkeep-images"
+    assert request.line == 10
+    assert fake_bob.argvs() == [
+        ["agents", "requests", "--note", "bob.md", "--line", "10", "-f", "json"]
+    ]
+
+
+def test_request_for_note_line_requires_request_object(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "requests"], fixture="agents_requests.json")
+    with pytest.raises(BobContractError, match="no `request` object"):
+        _client().request_for_note_line("bob.md", 10)
+
+
 def test_list_agents(fake_bob: FakeBob) -> None:
     fake_bob.modern()
     agents = _client().list_agents()
@@ -748,3 +765,35 @@ def test_dispatch_update_on_another_host_is_not_writer(fake_bob: FakeBob) -> Non
     with pytest.raises(BobCommandError) as excinfo:
         _client().dispatch_update(agent="sase-q1", request=CLAIM_REQUEST, state="held")
     assert excinfo.value.error_code == "not_writer"
+
+
+def test_dispatch_update_passes_progress_and_report_artifact(
+    fake_bob: FakeBob,
+) -> None:
+    fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
+    _client().dispatch_update(
+        agent="sase-q1",
+        request=CLAIM_REQUEST,
+        state="review",
+        progress="2/3",
+        report_artifact="file:explicit:abc123",
+    )
+    (argv,) = fake_bob.argvs()
+    assert argv[argv.index("--progress") + 1] == "2/3"
+    assert argv[argv.index("--report-artifact") + 1] == "file:explicit:abc123"
+
+
+def test_dispatch_update_can_clear_progress_and_report_artifact(
+    fake_bob: FakeBob,
+) -> None:
+    fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
+    _client().dispatch_update(
+        agent="sase-q1",
+        request=CLAIM_REQUEST,
+        state="running",
+        progress="",
+        report_artifact="",
+    )
+    (argv,) = fake_bob.argvs()
+    assert argv[argv.index("--progress") + 1] == ""
+    assert argv[argv.index("--report-artifact") + 1] == ""

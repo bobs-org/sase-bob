@@ -24,7 +24,12 @@ from bob_sase.bob_client import (
     parse_agents_verbs,
 )
 from bob_sase.config import BobSaseConfig
-from bob_sase.enforcement import EnforcementSupport, detect_enforcement_support
+from bob_sase.enforcement import (
+    EnforcementSupport,
+    ResearchSupport,
+    detect_enforcement_support,
+    detect_research_support,
+)
 from bob_sase.errors import BobSaseError
 from bob_sase.models import AGENT_STATES, AgentList
 from bob_sase.paths import vault_dir
@@ -143,6 +148,7 @@ def collect(
     env: Mapping[str, str] | None = None,
     deep: bool = False,
     support: EnforcementSupport | None = None,
+    research_support: ResearchSupport | None = None,
 ) -> HealthReport:
     """Run every check. ``deep`` adds the ``bob agents requests`` probe."""
     client = client or BobClient(config.bob_bin, env=env)
@@ -170,6 +176,7 @@ def collect(
     dispatch_snapshot, dispatch_checks = _dispatch_checks(config, env=env)
     checks.extend(dispatch_checks)
     checks.append(_enforcement_check(config, support=support))
+    checks.extend(_modes_checks(config, research_support=research_support))
 
     bob_path = bob_version = None
     agents_available: bool | None = None
@@ -433,6 +440,68 @@ def _enforcement_check(
         f"enforcement is on but this sase lacks {named}",
         hint="upgrade sase, or set bob_sase.enforcement.enabled false",
     )
+
+
+def _modes_checks(
+    config: BobSaseConfig,
+    *,
+    research_support: ResearchSupport | None = None,
+) -> list[Check]:
+    """Report mode prerequisites (Rule 10: plan/research require enforcement)."""
+    checks: list[Check] = []
+    if not config.modes.research:
+        checks.append(Check("modes.research", "ok", "research mode is off"))
+    elif not config.enforcement.enabled:
+        checks.append(
+            Check(
+                "modes.research",
+                "error",
+                "research mode is on but enforcement is off",
+                hint="set bob_sase.enforcement.enabled true or disable "
+                "bob_sase.modes.research",
+            )
+        )
+    else:
+        found = (
+            research_support
+            if research_support is not None
+            else detect_research_support()
+        )
+        if found.ready:
+            checks.append(
+                Check(
+                    "modes.research",
+                    "ok",
+                    "research mode is on and sase research lookup helpers are "
+                    "available",
+                )
+            )
+        else:
+            missing: list[str] = []
+            if not found.lookup_clan:
+                missing.append("`lookup_research_clan`")
+            if not found.lookup_report:
+                missing.append("`lookup_research_report`")
+            checks.append(
+                Check(
+                    "modes.research",
+                    "error",
+                    f"research mode is on but this sase lacks {' and '.join(missing)}",
+                    hint="upgrade sase, or set bob_sase.modes.research false",
+                )
+            )
+
+    if config.modes.plan and not config.enforcement.enabled:
+        checks.append(
+            Check(
+                "modes.plan",
+                "error",
+                "plan mode is on but enforcement is off",
+                hint="set bob_sase.enforcement.enabled true or disable "
+                "bob_sase.modes.plan",
+            )
+        )
+    return checks
 
 
 def _agent_state_checks(agents: AgentList) -> list[Check]:

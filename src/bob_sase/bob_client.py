@@ -239,6 +239,20 @@ class BobClient:
             )
         return AgentRequest.from_json(data["request"], "request")
 
+    def request_for_note_line(self, note: str, line: int) -> AgentRequest:
+        """``bob agents requests --note <note> --line <line>``: one task by line."""
+        if isinstance(line, bool) or line < 1:
+            raise ValueError("line must be a positive 1-based line number")
+        data, _ = self._run_json(
+            "agents requests", ("--note", note, "--line", str(line))
+        )
+        if "request" not in data:
+            raise BobContractError(
+                "`bob agents requests --note --line -f json` has no `request` object",
+                hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
+            )
+        return AgentRequest.from_json(data["request"], "request")
+
     def list_agents(self) -> AgentList:
         """``bob agents list``: every agent note in the vault."""
         data, version = self._run_json("agents list", ())
@@ -389,6 +403,8 @@ class BobClient:
         evidence: object | None = None,
         size: str | None = None,
         visibility: str | None = None,
+        progress: str | None = None,
+        report_artifact: str | None = None,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch``: one dispatch-state write.
 
@@ -417,6 +433,8 @@ class BobClient:
             ("--verify", verify),
             ("--size", size),
             ("--visibility", visibility),
+            ("--progress", progress),
+            ("--report-artifact", report_artifact),
         )
         if evidence is None:
             data, version = self._run_json("agents update", args)

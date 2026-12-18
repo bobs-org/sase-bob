@@ -66,7 +66,13 @@ from bob_sase.scan import (
     route_request,
     task_refusals,
 )
-from bob_sase.visibility import StoreVisibility, Visibility
+from bob_sase.visibility import (
+    StoreVisibility,
+    Visibility,
+    VisibilityLookup,
+    dispatch_mode,
+    resolve_store_visibility,
+)
 
 S = LedgerState
 
@@ -85,6 +91,10 @@ _ROW_COPY: Final[Mapping[str, tuple[str, str]]] = {
     "later_epic": (
         "plan and research requests come in a later epic",
         "use the plain agent tag, or remove the tag",
+    ),
+    "enforcement_required": (
+        "research mode needs enforcement enabled",
+        "enable bob_sase.enforcement, or remove the tag",
     ),
     "gmail": ("mail tasks never dispatch", "remove the tag"),
     "recurring": ("recurring tasks never dispatch", "remove the tag"),
@@ -145,6 +155,7 @@ class Qualified:
     store: StoreVisibility
     #: The terminal generation an explicit re-tag supersedes, if any.
     supersedes: str | None = None
+    mode: str = DIRECT_MODE
 
 
 Decision = Qualified | Refusal
@@ -358,14 +369,17 @@ class Intake:
         Bryan's explicit re-tag (the line still links that generation's
         agent) supersedes it.
         """
-        refusals = task_refusals(line)
+        refusals = task_refusals(line, self.config)
         if refusals:
             return refusals[0]
         routed = route_request(line, self.directory.projects(), self.config.routes)
         if isinstance(routed, Refusal):
             return routed
-        store = self.directory.visibility(routed.project)
-        exposure = qualify_exposure(line, routed, store, self.config)
+        mode = dispatch_mode(line.mode)
+        store = resolve_store_visibility(
+            self.directory.visibility, routed.project, mode
+        )
+        exposure = qualify_exposure(line, routed, store, self.config, mode=mode)
         if exposure:
             return exposure[0]
         supersedes: str | None = None
@@ -379,7 +393,7 @@ class Intake:
         waiting = self._unreviewed_count()
         if waiting >= self.config.dispatch.unreviewed_hold:
             return unreviewed_refusal(waiting)
-        return Qualified(routed, store, supersedes)
+        return Qualified(routed, store, supersedes, mode=mode)
 
     def _anchor(self, obs: Observation, line: AgentRequest) -> Observation | None:
         assert line.intent_digest and line.note_revision
@@ -446,11 +460,18 @@ class Intake:
             obs = self.ledger.transition_observation(
                 obs.id, expect=S.REFUSED, to=S.ANCHORED
             )
-        self._hand_to(obs, line, current.destination, current.visibility, None)
+        self._hand_to(
+            obs, line, current.destination, current.visibility, None, mode=current.mode
+        )
 
     def _reserve(self, obs: Observation, line: AgentRequest, ok: Qualified) -> None:
         self._hand_to(
-            obs, line, ok.route.destination, ok.store.visibility, ok.supersedes
+            obs,
+            line,
+            ok.route.destination,
+            ok.store.visibility,
+            ok.supersedes,
+            mode=ok.mode,
         )
 
     def _hand_to(
@@ -460,13 +481,15 @@ class Intake:
         destination: Destination,
         visibility: Visibility,
         supersedes: str | None,
+        *,
+        mode: str = DIRECT_MODE,
     ) -> None:
         assert line.intent_digest is not None
         fingerprint = request_fingerprint(
             intent_digest=line.intent_digest,
             destination=destination,
             visibility=visibility,
-            mode=DIRECT_MODE,
+            mode=mode,
         )
         try:
             made = self.ledger.reserve(
@@ -476,6 +499,7 @@ class Intake:
                 fingerprint=fingerprint,
                 daily_cap=self.config.dispatch.daily_cap,
                 supersedes=supersedes,
+                mode=mode,
             )
         except BudgetExhaustedError:
             # Another reservation took the last slot first.
@@ -599,22 +623,24 @@ class SaseDirectory:
     def __init__(
         self,
         load_projects: Callable[[], Sequence[SaseProject]],
-        load_visibility: Callable[[], Callable[[SaseProject], StoreVisibility]],
+        load_visibility: Callable[[], VisibilityLookup],
     ) -> None:
         self._load_projects = load_projects
         self._load_visibility = load_visibility
         self._projects: Sequence[SaseProject] | None = None
-        self._visibility: Callable[[SaseProject], StoreVisibility] | None = None
+        self._visibility: VisibilityLookup | None = None
 
     def projects(self) -> Sequence[SaseProject]:
         if self._projects is None:
             self._projects = tuple(self._load_projects())
         return self._projects
 
-    def visibility(self, project: SaseProject) -> StoreVisibility:
+    def visibility(
+        self, project: SaseProject, mode: str = DIRECT_MODE
+    ) -> StoreVisibility:
         if self._visibility is None:
             self._visibility = self._load_visibility()
-        return self._visibility(project)
+        return resolve_store_visibility(self._visibility, project, mode)
 
 
 def run_intake(

@@ -14,17 +14,29 @@ When enforcement is on but the installed sase lacks ``sase bead return`` or
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
 from bob_sase.draft import clean_line
-from bob_sase.sase_api import BeadRecord, HostCompletionRecord
+from bob_sase.sase_api import (
+    BeadRecord,
+    HostCompletionRecord,
+    ResearchClanRecord,
+    ResearchReportFacts,
+)
 
 THIN_REASON_MAX: Final = 60
 REASON_NO_RETURN: Final = "ended without a return"
 REASON_FINALIZER: Final = "finalizer failed"
 REASON_RUN_FAILED: Final = "run failed"
+REASON_REPORT_NOT_REGISTERED: Final = "report not registered"
+
+_CANONICAL_RESEARCH_LABEL_RE: Final = re.compile(
+    r"^research:(?P<ym>\d{6})/(?P<dir>[^/]+)/(?P<stem>[^/]+)\.md$"
+)
+_EXPLICIT_ARTIFACT_REF_RE: Final = re.compile(r"^file:explicit:[^\s]+$")
 
 EnforcedState = Literal[
     "running", "needs_you", "review", "review_thin", "declined", "failed"
@@ -44,6 +56,18 @@ class EnforcementSupport:
 
 
 @dataclass(frozen=True)
+class ResearchSupport:
+    """Whether the installed sase exposes research-clan and report helpers."""
+
+    lookup_clan: bool
+    lookup_report: bool
+
+    @property
+    def ready(self) -> bool:
+        return self.lookup_clan and self.lookup_report
+
+
+@dataclass(frozen=True)
 class EnforcedMapping:
     """The agent-note write one host verdict and bead return map to."""
 
@@ -51,6 +75,7 @@ class EnforcedMapping:
     reason: str | None
     checking: bool = False
     write_return: bool = False
+    report_artifact: str | None = None
 
 
 def detect_enforcement_support(
@@ -63,6 +88,62 @@ def detect_enforcement_support(
         bead_return=(has_bead_return or _has_bead_return)(),
         host_completion=(has_host_completion or _has_host_completion)(),
     )
+
+
+def detect_research_support(
+    *,
+    has_lookup_clan: Callable[[], bool] | None = None,
+    has_lookup_report: Callable[[], bool] | None = None,
+) -> ResearchSupport:
+    """Feature-detect ``lookup_research_clan`` and ``lookup_research_report``."""
+    return ResearchSupport(
+        lookup_clan=(has_lookup_clan or _has_lookup_research_clan)(),
+        lookup_report=(has_lookup_report or _has_lookup_research_report)(),
+    )
+
+
+def research_clan_slug(bead_id: str) -> str:
+    """Deterministic dot-free research clan suffix matching ``sase``."""
+    return bead_id.strip().replace(".", "_")
+
+
+def research_clan_name(bead_id: str) -> str:
+    """Deterministic clan name ``research.<slug>`` for a research ``bob`` bead."""
+    return f"research.{research_clan_slug(bead_id)}"
+
+
+def research_lead_name(bead_id: str) -> str:
+    """Bound swarm lead agent name ``research.<slug>.final`` for ``bead_id``."""
+    return f"{research_clan_name(bead_id)}.final"
+
+
+def research_clan_from_lead(lead_name: str, bead_id: str) -> str:
+    """Derive the clan name from a populated ``bead.assignee``, else ``bead_id``."""
+    cleaned = lead_name.strip()
+    if cleaned.startswith("research.") and cleaned.endswith(".final"):
+        clan = cleaned.removesuffix(".final")
+        if clan != "research":
+            return clan
+    return research_clan_name(bead_id)
+
+
+def is_canonical_research_label(label: str | None) -> bool:
+    """True only for canonical plain-Markdown ``research:<YYYYMM>/<name>/<name>.md``."""
+    if not isinstance(label, str) or "_assets/" in label:
+        return False
+    match = _CANONICAL_RESEARCH_LABEL_RE.fullmatch(label)
+    if match is None:
+        return False
+    directory = match.group("dir")
+    stem = match.group("stem")
+    if directory.endswith("_assets") or "__" in stem:
+        return False
+    return directory == stem
+
+
+def is_explicit_artifact_ref(ref: str | None) -> bool:
+    """True only for an explicit ``file:explicit:<id>`` snapshot reference."""
+    return isinstance(ref, str) and bool(_EXPLICIT_ARTIFACT_REF_RE.fullmatch(ref))
 
 
 def map_enforced_note(
@@ -110,6 +191,141 @@ def map_enforced_note(
     )
 
 
+def map_research_note(
+    clan: ResearchClanRecord | None,
+    bead: BeadRecord | None,
+    *,
+    reports: Sequence[ResearchReportFacts] = (),
+    linker_expected: bool = False,
+) -> EnforcedMapping:
+    """Map one research clan's host verdicts, bead return, and canonical report.
+
+    No explicit canonical registration means no complete result: missing or
+    non-canonical registration maps to ``Failed · report not registered``,
+    never ``Review`` and never ``review_thin``.
+    """
+    if clan is None:
+        return EnforcedMapping(None, None, checking=True)
+
+    use_linker = (
+        linker_expected or clan.linker_name is not None or clan.linker is not None
+    )
+    publisher_name = (
+        clan.linker_name or f"{clan.clan}.linker" if use_linker else clan.lead_name
+    )
+    publisher = clan.linker if use_linker else clan.lead
+
+    all_members: list[HostCompletionRecord] = [
+        *clan.researchers.values(),
+        *([] if clan.lead is None else [clan.lead]),
+        *([] if clan.linker is None else [clan.linker]),
+    ]
+    if any(member.verdict == "needs_you" for member in all_members):
+        return EnforcedMapping("needs_you", "waiting")
+
+    if publisher is not None:
+        if publisher.verdict == "finalizer_failed":
+            return EnforcedMapping("failed", REASON_FINALIZER)
+        if publisher.verdict == "failed":
+            return EnforcedMapping("failed", _failed_reason(publisher.outcome))
+
+    if any(member.verdict == "running" for member in all_members):
+        return EnforcedMapping("running", None)
+
+    if (
+        use_linker
+        and clan.lead is not None
+        and clan.lead.verdict in {"failed", "finalizer_failed"}
+        and (publisher is None or publisher.verdict != "settled")
+    ):
+        reason = (
+            REASON_FINALIZER
+            if clan.lead.verdict == "finalizer_failed"
+            else _failed_reason(clan.lead.outcome)
+        )
+        return EnforcedMapping("failed", reason)
+
+    lead_never_started = clan.lead is None or clan.lead.verdict == "unknown"
+    if lead_never_started:
+        for researcher in clan.researchers.values():
+            if researcher.verdict == "finalizer_failed":
+                return EnforcedMapping("failed", REASON_FINALIZER)
+            if researcher.verdict == "failed":
+                return EnforcedMapping("failed", _failed_reason(researcher.outcome))
+
+    if publisher is None or publisher.verdict != "settled":
+        return EnforcedMapping(None, None, checking=True)
+
+    recorded = None if bead is None else bead.return_record
+    if recorded is not None and recorded.declined:
+        return EnforcedMapping(
+            "declined",
+            inert_reason(recorded.summary) or inert_reason(recorded.no_evidence),
+            write_return=True,
+        )
+    if bead is None or not bead.closed_done or recorded is None:
+        return EnforcedMapping(
+            "failed", REASON_NO_RETURN, write_return=recorded is not None
+        )
+
+    candidates: list[ResearchReportFacts] = []
+    if clan.canonical_report is not None:
+        candidates.append(clan.canonical_report)
+    for item in reports:
+        if all(existing.ref != item.ref for existing in candidates):
+            candidates.append(item)
+
+    verified_ref = _verified_research_report_ref(
+        candidates,
+        publisher_name=publisher_name,
+        evidence=recorded.evidence,
+    )
+    if verified_ref is None:
+        return EnforcedMapping(
+            "failed", REASON_REPORT_NOT_REGISTERED, write_return=True
+        )
+    return EnforcedMapping(
+        "review", None, write_return=True, report_artifact=verified_ref
+    )
+
+
+def _failed_reason(outcome: str | None) -> str:
+    host_reason = inert_reason(outcome)
+    if host_reason and host_reason not in {"completed", "failed"}:
+        return host_reason
+    return REASON_RUN_FAILED
+
+
+def _agent_owns_report(owner: str, publisher_name: str) -> bool:
+    cleaned = owner.strip()
+    if not cleaned:
+        return False
+    if cleaned == publisher_name:
+        return True
+    base, sep, _turn = cleaned.partition("--")
+    return bool(sep) and base == publisher_name
+
+
+def _verified_research_report_ref(
+    candidates: Sequence[ResearchReportFacts],
+    *,
+    publisher_name: str,
+    evidence: Sequence[str],
+) -> str | None:
+    evidence_set = set(evidence)
+    for report in reversed(candidates):
+        if not _agent_owns_report(report.agent_name, publisher_name):
+            continue
+        if not is_explicit_artifact_ref(report.ref):
+            continue
+        if not is_canonical_research_label(report.label):
+            continue
+        if report.ref not in evidence_set:
+            continue
+        return report.ref
+    return None
+
+
 def inert_reason(text: str | None, *, limit: int = THIN_REASON_MAX) -> str | None:
     """One line of reason text, links stripped, at most ``limit`` characters."""
     if text is None:
@@ -138,14 +354,40 @@ def _has_host_completion() -> bool:
     return callable(lookup)
 
 
+def _has_lookup_research_clan() -> bool:
+    try:
+        from sase.agent.host_completion import lookup_research_clan
+    except ImportError:
+        return False
+    return callable(lookup_research_clan)
+
+
+def _has_lookup_research_report() -> bool:
+    try:
+        from sase.agent.host_completion import lookup_research_report
+    except ImportError:
+        return False
+    return callable(lookup_research_report)
+
+
 __all__ = [
     "REASON_FINALIZER",
     "REASON_NO_RETURN",
+    "REASON_REPORT_NOT_REGISTERED",
     "REASON_RUN_FAILED",
     "THIN_REASON_MAX",
     "EnforcedMapping",
     "EnforcementSupport",
+    "ResearchSupport",
     "detect_enforcement_support",
+    "detect_research_support",
     "inert_reason",
+    "is_canonical_research_label",
+    "is_explicit_artifact_ref",
     "map_enforced_note",
+    "map_research_note",
+    "research_clan_from_lead",
+    "research_clan_name",
+    "research_clan_slug",
+    "research_lead_name",
 ]

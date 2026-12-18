@@ -69,6 +69,9 @@ ANNOTATIONS: Final = frozenset(
         "grant_state",
         "granted_at",
         "redo_change_id",
+        "lead_agent",
+        "note_progress",
+        "report_artifact",
     }
 )
 #: Which path may launch a request. ``gate`` until the handoff phase commits
@@ -399,6 +402,7 @@ class Ledger:
         fingerprint: str,
         daily_cap: int,
         supersedes: str | None = None,
+        mode: str = "direct",
     ) -> Reservation:
         """Hand an anchored observation to a request, in one transaction.
 
@@ -465,8 +469,8 @@ class Ledger:
                 "INSERT INTO requests (request_id, digest12, anchor, generation, "
                 "block_id, residence, intent_digest, project_key, project_name, "
                 "visibility, fingerprint, budget_day, state, created_at, "
-                "state_since, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "state_since, updated_at, mode) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     request_id,
                     digest12,
@@ -484,6 +488,7 @@ class Ledger:
                     at,
                     at,
                     at,
+                    mode,
                 ),
             )
             conn.execute(
@@ -556,8 +561,8 @@ class Ledger:
                 "INSERT INTO requests (request_id, digest12, anchor, generation, "
                 "block_id, residence, intent_digest, project_key, project_name, "
                 "visibility, fingerprint, budget_day, state, created_at, "
-                "state_since, updated_at, redo_change_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "state_since, updated_at, redo_change_id, mode) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     request_id,
                     digest12,
@@ -576,6 +581,7 @@ class Ledger:
                     at,
                     at,
                     change_id,
+                    prior.mode,
                 ),
             )
             conn.execute(
