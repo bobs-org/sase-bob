@@ -1628,14 +1628,25 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
                 expected_bob_requests=expected_bob_requests,
                 bob_calls=calls,
             )
-            hits = scan_strict_blobs(shared_copy, allowed_fields=allowances)
+            # Live stages also grant worker-read and research-prompt
+            # allowances. Leak control must keep that same set so the
+            # planted marker is the only new hit.
+            hits = scan_strict_blobs(
+                shared_copy,
+                allowed_fields={**allowances, **worker_allowances},
+            )
             if (
                 len(hits) != 1
                 or hits[0].surface != expected_surface
                 or hits[0].marker != marker
             ):
+                found = (
+                    ", ".join(f"{hit.surface}:{hit.marker}" for hit in hits) or "none"
+                )
                 raise AssertionError(
-                    f"Bob leak control {control_id} missed its surface"
+                    "Bob leak control "
+                    f"{control_id} missed its surface "
+                    f"(expected {expected_surface}:{marker}; found {found})"
                 )
             return expected_surface
 
@@ -1644,9 +1655,7 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             payload_copy = calls[bulk_index].get("payload")
             assert isinstance(payload_copy, dict)
             if control_id == "bob_request_warning":
-                payload_copy.setdefault("warnings", []).append(
-                    PRIVATE_TITLE_MARKERS["direct"]
-                )
+                payload_copy["warnings"] = [PRIVATE_TITLE_MARKERS["direct"]]
             elif control_id == "bob_request_unrelated_field":
                 payload_copy["unrelated_metadata"] = PRIVATE_TITLE_MARKERS["direct"]
             elif control_id == "bob_public_request_row":

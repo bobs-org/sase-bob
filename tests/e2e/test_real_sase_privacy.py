@@ -173,7 +173,10 @@ def test_bob_request_collection_scans_warnings_and_unrelated_commands() -> None:
         "snapshot": {
             "title": f"private task {title}",
             "reqs": [{"n": 1, "text": f"open requirement {requirement}"}],
-            "notes": [{"text": f"excluded context {excluded}"}],
+            "notes": [
+                {"text": f"excluded context {excluded}"},
+                {"text": f"![[img/{image}]]"},
+            ],
             "images": [f"img/{image}"],
         },
         "flags": {"gmail": False, "recurring": False, "prj_line": False},
@@ -269,6 +272,7 @@ def test_bob_request_collection_scans_warnings_and_unrelated_commands() -> None:
         "shared.bob_cli[4].response.requests[0].snapshot.title",
         "shared.bob_cli[4].response.requests[0].snapshot.reqs[0].text",
         "shared.bob_cli[4].response.requests[0].snapshot.notes[0].text",
+        "shared.bob_cli[4].response.requests[0].snapshot.notes[1].text",
         "shared.bob_cli[4].response.requests[0].snapshot.images[0]",
     }
     if {hit.surface for hit in hits} != expected_surfaces:
@@ -291,3 +295,208 @@ def test_bob_request_collection_scans_warnings_and_unrelated_commands() -> None:
         for surface in allowances
     ):
         raise AssertionError("failed or malformed requests received allowances")
+
+
+def test_bob_request_collection_allows_consumed_tag_snapshots() -> None:
+    title = PRIVATE_TITLE_MARKERS["direct"]
+    requirement = PRIVATE_REQUIREMENT_MARKERS["direct"]
+    excluded = PRIVATE_EXCLUDED_MARKERS["direct"]
+    image = PRIVATE_IMAGE_MARKERS["direct"]
+    identity = ("areas/body-lab.md", "intent-original")
+    record = {
+        "locator": "areas/body-lab.md#^claimed",
+        "digest": "digest-claimed",
+        "lane": "in_progress",
+        "line": 6,
+        "blocked_reason": None,
+        "eligible": True,
+        "mode": None,
+        "residence": identity[0],
+        "parent_chain": [],
+        "snapshot": {
+            "title": f"private task {title}",
+            "reqs": [{"n": 1, "text": f"open requirement {requirement}"}],
+            "notes": [
+                {"text": f"excluded context {excluded}"},
+                {"text": f"![[img/{image}]]"},
+            ],
+            "images": [f"img/{image}"],
+        },
+        "flags": {"gmail": False, "recurring": False, "prj_line": False},
+        "agent_links": [{"target": "agents/2026/sase-77"}],
+        "occurrence": 0,
+        "note_revision": "b" * 16,
+        "intent_digest": "intent-after-claim",
+    }
+    mismatched = dict(record)
+    mismatched["residence"] = "areas/other.md"
+    targeted = {"schema_version": 1, "request": record, "warnings": []}
+    other = {"schema_version": 1, "request": mismatched, "warnings": []}
+    calls = [
+        {
+            "argv": [
+                "/tmp/bob",
+                "agents",
+                "requests",
+                "--task",
+                "areas/body-lab.md#^claimed",
+                "-f",
+                "json",
+            ],
+            "returncode": 0,
+            "stdout": json.dumps(targeted),
+            "stderr": "",
+            "payload": targeted,
+        },
+        {
+            "argv": [
+                "/tmp/bob",
+                "agents",
+                "requests",
+                "--task",
+                "areas/other.md#^claimed",
+                "-f",
+                "json",
+            ],
+            "returncode": 0,
+            "stdout": json.dumps(other),
+            "stderr": "",
+            "payload": other,
+        },
+    ]
+    blobs, allowances, coverage = collect_bob_request_blobs(
+        calls,
+        expected_requests={
+            identity: BobRequestExpectation(
+                label="direct",
+                mode="agent",
+                title=title,
+                requirement=requirement,
+                excluded_note=excluded,
+                image=image,
+            )
+        },
+    )
+    hits = scan_strict_blobs(blobs, allowed_fields=allowances)
+    claimed_prefix = "shared.bob_cli[0].response.request.snapshot"
+    if any(hit.surface.startswith(claimed_prefix) for hit in hits):
+        raise AssertionError("consumed-tag snapshot leaves were not allowed")
+    if f"{claimed_prefix}.notes[1].text" not in allowances:
+        raise AssertionError("image embed in a consumed-tag note was not allowed")
+    other_hits = {
+        hit.surface for hit in hits if hit.surface.startswith("shared.bob_cli[1]")
+    }
+    if other_hits != {
+        "shared.bob_cli[1].response.request.snapshot.title",
+        "shared.bob_cli[1].response.request.snapshot.reqs[0].text",
+        "shared.bob_cli[1].response.request.snapshot.notes[0].text",
+        "shared.bob_cli[1].response.request.snapshot.notes[1].text",
+        "shared.bob_cli[1].response.request.snapshot.images[0]",
+    }:
+        raise AssertionError("unmatched consumed-tag snapshot was not scanned")
+    if coverage["targeted_calls"] != 2 or coverage["targeted_records"] != 2:
+        raise AssertionError("consumed-tag collection missed a targeted envelope")
+    if set(coverage["seen_private_fields_targeted"]) != set(
+        coverage["expected_private_fields"]
+    ):
+        raise AssertionError("consumed-tag response omitted expected private fields")
+
+
+def test_bob_request_warning_leak_control_keeps_worker_allowances() -> None:
+    title = PRIVATE_TITLE_MARKERS["direct"]
+    requirement = PRIVATE_REQUIREMENT_MARKERS["direct"]
+    excluded = PRIVATE_EXCLUDED_MARKERS["direct"]
+    image = PRIVATE_IMAGE_MARKERS["direct"]
+    identity = ("areas/body-lab.md", "intent-123")
+    record = {
+        "locator": "areas/body-lab.md#task-1",
+        "digest": "digest-123",
+        "lane": "open",
+        "line": 6,
+        "blocked_reason": None,
+        "eligible": True,
+        "mode": "agent",
+        "residence": identity[0],
+        "parent_chain": [],
+        "snapshot": {
+            "title": f"private task {title}",
+            "reqs": [{"n": 1, "text": f"open requirement {requirement}"}],
+            "notes": [
+                {"text": f"excluded context {excluded}"},
+                {"text": f"![[img/{image}]]"},
+            ],
+            "images": [f"img/{image}"],
+        },
+        "flags": {"gmail": False, "recurring": False, "prj_line": False},
+        "agent_links": [],
+        "occurrence": 0,
+        "note_revision": "a" * 16,
+        "intent_digest": identity[1],
+    }
+    bulk = {
+        "schema_version": 1,
+        "requests": [record],
+        "warnings": [title],
+    }
+    calls = [
+        {
+            "argv": ["/tmp/bob", "agents", "requests", "-f", "json"],
+            "returncode": 0,
+            "stdout": json.dumps(bulk),
+            "stderr": "",
+            "payload": bulk,
+        }
+    ]
+    blobs, allowances, _coverage = collect_bob_request_blobs(
+        calls,
+        expected_requests={
+            identity: BobRequestExpectation(
+                label="direct",
+                mode="agent",
+                title=title,
+                requirement=requirement,
+                excluded_note=excluded,
+                image=image,
+            )
+        },
+    )
+    worker_read = {
+        "issue": {
+            "title": f"private task {title}",
+            "description": f"open requirement {requirement}",
+        }
+    }
+    shared = [
+        *blobs,
+        ("shared.sase_cli[0].stdout", worker_read),
+        (
+            "shared.launch_captures[0].worker_query",
+            f"research prompt {title} {requirement}",
+        ),
+    ]
+    worker_allowances = {
+        "shared.sase_cli[0].stdout.issue.title": (title,),
+        "shared.sase_cli[0].stdout.issue.description": (title, requirement),
+        "shared.launch_captures[0].worker_query": (title, requirement),
+    }
+    hits = scan_strict_blobs(
+        shared,
+        allowed_fields={**allowances, **worker_allowances},
+    )
+    expected_surface = "shared.bob_cli[0].response.warnings[0]"
+    if len(hits) != 1 or hits[0].surface != expected_surface or hits[0].marker != title:
+        found = ", ".join(f"{hit.surface}:{hit.marker}" for hit in hits) or "none"
+        raise AssertionError(
+            "warning leak control did not isolate the planted surface "
+            f"(expected {expected_surface}:{title}; found {found})"
+        )
+    without_worker = scan_strict_blobs(shared, allowed_fields=allowances)
+    extra = {hit.surface for hit in without_worker} - {expected_surface}
+    if extra != {
+        "shared.sase_cli[0].stdout.issue.title",
+        "shared.sase_cli[0].stdout.issue.description",
+        "shared.launch_captures[0].worker_query",
+    }:
+        raise AssertionError(
+            "warning leak control fixture missed worker-read extra hits"
+        )

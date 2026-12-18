@@ -118,9 +118,14 @@ def collect_bob_request_blobs(
 
     The whole parsed response, argv, and stderr remain scan inputs. A request
     allowance requires a successful exact ``agents requests`` command, a valid
-    envelope, optional caller schema validation, and a match on residence,
-    intent digest, and mode. Locators are intentionally excluded because Bob
-    changes them when it anchors a task.
+    envelope, optional caller schema validation, and a match on residence plus
+    intent digest. A present mode must match the expected mode; a consumed tag
+    (null mode) still matches that identity. After Bob consumes the tag and
+    anchors the line, the intent digest changes, so a unique expected title
+    marker on the same residence still matches. Expected private markers are
+    allowed on every snapshot leaf of a matched record, including image embeds
+    that Bob also lists as notes. Locators are intentionally excluded because
+    Bob changes them when it anchors a task.
     """
     blobs: list[tuple[str, object]] = []
     allowed: dict[str, tuple[str, ...]] = {}
@@ -233,6 +238,43 @@ def collect_bob_request_blobs(
                         )
         return candidates
 
+    def remember(surface: str, markers: tuple[str, ...]) -> None:
+        if not markers:
+            return
+        current = allowed.get(surface, ())
+        allowed[surface] = tuple(dict.fromkeys((*current, *markers)))
+
+    def expectation_for(
+        record: Mapping[str, object],
+    ) -> BobRequestExpectation | None:
+        residence = record.get("residence")
+        digest = record.get("intent_digest")
+        mode = record.get("mode")
+        if isinstance(residence, str) and isinstance(digest, str):
+            found = expected_requests.get((residence, digest))
+            if found is not None:
+                if isinstance(mode, str) and found.mode != mode:
+                    return None
+                return found
+        if not isinstance(residence, str):
+            return None
+        snapshot = record.get("snapshot")
+        if not isinstance(snapshot, Mapping):
+            return None
+        title = snapshot.get("title")
+        if not isinstance(title, str):
+            return None
+        matches = [
+            candidate
+            for (res, _digest), candidate in expected_requests.items()
+            if res == residence
+            and candidate.title is not None
+            and candidate.title in title
+        ]
+        if len(matches) != 1:
+            return None
+        return matches[0]
+
     for index, call in enumerate(calls):
         prefix = f"shared.bob_cli[{index}]"
         response = response_for(call)
@@ -263,13 +305,8 @@ def collect_bob_request_blobs(
         counts[f"{kind}_calls"] += 1
         counts[f"{kind}_records"] += len(records)
         for relative, record in records:
-            residence = record.get("residence")
-            digest = record.get("intent_digest")
-            mode = record.get("mode")
-            if not all(isinstance(value, str) for value in (residence, digest, mode)):
-                continue
-            expectation = expected_requests.get((str(residence), str(digest)))
-            if expectation is None or expectation.mode != mode:
+            expectation = expectation_for(record)
+            if expectation is None:
                 continue
             record_prefix = f"{prefix}.response.{relative}"
             expected_markers = {
@@ -278,6 +315,9 @@ def collect_bob_request_blobs(
                 "excluded_note": expectation.excluded_note,
                 "image": expectation.image,
             }
+            expected_marker_values = tuple(
+                marker for marker in expected_markers.values() if marker is not None
+            )
             leaves = snapshot_leaves(record_prefix, record, expectation)
             for field, marker in expected_markers.items():
                 if marker is None:
@@ -289,10 +329,16 @@ def collect_bob_request_blobs(
                 ]
                 if len(matches) == 1:
                     surface, _text = matches[0]
-                    allowed[surface] = (marker,)
+                    remember(surface, (marker,))
                     field_id = f"{expectation.label}.{field}"
                     seen_fields.add(field_id)
                     seen_fields_by_kind[kind].add(field_id)
+            for _leaf_field, surface, text in leaves:
+                present = tuple(
+                    marker for marker in expected_marker_values if marker in text
+                )
+                if present:
+                    remember(surface, present)
 
     expected_fields = sorted(
         f"{expectation.label}.{field}"
