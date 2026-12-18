@@ -43,6 +43,7 @@ from typing import Any, Final, Literal, cast
 from bob_sase.config import BobSaseConfig
 from bob_sase.models import AgentRequest, ParentChainEntry
 from bob_sase.sase_client import SaseProject
+from bob_sase.task_types import mode_size
 from bob_sase.visibility import (
     StoreVisibility,
     VisibilityLookup,
@@ -277,12 +278,20 @@ def task_refusals(
         dispatch_mode(effective_mode) if effective_mode is not None else None
     )
     if canonical_mode == "plan":
-        refusals.append(
-            Refusal(
-                "later_epic",
-                f"{LATER_MODES['agent_plan']} is supported in a later epic",
+        if config is None or not config.modes.plan:
+            refusals.append(
+                Refusal(
+                    "later_epic",
+                    f"{LATER_MODES['agent_plan']} is supported in a later epic",
+                )
             )
-        )
+        elif not config.enforcement.enabled:
+            refusals.append(
+                Refusal(
+                    "plan_enforcement_required",
+                    "plan mode needs enforcement enabled",
+                )
+            )
     elif canonical_mode == "research":
         if config is None or not config.modes.research:
             refusals.append(
@@ -409,7 +418,13 @@ def classify(
         refusals.extend(
             qualify_exposure(request, route, store, config, mode=effective_mode)
         )
-    return ScanItem(request, route, store, tuple(refusals))
+    return ScanItem(
+        request,
+        route,
+        store,
+        tuple(refusals),
+        size=mode_size(dispatch_mode(effective_mode)),
+    )
 
 
 def recheck_destination(

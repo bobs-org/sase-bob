@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from bob_sase.config import parse_config
 from bob_sase.enforcement import (
     REASON_FINALIZER,
     REASON_NO_RETURN,
     REASON_REPORT_NOT_REGISTERED,
     REASON_RUN_FAILED,
     EnforcementSupport,
+    Epic4Support,
     ResearchSupport,
     detect_enforcement_support,
+    detect_epic4_support,
     detect_research_support,
     inert_reason,
     is_canonical_research_label,
@@ -23,6 +26,7 @@ from bob_sase.enforcement import (
     research_clan_slug,
     research_lead_name,
 )
+from bob_sase.health import _modes_checks
 from bob_sase.sase_api import (
     BeadRecord,
     BeadReturnFacts,
@@ -283,6 +287,28 @@ def test_detect_research_support_uses_injected_probes() -> None:
     assert ready.ready is True
     # Live probe against installed source sase succeeds.
     assert detect_research_support().ready is True
+
+
+def test_epic4_support_checks_all_opt_in_apis() -> None:
+    complete = detect_epic4_support(
+        has_delegated_parent_close=lambda: True,
+        has_lookup_research_clan=lambda: True,
+        has_lookup_research_report=lambda: True,
+        has_research_swarm_macro=lambda: True,
+    )
+    assert complete == Epic4Support(True, True, True, True)
+    assert complete.ready
+
+    missing_macro = Epic4Support(True, True, True, False)
+    checks = _modes_checks(
+        parse_config(
+            {"enforcement": {"enabled": True}, "modes": {"plan": True}},
+            source="test",
+        ),
+        epic4_support=missing_macro,
+    )
+    epic4 = next(check for check in checks if check.id == "modes.epic4")
+    assert epic4.status == "error" and "#research_swarm" in epic4.summary
 
 
 def test_map_research_note_active_waiting_and_needs_you() -> None:

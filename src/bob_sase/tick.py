@@ -28,7 +28,7 @@ from typing import Final, Literal, cast
 from bob_sase.bob_client import BobClient
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import DRAFT_COUNT_KEYS, run_claim, run_draft
-from bob_sase.enforcement import ResearchSupport
+from bob_sase.enforcement import PlanSupport, ResearchSupport
 from bob_sase.errors import BobSaseError
 from bob_sase.harvest import (
     HARVEST_COUNT_KEYS,
@@ -141,6 +141,7 @@ class TickContext:
     host_completion: HostCompletionLookup | None = None
     research_clan: ResearchClanLookup | None = None
     research_support: ResearchSupport | None = None
+    plan_support: PlanSupport | None = None
     admission: Admission | None = None
     report_failed: bool = False
 
@@ -227,6 +228,7 @@ def _harvest_stage(ctx: TickContext) -> Mapping[str, int]:
         host_completion=ctx.host_completion,
         research_clan=ctx.research_clan,
         research_support=ctx.research_support,
+        plan_support=ctx.plan_support,
         admission=ctx.admission,
         directory=ctx.directory,
         launcher=ctx.launcher,
@@ -302,6 +304,7 @@ def run_tick(
     host_completion: HostCompletionLookup | None = None,
     research_clan: ResearchClanLookup | None = None,
     research_support: ResearchSupport | None = None,
+    plan_support: PlanSupport | None = None,
     admission: Admission | None = None,
     stages: Sequence[Stage] | None = None,
 ) -> TickResult:
@@ -321,6 +324,7 @@ def run_tick(
                 host_completion=host_completion,
                 research_clan=research_clan,
                 research_support=research_support,
+                plan_support=plan_support,
                 admission=admission or SaseAdmission(),
             )
             return _run_stages(ctx, default_stages() if stages is None else stages)

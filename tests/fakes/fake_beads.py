@@ -42,6 +42,8 @@ class StoredBead:
     fields: dict[str, str]
     size: str
     task_type: str = "bob"
+    issue_type: str = "task"
+    parent_id: str | None = None
     status: str = "open"
     creation_reason: str = ""
     derives_from: str | None = None
@@ -78,6 +80,16 @@ class StoredBead:
                 {"issue_id": issue_id, "depends_on_id": depends_on_id}
                 for issue_id, depends_on_id in self.dependencies
             ],
+        }
+
+    def issue_tree_dict(self) -> dict[str, Any]:
+        """The structural, text-free facts plan harvest needs."""
+        return {
+            "id": self.id,
+            "issue_type": self.issue_type,
+            "parent_id": self.parent_id,
+            "status": self.status,
+            "resolution": self.resolution or None,
         }
 
 
@@ -145,6 +157,12 @@ class FakeBeads:
         if self.fail_ops or project in self.fail_list:
             raise SaseApiError("bead_list", RuntimeError("injected"))
         return [bead.evaluator_dict() for bead in self.stores.get(project, [])]
+
+    def issue_tree(self, project: str) -> list[dict[str, Any]]:
+        self.ops.append(("tree", project, ""))
+        if self.fail_ops or project in self.fail_list:
+            raise SaseApiError("bead_issue_tree", RuntimeError("injected"))
+        return [bead.issue_tree_dict() for bead in self.stores.get(project, [])]
 
     def close(self, project: str, bead_id: str, *, reason: str) -> BeadRecord:
         found = self._op("close", project, bead_id)

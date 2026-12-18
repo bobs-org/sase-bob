@@ -246,6 +246,19 @@ def _research_delivery_instructions(*, research_linker: bool = False) -> list[st
     return lines
 
 
+def _plan_delivery_instructions() -> list[str]:
+    """Plan-mode handoff reminders for the planner and any child epic lander."""
+    return [
+        "Plan mode delivery:",
+        "- Draft and propose the implementation plan through `/sase_plan`; pause "
+        "for the human PlanApproval or EpicApproval gate.",
+        "- If the approved plan creates a child epic, its land agent must record "
+        "`sase bead return <this-bob-bead-id>` before closing that child epic.",
+        "- Record this bead's own return before closing it. A child epic's close "
+        "does not replace the sponsoring bead's return.",
+    ]
+
+
 def bead_description(
     snapshot: WorkerSnapshot,
     *,
@@ -261,6 +274,9 @@ def bead_description(
     lines += [*quote("\n".join(quoted)), ""]
     if mode == "research":
         lines += _research_delivery_instructions(research_linker=research_linker)
+        lines.append("")
+    elif mode == "plan":
+        lines += _plan_delivery_instructions()
         lines.append("")
     lines += return_instructions(enforced=enforced)
     return "\n".join(lines).rstrip("\n") + "\n"

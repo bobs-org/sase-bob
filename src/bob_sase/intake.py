@@ -96,6 +96,10 @@ _ROW_COPY: Final[Mapping[str, tuple[str, str]]] = {
         "research mode needs enforcement enabled",
         "enable bob_sase.enforcement, or remove the tag",
     ),
+    "plan_enforcement_required": (
+        "plan mode needs enforcement enabled",
+        "enable bob_sase.enforcement, or remove the tag",
+    ),
     "gmail": ("mail tasks never dispatch", "remove the tag"),
     "recurring": ("recurring tasks never dispatch", "remove the tag"),
     "prj_line": ("project lines never dispatch", "tag one of its tasks instead"),

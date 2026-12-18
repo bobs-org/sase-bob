@@ -29,11 +29,11 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Any, Final, Protocol
 
 from bob_sase.bridge import refresh
 from bob_sase.config import BobSaseConfig
@@ -41,8 +41,10 @@ from bob_sase.draft import leaks_links
 from bob_sase.enforcement import (
     REASON_NO_RETURN,
     EnforcementSupport,
+    PlanSupport,
     ResearchSupport,
     detect_enforcement_support,
+    detect_plan_support,
     detect_research_support,
     map_enforced_note,
     map_research_note,
@@ -201,6 +203,7 @@ class Harvest:
     launcher: Launcher | None = None
     support: EnforcementSupport | None = None
     research_support: ResearchSupport | None = None
+    plan_support: PlanSupport | None = None
     counts: Counter[str] = field(default_factory=Counter)
     _tripped: bool = False
     _grant_decisions: dict[tuple[str, str], dict[str, object]] | None = None
@@ -621,6 +624,10 @@ class Harvest:
             record = bead if isinstance(bead, BeadRecord) else None
             self._map_research(request, lookup, record)
             return
+        if request.mode == "plan":
+            record = bead if isinstance(bead, BeadRecord) else None
+            self._map_plan(request, lookup, record)
+            return
         if request.enforced:
             record = bead if isinstance(bead, BeadRecord) else None
             self._map_enforced(request, lookup, record)
@@ -644,6 +651,381 @@ class Harvest:
             return
         # Miss: a launched worker that dropped out of the index stays Checking.
         return
+
+    def _map_plan(
+        self,
+        request: Request,
+        lookup: AgentLookup,
+        bead: BeadRecord | None,
+    ) -> None:
+        """Map a planner, tale return, or child epic without guessing delivery."""
+        if (
+            not request.enforced
+            or not self.config.modes.plan
+            or not self.config.enforcement.enabled
+            or not self._enforcement_ready()
+            or not self._plan_ready()
+            or bead is None
+            or request.bead_id is None
+        ):
+            self._write_checking(request)
+            return
+
+        read_tree = getattr(self.beads, "issue_tree", None)
+        if not callable(read_tree):
+            self._write_checking(request)
+            return
+        try:
+            issue_rows = read_tree(request.destination.key)
+        except SaseApiError:
+            self._write_checking(request)
+            return
+        if not _valid_issue_tree(issue_rows):
+            self._write_checking(request)
+            return
+
+        children = [
+            row
+            for row in issue_rows
+            if row["parent_id"] == request.bead_id
+            and _canonical_issue_type(row["issue_type"]) == "plan"
+        ]
+        child_epic = (
+            max(children, key=lambda row: _issue_id_order(row["id"]))
+            if children
+            else None
+        )
+        completion = self._host().lookup(request.bead_id)
+
+        if child_epic is None:
+            if lookup.pending_gate:
+                self._write_plan_note(
+                    request,
+                    "needs_you",
+                    "plan approval",
+                    bead,
+                    completion,
+                    lookup,
+                    progress="",
+                )
+                return
+            if completion is None or completion.verdict in ("", "unknown"):
+                if lookup.waiting:
+                    self._write_plan_note(
+                        request,
+                        "needs_you",
+                        "waiting",
+                        bead,
+                        completion,
+                        lookup,
+                        progress="",
+                    )
+                else:
+                    self._write_checking(request)
+                return
+            if completion.verdict == "needs_you":
+                self._write_plan_note(
+                    request,
+                    "needs_you",
+                    "plan approval",
+                    bead,
+                    completion,
+                    lookup,
+                    progress="",
+                )
+                return
+            if completion.verdict == "running":
+                self._write_plan_note(
+                    request,
+                    "running",
+                    None,
+                    bead,
+                    completion,
+                    lookup,
+                    progress="",
+                )
+                return
+            if completion.verdict in ("failed", "finalizer_failed"):
+                reason = (
+                    "plan rejected"
+                    if completion.outcome in ("plan_rejected", "rejected")
+                    else "finalizer failed"
+                    if completion.verdict == "finalizer_failed"
+                    else "run failed"
+                )
+                self._write_plan_note(
+                    request,
+                    "failed",
+                    reason,
+                    bead,
+                    completion,
+                    lookup,
+                    progress="",
+                )
+                return
+            if completion.verdict == "settled":
+                if not bead.closed_done or bead.return_record is None:
+                    self._write_plan_note(
+                        request,
+                        "failed",
+                        "ended without a return",
+                        bead,
+                        completion,
+                        lookup,
+                        progress="",
+                    )
+                    return
+                mapped = map_enforced_note(completion, bead)
+                if mapped.checking or mapped.state is None:
+                    self._write_checking(request)
+                    return
+                self._write_plan_note(
+                    request,
+                    mapped.state,
+                    mapped.reason,
+                    bead,
+                    completion,
+                    lookup,
+                    write_return=mapped.write_return,
+                    progress="",
+                )
+                return
+            self._write_checking(request)
+            return
+
+        progress, phase_rows = _epic_progress(child_epic, issue_rows)
+        epic_status = str(child_epic["status"]).casefold()
+        epic_resolution = str(child_epic.get("resolution") or "done").casefold()
+        if epic_status == "closed" and epic_resolution in {"canceled", "superseded"}:
+            self._write_plan_note(
+                request,
+                "failed",
+                "epic canceled",
+                bead,
+                completion,
+                lookup,
+                progress=progress,
+            )
+            return
+
+        if epic_status == "closed" and epic_resolution == "done":
+            land = self._host().lookup(f"{child_epic['id']}.land")
+            if land is None or land.verdict in ("", "unknown"):
+                self._write_checking(request)
+                return
+            if land.verdict == "needs_you":
+                self._write_plan_note(
+                    request,
+                    "needs_you",
+                    "waiting",
+                    bead,
+                    land,
+                    lookup,
+                    progress=progress,
+                )
+                return
+            if land.verdict == "running":
+                self._write_plan_note(
+                    request,
+                    "running",
+                    None,
+                    bead,
+                    land,
+                    lookup,
+                    progress=progress,
+                )
+                return
+            if land.verdict == "finalizer_failed":
+                self._write_plan_note(
+                    request,
+                    "failed",
+                    "finalizer failed",
+                    bead,
+                    land,
+                    lookup,
+                    progress=progress,
+                )
+                return
+            if land.verdict == "failed":
+                self._write_plan_note(
+                    request,
+                    "failed",
+                    "land agent failed",
+                    bead,
+                    land,
+                    lookup,
+                    progress=progress,
+                )
+                return
+            if land.verdict != "settled":
+                self._write_checking(request)
+                return
+            if not bead.closed_done or bead.return_record is None:
+                self._write_plan_note(
+                    request,
+                    "failed",
+                    "ended without a return",
+                    bead,
+                    land,
+                    lookup,
+                    progress=progress,
+                )
+                return
+            mapped = map_enforced_note(land, bead)
+            if mapped.checking or mapped.state is None:
+                self._write_checking(request)
+                return
+            self._write_plan_note(
+                request,
+                mapped.state,
+                mapped.reason,
+                bead,
+                land,
+                lookup,
+                write_return=mapped.write_return,
+                progress=progress,
+            )
+            return
+
+        if epic_status == "closed":
+            self._write_checking(request)
+            return
+
+        active_phases = [
+            row
+            for row in phase_rows
+            if str(row["status"]).casefold() != "closed"
+            and str(row["status"]).casefold() in {"in_progress", "claimed", "ready"}
+        ]
+        checks: list[HostCompletionRecord | None] = [
+            self._host().lookup(str(row["id"])) for row in active_phases
+        ]
+        land = self._host().lookup(f"{child_epic['id']}.land")
+        checks.append(land)
+        if any(item is not None and item.verdict == "needs_you" for item in checks):
+            self._write_plan_note(
+                request,
+                "needs_you",
+                "waiting",
+                bead,
+                next(
+                    item
+                    for item in checks
+                    if item is not None and item.verdict == "needs_you"
+                ),
+                lookup,
+                progress=progress,
+            )
+            return
+
+        known_running = any(
+            item is not None and (item.verdict == "running" or item.waiting)
+            for item in checks
+        )
+        if known_running:
+            self._write_plan_note(
+                request,
+                "running",
+                None,
+                bead,
+                next(
+                    item
+                    for item in checks
+                    if item is not None and (item.verdict == "running" or item.waiting)
+                ),
+                lookup,
+                progress=progress,
+            )
+            return
+
+        if any(item is None or item.verdict in ("", "unknown") for item in checks):
+            self._write_checking(request)
+            return
+        failed = next(
+            (
+                item
+                for item in checks
+                if item is not None and item.verdict in {"failed", "finalizer_failed"}
+            ),
+            None,
+        )
+        if failed is not None:
+            self._write_plan_note(
+                request,
+                "failed",
+                "finalizer failed"
+                if failed.verdict == "finalizer_failed"
+                else "phase failed",
+                bead,
+                failed,
+                lookup,
+                progress=progress,
+            )
+            return
+        self._write_checking(request)
+
+    def _write_plan_note(
+        self,
+        request: Request,
+        state: str,
+        reason: str | None,
+        bead: BeadRecord,
+        completion: HostCompletionRecord | None,
+        lookup: AgentLookup,
+        *,
+        write_return: bool = False,
+        progress: str,
+    ) -> None:
+        if state in REVIEW_NOTES and (
+            completion is None
+            or completion.verdict != "settled"
+            or not bead.closed_done
+            or bead.return_record is None
+        ):
+            self._trip(TRIP_FALSE_REVIEW)
+            return
+        request = self._ensure_launched(request)
+        target = _ledger_state(state)
+        if request.state in (S.LAUNCHED, S.REVOKED, S.LAUNCHING) and target is not None:
+            self.ledger.transition(
+                request.request_id,
+                expect=request.state,
+                to=target,
+                reason=reason if target in (S.FAILED, S.HELD) else None,
+            )
+            request = self._fresh(request)
+        facts = _completion_facts(
+            completion,
+            lookup.agent,
+            host=host_slug(),
+            now=iso(self.ledger.now()),
+        )
+        recorded = bead.return_record
+        returning = _return_write(recorded, write=write_return)
+        self._write_note(
+            request,
+            state,
+            reason,
+            facts=facts,
+            outcome=returning.outcome,
+            summary=returning.summary,
+            verify=returning.verify,
+            evidence=returning.evidence,
+            progress=progress,
+        )
+        self.counts["harvested"] += 1
+        if state == "failed":
+            self._notify(
+                f"launch_failed:{request.request_id}",
+                f"Launch of {request.bead_id} failed",
+                reason or "plan delivery failed",
+                request_id=request.request_id,
+            )
+
+    def _plan_ready(self) -> bool:
+        if self.plan_support is None:
+            self.plan_support = detect_plan_support()
+        return self.plan_support.ready
 
     def _map_enforced(
         self,
@@ -1127,6 +1509,48 @@ TERMINAL_FROM: Final = frozenset(
 )
 
 
+def _valid_issue_tree(rows: object) -> bool:
+    """Require the structural facts needed to distinguish tales and epics."""
+    return isinstance(rows, Sequence) and all(
+        isinstance(row, Mapping)
+        and all(key in row for key in ("id", "issue_type", "parent_id", "status"))
+        and isinstance(row.get("id"), str)
+        and isinstance(row.get("status"), str)
+        for row in rows
+    )
+
+
+def _canonical_issue_type(value: object) -> str:
+    text = str(value or "").casefold().replace("-", "_")
+    return text.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+
+
+def _issue_id_order(issue_id: str) -> tuple[tuple[int | str, ...], str]:
+    """Order parented plan IDs numerically so `.10` follows `.9`."""
+    parts: list[int | str] = []
+    for part in issue_id.split("."):
+        parts.append(int(part) if part.isdigit() else part.casefold())
+    return tuple(parts), issue_id
+
+
+def _epic_progress(
+    epic: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]
+) -> tuple[str, list[Mapping[str, Any]]]:
+    phases = [
+        row
+        for row in rows
+        if row.get("parent_id") == epic.get("id")
+        and _canonical_issue_type(row.get("issue_type")) == "phase"
+    ]
+    done = sum(
+        1
+        for row in phases
+        if str(row.get("status", "")).casefold() == "closed"
+        and str(row.get("resolution") or "done").casefold() == "done"
+    )
+    return f"Epic · {done}/{len(phases)}", phases
+
+
 def _is_unproven(request: Request) -> bool:
     return (
         request.state is S.LAUNCHING
@@ -1388,6 +1812,7 @@ def run_harvest(
     research_clan: ResearchClanLookup | None = None,
     support: EnforcementSupport | None = None,
     research_support: ResearchSupport | None = None,
+    plan_support: PlanSupport | None = None,
     admission: Admission | None = None,
     directory: Directory | None = None,
     launcher: Launcher | None = None,
@@ -1405,6 +1830,7 @@ def run_harvest(
         research_clan=research_clan,
         support=support,
         research_support=research_support,
+        plan_support=plan_support,
         admission=admission,
         directory=directory,
         launcher=launcher,

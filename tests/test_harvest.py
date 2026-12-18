@@ -18,6 +18,7 @@ from bob_sase.enforcement import (
     REASON_NO_RETURN,
     REASON_REPORT_NOT_REGISTERED,
     EnforcementSupport,
+    PlanSupport,
     ResearchSupport,
 )
 from bob_sase.harvest import (
@@ -50,7 +51,7 @@ from bob_sase.sase_client import SaseProject
 from bob_sase.tick import run_tick
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_agents import FakeAgents, FakeNotifier
-from fakes.fake_beads import FakeBeads
+from fakes.fake_beads import FakeBeads, StoredBead
 from fakes.fake_gates import FakeGates, FakeLauncher
 from fakes.fake_host_completion import FakeHostCompletion
 from fakes.fake_vault import FakeVault, tagged
@@ -60,6 +61,7 @@ S = LedgerState
 NOON = datetime(2026, 12, 15, 17, 0, tzinfo=UTC)
 PRIVATE = StoreVisibility("o/r", "private", "gh")
 READY = EnforcementSupport(bead_return=True, host_completion=True)
+PLAN_READY = PlanSupport(delegated_parent_close=True)
 RESEARCH_READY = ResearchSupport(lookup_clan=True, lookup_report=True)
 DONE_RETURN = BeadReturnFacts(
     outcome="done",
@@ -119,6 +121,7 @@ class Harness:
         self.research_clan = FakeResearchClan()
         self.admission = FakeAdmission()
         self.support = READY
+        self.plan_support = PLAN_READY
         self.research_support = RESEARCH_READY
         self.directory = Directory()
         self.block: dict[str, Any] = {
@@ -161,6 +164,18 @@ class Harness:
         assert len(claimed) == len(titles)
         return list(claimed)
 
+    def claim_plan(self, title: str = "Plan the work") -> Request:
+        self.block.update({"enforcement": {"enabled": True}, "modes": {"plan": True}})
+        self.intake(advance=0)
+        self.vault.add("bob.md", tagged(title, mode="agent_plan"))
+        self.intake()
+        self.intake()
+        self.draft_and_claim()
+        (request,) = self.ledger.requests(S.CLAIMED)
+        assert request.mode == "plan" and request.enforced
+        assert request.size == "large"
+        return request
+
     def to_launching(self, request: Request, *, acked: bool = False) -> Request:
         rid = request.request_id
         found = request
@@ -202,6 +217,7 @@ class Harness:
                 research_clan=self.research_clan,
                 support=self.support,
                 research_support=self.research_support,
+                plan_support=self.plan_support,
                 admission=self.admission,
                 directory=self.directory,
                 launcher=self.launcher,
@@ -788,6 +804,131 @@ def test_run_tick_records_last_tick_counts_only(h: Harness) -> None:
     assert raw is not None
     assert "bob.md" not in raw
     assert "Water" not in raw
+
+
+def _seed_plan_epic(
+    h: Harness,
+    request: Request,
+    *,
+    status: str = "open",
+    resolution: str = "",
+) -> StoredBead:
+    assert request.bead_id is not None
+    epic = StoredBead(
+        id=f"{request.bead_id}.1",
+        title="Synthetic epic",
+        description="",
+        external_ref="synthetic:epic",
+        fields={},
+        size="large",
+        issue_type="plan",
+        parent_id=request.bead_id,
+        status=status,
+        resolution=resolution,
+    )
+    h.beads.seed(request.destination.key, epic)
+    return epic
+
+
+def _seed_plan_phase(
+    h: Harness,
+    request: Request,
+    epic: StoredBead,
+    *,
+    ident: str = "1",
+    status: str = "in_progress",
+    resolution: str = "",
+) -> StoredBead:
+    phase = StoredBead(
+        id=f"{epic.id}.{ident}",
+        title="Synthetic phase",
+        description="",
+        external_ref=f"synthetic:phase:{ident}",
+        fields={},
+        size="medium",
+        issue_type="phase",
+        parent_id=epic.id,
+        status=status,
+        resolution=resolution,
+    )
+    h.beads.seed(request.destination.key, phase)
+    return phase
+
+
+def test_plan_gate_is_needs_you_and_tale_delivery_requires_a_return(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    h.host_completion.seed(request.bead_id, "needs_you")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.NEEDS_YOU
+    assert h.vault.note(request.bead_id) == ("needs_you", "plan approval")
+
+    h.host_completion.seed(request.bead_id, "settled")
+    h.beads.close_done(request.bead_id, return_record=DONE_RETURN)
+    h.harvest()
+    assert h.request(request.bead_id).state is S.REVIEW
+    assert h.vault.note(request.bead_id) == ("review", "")
+
+
+def test_plan_rejection_is_failed_never_review(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    h.host_completion.seed(request.bead_id, "failed", outcome="plan_rejected")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.FAILED
+    assert h.vault.note(request.bead_id) == ("failed", "plan rejected")
+
+
+def test_epic_plan_gate_preserves_child_progress(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    h.host_completion.seed(phase.id, "needs_you")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.NEEDS_YOU
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert h.vault.claims[request.bead_id]["progress"] == "Epic · 0/1"
+
+
+def test_epic_plan_reports_running_with_fresh_sparse_progress(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    h.host_completion.seed(phase.id, "running")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.RUNNING
+    assert h.vault.claims[request.bead_id]["progress"] == "Epic · 0/1"
+    assert h.vault.facts(request.bead_id)["observed_at"]
+
+
+@pytest.mark.parametrize("resolution", ["canceled", "superseded"])
+def test_canceled_or_superseded_child_epic_is_failed(
+    h: Harness, resolution: str
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    _seed_plan_epic(h, request, status="closed", resolution=resolution)
+    h.harvest()
+    assert h.request(request.bead_id).state is S.FAILED
+    assert h.vault.note(request.bead_id) == ("failed", "epic canceled")
+
+
+def test_closed_epic_with_withheld_parent_return_is_failed(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    epic = _seed_plan_epic(h, request, status="closed", resolution="done")
+    h.host_completion.seed(f"{epic.id}.land", "settled")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.FAILED
+    assert h.vault.note(request.bead_id) == ("failed", "ended without a return")
+
+
+def test_landed_epic_with_return_is_review_and_keeps_final_progress(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    epic = _seed_plan_epic(h, request, status="closed", resolution="done")
+    _seed_plan_phase(h, request, epic, status="closed", resolution="done")
+    h.beads.close_done(request.bead_id, return_record=DONE_RETURN)
+    h.host_completion.seed(f"{epic.id}.land", "settled")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.REVIEW
+    assert h.vault.note(request.bead_id) == ("review", "")
+    assert h.vault.claims[request.bead_id]["progress"] == "Epic · 1/1"
 
 
 def test_pause_and_resume_trip_intake() -> None:

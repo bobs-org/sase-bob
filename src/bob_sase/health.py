@@ -26,8 +26,10 @@ from bob_sase.bob_client import (
 from bob_sase.config import BobSaseConfig
 from bob_sase.enforcement import (
     EnforcementSupport,
+    Epic4Support,
     ResearchSupport,
     detect_enforcement_support,
+    detect_epic4_support,
     detect_research_support,
 )
 from bob_sase.errors import BobSaseError
@@ -149,6 +151,7 @@ def collect(
     deep: bool = False,
     support: EnforcementSupport | None = None,
     research_support: ResearchSupport | None = None,
+    epic4_support: Epic4Support | None = None,
 ) -> HealthReport:
     """Run every check. ``deep`` adds the ``bob agents requests`` probe."""
     client = client or BobClient(config.bob_bin, env=env)
@@ -176,7 +179,13 @@ def collect(
     dispatch_snapshot, dispatch_checks = _dispatch_checks(config, env=env)
     checks.extend(dispatch_checks)
     checks.append(_enforcement_check(config, support=support))
-    checks.extend(_modes_checks(config, research_support=research_support))
+    checks.extend(
+        _modes_checks(
+            config,
+            research_support=research_support,
+            epic4_support=epic4_support,
+        )
+    )
 
     bob_path = bob_version = None
     agents_available: bool | None = None
@@ -446,6 +455,7 @@ def _modes_checks(
     config: BobSaseConfig,
     *,
     research_support: ResearchSupport | None = None,
+    epic4_support: Epic4Support | None = None,
 ) -> list[Check]:
     """Report mode prerequisites (Rule 10: plan/research require enforcement)."""
     checks: list[Check] = []
@@ -462,12 +472,12 @@ def _modes_checks(
             )
         )
     else:
-        found = (
+        research_found = (
             research_support
             if research_support is not None
             else detect_research_support()
         )
-        if found.ready:
+        if research_found.ready:
             checks.append(
                 Check(
                     "modes.research",
@@ -478,9 +488,9 @@ def _modes_checks(
             )
         else:
             missing: list[str] = []
-            if not found.lookup_clan:
+            if not research_found.lookup_clan:
                 missing.append("`lookup_research_clan`")
-            if not found.lookup_report:
+            if not research_found.lookup_report:
                 missing.append("`lookup_research_report`")
             checks.append(
                 Check(
@@ -501,6 +511,37 @@ def _modes_checks(
                 "bob_sase.modes.plan",
             )
         )
+    if config.modes.plan or config.modes.research:
+        epic4_found = (
+            epic4_support if epic4_support is not None else detect_epic4_support()
+        )
+        if epic4_found.ready:
+            checks.append(
+                Check(
+                    "modes.epic4",
+                    "ok",
+                    "delegated close and research APIs are available",
+                )
+            )
+        else:
+            missing = []
+            if not epic4_found.delegated_parent_close:
+                missing.append("delegated parent close")
+            if not epic4_found.lookup_research_clan:
+                missing.append("lookup_research_clan")
+            if not epic4_found.lookup_research_report:
+                missing.append("lookup_research_report")
+            if not epic4_found.research_swarm_macro:
+                missing.append("#research_swarm")
+            checks.append(
+                Check(
+                    "modes.epic4",
+                    "error",
+                    "Epic 4 modes need " + ", ".join(missing),
+                    hint="upgrade sase and sase-research-artifacts, or disable "
+                    "bob_sase.modes.plan and bob_sase.modes.research",
+                )
+            )
     return checks
 
 

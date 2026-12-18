@@ -1,4 +1,4 @@
-# `sase bob bind`, `refresh`, `scan --dry-run`, and `dispatch`
+# `sase bob bind`, `refresh`, `preview`, `area-check`, `scan`, and `dispatch`
 
 Commands that work alongside the [`#bob` macro](macro.md) and the
 [`#agent` dispatch loop](dispatch.md):
@@ -7,11 +7,14 @@ Commands that work alongside the [`#bob` macro](macro.md) and the
 | ------------------------------ | -------------------------------------------------------------------- | --------------------------- |
 | `sase bob bind <loc> <agent>`  | Binds an agent that already launched to a Bob task                   | the task line + agent note  |
 | `sase bob refresh [<agent>…]`  | Records the end of agents that never reported back                   | agent notes only            |
+| `sase bob preview --task …`    | Previews one task's route, privacy, and mode eligibility             | visibility cache only       |
+| `sase bob area-check <area>…`  | Verifies life-area stores and synthetic private routing              | visibility cache only       |
 | `sase bob scan --dry-run`      | Classifies every `#agent`-tagged task: route, privacy, refusals      | nothing                     |
 | `sase bob dispatch`            | Status, pause, or resume the `#agent` dispatch loop                  | the ledger trip only        |
 
 Every vault write is a `bob agents …` call: sase-bob never opens a vault file. Each
-command prints text, or one JSON object with `-f json` (`schema_version: 1`).
+command prints text, or one JSON object with `-f json` (`schema_version: 1`). Preview
+errors are deliberately generic so a failing `bob` command cannot echo task text.
 
 **Exit codes**
 
@@ -33,8 +36,8 @@ this host:
 | SASE command                 | Used by          | Fields read                                                               |
 | ---------------------------- | ---------------- | ------------------------------------------------------------------------- |
 | `sase agent list -j -a`      | `bind`, `refresh` | `name`, `status`, `status_bucket`, `project`, `model`, `started_at`, `artifacts_dir` |
-| `sase project list --json`   | `scan`           | `project_name`, `display_name`, `effective_project_name`, `aliases`       |
-| `sase repo list --all --json`| `scan`           | `repos[]`: `project_key`, `name`, `kind`, `remote_url`                    |
+| `sase project list --json`   | `scan`, `preview`, `area-check` | `project_name`, `display_name`, `effective_project_name`, `aliases` |
+| `sase repo list --all --json`| `scan`, `preview`, `area-check` | `repos[]`: `project_key`, `name`, `kind`, `remote_url`, visibility |
 
 An agent's **run key** is its artifacts dir name, the same key the macro records. Its
 **phase** comes from `status_bucket`: `Starting`, `Running`, `Queued`, and `Waiting`
@@ -148,7 +151,7 @@ uses ([docs/dispatch.md](dispatch.md)), so with the shipped defaults (no project
 ROUTE            MODE            SIZE    TASK                          REFUSAL
 🔒 sase-spotify  agent           medium  Clean playlists               ✓ would launch
 🌐 bob-cli       agent           medium  Fix images from Google Keep!  public bead store bobs-org/bob-cli--beads · add bob-cli to bob_sase.public_ok
-🌐 bob-cli       agent_plan      medium  Ship the bridge               derived Blocked (unknown) (+2 more)
+🌐 bob-cli       agent_plan      large   Ship the bridge               derived Blocked (unknown) (+2 more)
 —                agent           medium  Fix the sink                  no SASE project for home · add project_name_aliases or sase_project:
 
 4 tagged · 1 would launch · 3 refused · dry run: nothing was written or launched
@@ -204,7 +207,9 @@ JSON lists them all.
 | Code                    | Message                                                        |
 | ----------------------- | -------------------------------------------------------------- |
 | `blocked`               | `derived Blocked (<reason>)`                                   |
-| `later_epic`            | `#agent_plan` / `#agent_research` `is supported in a later epic` |
+| `later_epic`            | a disabled `#agent_plan` or `#agent_research` mode             |
+| `plan_enforcement_required` | plan mode needs enforcement enabled                          |
+| `enforcement_required`   | research mode needs enforcement enabled                        |
 | `gmail`                 | `Gmail-derived task`                                           |
 | `recurring`             | `recurring task`                                               |
 | `prj_line`              | `a ^prj project line`                                          |
@@ -220,7 +225,8 @@ JSON lists them all.
 The last four are the exposure checks. They run only for a routed task, and
 [docs/dispatch.md](dispatch.md#routing-and-exposure) explains each.
 
-**Size** is the dispatch default, `medium`, for every task.
+**Size** is `large` for `#agent_plan` and `medium` for `#agent` and
+`#agent_research`.
 
 **JSON:** `dry_run: true`, `counts` (`tagged`, `launchable`, `refused`), `warnings[]`
 (config problems and bob's warnings), and `tasks[]`. Each task has `locator`,
@@ -229,3 +235,41 @@ The last four are the exposure checks. They run only for a routed task, and
 `value`, or `null`), `store` (`repo`, `visibility`: `public | private | unknown`,
 `source`: `metadata | cache | gh | none`, `detail`, or `null`), `launchable`,
 `refusal` (the first, or `null`), and `refusals[]` (`code`, `message`).
+
+## `sase bob preview --task LOCATOR | --note PATH --line N [-f text|json]`
+
+Read one task through `bob agents requests`, then evaluate its resolved SASE
+destination, visibility, and eligibility for all three modes. `--task` accepts a Bob
+task locator; `--note` must be paired with a 1-based `--line` number. The command is
+read-only apart from refreshing its visibility cache.
+
+```bash
+sase bob preview --task '[[inbox#^ship-bridge]]' -f json
+sase bob preview --note inbox.md --line 14
+```
+
+The schema-1 JSON reports `route` (`project`, `via`, `note`) or `null`, the selected
+mode's `visibility`, `visibility_glyph`, and `destination_label`, plus `modes.direct`,
+`modes.plan`, and `modes.research`. Each mode has `allowed`, its tag and dispatch
+`size`, effective output-store visibility, and the first `refusal` or `null`. Project
+labels use display names; project keys are omitted. A failure returns a generic
+`preview_unavailable` error so subprocess diagnostics cannot echo task text.
+
+## `sase bob area-check <area> [<area> ...] [-f text|json]`
+
+Freshly verify each named enabled SASE project before using it as a private life area.
+The check bypasses cached visibility for the `primary`, `beads`, `plans`, `research`,
+and `agents` output stores, rejects public or unknown stores and any public
+`attachments` sidecar, then runs synthetic direct, plan, and research routing checks in
+a disposable temporary directory. It does not read vault content or write to real
+bead stores.
+
+```bash
+sase bob area-check body cash -f json
+```
+
+JSON is aggregate-only (`schema_version`, `ok`, `areas`). Each area reports its
+display name, per-store visibility, attachment result, and `sentinels_clean`; it never
+contains the synthetic sentinel or live task text. Exit 0 means every area passed;
+exit 1 means at least one area is missing, ambiguous, public, unknown, or failed a
+sentinel check.

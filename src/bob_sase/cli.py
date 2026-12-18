@@ -119,6 +119,38 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
     )
     _add_format(scan)
 
+    preview = commands.add_parser(
+        "preview",
+        help="Preview one task's route, visibility, and available modes",
+        description=(
+            "Read one Bob task by locator or note line, then preview its SASE route, "
+            "multi-store visibility, and direct, plan, and research eligibility. "
+            "Read-only; task text is never included in the result or errors."
+        ),
+    )
+    target = preview.add_mutually_exclusive_group(required=True)
+    target.add_argument("--task", metavar="LOCATOR", help="Bob task locator")
+    target.add_argument("--note", metavar="PATH", help="vault-relative note path")
+    preview.add_argument(
+        "--line", type=int, metavar="N", help="1-based task line; requires --note"
+    )
+    _add_format(preview)
+
+    area_check = commands.add_parser(
+        "area-check",
+        help="Verify private output stores and synthetic routing for life areas",
+        description=(
+            "Freshly verify every output store for each enabled SASE "
+            "life-area project, "
+            "then run synthetic direct, plan, and research sentinel checks in a "
+            "temporary sandbox. Prints aggregate results only; never reads a vault."
+        ),
+    )
+    area_check.add_argument(
+        "areas", nargs="+", metavar="AREA", help="one or more display names"
+    )
+    _add_format(area_check)
+
     dispatch = commands.add_parser(
         "dispatch",
         help="Show, pause, or resume the #agent dispatch loop",
@@ -224,6 +256,18 @@ def main(argv: Sequence[str] | None = None, prog: str = "sase bob") -> int:
             return _run_dispatch_handoff(args)
         return _run_dispatch(args, fmt, load_config())
 
+    if command in ("preview", "area-check"):
+        if command == "preview":
+            if args.note is not None and (args.line is None or args.line < 1):
+                parser.error("preview --note requires a positive --line")
+            if args.task is not None and args.line is not None:
+                parser.error("preview --line can only be used with --note")
+        return (
+            _run_preview(args, fmt, load_config())
+            if command == "preview"
+            else (_run_area_check(args, fmt, load_config()))
+        )
+
     if command in ("bind", "refresh", "scan"):
         return _run_bridge(parser, args, command, fmt, load_config())
 
@@ -295,6 +339,32 @@ def _run_bridge(
         )
         return 2
     return commands.run_scan(fmt=fmt, config=config, out=out, err=err)
+
+
+def _run_preview(args: argparse.Namespace, fmt: str, config: BobSaseConfig) -> int:
+    from bob_sase import commands
+
+    return commands.run_preview(
+        task=args.task,
+        note=args.note,
+        line=args.line,
+        fmt=fmt,
+        config=config,
+        out=sys.stdout,
+        err=sys.stderr,
+    )
+
+
+def _run_area_check(args: argparse.Namespace, fmt: str, config: BobSaseConfig) -> int:
+    from bob_sase import commands
+
+    return commands.run_area_check(
+        args.areas,
+        fmt=fmt,
+        config=config,
+        out=sys.stdout,
+        err=sys.stderr,
+    )
 
 
 def _add_format(parser: argparse.ArgumentParser) -> None:

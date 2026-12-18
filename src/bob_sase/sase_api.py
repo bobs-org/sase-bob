@@ -236,6 +236,8 @@ class Beads(Protocol):
 
     def issues(self, project: str) -> list[dict[str, Any]]: ...
 
+    def issue_tree(self, project: str) -> list[dict[str, Any]]: ...
+
     def close(self, project: str, bead_id: str, *, reason: str) -> BeadRecord: ...
 
     def hand_to_triage(self, project: str, bead_id: str) -> BeadRecord: ...
@@ -543,6 +545,30 @@ def issues_in_store(checkout: Path) -> list[dict[str, Any]]:
         ]
 
 
+def issue_tree_in_store(checkout: Path) -> list[dict[str, Any]]:
+    """Structural issue facts needed to follow a delegated plan, without titles."""
+    from sase.bead.cli_common import bead_store_mutation
+
+    def wire(value: object) -> str | None:
+        if value is None:
+            return None
+        return str(getattr(value, "value", value))
+
+    with bead_store_mutation(
+        cwd=checkout, no_push=True, mutation_origin="machine"
+    ) as mutation:
+        return [
+            {
+                "id": str(issue.id),
+                "issue_type": wire(getattr(issue, "issue_type", None)),
+                "parent_id": wire(getattr(issue, "parent_id", None)),
+                "status": wire(getattr(issue, "status", None)),
+                "resolution": wire(getattr(issue, "resolution", None)),
+            }
+            for issue in mutation.project.list_issues()
+        ]
+
+
 def close_in_store(checkout: Path, bead_id: str, *, reason: str) -> BeadRecord:
     """Close one bead ``canceled`` with ``reason``; a closed bead is left as is."""
     from sase.bead.cli_common import bead_store_mutation
@@ -650,6 +676,16 @@ class SaseBeads:
             "bead_list",
             project,
             issues_in_store,
+            open_store=self._open_store,
+        )
+        return listed
+
+    def issue_tree(self, project: str) -> list[dict[str, Any]]:
+        """Read issue hierarchy and lifecycle facts; never return task text."""
+        listed: list[dict[str, Any]] = _in_project_store(
+            "bead_issue_tree",
+            project,
+            issue_tree_in_store,
             open_store=self._open_store,
         )
         return listed
@@ -1755,6 +1791,7 @@ __all__ = [
     "draft_bead",
     "draft_in_store",
     "gate_state",
+    "issue_tree_in_store",
     "issues_in_store",
     "machine_store",
     "ready_in_store",

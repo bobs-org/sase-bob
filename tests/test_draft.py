@@ -230,6 +230,16 @@ def test_an_enforced_description_asks_for_sase_bead_return() -> None:
     assert "-n '<reason>'" in text
 
 
+def test_plan_description_proposes_a_plan_and_requires_parent_return() -> None:
+    text = bead_description(
+        WorkerSnapshot("Plan the work", ()), enforced=True, mode="plan"
+    )
+    assert "through `/sase_plan`" in text
+    assert "PlanApproval or EpicApproval" in text
+    assert "land agent must record `sase bead return <this-bob-bead-id>`" in text
+    assert "A child epic's close does not replace the sponsoring bead's return." in text
+
+
 def test_a_description_without_open_reqs_has_no_reqs_header() -> None:
     text = bead_description(WorkerSnapshot("Water", ()))
     assert "Open requirements" not in text

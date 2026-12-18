@@ -15,8 +15,11 @@ refusal (no such agent, or bob refused the bind).
 from __future__ import annotations
 
 import json
+import re
+import tempfile
 import unicodedata
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, Final, TextIO
 
 from bob_sase.bob_client import BobClient
@@ -30,10 +33,25 @@ from bob_sase.bridge import (
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobCommandError, BobSaseError
 from bob_sase.harvest import DispatchStatus, pause_dispatch, resume_dispatch
+from bob_sase.models import AgentRequest
 from bob_sase.sase_api import Admission
 from bob_sase.sase_client import SaseClient
-from bob_sase.scan import ScanItem, ScanReport, scan
-from bob_sase.visibility import VisibilityResolver
+from bob_sase.scan import (
+    Refusal,
+    Route,
+    ScanItem,
+    ScanReport,
+    qualify_exposure,
+    route_request,
+    scan,
+    task_refusals,
+)
+from bob_sase.task_types import mode_size, request_tag_mode
+from bob_sase.visibility import (
+    StoreVisibility,
+    VisibilityResolver,
+    dispatch_mode,
+)
 
 COMMANDS_SCHEMA_VERSION: Final = 1
 TITLE_WIDTH: Final = 44
@@ -295,6 +313,343 @@ def _print_scan(report: ScanReport, out: TextIO) -> None:
         f"\n{tagged} tagged · {report.launchable} would launch · {refused} refused "
         "· dry run: nothing was written or launched\n"
     )
+
+
+# --------------------------------------------------------------------------- #
+# preview
+# --------------------------------------------------------------------------- #
+
+
+_PREVIEW_MODES: Final = ("direct", "plan", "research")
+_VISIBILITY_GLYPHS: Final = {"private": "🔒", "public": "🌐", "unknown": "?"}
+
+
+def run_preview(
+    *,
+    task: str | None,
+    note: str | None,
+    line: int | None,
+    fmt: str,
+    config: BobSaseConfig,
+    out: TextIO,
+    err: TextIO,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Read one Bob task and show only routing and eligibility metadata."""
+    try:
+        bob = BobClient(config.bob_bin, env=env)
+        request = (
+            bob.request_for_task(task)
+            if task is not None
+            else bob.request_for_note_line(note or "", line or 0)
+        )
+        sase = SaseClient(env=env)
+        projects, repos = sase.projects(), sase.repos()
+    except (BobSaseError, ValueError):
+        return _preview_failure(fmt, out, err)
+
+    resolver = VisibilityResolver(repos, env=env)
+    report = _preview_request(request, projects, resolver, config)
+    if fmt == "json":
+        _dump(report, out)
+    else:
+        _print_preview(report, out)
+    return 0
+
+
+def _preview_request(
+    request: AgentRequest,
+    projects: Sequence[Any],
+    resolver: VisibilityResolver,
+    config: BobSaseConfig,
+) -> dict[str, Any]:
+    routed = route_request(request, projects, config.routes)
+    route = routed if isinstance(routed, Route) else None
+    mode_rows: dict[str, dict[str, Any]] = {}
+    for mode in _PREVIEW_MODES:
+        refusals = task_refusals(request, config, mode=mode)
+        visibility: str | None = None
+        if route is None:
+            assert isinstance(routed, Refusal)
+            refusals.append(routed)
+        else:
+            store = resolver.for_project_mode(route.project, mode)
+            visibility = store.visibility
+            refusals.extend(qualify_exposure(request, route, store, config, mode=mode))
+        mode_rows[mode] = {
+            "allowed": not refusals,
+            "tag": f"#{request_tag_mode(mode)}",
+            "size": mode_size(mode),
+            "visibility": visibility,
+            "refusal": _safe_refusal(refusals[0]) if refusals else None,
+        }
+
+    requested_mode = dispatch_mode(request.mode or "direct")
+    selected = mode_rows.get(requested_mode, mode_rows["direct"])
+    visibility = selected["visibility"]
+    glyph = _VISIBILITY_GLYPHS.get(visibility, "?")
+    project_name = route.project.name if route is not None else None
+    return {
+        "schema_version": COMMANDS_SCHEMA_VERSION,
+        "command": "preview",
+        "ok": True,
+        "route": None
+        if route is None
+        else {"project": route.project.name, "via": route.via, "note": route.note},
+        "visibility": visibility,
+        "visibility_glyph": glyph,
+        "destination_label": (
+            f"→ {project_name} {glyph}" if project_name is not None else None
+        ),
+        "modes": mode_rows,
+    }
+
+
+def _print_preview(report: Mapping[str, Any], out: TextIO) -> None:
+    destination = report.get("destination_label") or "No route"
+    out.write(f"{destination}\n")
+    route = report.get("route")
+    if isinstance(route, Mapping):
+        out.write(f"  via {route['via']} from {route['note']}\n")
+    for mode in _PREVIEW_MODES:
+        item = report["modes"][mode]
+        status = "✓ allowed" if item["allowed"] else "✗ refused"
+        out.write(
+            f"  {item['tag']} · {item['size']} · "
+            f"{item['visibility'] or 'unknown'} · {status}"
+        )
+        refusal = item["refusal"]
+        if refusal:
+            out.write(f" · {refusal['message']}")
+        out.write("\n")
+
+
+_PROJECT_KEY = re.compile(r"\bgh_[A-Za-z0-9_.-]+(?:__[A-Za-z0-9_.-]+)+\b")
+
+
+def _safe_refusal(refusal: Refusal) -> dict[str, str]:
+    """Do not expose SASE directory keys in preview text."""
+    message = _PROJECT_KEY.sub("project", refusal.message)
+    return {"code": refusal.code, "message": message}
+
+
+def _preview_failure(fmt: str, out: TextIO, err: TextIO) -> int:
+    """Keep Bob/SASE subprocess errors from echoing private task text."""
+    if fmt == "json":
+        _dump(
+            {
+                "schema_version": COMMANDS_SCHEMA_VERSION,
+                "command": "preview",
+                "ok": False,
+                "error": {
+                    "code": "preview_unavailable",
+                    "message": "Could not read the requested task preview.",
+                },
+            },
+            out,
+        )
+    else:
+        err.write("error: could not read the requested task preview\n")
+    return 1
+
+
+# --------------------------------------------------------------------------- #
+# life-area sentinel check
+# --------------------------------------------------------------------------- #
+
+
+def run_area_check(
+    areas: Sequence[str],
+    *,
+    fmt: str,
+    config: BobSaseConfig,
+    out: TextIO,
+    err: TextIO,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Freshly prove output-store privacy and synthetic routing per area."""
+    try:
+        sase = SaseClient(env=env)
+        projects, repos = sase.projects(), sase.repos()
+    except BobSaseError:
+        if fmt == "json":
+            _dump({"schema_version": 1, "ok": False, "areas": {}}, out)
+        else:
+            err.write("error: could not read the enabled SASE projects and repos\n")
+        return 1
+
+    resolver = VisibilityResolver(repos, env=env)
+    results: dict[str, dict[str, Any]] = {}
+    for index, area in enumerate(areas, start=1):
+        output_key = f"Area {index}"
+        matches = [project for project in projects if project.answers_to(area)]
+        if len(matches) != 1:
+            results[output_key] = {
+                "ok": False,
+                "project": None,
+                "stores": {},
+                "attachments": {"present": False, "ok": False},
+                "sentinels_clean": False,
+                "reason": "area is missing or ambiguous",
+            }
+            continue
+
+        project = matches[0]
+        output_key = project.name
+        if output_key in results:
+            output_key = f"{project.name} ({index})"
+        stores: dict[str, dict[str, Any]] = {}
+        for store_name in ("primary", "beads", "plans", "research", "agents"):
+            visibility = resolver.for_store(project, store_name, fresh=True)
+            stores[store_name] = {
+                "visibility": visibility.visibility,
+                "source": visibility.source,
+                "ok": visibility.visibility == "private",
+            }
+
+        attachments = [
+            repo
+            for repo in repos
+            if repo.project_key == project.key
+            and repo.kind == "sidecar"
+            and repo.name == "attachments"
+        ]
+        if attachments:
+            attachment_vis = resolver.for_store(project, "attachments", fresh=True)
+            attachment_result = {
+                "present": True,
+                "visibility": attachment_vis.visibility,
+                "ok": attachment_vis.visibility == "private",
+            }
+        else:
+            attachment_result = {"present": False, "ok": True}
+
+        sentinels_clean = _synthetic_sentinel_check(project, projects, resolver, config)
+        results[output_key] = {
+            "ok": (
+                all(item["ok"] for item in stores.values())
+                and attachment_result["ok"]
+                and sentinels_clean
+            ),
+            "project": project.name,
+            "stores": stores,
+            "attachments": attachment_result,
+            "sentinels_clean": sentinels_clean,
+        }
+
+    report = {
+        "schema_version": 1,
+        "ok": all(item["ok"] for item in results.values()),
+        "areas": results,
+    }
+    if fmt == "json":
+        _dump(report, out)
+    else:
+        for area, result in results.items():
+            label = result["project"] or area
+            out.write(f"{'✓' if result['ok'] else '✗'} {label}\n")
+        out.write(
+            f"{sum(bool(item['ok']) for item in results.values())}/"
+            f"{len(results)} areas passed\n"
+        )
+    return 0 if report["ok"] else 1
+
+
+def _synthetic_sentinel_check(
+    project: Any,
+    projects: Sequence[Any],
+    resolver: VisibilityResolver,
+    config: BobSaseConfig,
+) -> bool:
+    """Exercise the normal mode checks with synthetic text in a disposable file."""
+    sentinel = "SASE_PRIVATE_SENTINEL_SYNTHETIC"
+    public_fallback = next(
+        (candidate for candidate in projects if candidate.key != project.key), None
+    )
+    if public_fallback is None:
+        from bob_sase.sase_client import SaseProject
+
+        public_fallback = SaseProject(
+            key="synthetic-public-fallback",
+            name="Synthetic public fallback",
+            aliases=(),
+        )
+    fixture = {
+        "locator": "synthetic.md#^private-sentinel",
+        "block_id": "private-sentinel",
+        "digest": "0" * 12,
+        "lane": "ready",
+        "line": 1,
+        "eligible": True,
+        "mode": None,
+        "residence": "synthetic.md",
+        "parent_chain": [
+            {
+                "stem": "synthetic-private-source",
+                "kind": "project",
+                "project_name_aliases": [],
+                "sase_project": None,
+            },
+            {
+                "stem": project.name,
+                "kind": "project",
+                "project_name_aliases": [],
+                "sase_project": None,
+            },
+            {
+                "stem": public_fallback.name,
+                "kind": "project",
+                "project_name_aliases": [],
+                "sase_project": None,
+            },
+        ],
+        "snapshot": {
+            "title": sentinel,
+            "reqs": [{"text": sentinel}],
+            "notes": [],
+            "images": [],
+        },
+        "flags": {},
+        "agent_links": [],
+    }
+    with tempfile.TemporaryDirectory(prefix="sase-bob-area-check-") as directory:
+        fixture_path = Path(directory) / "request.json"
+        fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+        request = AgentRequest.from_json(json.loads(fixture_path.read_text()))
+
+        def visibility(destination: Any, mode: str) -> StoreVisibility:
+            if destination.key == project.key:
+                return resolver.for_project_mode(destination, mode)
+            if destination.key == public_fallback.key:
+                return StoreVisibility("synthetic-public", "public", "metadata")
+            return StoreVisibility(None, "unknown", "none", "synthetic route")
+
+        synthetic_config = BobSaseConfig(
+            public_ok=(public_fallback.name,),
+            dispatch_ok=(project.name, public_fallback.name),
+            private_sources=("synthetic-private-source",),
+            enforcement=type(config.enforcement)(enabled=True),
+            modes=type(config.modes)(plan=True, research=True),
+        )
+        outcomes: dict[str, bool] = {}
+        for mode in _PREVIEW_MODES:
+            routed = route_request(request, (project, public_fallback), {})
+            if not isinstance(routed, Route):
+                outcomes[mode] = False
+                continue
+            store = visibility(routed.project, mode)
+            refusals = task_refusals(request, synthetic_config, mode=mode)
+            exposure_refusals = qualify_exposure(
+                request, routed, store, synthetic_config, mode=mode
+            )
+            refusals.extend(exposure_refusals)
+            outcomes[mode] = (
+                routed.project.key == project.key
+                and store.visibility == "private"
+                and not refusals
+            )
+        safe_result = json.dumps(outcomes, sort_keys=True)
+        return all(outcomes.values()) and sentinel not in safe_result
 
 
 # --------------------------------------------------------------------------- #

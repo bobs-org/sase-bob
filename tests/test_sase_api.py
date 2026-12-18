@@ -50,6 +50,7 @@ from bob_sase.sase_api import (
     close_in_store,
     draft_bead,
     draft_in_store,
+    issue_tree_in_store,
     ready_in_store,
     validate_gate_spec,
 )
@@ -164,6 +165,20 @@ def test_a_draft_creates_one_open_bob_bead_then_dedupes(store: Path) -> None:
     assert getattr(issue.size, "value", issue.size) == "medium"
     assert issue.creation_reason == CREATION_REASON
     assert issue.is_ready_to_work is False
+
+
+@pytest.mark.contract
+def test_issue_tree_returns_text_free_hierarchy_facts(store: Path) -> None:
+    made = draft_in_store(store, REF, _draft()).created
+    assert made is not None
+    (row,) = issue_tree_in_store(store)
+    assert row == {
+        "id": made.id,
+        "issue_type": "task",
+        "parent_id": None,
+        "status": "open",
+        "resolution": None,
+    }
 
 
 @pytest.mark.contract

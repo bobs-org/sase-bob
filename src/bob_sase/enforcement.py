@@ -68,6 +68,38 @@ class ResearchSupport:
 
 
 @dataclass(frozen=True)
+class PlanSupport:
+    """Whether installed sase can close a sponsoring bob task after an epic."""
+
+    delegated_parent_close: bool
+
+    @property
+    def ready(self) -> bool:
+        return self.delegated_parent_close
+
+
+@dataclass(frozen=True)
+class Epic4Support:
+    """Installed SASE features required before either Epic 4 mode is enabled."""
+
+    delegated_parent_close: bool
+    lookup_research_clan: bool
+    lookup_research_report: bool
+    research_swarm_macro: bool
+
+    @property
+    def ready(self) -> bool:
+        return all(
+            (
+                self.delegated_parent_close,
+                self.lookup_research_clan,
+                self.lookup_research_report,
+                self.research_swarm_macro,
+            )
+        )
+
+
+@dataclass(frozen=True)
 class EnforcedMapping:
     """The agent-note write one host verdict and bead return map to."""
 
@@ -99,6 +131,37 @@ def detect_research_support(
     return ResearchSupport(
         lookup_clan=(has_lookup_clan or _has_lookup_research_clan)(),
         lookup_report=(has_lookup_report or _has_lookup_research_report)(),
+    )
+
+
+def detect_plan_support(
+    *, has_delegated_parent_close: Callable[[], bool] | None = None
+) -> PlanSupport:
+    """Feature-detect immutable delegated-close support in installed sase."""
+    return PlanSupport(
+        delegated_parent_close=(
+            has_delegated_parent_close or _has_delegated_parent_close
+        )()
+    )
+
+
+def detect_epic4_support(
+    *,
+    has_delegated_parent_close: Callable[[], bool] | None = None,
+    has_lookup_research_clan: Callable[[], bool] | None = None,
+    has_lookup_research_report: Callable[[], bool] | None = None,
+    has_research_swarm_macro: Callable[[], bool] | None = None,
+) -> Epic4Support:
+    """Feature-detect every SASE API the opt-in Epic 4 modes depend on."""
+    return Epic4Support(
+        delegated_parent_close=(
+            has_delegated_parent_close or _has_delegated_parent_close
+        )(),
+        lookup_research_clan=(has_lookup_research_clan or _has_lookup_research_clan)(),
+        lookup_research_report=(
+            has_lookup_research_report or _has_lookup_research_report
+        )(),
+        research_swarm_macro=(has_research_swarm_macro or _has_research_swarm_macro)(),
     )
 
 
@@ -370,6 +433,31 @@ def _has_lookup_research_report() -> bool:
     return callable(lookup_research_report)
 
 
+def _has_delegated_parent_close() -> bool:
+    try:
+        from sase.bead.model import Issue
+    except ImportError:
+        return False
+    return hasattr(Issue, "close_on_delegated_child") or (
+        "close_on_delegated_child" in getattr(Issue, "__dataclass_fields__", {})
+    )
+
+
+def _has_research_swarm_macro() -> bool:
+    try:
+        from sase.macro.loader import get_all_macros
+
+        macros = get_all_macros()
+    except Exception:
+        return False
+    for name, macro in macros.items():
+        if name.lstrip("#") == "research_swarm":
+            return True
+        if getattr(macro, "name", None) == "research_swarm":
+            return True
+    return False
+
+
 __all__ = [
     "REASON_FINALIZER",
     "REASON_NO_RETURN",
@@ -378,8 +466,12 @@ __all__ = [
     "THIN_REASON_MAX",
     "EnforcedMapping",
     "EnforcementSupport",
+    "Epic4Support",
+    "PlanSupport",
     "ResearchSupport",
     "detect_enforcement_support",
+    "detect_epic4_support",
+    "detect_plan_support",
     "detect_research_support",
     "inert_reason",
     "is_canonical_research_label",

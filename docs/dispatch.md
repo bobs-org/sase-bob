@@ -34,6 +34,9 @@ bob_sase:
     max_failed_launches: 2
   enforcement:
     enabled: false # return contract and honest Review; harvest ignores in-flight gens
+  modes:
+    plan: false # #agent_plan; requires enforcement and delegated-close support
+    research: false # #agent_research; requires enforcement and research APIs
 ```
 
 | Key                            | Type                | Meaning                                                                    |
@@ -49,6 +52,8 @@ bob_sase:
 | `dispatch.held_revoke_hours`   | whole number ≥ 1    | a request held this long is handed to ordinary triage                      |
 | `dispatch.max_failed_launches` | whole number ≥ 1    | failed launches before a request is handed to ordinary triage              |
 | `enforcement.enabled`          | `true` / `false`    | the return contract; off keeps epic 2's spec, prompt, and harvest mapping  |
+| `modes.plan`                   | `true` / `false`    | allow `#agent_plan`; requires enforcement and delegated-parent-close support |
+| `modes.research`               | `true` / `false`    | allow `#agent_research`; requires enforcement and research APIs             |
 
 A bad value never crashes anything: that one key keeps its default and
 `sase bob doctor` names the problem. An unknown key under `dispatch:` is reported with
@@ -143,8 +148,9 @@ calls only bob verbs, and every vault write is a dispatch write pinned to bob's
    - **First enable.** The first intake run ever records a **baseline** of every tag
      present and fires none of them. A baselined tag fires only after it disappears
      for one tick and then returns.
-3. **Qualify.** In order: epic 1's task refusals (derived Blocked, a later-epic mode,
-   Gmail, recurring, a project line), the route and exposure checks below, then the
+3. **Qualify.** In order: task refusals (derived Blocked, a disabled later-epic mode,
+   missing enforcement for an enabled mode, Gmail, recurring, a project line), the
+   route and exposure checks below, then the
    caps: `daily_cap` new generations per New York day, and a hold while
    `unreviewed_hold` `review` or `review_thin` notes wait (from `bob agents list`).
 4. **Anchor.** `bob agents anchor --expect <intent_digest> --revision <note_revision>
@@ -170,7 +176,8 @@ Refusal rows read, for example:
 | the daily cap        | `⚠️ AGENT: daily cap of 12 reached · runs after midnight`                       |
 | the review hold      | `⚠️ AGENT: 8 returns await review · review one to resume`                       |
 | derived Blocked      | `⚠️ AGENT: the task is blocked (dep) · unblock it, or remove the tag`            |
-| a later-epic mode    | `⚠️ AGENT: plan and research requests come in a later epic · use the plain agent tag, or remove the tag` |
+| a disabled mode      | `⚠️ AGENT: this mode is supported in a later epic · enable its mode, or use the plain agent tag` |
+| plan without enforcement | `⚠️ AGENT: plan mode needs enforcement enabled · enable enforcement, or disable plan mode` |
 | a re-tag without its link | `⚠️ AGENT: this request already ran · keep its 🤖 link and tag again, or remove the tag` |
 
 A Done or Cancelled task keeps its row: bob never edits a closed task.
@@ -222,7 +229,7 @@ sase-bob's one adapter for sase's Python surface (`bob_sase.sase_api`):
      holds the request as `ID collision` and creates nothing.
 3. **Create.** Otherwise sase's own task-type validator checks the fields, then one
    `task` bead is created `open` (never `ready`, which would race TaskTriage), with
-   size `medium`, task type `bob`, the [fields](#the-bob-task-type),
+   mode-specific size (`large` for plan, `medium` otherwise), task type `bob`, the [fields](#the-bob-task-type),
    `external_ref: bob:req:<digest12>`, creation reason `Bob #agent request`, and the
    snapshot title as its title. It is committed under the same lock, then published.
 4. **Record.** The ledger records the bead ID (its published ID, after any relocation)
@@ -260,8 +267,8 @@ Each `drafted` request is claimed through bob's
 ```bash
 bob agents bind --task <path#^id> --agent <bead> --run <request-id> \
   --state claimed --origin dispatch --request <request-id> --bead <bead> \
-  --project <display name> --mode direct --expect <digest> \
-  --size medium --visibility <private|public>
+  --project <display name> --mode <direct|plan|research> --expect <digest> \
+  --size <medium|large> --visibility <private|public>
 ```
 
 - The line is re-read and re-checked first, as at draft. A line that already carries
@@ -423,8 +430,8 @@ so a dropped note never gets overwritten. Counts only, never vault text.
   launch to the gates stage (a gate under `gate`, a grant under `approved`).
   Idempotent by change-request ID across crashes (after reserve, after draft,
   after claim); a redo of a non-terminal generation is ignored.
-- **Size and visibility.** Claims write both (`medium`, the request's
-  visibility). Reactions backfill them on any non-terminal or review-state
+- **Size and visibility.** Claims write both (`large` for plan, `medium` otherwise,
+  plus the request's visibility). Reactions backfill them on any non-terminal or review-state
   dispatch note that lacks them.
 
 ## Harvest
@@ -500,6 +507,24 @@ counts by ledger state, and that last tick. `sase bob doctor` adds
 `dispatch.writer`, and `enforcement.sase` checks. `enforcement.sase` is an error when
 enforcement is on but this sase lacks `sase bead return` or
 `sase.agent.host_completion`.
+
+### Plan requests
+
+`#agent_plan` stays refused while `bob_sase.modes.plan` is off. Enabling it also
+requires `bob_sase.enforcement.enabled` and the installed SASE delegated-parent-close
+feature; `sase bob doctor` reports missing capabilities. Accepted plan requests draft a
+`large` `bob` bead whose instructions ask the planner to propose through `/sase_plan`.
+The planner gate appears as `Needs you`. A tale that settles with its sponsoring bead
+closed `done` and a return moves to Review; rejection or a settled planner without a
+valid return moves to Failed.
+
+When the planner creates a child epic, harvest reports direct phase progress as
+`Epic · k/n`. A phase or land-agent gate maps to `Needs you`; active phase or land work
+maps to Running. A canceled or superseded epic, failed phase or land agent, or a
+completed epic whose land agent did not close the sponsoring `bob` bead with a return
+maps to Failed. Review requires a settled land-agent completion and the sponsoring
+bead closed `done` with its return recorded. Missing or unavailable host or bead facts
+remain Checking.
 
 ## Approved launch
 

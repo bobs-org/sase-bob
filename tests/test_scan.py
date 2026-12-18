@@ -1044,3 +1044,44 @@ def test_research_mode_gating_off_without_enforcement_and_enabled() -> None:
     assert on_item.launchable is True
     assert on_item.refusals == ()
     assert on_item.size == "medium"
+
+
+def test_plan_mode_is_default_off_requires_enforcement_and_uses_large_size() -> None:
+    project = _sidecar_project()
+    plan_req = _request(mode="agent_plan", chain=[("life", (), "life-area")])
+    off = classify(
+        plan_req,
+        projects=[project],
+        visibility=lambda _p, _mode: PRIVATE,
+        config=parse_config({"dispatch_ok": ["life-area"]}, source="test"),
+    )
+    assert [refusal.code for refusal in off.refusals] == ["later_epic"]
+
+    no_enforcement = classify(
+        plan_req,
+        projects=[project],
+        visibility=lambda _p, _mode: PRIVATE,
+        config=parse_config(
+            {"dispatch_ok": ["life-area"], "modes": {"plan": True}},
+            source="test",
+        ),
+    )
+    assert [refusal.code for refusal in no_enforcement.refusals] == [
+        "plan_enforcement_required"
+    ]
+
+    enabled = classify(
+        plan_req,
+        projects=[project],
+        visibility=lambda _p, _mode: PRIVATE,
+        config=parse_config(
+            {
+                "dispatch_ok": ["life-area"],
+                "enforcement": {"enabled": True},
+                "modes": {"plan": True},
+            },
+            source="test",
+        ),
+    )
+    assert enabled.launchable and enabled.refusals == ()
+    assert enabled.size == "large"
