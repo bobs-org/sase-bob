@@ -380,9 +380,23 @@ def _run_preview_parity(mixed: MixedSaseWorld) -> dict[str, Any]:
 
     parity: dict[str, Any] = {}
     submitted_before = len(mixed.submit_attempts)
-    for stem, project_name, project_key, glyph, expected_label in (
-        ("body-lab", mixed.body_name, BODY_KEY, "🔒", f"→ {mixed.body_name} 🔒"),
-        ("sase-lab", mixed.sase_name, SASE_KEY, "🌐", f"→ {mixed.sase_name} 🌐"),
+    for stem, project_name, project_key, glyph, expected_label, visibility in (
+        (
+            "body-lab",
+            mixed.body_name,
+            BODY_KEY,
+            "🔒",
+            f"→ {mixed.body_name} 🔒",
+            "private",
+        ),
+        (
+            "sase-lab",
+            mixed.sase_name,
+            SASE_KEY,
+            "🌐",
+            f"→ {mixed.sase_name} 🌐",
+            "public",
+        ),
     ):
         lines = [
             f"- [ ] #task Route the {stem} direct errand #agent\n",
@@ -421,6 +435,14 @@ def _run_preview_parity(mixed: MixedSaseWorld) -> dict[str, Any]:
                     )
                 rows = _mode_rows(report)
                 row = rows[mode]
+                if row["allowed"] is not True or row["refusal"] is not None:
+                    raise AssertionError(
+                        f"{stem}/{mode} {name} did not allow dispatch: {row!r}"
+                    )
+                if row["visibility"] != visibility:
+                    raise AssertionError(
+                        f"{stem}/{mode} {name} visibility {row['visibility']!r}"
+                    )
                 if row["tag"] != TAG_FOR_MODE[mode]:
                     raise AssertionError(f"{stem}/{mode} {name} tag {row!r}")
                 if row["size"] != SIZE_FOR_MODE[mode]:
@@ -454,6 +476,11 @@ def _run_preview_parity(mixed: MixedSaseWorld) -> dict[str, Any]:
                 "eligible": live.eligible,
                 "live_mode": live.mode,
                 "visibility": note_report["visibility"],
+                "allowed": _mode_rows(note_report)[mode]["allowed"],
+                "refusal": _mode_rows(note_report)[mode]["refusal"],
+                "tag": _mode_rows(note_report)[mode]["tag"],
+                "size": _mode_rows(note_report)[mode]["size"],
+                "destination": project_name,
             }
         vault_after = _vault_snapshot(mixed.vault)
         if vault_before != vault_after:
@@ -464,54 +491,82 @@ def _run_preview_parity(mixed: MixedSaseWorld) -> dict[str, Any]:
         case["vault_files"] = len(vault_after)
         parity[project_key] = case
 
-    # Subsequent dispatch of the direct tasks must match the preview rows.
-    mixed.tick()
-    mixed.advance(61)
-    mixed.tick()
-    # Sync body beads to the per-workspace clone (admission reads beads_dir
-    # directly; ticks create body beads in state and push to bare, but only
-    # sase is pulled by _run_research_admission, leaving body_beads_dir empty
-    # and body grants held as bead_unknown).
+    # Dispatch each project's three tasks in its own wave to stay within the
+    # default five-task launch cap. Admission reads body beads from the local
+    # clone, so pull before each admission pass.
     from sase.bead.sync import bead_store_git_root
 
     assert mixed.body_beads_dir is not None
-    _body_git_root = bead_store_git_root(mixed.body_beads_dir)
-    assert _body_git_root is not None
-    mixed._run(["git", "pull", "--ff-only", "-q", "origin", "main"], cwd=_body_git_root)
-    _run_research_admission(mixed)
-    mixed.tick()
+    for _project_key in (BODY_KEY, SASE_KEY):
+        mixed.tick()
+        mixed.advance(61)
+        mixed.tick()
+        _body_git_root = bead_store_git_root(mixed.body_beads_dir)
+        assert _body_git_root is not None
+        mixed._run(
+            ["git", "pull", "--ff-only", "-q", "origin", "main"], cwd=_body_git_root
+        )
+        _run_research_admission(mixed)
+        mixed.tick()
+
     dispatched: dict[str, Any] = {}
     for request in mixed.requests():
         bead_id = str(request.bead_id or "")
-        if not bead_id or request.mode != "direct":
+        if not bead_id or request.mode not in {"direct", "plan", "research"}:
             continue
         bead = mixed.beads.bead(request.destination.key, bead_id)
         if bead is None:
             raise AssertionError(f"cannot reopen dispatched bead {bead_id}")
-        dispatched[request.destination.key] = {
+        project_key = request.destination.key
+        mode = request.mode
+        preview = parity[project_key]["modes"][mode]
+        if preview["destination"] != request.destination.name:
+            raise AssertionError(
+                f"{project_key}/{mode} display route mismatch: "
+                f"{preview['destination']!r} != {request.destination.name!r}"
+            )
+        if preview["allowed"] is not True:
+            raise AssertionError(f"{project_key}/{mode} preview refused dispatch")
+        if preview["visibility"] != (
+            "private" if project_key == BODY_KEY else "public"
+        ):
+            raise AssertionError(f"{project_key}/{mode} preview visibility mismatch")
+        info = {
             "bead_id": bead_id,
+            "request_mode": request.mode,
             "mode": bead.fields.get("mode"),
             "size": bead.size,
+            "destination": request.destination.name,
+            "visibility": preview["visibility"],
+            "allowed": preview["allowed"],
         }
-    if set(dispatched) != {BODY_KEY, SASE_KEY}:
+        if dispatch_mode(preview["live_mode"]) != request.mode:
+            raise AssertionError(
+                f"{project_key}/{mode} request mode mismatch: {request}"
+            )
+        if info["mode"] != mode or info["size"] != SIZE_FOR_MODE[mode]:
+            raise AssertionError(
+                f"{project_key}/{mode} durable bead mismatch: {info!r}"
+            )
+        dispatched[f"{project_key}:{mode}"] = info
+    expected_pairs = {
+        f"{project_key}:{mode}"
+        for project_key in (BODY_KEY, SASE_KEY)
+        for mode in ("direct", "plan", "research")
+    }
+    if set(dispatched) != expected_pairs:
         raise AssertionError(
-            f"expected direct dispatch in both projects, got {sorted(dispatched)}: "
+            f"expected all six project/mode dispatches, got {sorted(dispatched)}: "
             f"requests={[str(r) for r in mixed.requests()]}"
         )
     submitted_beads = {attempt["bead_id"] for attempt in mixed.submit_attempts}
-    for project_key, info in dispatched.items():
-        if info["mode"] != "direct" or info["size"] != "medium":
-            raise AssertionError(f"dispatched bead mismatch: {info!r}")
+    for key, info in dispatched.items():
         if info["bead_id"] not in submitted_beads:
             raise AssertionError(
-                f"dispatched bead {info['bead_id']} has no submit: "
+                f"dispatched bead for {key} {info['bead_id']} has no submit: "
                 f"{mixed.submit_attempts[submitted_before:]}"
             )
-        preview_visibility = parity[project_key]["modes"]["direct"]["visibility"]
-        if project_key == BODY_KEY and preview_visibility != "private":
-            raise AssertionError(f"body preview visibility {preview_visibility!r}")
-        if project_key == SASE_KEY and preview_visibility != "public":
-            raise AssertionError(f"sase preview visibility {preview_visibility!r}")
+        info["submitted"] = True
     mixed.assert_paths_isolated()
     return {
         "scenario": "preview_parity",
@@ -559,6 +614,25 @@ def _in_process_refusals(
     return [{"code": refusal.code, "message": refusal.message} for refusal in refusals]
 
 
+def _bead_store_state(mixed: MixedSaseWorld) -> dict[str, tuple[str, str]]:
+    """Return stable HEAD/status facts for the two fixture bead stores."""
+    from sase.bead.sync import bead_store_git_root
+
+    assert mixed.body_beads_dir is not None and mixed.sase_op is not None
+    roots = {
+        "body": bead_store_git_root(mixed.body_beads_dir),
+        "sase": bead_store_git_root(mixed.sase_op.beads_dir),
+    }
+    state: dict[str, tuple[str, str]] = {}
+    for name, root in roots.items():
+        if root is None:
+            raise AssertionError(f"{name} bead store has no Git root")
+        head = mixed._run(["git", "rev-parse", "HEAD"], cwd=root).stdout.strip()
+        status = mixed._run(["git", "status", "--porcelain"], cwd=root).stdout
+        state[name] = (head, status)
+    return state
+
+
 def _run_preview_refusals(mixed: MixedSaseWorld) -> dict[str, Any]:
     """Prove disabled modes, unknown stores, and blocked tasks refuse cleanly."""
     _set_modes(mixed, plan=False, research=False)
@@ -566,6 +640,7 @@ def _run_preview_refusals(mixed: MixedSaseWorld) -> dict[str, Any]:
         "- [ ] #task Route the disabled plan errand #agent_plan\n",
         "- [ ] #task Route the disabled research errand #agent_research\n",
         "- [?] #task The blocked errand waits on nothing #agent\n",
+        "- [ ] #task The unknown store errand stays open #agent\n",
     ]
     note_path, note_rel = _write_preview_note(
         mixed, stem="body-lab", project_name=mixed.body_name, lines=lines
@@ -587,9 +662,12 @@ def _run_preview_refusals(mixed: MixedSaseWorld) -> dict[str, Any]:
         expected = _in_process_refusals(mixed, locator, mode=mode)
         if not expected:
             raise AssertionError(f"{mode} has no in-process refusal to match")
-        if expected[0]["code"] != (refusal.get("code") or expected[0]["code"]):
+        if (
+            refusal.get("code") != expected[0]["code"]
+            or refusal.get("message") != expected[0]["message"]
+        ):
             raise AssertionError(
-                f"{mode} refusal code mismatch: {refusal!r} vs {expected!r}"
+                f"{mode} refusal mismatch: {refusal!r} vs {expected!r}"
             )
         _check_preview_hygiene(proc, report=report, forbidden=[f"disabled {word}"])
         refused[mode] = {"refusal": refusal, "expected": expected}
@@ -614,7 +692,7 @@ def _run_preview_refusals(mixed: MixedSaseWorld) -> dict[str, Any]:
     try:
         if cache_path.is_file():
             cache_path.rename(cache_backup)
-        direct_line = _line_number(note_path, "disabled plan errand")
+        direct_line = _line_number(note_path, "unknown store errand")
         direct_locator = _locator_for(mixed, note_rel, direct_line)
         unknown_report, unknown_proc = _preview_json(mixed, "--task", direct_locator)
         unknown_rows = _mode_rows(unknown_report)
@@ -623,30 +701,62 @@ def _run_preview_refusals(mixed: MixedSaseWorld) -> dict[str, Any]:
         expected_unknown = _in_process_refusals(mixed, direct_locator, mode="direct")
         if not expected_unknown:
             raise AssertionError("unknown store has no in-process refusal")
+        unknown_refusal = unknown_rows["direct"]["refusal"] or {}
+        if (
+            unknown_refusal.get("code") != expected_unknown[0]["code"]
+            or unknown_refusal.get("message") != expected_unknown[0]["message"]
+        ):
+            raise AssertionError(
+                f"unknown-store refusal mismatch: {unknown_refusal!r} "
+                f"vs {expected_unknown!r}"
+            )
         refused["unknown_store"] = {
-            "refusal": unknown_rows["direct"]["refusal"],
+            "refusal": unknown_refusal,
             "expected": expected_unknown,
         }
         _check_preview_hygiene(
             unknown_proc, report=unknown_report, forbidden=["disabled plan errand"]
         )
+        unknown_beads_before = _bead_store_state(mixed)
+        unknown_requests_before = {
+            (request.destination.key, request.request_id, request.bead_id)
+            for request in mixed.requests()
+        }
+        unknown_notes_before = {path.resolve() for path in mixed.agent_notes()}
+        unknown_submits_before = len(mixed.submit_attempts)
+        mixed.tick()
+        mixed.advance(61)
+        mixed.tick()
+        unknown_beads_after = _bead_store_state(mixed)
+        unknown_requests_after = {
+            (request.destination.key, request.request_id, request.bead_id)
+            for request in mixed.requests()
+        }
+        unknown_notes_after = {path.resolve() for path in mixed.agent_notes()}
+        if len(mixed.submit_attempts) != unknown_submits_before:
+            raise AssertionError("unknown-store tick submitted a task")
+        if (
+            unknown_beads_after != unknown_beads_before
+            or unknown_requests_after != unknown_requests_before
+        ):
+            raise AssertionError("unknown-store tick drafted new beads")
+        if unknown_notes_after != unknown_notes_before:
+            raise AssertionError("unknown-store tick wrote new agent notes")
+        vault_after = _vault_snapshot(mixed.vault)
+        if set(vault_after) != set(vault_before):
+            changed = sorted(set(vault_after) ^ set(vault_before))
+            raise AssertionError(
+                f"vault file set changed while visibility was unknown: {changed!r}"
+            )
+        refused["unknown_store"]["no_dispatch"] = True
     finally:
         hidden.rename(gh_path)
         if cache_backup.is_file():
             cache_backup.rename(cache_path)
 
-    mixed.tick()
-    mixed.advance(61)
-    mixed.tick()
     if len(mixed.submit_attempts) != submits_before:
         raise AssertionError(
             f"refused previews delegated: {mixed.submit_attempts[submits_before:]}"
-        )
-    vault_after = _vault_snapshot(mixed.vault)
-    if set(vault_after) != set(vault_before):
-        changed = sorted(set(vault_after) ^ set(vault_before))
-        raise AssertionError(
-            f"vault file set changed across refusal previews and ticks: {changed!r}"
         )
     # Content may gain block IDs on first sight; new agent notes would be new
     # files (caught above). Submits absence below proves no delegation.

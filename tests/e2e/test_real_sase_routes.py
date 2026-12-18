@@ -61,11 +61,30 @@ def test_routes_preview_parity_matches_dispatch(
         == "public"
     )
     dispatched = report["dispatched"]
-    assert set(dispatched) == {"gh_e2e-org__body-lab", "gh_e2e-org__sase-lab"}
-    for info in dispatched.values():
-        assert info["mode"] == "direct"
-        assert info["size"] == "medium"
-    assert len(report["submit_attempts"]) >= 2
+    body_key = "gh_e2e-org__body-lab"
+    sase_key = "gh_e2e-org__sase-lab"
+    assert set(dispatched) == {
+        f"{project_key}:{mode}"
+        for project_key in (body_key, sase_key)
+        for mode in ("direct", "plan", "research")
+    }
+    expected_sizes = {"direct": "medium", "plan": "large", "research": "medium"}
+    for project_key in (body_key, sase_key):
+        for mode, expected_size in expected_sizes.items():
+            info = dispatched[f"{project_key}:{mode}"]
+            assert info["request_mode"] == mode
+            assert info["mode"] == mode
+            assert info["size"] == expected_size
+            assert (
+                info["destination"]
+                == report["parity"][project_key]["modes"][mode]["destination"]
+            )
+            assert info["visibility"] == (
+                "private" if project_key == body_key else "public"
+            )
+            assert info["allowed"] is True
+            assert info["submitted"] is True
+    assert len(report["submit_attempts"]) >= 6
 
 
 def test_routes_preview_refusals_match_without_dispatch(
@@ -84,8 +103,14 @@ def test_routes_preview_refusals_match_without_dispatch(
     assert "later epic" in refused["research"]["refusal"]["message"]
     assert refused["plan"]["expected"]
     assert refused["research"]["expected"]
+    assert refused["plan"]["refusal"] == refused["plan"]["expected"][0]
+    assert refused["research"]["refusal"] == refused["research"]["expected"][0]
     assert "Blocked" in refused["blocked"]["refusal"]["message"]
     assert refused["unknown_store"]["expected"]
+    assert (
+        refused["unknown_store"]["refusal"] == refused["unknown_store"]["expected"][0]
+    )
+    assert refused["unknown_store"]["no_dispatch"] is True
 
 
 def test_routes_area_check_clean_reports_private_stores(

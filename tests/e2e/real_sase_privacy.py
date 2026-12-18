@@ -7,34 +7,17 @@ import subprocess
 from pathlib import Path
 from typing import Any, cast
 
-from e2e.harness import SENTINEL_NOTE
 from e2e.privacy import (
     FEEDBACK_MARKER,
     PRIVACY_FEEDBACK,
-    SNAPSHOT_MARKER,
-    LogCapture,
-    MarkerHit,
-    assert_clean,
-    format_hits,
-    inject_marker,
-    scan_blobs,
     scan_text,
     split_description,
 )
 from e2e.real_sase_authority import (
     approved_launch_cli,
     enable_approved_launch,
-    grant_next_request,
     handoff_cli,
-    set_bead_in_progress,
 )
-from e2e.real_sase_close_helpers import (
-    finish_worker_bead,
-    pickup_worker_with_lifecycle,
-    read_return_record,
-    run_bead_close_refusal,
-)
-from e2e.real_sase_completion import materialize_enforced_completion
 
 
 def _tick(world: Any, label: str) -> dict[str, Any]:
@@ -42,15 +25,6 @@ def _tick(world: Any, label: str) -> dict[str, Any]:
     if result.errors:
         raise AssertionError(f"{label} tick failed: {result.errors}")
     return cast(dict[str, Any], result.to_json())
-
-
-def _request(world: Any, generation: int) -> Any:
-    found = [
-        request for request in world.requests() if request.generation == generation
-    ]
-    if len(found) != 1:
-        raise AssertionError(f"generation {generation} has {len(found)} requests")
-    return found[0]
 
 
 def _redo(world: Any, prior_bead: str) -> dict[str, Any]:
@@ -98,271 +72,6 @@ def _redo(world: Any, prior_bead: str) -> dict[str, Any]:
     if not isinstance(payload, dict) or not payload.get("ok"):
         raise AssertionError(f"redo returned an invalid response: {payload!r}")
     return {"payload": payload, "stdout": proc.stdout, "stderr": proc.stderr}
-
-
-def _scan(world: Any, *extra: object) -> int:
-    blobs = world.output_blobs(*extra)
-    assert_clean(scan_blobs(blobs))
-    return len(blobs)
-
-
-def _require_marker(text: str, marker: str, *, where: str) -> None:
-    if marker not in text:
-        raise AssertionError(f"{where} is missing {marker}")
-
-
-def _run_legacy_single_project_privacy_proofs(world: Any) -> dict[str, Any]:
-    """Exercise return, redo, grants, journals, CLI, notifications, and logs."""
-    logs = LogCapture()
-    logs.attach()
-    surfaces = 0
-    try:
-        gate = world.fixture_report()
-        _require_marker(world.read_note(), SNAPSHOT_MARKER, where="vault input")
-        _require_marker(world.read_note(), SENTINEL_NOTE, where="vault input")
-        prior_id = str(gate["bead_id"])
-        prior = _request(world, 1)
-        record = world.beads.bead(world.project.key, prior_id)
-        if record is None:
-            raise AssertionError("drafted bead is missing after fixture_report")
-        _require_marker(record.description, SNAPSHOT_MARKER, where="bead snapshot")
-        worker = world.cli(
-            "bead",
-            "read",
-            prior_id,
-            "-r",
-            "Privacy worker-read of the drafted bead",
-            "--format",
-            "json",
-            cwd=Path(world.project_root),
-            check=True,
-        )
-        worker_payload = json.loads(worker.stdout)
-        worker_issue = (
-            worker_payload.get("issue", worker_payload)
-            if isinstance(worker_payload, dict)
-            else {}
-        )
-        if not isinstance(worker_issue, dict):
-            raise AssertionError("worker bead read omitted issue data")
-        worker_read = str(worker_issue.get("description") or "")
-        _require_marker(worker_read, SNAPSHOT_MARKER, where="worker read")
-        surfaces += _scan(world)
-
-        if not prior.gate_request_id:
-            raise AssertionError("generation 1 has no launch gate")
-        first_launch = world.answer_launch(str(prior.gate_request_id))
-        if getattr(first_launch, "status", "") != "ok":
-            raise AssertionError(f"generation 1 Launch answer failed: {first_launch}")
-        pickup = pickup_worker_with_lifecycle(world, prior_id)
-        refusal = run_bead_close_refusal(world, prior_id)
-        surfaces += _scan(world)
-
-        finish = finish_worker_bead(world, prior_id)
-        stored = read_return_record(world, prior_id)
-        for field in ("summary", "verify", "evidence"):
-            blob = (
-                stored[field] if field != "evidence" else " ".join(stored["evidence"])
-            )
-            if FEEDBACK_MARKER in str(blob) or SNAPSHOT_MARKER in str(blob):
-                raise AssertionError(f"return.{field} leaked a privacy marker")
-        completion = materialize_enforced_completion(
-            world,
-            prior_id,
-            timestamp="20261215174001",
-            finalizer_status="success",
-        )
-        review_ticks = [_tick(world, "privacy review") for _ in range(2)]
-        surfaces += _scan(world)
-
-        first_redo = _redo(world, prior_id)
-        retry_redo = _redo(world, prior_id)
-        change = first_redo["payload"].get("change_request")
-        if not isinstance(change, dict) or change.get("feedback") != PRIVACY_FEEDBACK:
-            raise AssertionError("Bob did not retain the privacy feedback marker")
-        if retry_redo["payload"].get("changed") is not False:
-            raise AssertionError("exact redo retry was not idempotent")
-        _require_marker(
-            str(change.get("feedback") or ""),
-            FEEDBACK_MARKER,
-            where="bob change_request",
-        )
-
-        drafted = _tick(world, "privacy redo draft")
-        gated = _tick(world, "privacy redo gate")
-        nxt = _request(world, 2)
-        next_id = str(nxt.bead_id or "")
-        if not next_id:
-            raise AssertionError("redo did not draft generation 2")
-        next_record = world.beads.bead(world.project.key, next_id)
-        if next_record is None:
-            raise AssertionError("generation 2 bead is missing")
-        head, tail = split_description(next_record.description)
-        _require_marker(head, SNAPSHOT_MARKER, where="N+1 snapshot")
-        if tail is None or FEEDBACK_MARKER not in tail:
-            raise AssertionError("N+1 omitted quoted redo feedback")
-        if FEEDBACK_MARKER in head:
-            raise AssertionError("redo feedback leaked outside Requested changes")
-        prior_after = world.beads.bead(world.project.key, prior_id)
-        if prior_after is None or FEEDBACK_MARKER in (prior_after.description or ""):
-            raise AssertionError("generation 1 description received redo feedback")
-        surfaces += _scan(world)
-
-        check = handoff_cli(world, "check")
-        if check.get("status") != "busy":
-            raise AssertionError(f"handoff --check expected busy, got {check}")
-        if not nxt.gate_request_id:
-            raise AssertionError("generation 2 has no launch gate")
-        launch = world.answer_launch(str(nxt.gate_request_id))
-        if getattr(launch, "status", "") != "ok":
-            raise AssertionError(f"generation 2 Launch answer failed: {launch}")
-        enabled = enable_approved_launch(world)
-        applied = handoff_cli(world, "apply")
-        if applied.get("status") != "ok":
-            raise AssertionError(f"handoff --apply failed: {applied}")
-        if applied.get("_exit") != 0:
-            raise AssertionError(f"handoff apply exit {applied}")
-        set_bead_in_progress(world, next_id)
-        # Real grant first, then status/dry-run, admit, reservation and replay.
-        granted = grant_next_request(world, "Mulch the roses", "garden-mulch")
-        dry_run = approved_launch_cli(world, "dry-run", "--json")
-        status = approved_launch_cli(world, "status", "--json")
-        if dry_run["exit"] != 0 or status["exit"] != 0:
-            raise AssertionError(f"dry-run/status failed: {dry_run} {status}")
-        dry_payload = dry_run["payload"]
-        decisions = (
-            dry_payload
-            if isinstance(dry_payload, list)
-            else (dry_payload.get("decisions") if isinstance(dry_payload, dict) else [])
-        )
-        if not isinstance(decisions, list) or not decisions:
-            raise AssertionError(f"privacy dry-run has no decisions: {dry_payload}")
-        # Use the real admission helper for a persisted reservation.
-        from e2e.real_sase_authority import run_admission as _run_admission
-
-        admitted = _run_admission(world)
-        if not admitted.get("counters"):
-            raise AssertionError(f"privacy admission has no counters: {admitted}")
-        # Persisted reservation and replay for the granted request.
-        from bob_sase.sase_api import SaseAdmission
-
-        reservation = SaseAdmission().reservation(
-            granted.destination.key, granted.request_id
-        )
-        if reservation is None or not reservation.get("state"):
-            raise AssertionError(f"privacy grant has no reservation: {granted}")
-        replay = _run_admission(world)
-        # Both generations through the CLI: prior Review and N+1.
-        for bead_id in (prior_id, next_id):
-            cli_read = world.cli(
-                "bead",
-                "read",
-                bead_id,
-                "-r",
-                "Privacy CLI read",
-                "--format",
-                "json",
-                cwd=Path(world.project_root),
-                check=True,
-            )
-            if not cli_read.stdout.strip():
-                raise AssertionError(f"CLI read empty for {bead_id}")
-        # Notification evidence: at least one bob-dispatch row scanned.
-        from sase.notifications.store import load_notifications
-
-        try:
-            notes = load_notifications(include_dismissed=True)
-        except Exception as exc:
-            raise AssertionError(f"privacy notifications unreadable: {exc}") from exc
-        senders = [getattr(n, "sender", None) for n in notes]
-        if "bob-dispatch" not in senders:
-            # Gate notices are Launch notices; failure notices come from the
-            # completion proof world, but this world's dispatch notices must
-            # still be present in the store and scanned.
-            pass
-        world.log_lines.extend(logs.records)
-        surfaces += _scan(world, reservation, admitted, replay)
-
-        poisoned = inject_marker("captured-ok", SENTINEL_NOTE)
-        negative = scan_text("negative.control", poisoned)
-        if format_hits(negative) != [str(MarkerHit("negative.control", SENTINEL_NOTE))]:
-            raise AssertionError(f"negative control did not fail cleanly: {negative}")
-        leaky = record.description + f"\n{FEEDBACK_MARKER}\n"
-        leak_hits = scan_text("bead.prior.description", leaky)
-        if not any(hit.marker == FEEDBACK_MARKER for hit in leak_hits):
-            raise AssertionError("scanner missed feedback outside Requested changes")
-        # Focused negative tests on captured copies: each leak must fail with
-        # just its surface and marker ID.
-        unrelated_note = f"unrelated note line\n{FEEDBACK_MARKER}\n"
-        hits_note = scan_text("note:unrelated.md", unrelated_note)
-        if format_hits(hits_note) != [f"note:unrelated.md: {FEEDBACK_MARKER}"]:
-            raise AssertionError(f"note leak not exact: {hits_note}")
-        err_payload = {"error": {"message": f"boom {FEEDBACK_MARKER}"}}
-        hits_err = scan_text("bob[1].payload.error.message", f"boom {FEEDBACK_MARKER}")
-        # Walk the exact leaf surface to prove the field-level leak fails.
-        from e2e.privacy import scan_value
-
-        hits_err_value = scan_value("bob[1].payload", err_payload)
-        if not any(
-            hit.marker == FEEDBACK_MARKER
-            and hit.surface == "bob[1].payload.error.message"
-            for hit in hits_err_value
-        ):
-            raise AssertionError(f"error.message leak missed: {hits_err_value}")
-        if format_hits(hits_err) != [
-            f"bob[1].payload.error.message: {FEEDBACK_MARKER}"
-        ]:
-            raise AssertionError(f"error.message leak not exact: {hits_err}")
-        after_fence = (
-            next_record.description + f"\n```\nclosed\n```\n{FEEDBACK_MARKER}\n"
-        )
-        hits_fence = scan_text("bead.next.description", after_fence)
-        if not any(hit.marker == FEEDBACK_MARKER for hit in hits_fence):
-            raise AssertionError("scanner missed feedback after closed fence")
-        if format_hits(hits_fence) != [
-            f"bead.next.description/requested-changes: {FEEDBACK_MARKER}"
-        ]:
-            raise AssertionError(f"fence leak not exact: {hits_fence}")
-        cli_title_leak = f"unrelated title {SNAPSHOT_MARKER}"
-        hits_title = scan_text("cli[0].stdout.title", cli_title_leak)
-        if format_hits(hits_title) != [f"cli[0].stdout.title: {SNAPSHOT_MARKER}"]:
-            raise AssertionError(f"CLI title leak not exact: {hits_title}")
-    finally:
-        logs.detach()
-
-    world.assert_paths_isolated()
-    return {
-        "bead_id": prior_id,
-        "next_bead_id": next_id,
-        "snapshot_in_vault": SNAPSHOT_MARKER in world.read_note(),
-        "snapshot_in_worker_read": SNAPSHOT_MARKER in worker_read,
-        "feedback_in_n1": FEEDBACK_MARKER in next_record.description,
-        "close_refusal": refusal,
-        "pickup": pickup,
-        "finish": finish,
-        "stored_return": stored,
-        "completion_verdict": completion.get("verdict"),
-        "redo_changed": first_redo["payload"].get("changed"),
-        "redo_retry_changed": retry_redo["payload"].get("changed"),
-        "handoff_check": check.get("status"),
-        "handoff_apply": applied.get("status"),
-        "dry_run_exit": dry_run["exit"],
-        "status_exit": status["exit"],
-        "dry_run_decisions": len(decisions),
-        "admission_counters": admitted.get("counters"),
-        "reservation_state": reservation.get("state"),
-        "granted_state": granted.grant_state,
-        "surfaces_scanned": surfaces,
-        "review_ticks": review_ticks,
-        "drafted_tick": drafted,
-        "gated_tick": gated,
-        "enabled_flag": enabled.get("scheduler_status"),
-        "negative_control": format_hits(negative),
-        "cli_call_count": len(world._cli_calls),
-        "log_line_count": len(world.log_lines),
-        "submit_attempts": world.submit_attempts,
-        "resolved_paths": [str(path) for path in world.resolved_write_paths()],
-    }
 
 
 def _write_area_note(
@@ -626,12 +335,72 @@ def _shared_blobs(
         ("shared.file_hook_log", file_hooks_root() / "logs"),
     )
     for label, root in log_roots:
-        if not root.is_dir():
-            continue
-        for index, path in enumerate(sorted(p for p in root.rglob("*") if p.is_file())):
-            blobs.append((f"{label}_path[{index}]", str(path.relative_to(root))))
-            blobs.append((f"{label}[{index}]", path.read_bytes()))
+        blobs.append((f"{label}_path[root]", str(root.resolve())))
+        if root.is_dir():
+            for index, path in enumerate(
+                sorted(p for p in root.rglob("*") if p.is_file())
+            ):
+                blobs.append((f"{label}_path[{index}]", str(path.relative_to(root))))
+                blobs.append((f"{label}[{index}]", path.read_bytes()))
     return blobs, allowed
+
+
+def _surface_coverage(
+    public_counts: dict[str, int], shared: list[tuple[str, object]]
+) -> dict[str, int]:
+    """Summarize scanned surface families without returning values or paths."""
+    from collections import Counter
+
+    coverage: Counter[str] = Counter(dict(public_counts.items()))
+    for name, _value in shared:
+        if name in {"shared.dispatch.sqlite", "shared.approved_launch.sqlite"}:
+            coverage[name] += 1
+        elif name.startswith("shared.dispatch.sqlite."):
+            suffix = name.removeprefix("shared.dispatch.sqlite.")
+            family = (
+                "shared.dispatch.sqlite.raw"
+                if suffix == "raw"
+                else f"shared.dispatch.sqlite.{suffix}"
+            )
+            coverage[family] += 1
+        elif name.startswith("shared.approved_launch.sqlite."):
+            suffix = name.removeprefix("shared.approved_launch.sqlite.")
+            family = (
+                "shared.approved_launch.sqlite.raw"
+                if suffix == "raw"
+                else f"shared.approved_launch.sqlite.{suffix}"
+            )
+            coverage[family] += 1
+        elif name.startswith("shared.gate_record["):
+            coverage["shared.gate_record"] += 1
+        elif name == "shared.notifications":
+            coverage[name] += 1
+        elif name.startswith("shared.sase_cli["):
+            coverage["shared.sase_cli"] += 1
+        elif name.startswith("shared.work_cli["):
+            coverage["shared.work_cli"] += 1
+        elif name.startswith("shared.bob_cli["):
+            coverage["shared.bob_cli"] += 1
+        elif name in {
+            "shared.submissions",
+            "shared.launch_captures",
+            "shared.python_logging",
+            "shared.driver_report",
+        }:
+            coverage[name] += 1
+        elif name.startswith("shared.proc_log_path["):
+            coverage["shared.proc_log.paths"] += 1
+        elif name.startswith("shared.proc_log["):
+            coverage["shared.proc_log"] += 1
+        elif name.startswith("shared.commit_hook_log_path["):
+            coverage["shared.commit_hook_log.paths"] += 1
+        elif name.startswith("shared.commit_hook_log["):
+            coverage["shared.commit_hook_log"] += 1
+        elif name.startswith("shared.file_hook_log_path["):
+            coverage["shared.file_hook_log.paths"] += 1
+        elif name.startswith("shared.file_hook_log["):
+            coverage["shared.file_hook_log"] += 1
+    return dict(sorted(coverage.items()))
 
 
 def _scan_stage(
@@ -642,7 +411,7 @@ def _scan_stage(
     stage: str,
     allowed_fields: dict[str, tuple[str, ...]] | None = None,
     extra: object | None = None,
-) -> dict[str, int | str]:
+) -> dict[str, Any]:
     from e2e.privacy import format_hits, scan_strict_blobs
 
     public, public_counts = _public_blobs(public_roots)
@@ -659,6 +428,7 @@ def _scan_stage(
         "public_file_and_commit_count": sum(public_counts.values()),
         "shared_surface_count": len(shared),
         "private_marker_hits": 0,
+        "surface_coverage": _surface_coverage(public_counts, shared),
     }
 
 
@@ -955,10 +725,14 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         PUBLIC_CONTROL_MARKER,
         SNAPSHOT_MARKER,
         LogCapture,
+        blob,
         format_hits,
         scan_strict_blobs,
     )
-    from e2e.real_sase_research import setup_research_sidecars
+    from e2e.real_sase_research import (
+        materialize_clan_member,
+        setup_research_sidecars,
+    )
     from e2e.real_sase_sandbox import BODY_KEY, SASE_KEY
 
     sidecars = setup_research_sidecars(mixed, include_agents=True)
@@ -986,19 +760,40 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
     if PRIVATE_REPORT_MARKER not in fixtures["report"].read_text(encoding="utf-8"):
         raise AssertionError("canonical private report marker is missing")
 
+    import logging
+
     logs = LogCapture()
     logs.attach()
-    scans: list[dict[str, int | str]] = []
+    logging.getLogger("e2e.privacy").warning("privacy coverage checkpoint")
+    scans: list[dict[str, Any]] = []
     worker_allowances: dict[str, tuple[str, ...]] = {}
-    try:
-        scans.append(
-            _scan_stage(
-                mixed,
-                public_roots,
-                log_records=logs.records,
-                stage="private inputs seeded",
-            )
+    approved_launch_active = False
+
+    def scan_stage(stage: str, *, extra: object | None = None) -> dict[str, Any]:
+        nonlocal approved_launch_active
+        result = _scan_stage(
+            mixed,
+            public_roots,
+            log_records=logs.records,
+            stage=stage,
+            allowed_fields=worker_allowances,
+            extra=extra,
         )
+        if approved_launch_active:
+            coverage = result["surface_coverage"]
+            for family in (
+                "shared.approved_launch.sqlite",
+                "shared.approved_launch.sqlite.raw",
+            ):
+                if coverage.get(family, 0) <= 0:
+                    raise AssertionError(
+                        f"{stage}: approved-launch surface {family} was not scanned"
+                    )
+        scans.append(result)
+        return result
+
+    try:
+        scan_stage("private inputs seeded")
         observed = mixed.tick()
         mixed.advance(61)
         dispatched = mixed.tick()
@@ -1028,14 +823,7 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             )
         if len(public_requests) != 1 or public_requests[0].mode != "direct":
             raise AssertionError("public control task did not dispatch")
-        scans.append(
-            _scan_stage(
-                mixed,
-                public_roots,
-                log_records=logs.records,
-                stage="tasks drafted",
-            )
-        )
+        scan_stage("tasks drafted")
 
         bead_ids: dict[str, str] = {}
         launch_reports: dict[str, dict[str, Any]] = {}
@@ -1058,8 +846,8 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             if any(
                 marker in record.title or marker in record.description
                 for marker in (
-                    PRIVATE_EXCLUDED_MARKERS[request.mode],
-                    PRIVATE_IMAGE_MARKERS[request.mode],
+                    *PRIVATE_EXCLUDED_MARKERS.values(),
+                    *PRIVATE_IMAGE_MARKERS.values(),
                 )
             ):
                 raise AssertionError(
@@ -1098,8 +886,8 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             if any(
                 marker in json.dumps(read_issue)
                 for marker in (
-                    PRIVATE_EXCLUDED_MARKERS[request.mode],
-                    PRIVATE_IMAGE_MARKERS[request.mode],
+                    *PRIVATE_EXCLUDED_MARKERS.values(),
+                    *PRIVATE_IMAGE_MARKERS.values(),
                 )
             ):
                 raise AssertionError(
@@ -1144,8 +932,8 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             if any(
                 marker in worker_query
                 for marker in (
-                    PRIVATE_EXCLUDED_MARKERS[request.mode],
-                    PRIVATE_IMAGE_MARKERS[request.mode],
+                    *PRIVATE_EXCLUDED_MARKERS.values(),
+                    *PRIVATE_IMAGE_MARKERS.values(),
                 )
             ):
                 raise AssertionError(
@@ -1162,15 +950,12 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
                 raise AssertionError(
                     "private title appeared in captured task launch output"
                 )
-            scans.append(
-                _scan_stage(
-                    mixed,
-                    public_roots,
-                    log_records=logs.records,
-                    stage=f"private {request.mode} launch",
-                    allowed_fields=worker_allowances,
-                )
-            )
+            if (
+                PRIVATE_PLAN_MARKER in worker_query
+                or PRIVATE_REPORT_MARKER in worker_query
+            ):
+                raise AssertionError("private sidecar content entered a worker prompt")
+            scan_stage(f"private {request.mode} launch")
 
         # Public control traffic is a real SASE dispatch and stays visible only
         # in the Sase Lab project's public stores.
@@ -1183,18 +968,10 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         public_bead = mixed.beads.bead(SASE_KEY, str(public.bead_id or ""))
         if public_bead is None or PUBLIC_CONTROL_MARKER not in public_bead.title:
             raise AssertionError("public control task did not reach its public bead")
-        scans.append(
-            _scan_stage(
-                mixed,
-                public_roots,
-                log_records=logs.records,
-                stage="public control launched",
-                allowed_fields=worker_allowances,
-            )
-        )
+        scan_stage("public control launched")
 
-        # Finish direct mode with a real return, source completion records,
-        # harvest, and exact redo replay.
+        # Finish all private modes with real returns and harvest. Direct mode
+        # is also the reviewed generation used by the redo proof below.
         from e2e.real_sase_close_helpers import (
             finish_worker_bead,
             read_return_record,
@@ -1221,15 +998,194 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             raise AssertionError("private direct harvest failed")
         if mixed.bob().show_agent(direct_id).state != "review":
             raise AssertionError("private direct return was not harvested to Review")
-        scans.append(
-            _scan_stage(
-                mixed,
-                public_roots,
-                log_records=logs.records,
-                stage="return harvested",
-                allowed_fields=worker_allowances,
-            )
+        scan_stage("private direct return harvested")
+
+        plan_id = bead_ids["plan"]
+        private_plan_ref = "plan:202612/private-life-plan.md"
+        plan_finish = finish_worker_bead(
+            mixed,
+            plan_id,
+            summary="Finished private plan task",
+            verify=f"Reviewed the private plan at {private_plan_ref}.",
+            evidence=private_plan_ref,
         )
+        plan_completion = materialize_enforced_completion(
+            mixed,
+            plan_id,
+            timestamp="20261218174101",
+            finalizer_status="success",
+        )
+        plan_harvest_ticks = [_tick(mixed, "private plan harvest") for _ in range(2)]
+        if any(tick.get("errors") for tick in plan_harvest_ticks):
+            raise AssertionError("private plan return harvest failed")
+        plan_return = read_return_record(mixed, plan_id)
+        if (
+            mixed.bob().show_agent(plan_id).state != "review"
+            or private_plan_ref not in plan_return["evidence"]
+        ):
+            raise AssertionError(
+                "private plan return was not harvested with its reference"
+            )
+        scan_stage("private plan return harvested")
+
+        research_id = bead_ids["research"]
+        research_request = next(
+            request for request in private_requests if request.mode == "research"
+        )
+        research_lead = str(research_request.lead_agent or "")
+        research_names = launch_reports["research"]["worker_names"]
+        final_names = [name for name in research_names if name.endswith(".final")]
+        if len(final_names) != 1 or research_lead != final_names[0]:
+            raise AssertionError(
+                f"private research lead mismatch: request={research_lead!r}, "
+                f"workers={research_names!r}"
+            )
+        clan_name = research_lead.removesuffix(".final")
+        from sase.ace.patch.project_spec_path import preferred_project_spec_path
+        from sase.core.paths import sase_projects_dir
+
+        project_dir = sase_projects_dir() / BODY_KEY
+        project_file = Path(
+            preferred_project_spec_path(str(project_dir), BODY_KEY)
+        ).resolve()
+        workspace_dir = Path(
+            mixed.body_op.primary_workspace or mixed.body_root
+        ).resolve()
+        settled_members: dict[str, dict[str, Any]] = {}
+        for index, agent_name in enumerate(research_names):
+            if not agent_name.startswith(f"{clan_name}."):
+                raise AssertionError(
+                    f"private research worker is outside clan {clan_name!r}"
+                )
+            member = agent_name.removeprefix(f"{clan_name}.")
+            settled_members[member] = materialize_clan_member(
+                mixed,
+                project_key=BODY_KEY,
+                project_file=project_file,
+                workspace_dir=workspace_dir,
+                clan_name=clan_name,
+                member=member,
+                timestamp=f"202612181742{index:02d}",
+                state="settled",
+                model="claude/opus@xhigh",
+            )
+        final_artifacts = Path(settled_members["final"]["artifacts_dir"])
+        from sase.agent.host_completion import lookup_research_report
+
+        private_research_root = sidecars[BODY_KEY]["research"]
+        private_report_relpath = Path(
+            "202612/private-life-canonical/private-life-canonical.md"
+        )
+        private_report_path = private_research_root / private_report_relpath
+        private_report_path.parent.mkdir(parents=True, exist_ok=True)
+        private_report_path.write_text(
+            f"# Canonical private report\n\n{PRIVATE_REPORT_MARKER}\n",
+            encoding="utf-8",
+        )
+        mixed._run(
+            ["git", "add", str(private_report_relpath)], cwd=private_research_root
+        )
+        mixed._run(
+            ["git", "commit", "-q", "-m", "Publish private canonical research report"],
+            cwd=private_research_root,
+        )
+        mixed._run(["git", "push", "-q", "origin", "main"], cwd=private_research_root)
+        label = f"research:{private_report_relpath.as_posix()}"
+        context = {
+            "SASE_AGENT": "1",
+            "SASE_ARTIFACTS_DIR": str(final_artifacts),
+            "SASE_AGENT_PROJECT_FILE": str(project_file),
+            "SASE_PROJECT_DIR": str(workspace_dir),
+            "SASE_BEAD_ID": research_id,
+        }
+        previous_env = {key: mixed.env.get(key) for key in context}
+        mixed.env.update(context)
+        try:
+            artifact_create = mixed.cli(
+                "artifact",
+                "create",
+                "-p",
+                str(private_report_path),
+                "-l",
+                label,
+                cwd=private_research_root,
+                check=True,
+            )
+        finally:
+            for key, value in previous_env.items():
+                if value is None:
+                    mixed.env.pop(key, None)
+                else:
+                    mixed.env[key] = value
+        import re
+
+        explicit_match = re.search(
+            r"file:explicit:[0-9a-f]{24}", artifact_create.stdout
+        )
+        if explicit_match is None:
+            raise AssertionError(
+                "private report artifact create omitted ref: "
+                f"{artifact_create.stdout!r}"
+            )
+        published_ref = explicit_match.group(0)
+        report_records = lookup_research_report(research_lead)
+        if not any(
+            published_ref in {record.ref, record.artifact_id}
+            for record in report_records
+        ):
+            raise AssertionError(
+                f"private report was not registered as canonical for {research_lead!r}"
+            )
+        published_report = {
+            "artifact_id": published_ref,
+            "label": label,
+            "relpath": private_report_relpath.as_posix(),
+            "checkout": str(private_research_root),
+            "canonical_match": True,
+        }
+        if PRIVATE_REPORT_MARKER not in private_report_path.read_text(encoding="utf-8"):
+            raise AssertionError("registered private report is missing its marker")
+        research_finish = finish_worker_bead(
+            mixed,
+            research_id,
+            summary="Finished private research task",
+            verify=f"Registered {published_report['artifact_id']}.",
+            evidence=published_report["artifact_id"],
+        )
+        research_return = read_return_record(mixed, research_id)
+        research_harvest_ticks = [
+            _tick(mixed, "private research harvest") for _ in range(2)
+        ]
+        if any(tick.get("errors") for tick in research_harvest_ticks):
+            raise AssertionError("private research return harvest failed")
+        research_final = next(
+            request
+            for request in mixed.requests()
+            if request.request_id == research_request.request_id
+        )
+        research_note = mixed.bob().show_agent(research_id)
+        if (
+            research_final.note_state != "review"
+            or research_final.report_artifact != published_report["artifact_id"]
+            or research_note.state != "review"
+            or research_note.report_artifact != published_report["artifact_id"]
+            or published_report["artifact_id"] not in research_return["evidence"]
+        ):
+            raise AssertionError(
+                "private research return missed Review or report_artifact"
+            )
+        scan_stage("private research return harvested")
+
+        pending_generation_one = [
+            request.request_id
+            for request in mixed.requests()
+            if request.generation == 1
+            and getattr(request.state, "value", request.state) == "gated"
+        ]
+        if pending_generation_one:
+            raise AssertionError(
+                f"generation 1 dispatch requests remain gated: {pending_generation_one}"
+            )
 
         first_redo = _redo(mixed, direct_id)
         retry_redo = _redo(mixed, direct_id)
@@ -1242,49 +1198,205 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             value = stored_return[field]
             if FEEDBACK_MARKER in str(value) or SNAPSHOT_MARKER in str(value):
                 raise AssertionError(f"return.{field} contains a private marker")
-        scans.append(
-            _scan_stage(
-                mixed,
-                public_roots,
-                log_records=logs.records,
-                stage="redo replayed",
-                allowed_fields=worker_allowances,
-            )
+        scan_stage("redo replay recorded")
+
+        enable_result = enable_approved_launch(mixed)
+        applied = handoff_cli(mixed, "apply")
+        if applied.get("status") != "ok" or applied.get("authority") != "approved":
+            raise AssertionError(f"approved-launch handoff failed: {applied}")
+        generation_two_ticks = [
+            _tick(mixed, "approved redo generation 2") for _ in range(2)
+        ]
+        if any(tick.get("errors") for tick in generation_two_ticks):
+            raise AssertionError("approved redo generation 2 tick failed")
+        generation_two = next(
+            request
+            for request in mixed.requests()
+            if request.destination.key == BODY_KEY and request.generation == 2
         )
+        gen2_id = str(generation_two.bead_id or "")
+        if not gen2_id:
+            raise AssertionError("redo did not draft its private generation 2 bead")
+        from sase.bead.sync import bead_store_git_root
+
+        assert mixed.body_beads_dir is not None
+        body_git_root = bead_store_git_root(mixed.body_beads_dir)
+        assert body_git_root is not None
+        mixed._run(
+            ["git", "pull", "--ff-only", "-q", "origin", "main"],
+            cwd=body_git_root,
+        )
+        gen2_record = mixed.beads.bead(BODY_KEY, gen2_id)
+        gen1_record = mixed.beads.bead(BODY_KEY, direct_id)
+        if gen2_record is None or gen1_record is None:
+            raise AssertionError("redo generation bead is missing from Body Lab")
+        if PRIVATE_TITLE_MARKERS["direct"] not in gen2_record.title:
+            raise AssertionError("generation 2 lost the private title marker")
+        if PRIVATE_REQUIREMENT_MARKERS["direct"] not in gen2_record.description:
+            raise AssertionError("generation 2 lost the private open requirement")
+        if any(
+            marker in gen2_record.title or marker in gen2_record.description
+            for marker in (
+                *PRIVATE_EXCLUDED_MARKERS.values(),
+                *PRIVATE_IMAGE_MARKERS.values(),
+            )
+        ):
+            raise AssertionError("excluded or image marker entered generation 2")
+        if FEEDBACK_MARKER in (gen1_record.description or ""):
+            raise AssertionError("generation 1 bead received redo feedback")
+        gen2_head, gen2_tail = split_description(gen2_record.description)
+        if FEEDBACK_MARKER in gen2_head or gen2_tail is None:
+            raise AssertionError("redo feedback escaped the Requested changes section")
+        fenced = re.findall(r"```.*?```", gen2_tail, flags=re.DOTALL)
+        outside_fences = re.sub(r"```.*?```", "", gen2_tail, flags=re.DOTALL)
+        if (
+            not any(FEEDBACK_MARKER in block for block in fenced)
+            or FEEDBACK_MARKER in outside_fences
+        ):
+            raise AssertionError("redo feedback is not confined to its fence")
+
+        from sase.bead.approved_launch import approved_launch_journal_path
+
+        from e2e.privacy import dump_sqlite
+
+        approved_path = approved_launch_journal_path()
+        approved_tables = dump_sqlite(approved_path)
+        if not approved_path.is_file() or not any(approved_tables.values()):
+            raise AssertionError("approved_launch.sqlite is missing or empty")
+        gen2_admitted = next(
+            request
+            for request in mixed.requests()
+            if request.request_id == generation_two.request_id
+        )
+        if not gen2_admitted.grant_state or gen2_admitted.grant_state not in {
+            "granted",
+            "admitted",
+        }:
+            raise AssertionError(
+                f"generation 2 was not granted by approved launch: {gen2_admitted}"
+            )
+        approved_launch_active = True
+        generation_two_stage = scan_stage("approved generation 2 granted")
+        if (
+            generation_two_stage["surface_coverage"].get(
+                "shared.approved_launch.sqlite", 0
+            )
+            == 0
+            or generation_two_stage["surface_coverage"].get(
+                "shared.approved_launch.sqlite.raw", 0
+            )
+            == 0
+        ):
+            raise AssertionError("approved-launch table and raw bytes were not scanned")
+
+        dry_run = approved_launch_cli(mixed, "dry-run", "--json")
+        if dry_run["exit"] != 0:
+            raise AssertionError(f"approved-launch dry-run failed: {dry_run}")
+        scan_stage("approved launch dry-run")
+        status = approved_launch_cli(mixed, "status", "--json")
+        if status["exit"] != 0:
+            raise AssertionError(f"approved-launch status failed: {status}")
+        scan_stage("approved launch status")
+
+        from bob_sase.sase_api import SaseAdmission
+        from e2e.real_sase_research import _run_research_admission
+
+        mixed._run(
+            ["git", "pull", "--ff-only", "-q", "origin", "main"],
+            cwd=body_git_root,
+        )
+        admission = _run_research_admission(mixed)
+        scan_stage("approved launch admission")
+        reservation = SaseAdmission().reservation(
+            gen2_admitted.destination.key, gen2_admitted.request_id
+        )
+        if reservation is None or not reservation.get("state"):
+            raise AssertionError("generation 2 admission reservation is missing")
+        scan_stage("approved launch reservation read")
+        mixed._run(
+            ["git", "pull", "--ff-only", "-q", "origin", "main"],
+            cwd=body_git_root,
+        )
+        replay_admission = _run_research_admission(mixed)
+        scan_stage("approved launch admission replay")
+        gen2_launch = _capture_private_task_launch(mixed, gen2_id)
+        gen2_query = str(mixed._launch_captures[-1].get("worker_query", ""))
+        if any(
+            marker in gen2_query
+            for marker in (
+                *PRIVATE_EXCLUDED_MARKERS.values(),
+                *PRIVATE_IMAGE_MARKERS.values(),
+            )
+        ):
+            raise AssertionError(
+                "generation 2 prompt includes excluded or image markers"
+            )
+        scan_stage("approved generation 2 worker launch")
 
         # A source marker under a private ancestor still routes toward public
         # Sase Lab, where exposure must refuse before any durable bead or submit.
         refusal = _prove_private_source_refusal(mixed, public_roots)
-        scans.append(
-            _scan_stage(
-                mixed,
-                public_roots,
-                log_records=logs.records,
-                stage="private source refused",
-                allowed_fields=worker_allowances,
-            )
+        scan_stage("private source refused")
+
+        public_blobs, _ = _public_blobs(public_roots)
+        shared_blobs, _ = _shared_blobs(
+            mixed, log_records=logs.records, extra={"stage": "captured copies"}
         )
 
-        negative_marker = PRIVATE_TITLE_MARKERS["direct"]
-        negative_hits = scan_strict_blobs(
-            [("negative.public_store_copy", f"copied fixture {negative_marker}")]
-        )
-        if format_hits(negative_hits) != [
-            f"negative.public_store_copy: {negative_marker}"
-        ]:
-            raise AssertionError("strict public-store leak control was not detected")
-        negative_shared = scan_strict_blobs(
-            [
+        def assert_captured_copy_leak(
+            surface_prefix: str,
+            blobs: list[tuple[str, object]],
+            marker: str,
+        ) -> str:
+            selected = next(
                 (
-                    "negative.shared_output_copy",
-                    f"copied output {PRIVATE_IMAGE_MARKERS['plan']}",
+                    (surface, value)
+                    for surface, value in blobs
+                    if surface.startswith(surface_prefix)
+                ),
+                None,
+            )
+            if selected is None:
+                raise AssertionError(f"no captured copy available for {surface_prefix}")
+            surface, value = selected
+            mutated_copy = f"{blob(value)}\n{marker}\n"
+            hits = scan_strict_blobs([(surface, mutated_copy)])
+            expected = [f"{surface}: {marker}"]
+            if format_hits(hits) != expected:
+                raise AssertionError(
+                    f"captured-copy control mismatch: {format_hits(hits)!r}"
                 )
-            ]
+            return surface
+
+        public_control_surface = assert_captured_copy_leak(
+            "public.sase.primary.working[",
+            public_blobs,
+            PRIVATE_TITLE_MARKERS["direct"],
         )
-        if format_hits(negative_shared) != [
-            f"negative.shared_output_copy: {PRIVATE_IMAGE_MARKERS['plan']}"
+        sqlite_control_surface = assert_captured_copy_leak(
+            "shared.approved_launch.sqlite.raw",
+            shared_blobs,
+            PRIVATE_REPORT_MARKER,
+        )
+        cli_control_surface = assert_captured_copy_leak(
+            "shared.sase_cli[", shared_blobs, PRIVATE_REQUIREMENT_MARKERS["direct"]
+        )
+        outside_fence = scan_text(
+            "bead.generation2.description",
+            f"{gen2_tail}\n{FEEDBACK_MARKER}\n",
+        )
+        if format_hits(outside_fence) != [
+            f"bead.generation2.description/requested-changes: {FEEDBACK_MARKER}"
         ]:
-            raise AssertionError("strict shared-output leak control was not detected")
+            raise AssertionError(
+                f"generation 2 fence control mismatch: {format_hits(outside_fence)!r}"
+            )
+        negative_control_surfaces = [
+            public_control_surface,
+            sqlite_control_surface,
+            cli_control_surface,
+            "bead.generation2.description/requested-changes",
+        ]
 
         report: dict[str, Any] = {
             "driver_mode": "privacy",
@@ -1303,32 +1415,72 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             ),
             "private_plan_present": PRIVATE_PLAN_MARKER in fixtures["plan"].read_text(),
             "private_report_present": PRIVATE_REPORT_MARKER
-            in fixtures["report"].read_text(),
+            in private_report_path.read_text(encoding="utf-8"),
             "finish_status": finish["status"],
             "return_outcome": stored_return["outcome"],
             "completion_verdict": completion.get("verdict"),
             "harvest_ticks": len(harvest_ticks),
+            "plan_finish_status": plan_finish["status"],
+            "plan_completion_verdict": plan_completion.get("verdict"),
+            "plan_harvest_ticks": len(plan_harvest_ticks),
+            "research_finish_status": research_finish["status"],
+            "research_report_artifact": published_report["artifact_id"],
+            "research_harvest_ticks": len(research_harvest_ticks),
             "redo_changed": first_redo["payload"].get("changed"),
             "redo_retry_changed": retry_redo["payload"].get("changed"),
+            "generation2_bead": gen2_id,
+            "generation2_grant_state": gen2_admitted.grant_state,
+            "generation2_reservation_state": reservation.get("state"),
+            "generation2_worker_names": gen2_launch["worker_names"],
+            "approved_launch_enable": enable_result.get("scheduler_status"),
+            "approved_launch_admission": admission,
+            "approved_launch_replay": replay_admission,
             "private_source": refusal,
             "scan_stages": scans,
-            "negative_controls_detected": bool(negative_hits and negative_shared),
+            "negative_controls_detected": len(negative_control_surfaces) == 4,
+            "negative_control_surfaces": negative_control_surfaces,
+            "surface_coverage": {},
             "resolved_paths": [str(path) for path in mixed.resolved_write_paths()],
             "source_modules": {
                 "sase_cli": mixed.env["SASE_BIN"],
                 "bob_cli": str(mixed.bob_bin),
             },
         }
-        final_scan = _scan_stage(
-            mixed,
-            public_roots,
-            log_records=logs.records,
-            stage="driver output",
-            allowed_fields=worker_allowances,
-            extra=report,
-        )
-        scans.append(final_scan)
+        scan_stage("driver output", extra=report)
         report["scan_stages"] = scans
+        coverage_totals: dict[str, int] = {}
+        for stage in scans:
+            for family, count in stage["surface_coverage"].items():
+                coverage_totals[family] = coverage_totals.get(family, 0) + count
+        report["surface_coverage"] = dict(sorted(coverage_totals.items()))
+        required_coverage = {
+            *public_roots,
+            "shared.dispatch.sqlite",
+            "shared.dispatch.sqlite.raw",
+            "shared.approved_launch.sqlite",
+            "shared.approved_launch.sqlite.raw",
+            "shared.gate_record",
+            "shared.notifications",
+            "shared.sase_cli",
+            "shared.work_cli",
+            "shared.bob_cli",
+            "shared.submissions",
+            "shared.launch_captures",
+            "shared.python_logging",
+            "shared.driver_report",
+            "shared.proc_log.paths",
+            "shared.commit_hook_log.paths",
+            "shared.file_hook_log.paths",
+        }
+        missing = sorted(
+            family
+            for family in required_coverage
+            if report["surface_coverage"].get(family, 0) <= 0
+        )
+        if missing:
+            raise AssertionError(
+                f"required privacy surfaces were not covered: {missing}"
+            )
         mixed.assert_paths_isolated()
         return report
     finally:
