@@ -48,6 +48,7 @@ from e2e.real_sase_sandbox import (
     BODY_SLUG,
     SASE_KEY,
     SASE_SLUG,
+    SIDECAR_ROLES,
     MixedSaseWorld,
 )
 
@@ -60,7 +61,6 @@ MemberState = Literal[
     "finalizer_failed",
 ]
 
-SIDECAR_ROLES = ("plans", "beads", "research", "agents")
 _EXPLICIT_REF_RE = re.compile(r"^ref:\s*(file:explicit:[^\s]+)\s*$", re.MULTILINE)
 
 
@@ -250,7 +250,8 @@ def setup_research_sidecars(
         sase_cfg = checkout / "sase" / "sase.yml"
         sase_cfg.parent.mkdir(parents=True, exist_ok=True)
         agent_store_config = (
-            "      agents:\n        description: Private agent prompts and archives.\n"
+            f"      agents:\n        description: Agent prompts and archives.\n"
+            f"        repo: {slug}--agents\n"
             if include_agents
             else ""
         )
@@ -262,11 +263,12 @@ def setup_research_sidecars(
             "    builtin:\n"
             "      plans: {}\n"
             "      beads: {}\n"
-            "    custom:\n"
-            "      research:\n"
-            "        description: Durable SASE research reports.\n"
-            "        ref:\n"
-            "          use: sase-research-artifacts@research\n" + agent_store_config,
+            + agent_store_config
+            + "    custom:\n"
+            + "      research:\n"
+            + "        description: Durable SASE research reports.\n"
+            + "        ref:\n"
+            + "          use: sase-research-artifacts@research\n",
             encoding="utf-8",
         )
 
@@ -286,22 +288,22 @@ def setup_research_sidecars(
                 json.dumps(repo_map, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
-            dest = checkout / "sase" / "repos" / role
+            if role == "agents":
+                from sase.linked_repos import hidden_sidecar_clone_dir
+
+                dest = Path(hidden_sidecar_clone_dir(key, role))
+            else:
+                dest = checkout / "sase" / "repos" / role
             if dest.exists():
                 shutil.rmtree(dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
             mixed._run(["git", "clone", "-q", str(bare), str(dest)], cwd=checkout)
-            if role == "plans":
-                # SASE validates & pulls ``plans`` on every SDD materialization
-                # check, so keep ``plans`` pointed directly at the local bare.
-                remote_url = str(bare)
-            else:
-                ssh_url = f"git@github.com:{slug}--{role}.git"
-                mixed._run(
-                    ["git", "remote", "set-url", "origin", ssh_url],
-                    cwd=dest,
-                )
-                remote_url = ssh_url
+            ssh_url = f"git@github.com:{slug}--{role}.git"
+            mixed._run(
+                ["git", "remote", "set-url", "origin", ssh_url],
+                cwd=dest,
+            )
+            remote_url = ssh_url
             role_paths[role] = dest
             sidecars[role] = SddSidecar(repo=f"{slug}--{role}", remote_url=remote_url)
 

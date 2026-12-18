@@ -7,7 +7,7 @@ the two paths never launch the same request:
 
 1. **Stage.** Each ``claimed`` request gets one ``custom`` gate whose request
    ID is ``bob-launch-<bead>`` (so creating it again is a no-op), titled
-   ``Launch <bead>?``, whose body is the task title as stored in the bead and
+   ``Launch <bead>?``, whose body shows the bead ID and
    ``→ <project> 🔒|🌐 · <size>``. Its options are **Launch** and **Drop**,
    and it has no timeout. When one tick finds more than
    ``dispatch.batch_gate_over`` new claims, they share one batch gate
@@ -44,7 +44,7 @@ state) is recorded in the ledger after it happens and retried by the next
 tick until it is, so a crash at any point converges.
 
 Nothing here puts vault text in the ledger, the counts, or a command's
-output; the gate body carries only the bead's title (the snapshot title).
+output; the gate body carries only the bead ID and destination.
 """
 
 from __future__ import annotations
@@ -178,10 +178,9 @@ class GateBob(DispatchBob, Protocol):
 
 @dataclass(frozen=True)
 class GateMember:
-    """What a launch gate shows for one request: bead ID, title, destination."""
+    """What a launch gate shows for one request: bead ID and destination."""
 
     bead_id: str
-    title: str
     project: str
     visibility: str
     size: str
@@ -197,7 +196,6 @@ class GateMember:
         assert request.bead_id is not None
         return cls(
             bead_id=request.bead_id,
-            title=bead.title or request.bead_id,
             project=request.destination.name,
             visibility=request.visibility,
             size=bead.size or "medium",
@@ -223,10 +221,7 @@ def gate_title(members: Sequence[GateMember]) -> str:
 
 
 def gate_notes(members: Sequence[GateMember]) -> list[str]:
-    if len(members) == 1:
-        (member,) = members
-        return [member.title, member.destination]
-    return [f"{m.bead_id} · {m.title} {m.destination}" for m in members]
+    return [f"{member.bead_id} {member.destination}" for member in members]
 
 
 def command_body(option: str, gate_id: str) -> str:

@@ -553,17 +553,14 @@ def test_a_bead_op_failure_is_wrapped_without_its_message() -> None:
 
 
 def _spec(gate_id: str = "bob-launch-sase-x7") -> dict[str, Any]:
-    member = GateMember("sase-x7", "Water the plants", "Bob CLI", "private", "medium")
+    member = GateMember("sase-x7", "Bob CLI", "private", "medium")
     return gate_spec(gate_id, [member], command_script=SaseGates().command_script)
 
 
 @pytest.mark.contract
 def test_the_launch_gate_spec_validates_against_the_installed_sase() -> None:
     validate_gate_spec(_spec())
-    batch = [
-        GateMember(f"sase-{n}", f"Task {n}", "Bob CLI", "public", "medium")
-        for n in range(7)
-    ]
+    batch = [GateMember(f"sase-{n}", "Bob CLI", "public", "medium") for n in range(7)]
     gates = SaseGates()
     validate_gate_spec(
         gate_spec(

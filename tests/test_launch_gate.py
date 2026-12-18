@@ -196,7 +196,6 @@ def h(tmp_path: Path) -> Iterator[Harness]:
 def _member(bead: str = "sase-x7", **changes: Any) -> GateMember:
     values: dict[str, Any] = {
         "bead_id": bead,
-        "title": "Water the plants",
         "project": "Bob CLI",
         "visibility": "private",
         "size": "medium",
@@ -205,14 +204,14 @@ def _member(bead: str = "sase-x7", **changes: Any) -> GateMember:
     return GateMember(**values)
 
 
-def test_a_single_gate_names_its_bead_title_and_destination() -> None:
+def test_a_single_gate_shows_its_bead_id_and_destination() -> None:
     spec = gate_spec("bob-launch-sase-x7", [_member()], command_script=str)
     assert spec["kind"] == "custom"
     assert spec["request_id"] == "bob-launch-sase-x7"
     assert "gate_timeout_seconds" not in spec
     presentation = spec["presentation"]
     assert presentation["title"] == "Launch sase-x7?"
-    assert presentation["notes"] == ["Water the plants", "→ Bob CLI 🔒 · medium"]
+    assert presentation["notes"] == ["sase-x7 → Bob CLI 🔒 · medium"]
     assert [option["id"] for option in spec["options"]] == ["launch", "drop"]
     assert [option["label"] for option in spec["options"]] == ["Launch", "Drop"]
     assert spec["query"] == "launch OR drop"
@@ -231,12 +230,12 @@ def test_a_public_destination_shows_the_globe() -> None:
 
 
 def test_a_batch_gate_lists_each_bead() -> None:
-    members = [_member("sase-a"), _member("sase-b", title="Fix the fence")]
+    members = [_member("sase-a"), _member("sase-b")]
     spec = gate_spec(batch_gate_id(["sase-b", "sase-a"]), members, command_script=str)
     assert spec["presentation"]["title"] == "Launch 2 agent requests?"
     assert spec["presentation"]["notes"] == [
-        "sase-a · Water the plants → Bob CLI 🔒 · medium",
-        "sase-b · Fix the fence → Bob CLI 🔒 · medium",
+        "sase-a → Bob CLI 🔒 · medium",
+        "sase-b → Bob CLI 🔒 · medium",
     ]
     assert batch_gate_id(["sase-a", "sase-b"]) == batch_gate_id(["sase-b", "sase-a"])
     assert batch_gate_id(["sase-a"]) != batch_gate_id(["sase-a", "sase-b"])
@@ -266,7 +265,8 @@ def test_one_gate_per_claimed_request_and_restaging_is_a_no_op(h: Harness) -> No
     assert h.gates.title(GATE) == "Launch bob-cli-1?"
     title = h.beads.get("bob-cli-1").title
     assert title in ("Water the plants", "Fix the fence")
-    assert h.gates.notes(GATE) == [title, "→ bob-cli 🔒 · medium"]
+    assert h.gates.notes(GATE) == ["bob-cli-1 → bob-cli 🔒 · medium"]
+    assert title not in h.gates.notes(GATE)[0]
     request = h.request()
     assert request.state is S.GATED and request.gate_request_id == GATE
     assert request.gates_staged == 1 and request.gate_state == "pending"

@@ -26,6 +26,7 @@ SASE_KEY = "gh_e2e-org__sase-lab"
 SASE_SLUG = "e2e-org/sase-lab"
 
 STORES = ("beads", "plans", "research", "agents", "primary")
+SIDECAR_ROLES = ("plans", "beads", "research", "agents")
 
 # Default per-store visibility for the mixed fixture: every body store is
 # private, every sase store is public. Tests may override single entries

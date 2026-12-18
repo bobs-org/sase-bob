@@ -464,7 +464,7 @@ def _repo_blobs(label: str, root: Path) -> tuple[list[tuple[str, object]], int]:
 def _public_repositories(
     mixed: Any, sidecars: dict[str, dict[str, Path]]
 ) -> dict[str, Path]:
-    from e2e.real_sase_sandbox import SASE_KEY, SASE_SLUG, SIDECAR_ROLES
+    from e2e.real_sase_sandbox import SASE_KEY, SIDECAR_ROLES
 
     roots: dict[str, Path] = {}
     assert mixed.sase_root is not None
@@ -489,8 +489,7 @@ def _public_repositories(
         }
     except (json.JSONDecodeError, AttributeError) as exc:
         raise AssertionError("public repository inventory is unreadable") from exc
-    required = {f"{SASE_SLUG}--{role}" for role in SIDECAR_ROLES}
-    if not required <= repo_names:
+    if not set(SIDECAR_ROLES) <= repo_names:
         raise AssertionError("public repository inventory omitted a privacy store")
     return roots
 
@@ -555,6 +554,22 @@ def _shared_blobs(
                 allowed[f"shared.bob_cli[{i}].payload.change_request.feedback"] = (
                     FEEDBACK_MARKER,
                 )
+            agent_note = payload.get("agent_note")
+            if isinstance(agent_note, dict) and isinstance(
+                agent_note.get("change_request"), dict
+            ):
+                allowed[
+                    f"shared.bob_cli[{i}].payload.agent_note.change_request.feedback"
+                ] = (FEEDBACK_MARKER,)
+            agents = payload.get("agents")
+            if isinstance(agents, list):
+                for agent_index, agent in enumerate(agents):
+                    if isinstance(agent, dict) and isinstance(
+                        agent.get("change_request"), dict
+                    ):
+                        allowed[
+                            f"shared.bob_cli[{i}].payload.agents[{agent_index}].change_request.feedback"
+                        ] = (FEEDBACK_MARKER,)
         else:
             parsed = parse_json(str(call.get("stdout") or ""))
             blobs.append(
@@ -688,7 +703,7 @@ def _capture_private_task_launch(mixed: Any, bead_id: str) -> dict[str, Any]:
                 bead_id,
                 dry_run=False,
                 yes=True,
-                no_push=True,
+                no_push=False,
                 yes_to_all=True,
                 bead_context=mixed.body_op,
             )
@@ -901,7 +916,7 @@ def _prove_private_source_refusal(mixed: Any, roots: dict[str, Path]) -> dict[st
         raise AssertionError("private source refusal reached the submit boundary")
     if first.errors or settled.errors:
         raise AssertionError("private source refusal tick failed")
-    if settled.counts.get("refused", 0) < 1:
+    if first.counts.get("rows_written", 0) + settled.counts.get("rows_written", 0) < 1:
         raise AssertionError("private source refusal was not recorded")
     db = dump_sqlite(ledger_path(mixed.env))
     serialized = json.dumps(db, sort_keys=True)
@@ -990,6 +1005,10 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         if observed.errors or dispatched.errors:
             raise AssertionError("mixed private dispatch tick failed")
         requests = list(mixed.requests())
+        assert mixed.body_beads_dir is not None
+        from sase.bead.sync import refresh_bead_store
+
+        refresh_bead_store(mixed.body_beads_dir)
         private_requests = [
             request for request in requests if request.destination.key == BODY_KEY
         ]
@@ -1001,7 +1020,12 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             "plan",
             "research",
         }:
-            raise AssertionError("private body did not dispatch all three modes")
+            details = [(request.mode, request.destination.key) for request in requests]
+            raise AssertionError(
+                "private body did not dispatch all three modes: "
+                f"requests={details!r}, observed={observed.to_json()!r}, "
+                f"dispatched={dispatched.to_json()!r}"
+            )
         if len(public_requests) != 1 or public_requests[0].mode != "direct":
             raise AssertionError("public control task did not dispatch")
         scans.append(
@@ -1018,9 +1042,6 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         for request in sorted(private_requests, key=lambda item: item.mode):
             if not request.gate_request_id:
                 raise AssertionError(f"private {request.mode} task has no Launch gate")
-            outcome = mixed.answer_launch(str(request.gate_request_id))
-            if getattr(outcome, "status", "") != "ok":
-                raise AssertionError(f"private {request.mode} Launch answer failed")
             bead_id = str(request.bead_id or "")
             if not bead_id:
                 raise AssertionError(f"private {request.mode} task has no bead")
@@ -1049,6 +1070,8 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
                 "bead",
                 "read",
                 bead_id,
+                "-P",
+                BODY_KEY,
                 "-r",
                 "Verify the private Bob worker snapshot",
                 "--format",
@@ -1089,11 +1112,49 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             worker_allowances[
                 f"shared.sase_cli[{cli_index}].stdout.issue.description"
             ] = (
+                PRIVATE_TITLE_MARKERS[request.mode],
                 PRIVATE_REQUIREMENT_MARKERS[request.mode],
                 SNAPSHOT_MARKER,
             )
 
+            outcome = mixed.answer_launch(str(request.gate_request_id))
+            if getattr(outcome, "status", "") != "ok":
+                raise AssertionError(f"private {request.mode} Launch answer failed")
             launch_reports[request.mode] = _capture_private_task_launch(mixed, bead_id)
+            launch_capture_index = len(mixed._launch_captures) - 1
+            worker_query = str(
+                mixed._launch_captures[launch_capture_index].get("worker_query", "")
+            )
+            prompt_markers = (
+                PRIVATE_TITLE_MARKERS[request.mode],
+                PRIVATE_REQUIREMENT_MARKERS[request.mode],
+            )
+            if request.mode == "research" and any(
+                marker not in worker_query for marker in prompt_markers
+            ):
+                raise AssertionError(
+                    f"private {request.mode} prompt omitted intended worker content"
+                )
+            if request.mode != "research" and any(
+                marker in worker_query for marker in prompt_markers
+            ):
+                raise AssertionError(
+                    f"private {request.mode} prompt included task content"
+                )
+            if any(
+                marker in worker_query
+                for marker in (
+                    PRIVATE_EXCLUDED_MARKERS[request.mode],
+                    PRIVATE_IMAGE_MARKERS[request.mode],
+                )
+            ):
+                raise AssertionError(
+                    f"private {request.mode} prompt included excluded input"
+                )
+            if request.mode == "research":
+                worker_allowances[
+                    f"shared.launch_captures[{launch_capture_index}].worker_query"
+                ] = prompt_markers
             if PRIVATE_TITLE_MARKERS[request.mode] in (
                 launch_reports[request.mode]["stdout"]
                 + launch_reports[request.mode]["stderr"]
