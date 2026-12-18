@@ -174,7 +174,8 @@ class Harness:
         self.draft_and_claim()
         (request,) = self.ledger.requests(S.CLAIMED)
         assert request.mode == "plan" and request.enforced
-        assert request.size == "large"
+        assert request.bead_id is not None
+        assert self.beads.get(request.bead_id).size == "large"
         return request
 
     def to_launching(self, request: Request, *, acked: bool = False) -> Request:
@@ -887,7 +888,7 @@ def test_plan_gate_is_needs_you_and_tale_delivery_requires_a_return(h: Harness) 
     request = h.to_launching(h.claim_plan(), acked=True)
     h.host_completion.seed(request.bead_id, "needs_you")
     h.harvest()
-    assert h.request(request.bead_id).state is S.NEEDS_YOU
+    assert h.request(request.bead_id).state is S.LAUNCHED
     assert h.vault.note(request.bead_id) == ("needs_you", "plan approval")
 
     h.host_completion.seed(request.bead_id, "settled")
@@ -905,13 +906,62 @@ def test_plan_rejection_is_failed_never_review(h: Harness) -> None:
     assert h.vault.note(request.bead_id) == ("failed", "plan rejected")
 
 
+def test_plan_pending_gate_is_needs_you(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    h.agents.seed(request.bead_id, pending_gate=True)
+    h.harvest()
+    assert h.request(request.bead_id).state is S.LAUNCHED
+    assert h.vault.note(request.bead_id) == ("needs_you", "plan approval")
+
+
+def test_plan_running_completion_stays_launched(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    h.host_completion.seed(request.bead_id, "running")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.LAUNCHED
+    assert h.vault.note(request.bead_id) == ("running", "")
+
+
+def test_plan_unknown_completion_stays_checking(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    h.host_completion.miss(request.bead_id)
+    h.harvest()
+    assert h.request(request.bead_id).state is S.LAUNCHED
+    assert h.vault.facts(request.bead_id)["observed_at"]
+
+
+def test_plan_waiting_worker_stays_needs_you(h: Harness, tmp_path: Path) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    artifacts = tmp_path / "run"
+    artifacts.mkdir()
+    (artifacts / "waiting.json").write_text("{}", encoding="utf-8")
+    h.agents.seed(request.bead_id, is_live=True, artifacts_dir=artifacts)
+    h.host_completion.miss(request.bead_id)
+    h.harvest()
+    assert h.request(request.bead_id).state is S.LAUNCHED
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+
+
+def test_plan_settled_without_return_is_failed(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    h.host_completion.seed(request.bead_id, "settled")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.FAILED
+    assert h.vault.note(request.bead_id) == ("failed", "ended without a return")
+
+
 def test_epic_plan_gate_preserves_child_progress(h: Harness) -> None:
     request = h.to_launching(h.claim_plan(), acked=True)
     epic = _seed_plan_epic(h, request)
     phase = _seed_plan_phase(h, request, epic)
     h.host_completion.seed(phase.id, "needs_you")
     h.harvest()
-    assert h.request(request.bead_id).state is S.NEEDS_YOU
+    assert h.request(request.bead_id).state is S.LAUNCHED
     assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
     assert h.vault.claims[request.bead_id]["progress"] == "Epic · 0/1"
 
@@ -922,9 +972,81 @@ def test_epic_plan_reports_running_with_fresh_sparse_progress(h: Harness) -> Non
     phase = _seed_plan_phase(h, request, epic)
     h.host_completion.seed(phase.id, "running")
     h.harvest()
-    assert h.request(request.bead_id).state is S.RUNNING
+    assert h.request(request.bead_id).state is S.LAUNCHED
     assert h.vault.claims[request.bead_id]["progress"] == "Epic · 0/1"
     assert h.vault.facts(request.bead_id)["observed_at"]
+
+
+def test_closed_plan_epic_without_land_completion_stays_checking(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    epic = _seed_plan_epic(h, request, status="closed", resolution="done")
+    h.host_completion.miss(f"{epic.id}.land")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.LAUNCHED
+    assert h.vault.facts(request.bead_id)["observed_at"]
+
+
+def test_closed_plan_epic_with_running_land_stays_running(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    epic = _seed_plan_epic(h, request, status="closed", resolution="done")
+    h.host_completion.seed(f"{epic.id}.land", "running")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.LAUNCHED
+    assert h.vault.note(request.bead_id) == ("running", "")
+
+
+def test_closed_plan_epic_with_waiting_land_needs_you(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    epic = _seed_plan_epic(h, request, status="closed", resolution="done")
+    h.host_completion.seed(f"{epic.id}.land", "needs_you")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.LAUNCHED
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+
+
+def test_closed_plan_epic_with_finalizer_failure_is_failed(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    epic = _seed_plan_epic(h, request, status="closed", resolution="done")
+    h.host_completion.seed(f"{epic.id}.land", "finalizer_failed")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.FAILED
+    assert h.vault.note(request.bead_id) == ("failed", "finalizer failed")
+
+
+def test_closed_plan_epic_with_failed_land_is_failed(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    epic = _seed_plan_epic(h, request, status="closed", resolution="done")
+    h.host_completion.seed(f"{epic.id}.land", "failed")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.FAILED
+    assert h.vault.note(request.bead_id) == ("failed", "land agent failed")
+
+
+def test_closed_plan_epic_with_unrecognized_land_stays_checking(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    epic = _seed_plan_epic(h, request, status="closed", resolution="done")
+    h.host_completion.seed(f"{epic.id}.land", "unrecognized")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.LAUNCHED
+    assert h.vault.facts(request.bead_id)["observed_at"]
+
+
+def test_open_plan_epic_phase_failure_is_reported(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    h.host_completion.seed(phase.id, "failed")
+    h.host_completion.seed(f"{epic.id}.land", "settled")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.FAILED
+    assert h.vault.note(request.bead_id) == ("failed", "phase failed")
 
 
 @pytest.mark.parametrize("resolution", ["canceled", "superseded"])
