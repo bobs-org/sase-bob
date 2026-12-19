@@ -866,6 +866,210 @@ def test_a_proc_ack_alone_does_not_prove_a_reservation(h: Harness) -> None:
     assert h.launcher.submits == []
 
 
+def _unix(h: Harness) -> int:
+    return int(h.clock.now.timestamp())
+
+
+def test_startup_stays_queued_while_the_launch_proc_is_active(h: Harness) -> None:
+    """The 95-second startup: active proc, no proof, no alert, no submit."""
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    reserved_at = _unix(h)
+    h.admission.seed_reservation(
+        project=BOB_CLI,
+        request_id=req.request_id,
+        bead_id=req.bead_id or "",
+        state="submitted",
+        proc_id="proc-1",
+        reserved_at=reserved_at,
+    )
+    h.admission.seed_proc_status("proc-1", "active")
+    # 0s, 60s, 95s: still Queued, no hold, no notification, no submit, no ack.
+    for advance in (0, 30, 35, 30):
+        h.clock.advance(seconds=advance)
+        counts = h.harvest()
+        staying = h.request()
+        assert staying.state is S.CLAIMED
+        assert staying.note_state == "queued"
+        assert counts.get("unproven", 0) == 0
+        assert counts.get("acked", 0) == 0
+        assert h.launcher.submits == []
+    assert h.notifier.posts == []
+    assert h.vault.note("bob-cli-1") == ("queued", "")
+    # Proof wins over proc state in the same pass.
+    h.beads.set_status("bob-cli-1", "in_progress")
+    proved = h.harvest()
+    launched = h.request()
+    assert launched.state is S.LAUNCHED
+    assert launched.acknowledged
+    assert launched.launch_proc_id == "proc-1"
+    assert proved["acked"] == 1
+    assert h.notifier.posts == []
+    assert h.launcher.submits == []
+
+
+def test_reserve_to_ack_gap_covers_one_poll_then_holds(h: Harness) -> None:
+    """No proc evidence yet: 60s grace, then one deduplicated safe hold."""
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    h.admission.seed_reservation(
+        project=BOB_CLI,
+        request_id=req.request_id,
+        bead_id=req.bead_id or "",
+        state="reserved",
+        reserved_at=_unix(h),
+    )
+    h.clock.advance(seconds=30)
+    h.harvest()
+    assert h.request().state is S.CLAIMED
+    assert h.request().note_state == "queued"
+    assert h.notifier.posts == []
+    # The durable interval never restarts on a poll or reopen.
+    h.clock.advance(seconds=45)
+    h.harvest()
+    held = h.request()
+    assert held.state is S.HELD
+    assert held.reason == UNPROVEN
+    assert h.vault.note("bob-cli-1") == ("held", UNPROVEN)
+    keys = [post["key"] for post in h.notifier.posts]
+    assert keys == [f"launch_unproven:{req.request_id}"]
+    h.harvest()
+    assert [post["key"] for post in h.notifier.posts] == keys
+    assert h.launcher.submits == []
+
+
+def test_finished_proc_without_proof_holds_once_then_late_proof_wins(
+    h: Harness, tmp_path: Path
+) -> None:
+    """Exit zero alone never proves; late worker proof clears the hold."""
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    h.admission.seed_reservation(
+        project=BOB_CLI,
+        request_id=req.request_id,
+        bead_id=req.bead_id or "",
+        state="submitted",
+        proc_id="proc-done",
+        reserved_at=_unix(h) - 120,
+    )
+    h.admission.seed_proc_status("proc-done", "finished")
+    h.harvest()
+    held = h.request()
+    assert held.state is S.HELD
+    assert held.reason == UNPROVEN
+    assert h.vault.note("bob-cli-1") == ("held", UNPROVEN)
+    h.harvest()
+    assert len(h.notifier.posts) == 1
+    arts = _meta(tmp_path / "run")
+    h.agents.seed(req.bead_id or "", is_live=True, artifacts_dir=arts)
+    h.harvest()
+    launched = h.request()
+    assert launched.state is S.LAUNCHED
+    assert launched.acknowledged
+    assert h.vault.note("bob-cli-1") == ("running", "")
+    assert h.launcher.submits == []
+
+
+def test_missing_and_unavailable_proc_evidence_stay_on_the_safe_path(
+    h: Harness,
+) -> None:
+    """Stale IDs, cross-project collisions, and unreadable stores hold safely."""
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    h.admission.seed_reservation(
+        project=BOB_CLI,
+        request_id=req.request_id,
+        bead_id=req.bead_id or "",
+        state="submitted",
+        proc_id="proc-stale",
+        reserved_at=_unix(h) - 300,
+    )
+    # Missing (stale ID / wrong bead) past the gap: safe hold, no proof.
+    h.harvest()
+    assert h.request().state is S.HELD
+    # Unavailable (older host / unreadable store) past the gap: same safe hold.
+    h.admission.seed_proc_status("proc-stale", "unavailable")
+    h.ledger.transition(h.request().request_id, expect=S.HELD, to=S.CLAIMED)
+    h.harvest()
+    assert h.request().state is S.HELD
+    assert h.request().reason == UNPROVEN
+    # Invalid timestamps never crash the tick; they hold safely too.
+    h.admission.reservations[(BOB_CLI, req.request_id)]["reserved_at"] = "bad"
+    h.ledger.transition(h.request().request_id, expect=S.HELD, to=S.CLAIMED)
+    h.harvest()
+    assert h.request().state is S.HELD
+    assert len(h.notifier.posts) == 1
+    assert h.launcher.submits == []
+
+
+def test_stale_active_proc_cannot_hide_a_failure_forever(h: Harness) -> None:
+    """A bounded fallback holds when an active proc goes stale with no proof."""
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    h.admission.seed_reservation(
+        project=BOB_CLI,
+        request_id=req.request_id,
+        bead_id=req.bead_id or "",
+        state="submitted",
+        proc_id="proc-hung",
+        reserved_at=_unix(h) - 3600,
+    )
+    h.admission.seed_proc_status("proc-hung", "active")
+    h.harvest()
+    held = h.request()
+    assert held.state is S.HELD
+    assert held.reason == UNPROVEN
+    assert h.vault.note("bob-cli-1") == ("held", UNPROVEN)
+    assert h.launcher.submits == []
+
+
+def test_a_launched_row_repairs_its_stale_held_note(h: Harness, tmp_path: Path) -> None:
+    """A proven launch keeps progressing and never re-holds as unproven."""
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    h.admission.seed_reservation(
+        project=BOB_CLI,
+        request_id=req.request_id,
+        bead_id=req.bead_id or "",
+        state="submitted",
+        proc_id="proc-1",
+        reserved_at=_unix(h),
+    )
+    h.admission.seed_proc_status("proc-1", "active")
+    arts = _meta(tmp_path / "run")
+    h.agents.seed(req.bead_id or "", is_live=True, artifacts_dir=arts)
+    h.harvest()
+    assert h.request().state is S.LAUNCHED
+    assert h.vault.note("bob-cli-1") == ("running", "")
+    # Simulate the incident's stale note: launched but still held/unproven.
+    h.ledger.annotate(
+        req.request_id, expect=S.LAUNCHED, note_state="held", note_reason=UNPROVEN
+    )
+    h.vault.set_note_state("bob-cli-1", "held", UNPROVEN)
+    # The journal later shows a legacy release; the proven row still progresses.
+    h.admission.reservations[(BOB_CLI, req.request_id)]["state"] = "released"
+    h.harvest()
+    repaired = h.request()
+    assert repaired.state is S.LAUNCHED
+    assert repaired.note_state == "running"
+    assert h.vault.note("bob-cli-1") == ("running", "")
+    # Exactly one acknowledgement, no unproven alert for the proven launch.
+    assert all("launch_unproven" not in post["key"] for post in h.notifier.posts)
+    assert h.launcher.submits == []
+
+
 def test_run_tick_in_approved_mode_grants_instead_of_gating() -> None:
     config = parse_config(
         {

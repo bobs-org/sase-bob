@@ -548,10 +548,36 @@ pauses while harvest continues.
 
 The bridge keeps a grant-backed claim separate from a gate-approved `launching` row.
 It records grant intent before contacting core and stores the journal timestamp before
-writing the note as `queued`. A reservation without launch proof is held as
-`launch unproven`; only core's launched reservation or independent host evidence proves
-that generation started. Harvest keeps reconciling launched work and its return through
-completion.
+writing the note as `queued`. Only core's launched reservation or independent host
+evidence proves that generation started. Harvest keeps reconciling launched work and
+its return through completion.
+
+Startup stays `queued` while the exact launch proc is in flight. Harvest reads two
+different kinds of evidence: the durable reservation (who was granted, with its
+`reserved_at` timestamp) and the host-reconciled proc status for that reservation's
+exact proc ID (`active`, `finished`, `missing`, or `unavailable` via
+`sase.bead.approved_launch.launch_proc_status`, which never exposes command text,
+task data, or paths). A matching active proc with worker proof pending keeps the
+note `queued` with no hold, notification, acknowledgement, or retry. A reservation
+with no proc evidence yet allows 60 seconds from its durable `reserved_at` time for
+the reserve-to-ack gap (one normal Bob poll; never restarted on a poll or restart).
+A failed or finished proc without proof, or missing evidence past that gap, is held
+as `launch unproven` with one deduplicated alert; exit zero alone never counts as
+proof. Proof wins over proc state, is recorded once, clears any launch hold, and
+maps current host facts in the same pass. The reservation stays sticky throughout;
+a stale active proc cannot hide a real failure forever (bounded 30-minute fallback
+on the reconciled proc state plus reservation age). Missing APIs on an older host,
+invalid timestamps, and unreadable data stay on the safe uncertainty path, and
+harvest rechecks proof before alerting when a proc ends between reads. Legacy
+gate-backed launches are unchanged.
+
+A previously proven launch keeps progressing even if the journal later shows a
+legacy release, and an ordinary harvest repairs a stale `held / launch unproven`
+note on a `launched` row: `running` on a verified live verdict, `needs_you` on a
+real pending gate, and `queued` (without claiming liveness) when the first reliable
+worker status is still pending. A previous `running` observation ages into
+`checking` by writing nothing when facts go missing; Bob's `unknown` state is
+never written for a temporary gap.
 
 ## Authority handoff
 

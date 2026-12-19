@@ -2153,6 +2153,64 @@ def test_skill_claimed_linker_complete_error_stays_checking(
     assert h.beads.get(req.bead_id).status == "in_progress"
 
 
+def test_grant_backed_running_ages_instead_of_a_false_heartbeat(h: Harness) -> None:
+    """A grant-backed Running note writes nothing when facts go missing."""
+    from bob_sase.harvest import (
+        _admission_proc_status,
+        _parse_reserved_at,
+        _reservation_age_seconds,
+    )
+
+    # Helpers stay on the safe path for invalid input and older hosts.
+    assert _parse_reserved_at(None) is None
+    assert _parse_reserved_at("bad") is None
+    assert _parse_reserved_at(True) is None
+    assert _parse_reserved_at(1700000000) == 1700000000
+    assert _parse_reserved_at("1700000000") == 1700000000
+    assert _admission_proc_status(None, "p", "b", "proc") == "unavailable"
+
+    class _Old:
+        pass
+
+    assert _admission_proc_status(_Old(), "p", "b", "proc") == "unavailable"
+    assert _reservation_age_seconds({"reserved_at": "bad"}, 1700000060) is None
+
+    req = _enforced(h)
+    h.ledger.annotate(req.request_id, expect=S.LAUNCHED, grant_state="granted")
+    h.ledger.annotate(req.request_id, expect=S.LAUNCHED, note_state="running")
+    h.vault.set_note_state(req.bead_id, "running")
+    before = dict(h.vault.facts(req.bead_id))
+    h.host_completion.miss(req.bead_id)
+    h.harvest()
+    # No false heartbeat: the real timestamp ages instead of renewing.
+    assert h.vault.note(req.bead_id) == ("running", "")
+    assert h.vault.facts(req.bead_id) == before
+
+
+def test_grant_backed_plan_repairs_a_stale_hold_to_queued(h: Harness) -> None:
+    """An approved plan with a stale held note clears to Queued, not Running."""
+    req = h.claim_plan()
+    h.ledger.annotate(req.request_id, expect=S.CLAIMED, grant_state="granted")
+    h.ledger.annotate(
+        req.request_id, expect=S.CLAIMED, note_state="held", note_reason=UNPROVEN
+    )
+    h.vault.set_note_state(req.bead_id, "held", UNPROVEN)
+    h.admission.seed_reservation(
+        project="gh_bobs-org__bob-cli",
+        request_id=req.request_id,
+        bead_id=req.bead_id or "",
+        state="submitted",
+        proc_id="proc-plan-1",
+        reserved_at=int(h.clock.now.timestamp()),
+    )
+    h.admission.seed_proc_status("proc-plan-1", "active")
+    h.harvest()
+    repaired = h._req(req.request_id)
+    assert repaired.note_state == "queued"
+    assert h.vault.note(req.bead_id or "") == ("queued", "")
+    assert h.launcher.submits == []
+
+
 def test_verified_skill_linker_report_filters_owner_and_label() -> None:
     linker = "research.x.linker"
     owned = ResearchReportFacts(

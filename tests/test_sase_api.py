@@ -470,6 +470,38 @@ def test_tests_never_lease_a_real_store() -> None:
     assert excinfo.value.code == "bead_draft:AssertionError"
 
 
+def test_launch_proc_status_adapter_stays_on_the_safe_path() -> None:
+    """The bridge checks the exact launch proc without leaking task data."""
+    from bob_sase.sase_api import FakeAdmission, SaseAdmission
+
+    # The real binding stays on the safe path without a store or proc.
+    real = SaseAdmission()
+    assert real.launch_proc_status("p", "b", "") == "missing"
+    assert real.launch_proc_status("p", "b", "no-such-proc-xyz") in (
+        "missing",
+        "unavailable",
+    )
+
+    # An injected failure and an older host without the API stay unavailable.
+    def _boom(project: str, bead_id: str, proc_id: str) -> str:
+        raise RuntimeError("proc store offline")
+
+    assert (
+        SaseAdmission(_launch_proc_status=_boom).launch_proc_status("p", "b", "proc-1")
+        == "unavailable"
+    )
+    # The fake mirrors the four reconciled states for harvest tests.
+    fake = FakeAdmission()
+    assert fake.launch_proc_status("p", "b", "proc-1") == "missing"
+    fake.seed_proc_status("proc-1", "active")
+    assert fake.launch_proc_status("p", "b", "proc-1") == "active"
+    fake.seed_proc_status("proc-1", "bogus")
+    assert fake.launch_proc_status("p", "b", "proc-1") == "unavailable"
+    fake.fail_next["launch_proc_status"] = True
+    with pytest.raises(SaseApiError):
+        fake.launch_proc_status("p", "b", "proc-1")
+
+
 # --------------------------------------------------------------------------- #
 # Bead follow-through (Drop and revoke) against the installed sase
 # --------------------------------------------------------------------------- #

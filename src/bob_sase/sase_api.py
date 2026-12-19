@@ -1398,6 +1398,10 @@ class Admission(Protocol):
 
     def report(self, *, intake: str, unreviewed: int) -> dict[str, Any]: ...
 
+    def launch_proc_status(
+        self, project: str, bead_id: str, proc_id: str
+    ) -> Literal["active", "finished", "missing", "unavailable"]: ...
+
     def grant(
         self,
         *,
@@ -1444,6 +1448,7 @@ class SaseAdmission:
         _revoke: Callable[..., Any] | None = None,
         _evaluate: Callable[..., Any] | None = None,
         _is_enabled: Callable[[], bool] | None = None,
+        _launch_proc_status: Callable[..., Any] | None = None,
     ) -> None:
         self._journal_path = journal_path
         self._report_source = _report_source
@@ -1453,6 +1458,7 @@ class SaseAdmission:
         self._revoke = _revoke
         self._evaluate = _evaluate
         self._is_enabled = _is_enabled
+        self._launch_proc_status = _launch_proc_status
 
     def is_enabled(self) -> bool:
         return self.flag_status() is True
@@ -1581,6 +1587,34 @@ class SaseAdmission:
             raise SaseApiError("admission_reservation", exc) from exc
         return None if found is None else dict(found)
 
+    def launch_proc_status(
+        self, project: str, bead_id: str, proc_id: str
+    ) -> Literal["active", "finished", "missing", "unavailable"]:
+        """Return the reconciled status of a reservation's exact launch proc.
+
+        Missing APIs on an older host, invalid input, and unreadable proc
+        evidence all report ``unavailable`` so harvest keeps the safe
+        uncertainty path instead of deferring.
+        """
+        try:
+            if self._launch_proc_status is not None:
+                result = self._launch_proc_status(project, bead_id, proc_id)
+            else:
+                from sase.bead.approved_launch import (
+                    launch_proc_status as _status_call,
+                )
+
+                result = _status_call(project, bead_id, proc_id)
+        except ImportError:
+            return "unavailable"
+        except SaseApiError:
+            return "unavailable"
+        except Exception:
+            return "unavailable"
+        if result in ("active", "finished", "missing", "unavailable"):
+            return result  # type: ignore[return-value]
+        return "unavailable"
+
     def revoke(self, project: str, request_id: str) -> dict[str, Any]:
         try:
             if self._revoke is not None:
@@ -1672,6 +1706,7 @@ class FakeAdmission:
     fail_next: dict[str, bool] = field(default_factory=dict)
     decisions: list[dict[str, Any]] | None = None
     last_evaluate: dict[str, Any] | None = None
+    proc_statuses: dict[str, str] = field(default_factory=dict)
     _now: int = 0
 
     def _tick_now(self) -> int:
@@ -1768,6 +1803,24 @@ class FakeAdmission:
         found = self.reservations.get((project, request_id))
         return None if found is None else dict(found)
 
+    def launch_proc_status(
+        self, project: str, bead_id: str, proc_id: str
+    ) -> Literal["active", "finished", "missing", "unavailable"]:
+        self.calls.append(("launch_proc_status", project, bead_id, proc_id))
+        if self.fail_next.pop("launch_proc_status", False):
+            raise SaseApiError("admission_launch_proc_status", RuntimeError("injected"))
+        status = self.proc_statuses.get(proc_id, "missing")
+        if status in ("active", "finished", "missing", "unavailable"):
+            return status  # type: ignore[return-value]
+        return "unavailable"
+
+    def seed_proc_status(self, proc_id: str, status: str) -> None:
+        """Preset a reconciled proc status for ``launch_proc_status``."""
+        if status in ("active", "finished", "missing", "unavailable"):
+            self.proc_statuses[proc_id] = status
+        else:
+            self.proc_statuses[proc_id] = "unavailable"
+
     def revoke(self, project: str, request_id: str) -> dict[str, Any]:
         self.calls.append(("revoke", project, request_id))
         self._maybe_fail("admission_revoke", "revoke")
@@ -1856,15 +1909,18 @@ class FakeAdmission:
         request_id: str,
         bead_id: str,
         state: str = "reserved",
+        proc_id: str | None = None,
+        acked_at: Any | None = None,
+        reserved_at: Any | None = None,
     ) -> dict[str, Any]:
         row = {
             "project": project,
             "request_id": request_id,
             "bead_id": bead_id,
             "state": state,
-            "proc_id": None,
-            "acked_at": None,
-            "reserved_at": self._tick_now(),
+            "proc_id": proc_id,
+            "acked_at": acked_at,
+            "reserved_at": self._tick_now() if reserved_at is None else reserved_at,
             "admitted_day": "2026-12-15",
         }
         self.reservations[(project, request_id)] = dict(row)
