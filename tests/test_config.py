@@ -15,11 +15,13 @@ from bob_sase import config as config_mod
 from bob_sase.config import (
     DISPATCH_KEYS,
     ENFORCEMENT_KEYS,
+    GATEWAY_KEYS,
     KNOWN_KEYS,
     MODES_KEYS,
     RESEARCH_KEYS,
     DispatchConfig,
     EnforcementConfig,
+    GatewayConfig,
     ModesConfig,
     ResearchConfig,
     load_config,
@@ -40,6 +42,7 @@ INERT_DISPATCH = {
 INERT_ENFORCEMENT = {"enabled": False}
 INERT_MODES = {"plan": False, "research": False}
 INERT_RESEARCH = {"linker": False}
+INERT_GATEWAY = {"gate_id": False}
 
 
 def test_packaged_defaults_are_clean_and_fail_closed() -> None:
@@ -67,6 +70,9 @@ def test_packaged_dispatch_defaults_are_inert() -> None:
     assert defaults.research == ResearchConfig()
     assert defaults.research.linker is False
     assert defaults.research.summary() == INERT_RESEARCH
+    assert defaults.gateway == GatewayConfig()
+    assert defaults.gateway.gate_id is False
+    assert defaults.gateway.summary() == INERT_GATEWAY
 
 
 def test_default_config_declares_exactly_the_known_keys() -> None:
@@ -81,6 +87,7 @@ def test_default_config_declares_exactly_the_known_keys() -> None:
     assert tuple(raw["bob_sase"]["enforcement"]) == ENFORCEMENT_KEYS
     assert tuple(raw["bob_sase"]["modes"]) == MODES_KEYS
     assert tuple(raw["bob_sase"]["research"]) == RESEARCH_KEYS
+    assert tuple(raw["bob_sase"]["gateway"]) == GATEWAY_KEYS
 
 
 def test_packaged_config_schema_matches_the_config_contract() -> None:
@@ -94,6 +101,7 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
     assert set(properties["enforcement"]["properties"]) == set(ENFORCEMENT_KEYS)
     assert set(properties["modes"]["properties"]) == set(MODES_KEYS)
     assert set(properties["research"]["properties"]) == set(RESEARCH_KEYS)
+    assert set(properties["gateway"]["properties"]) == set(GATEWAY_KEYS)
 
     defaults_text = (
         resources.files("bob_sase").joinpath("default_config.yml").read_text()
@@ -112,6 +120,7 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
             "enforcement": {"enabled": True},
             "modes": {"plan": True, "research": False},
             "research": {"linker": True},
+            "gateway": {"gate_id": True},
         }
     )
 
@@ -129,6 +138,8 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
         (("dispatch", "daily_cap"), -1),
         (("dispatch", "held_revoke_hours"), 0),
         (("dispatch", "max_failed_launches"), 0),
+        (("gateway",), True),
+        (("gateway", "gate_id"), "yes"),
     ],
 )
 def test_config_schema_rejects_invalid_plugin_values(
@@ -147,6 +158,7 @@ def test_config_schema_rejects_invalid_plugin_values(
         "enforcement": dict(INERT_ENFORCEMENT),
         "modes": dict(INERT_MODES),
         "research": dict(INERT_RESEARCH),
+        "gateway": dict(INERT_GATEWAY),
     }
     target = config
     for key in path[:-1]:
@@ -182,6 +194,7 @@ def test_custom_values() -> None:
         "enforcement": INERT_ENFORCEMENT,
         "modes": INERT_MODES,
         "research": INERT_RESEARCH,
+        "gateway": INERT_GATEWAY,
         "issues": [],
     }
 
@@ -299,6 +312,24 @@ def test_custom_enforcement_values() -> None:
     typo = parse_config({"enforcement": {"enabeld": True}}, source="test")
     assert typo.enforcement.enabled is False
     assert "bob_sase.enforcement.enabeld" in typo.issues[0]
+
+
+def test_custom_gateway_values() -> None:
+    config = parse_config({"gateway": {"gate_id": True}}, source="test")
+    assert config.issues == ()
+    assert config.gateway.gate_id is True
+    assert config.summary()["gateway"] == {"gate_id": True}
+    bad = parse_config({"gateway": {"gate_id": "yes"}}, source="test")
+    assert bad.gateway.gate_id is False
+    assert bad.issues[0].startswith("bob_sase.gateway.gate_id: expected true or false")
+    typo = parse_config({"gateway": {"gateid": True}}, source="test")
+    assert typo.gateway.gate_id is False
+    assert "bob_sase.gateway.gateid" in typo.issues[0]
+    flat = parse_config({"gateway": True}, source="test")
+    assert flat.gateway == GatewayConfig()
+    assert flat.issues == (
+        "bob_sase.gateway: expected a mapping, got bool; using the defaults",
+    )
 
 
 def test_custom_modes_and_research_values() -> None:

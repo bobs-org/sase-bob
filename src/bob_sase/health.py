@@ -35,6 +35,7 @@ from bob_sase.enforcement import (
     detect_research_swarm_macro,
 )
 from bob_sase.errors import BobSaseError
+from bob_sase.gateway import GatewaySupport, detect_gateway_support
 from bob_sase.models import AGENT_STATES, AgentList
 from bob_sase.paths import vault_dir
 
@@ -156,6 +157,7 @@ def collect(
     epic4_support: Epic4Support | None = None,
     plan_support: PlanSupport | None = None,
     research_swarm_macro: bool | None = None,
+    gateway_support: GatewaySupport | None = None,
 ) -> HealthReport:
     """Run every check. ``deep`` adds the ``bob agents requests`` probe."""
     client = client or BobClient(config.bob_bin, env=env)
@@ -196,6 +198,10 @@ def collect(
             research_swarm_macro=research_swarm_macro,
         )
     )
+    gateway_found = gateway_support
+    if config.gateway.gate_id and gateway_found is None:
+        gateway_found = detect_gateway_support(client)
+    checks.append(_gateway_check(config, support=gateway_found))
 
     bob_path = bob_version = None
     agents_available: bool | None = None
@@ -594,6 +600,37 @@ def _modes_checks(
                     )
                 )
     return checks
+
+
+def _gateway_check(
+    config: BobSaseConfig, *, support: GatewaySupport | None = None
+) -> Check:
+    """Report when gate_id harvest is on but Bob or sase cannot honour it."""
+    if not config.gateway.gate_id:
+        return Check(
+            "gateway.gate_id",
+            "ok",
+            "gate_id harvest is off",
+        )
+    found = support if support is not None else detect_gateway_support()
+    if found.ready:
+        return Check(
+            "gateway.gate_id",
+            "ok",
+            "bob --gate-id and HostCompletion.pending_notification_id are available",
+        )
+    missing: list[str] = []
+    if not found.bob_gate_id:
+        missing.append("bob --gate-id")
+    if not found.pending_gate:
+        missing.append("HostCompletion.pending_notification_id")
+    named = " and ".join(missing)
+    return Check(
+        "gateway.gate_id",
+        "error",
+        f"gate_id harvest is on but this host lacks {named}",
+        hint="upgrade bob-cli and sase, or set bob_sase.gateway.gate_id false",
+    )
 
 
 def _agent_state_checks(agents: AgentList) -> list[Check]:

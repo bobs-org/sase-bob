@@ -34,6 +34,7 @@ KNOWN_KEYS = (
     "enforcement",
     "modes",
     "research",
+    "gateway",
 )
 #: Keys of the ``bob_sase.dispatch:`` block, in ``default_config.yml`` order.
 DISPATCH_KEYS = (
@@ -52,6 +53,8 @@ ENFORCEMENT_KEYS = ("enabled",)
 MODES_KEYS = ("plan", "research")
 #: Keys of the ``bob_sase.research:`` block, in ``default_config.yml`` order.
 RESEARCH_KEYS = ("linker",)
+#: Keys of the ``bob_sase.gateway:`` block, in ``default_config.yml`` order.
+GATEWAY_KEYS = ("gate_id",)
 
 
 def _empty_routes() -> Mapping[str, str]:
@@ -123,6 +126,19 @@ class ResearchConfig:
 
 
 @dataclass(frozen=True)
+class GatewayConfig:
+    """The ``bob_sase.gateway:`` block: Agent Note ``gate_id`` publication.
+
+    Default off: harvest never passes ``--gate-id``, matching epic 4.
+    """
+
+    gate_id: bool = False
+
+    def summary(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class BobSaseConfig:
     """Effective ``bob_sase:`` settings plus any problems found reading them."""
 
@@ -135,6 +151,7 @@ class BobSaseConfig:
     enforcement: EnforcementConfig = field(default_factory=EnforcementConfig)
     modes: ModesConfig = field(default_factory=ModesConfig)
     research: ResearchConfig = field(default_factory=ResearchConfig)
+    gateway: GatewayConfig = field(default_factory=GatewayConfig)
     source: str = "defaults"
     issues: tuple[str, ...] = ()
 
@@ -151,6 +168,7 @@ class BobSaseConfig:
             "enforcement": self.enforcement.summary(),
             "modes": self.modes.summary(),
             "research": self.research.summary(),
+            "gateway": self.gateway.summary(),
             "issues": list(self.issues),
         }
 
@@ -180,6 +198,7 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
     enforcement = _read_enforcement(block.get("enforcement"), issues)
     modes = _read_modes(block.get("modes"), issues)
     research = _read_research(block.get("research"), issues)
+    gateway = _read_gateway(block.get("gateway"), issues)
     return BobSaseConfig(
         bob_bin=bob_bin,
         public_ok=public_ok,
@@ -190,6 +209,7 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
         enforcement=enforcement,
         modes=modes,
         research=research,
+        gateway=gateway,
         source=source,
         issues=tuple(issues),
     )
@@ -272,6 +292,24 @@ def _read_research(block: object, issues: list[str]) -> ResearchConfig:
             issues.append(_unknown_key_issue(str(key), RESEARCH_KEYS, where))
     linker = _read(block, "linker", defaults.linker, _as_bool, issues, where=where)
     return replace(defaults, linker=linker)
+
+
+def _read_gateway(block: object, issues: list[str]) -> GatewayConfig:
+    """Validate ``bob_sase.gateway:``; a bad key keeps its default."""
+    defaults = GatewayConfig()
+    if block is None:
+        return defaults
+    where = f"{CONFIG_KEY}.gateway"
+    if not isinstance(block, Mapping):
+        issues.append(
+            f"{where}: expected a mapping, got {_type_name(block)}; using the defaults"
+        )
+        return defaults
+    for key in block:
+        if key not in GATEWAY_KEYS:
+            issues.append(_unknown_key_issue(str(key), GATEWAY_KEYS, where))
+    gate_id = _read(block, "gate_id", defaults.gate_id, _as_bool, issues, where=where)
+    return replace(defaults, gate_id=gate_id)
 
 
 def load_config(root: Mapping[str, Any] | None = None) -> BobSaseConfig:
@@ -411,12 +449,14 @@ __all__ = [
     "DEFAULT_BOB_BIN",
     "DISPATCH_KEYS",
     "ENFORCEMENT_KEYS",
+    "GATEWAY_KEYS",
     "KNOWN_KEYS",
     "MODES_KEYS",
     "RESEARCH_KEYS",
     "BobSaseConfig",
     "DispatchConfig",
     "EnforcementConfig",
+    "GatewayConfig",
     "ModesConfig",
     "ResearchConfig",
     "load_config",

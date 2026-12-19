@@ -55,6 +55,10 @@ bob_sase:
   # and registers the canonical report directly without a separate linker.
   research:
     linker: false
+  # Sparse Agent Note `gate_id` (the pending SASE notification ID). Off
+  # matches epic 4 byte for byte: harvest never passes `--gate-id`.
+  gateway:
+    gate_id: false
 
 # The `#agent` dispatch tick, an axe routine for athena only. Its job ships
 # disabled: enabling it (and bob_sase.dispatch.enabled) is a rollout step.

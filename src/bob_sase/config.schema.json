@@ -80,6 +80,18 @@
           "properties": {
             "linker": {"type": "boolean", "description": "Enable a separate linker agent for research reports.", "default": false}
           }
+        },
+        "gateway": {
+          "type": "object",
+          "description": "Controls publishing a pending SASE notification ID on Agent Notes.",
+          "additionalProperties": false,
+          "properties": {
+            "gate_id": {
+              "type": "boolean",
+              "description": "Publish the pending notification ID on needs_you Agent Notes.",
+              "default": false
+            }
+          }
         }
       }
     }

@@ -797,3 +797,44 @@ def test_dispatch_update_can_clear_progress_and_report_artifact(
     (argv,) = fake_bob.argvs()
     assert argv[argv.index("--progress") + 1] == ""
     assert argv[argv.index("--report-artifact") + 1] == ""
+
+
+def test_dispatch_update_passes_gate_id(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
+    _client().dispatch_update(
+        agent="sase-q1",
+        request=CLAIM_REQUEST,
+        state="needs_you",
+        gate_id="n-bob-launch-sase-q1",
+    )
+    (argv,) = fake_bob.argvs()
+    assert argv[argv.index("--gate-id") + 1] == "n-bob-launch-sase-q1"
+
+
+def test_dispatch_update_can_clear_gate_id(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
+    _client().dispatch_update(
+        agent="sase-q1",
+        request=CLAIM_REQUEST,
+        state="running",
+        gate_id="",
+    )
+    (argv,) = fake_bob.argvs()
+    assert argv[argv.index("--gate-id") + 1] == ""
+
+
+def test_dispatch_update_omits_gate_id_when_unset(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
+    _client().dispatch_update(agent="sase-q1", request=CLAIM_REQUEST, state="running")
+    (argv,) = fake_bob.argvs()
+    assert "--gate-id" not in argv
+
+
+def test_agents_update_help_reads_the_flag(fake_bob: FakeBob) -> None:
+    fake_bob.respond(
+        ["agents", "update", "--help"],
+        stdout="Usage: bob agents update [OPTIONS]\n\n      --gate-id <GATE_ID>\n",
+    )
+    help_text = _client().agents_update_help()
+    assert help_text is not None and "--gate-id" in help_text
+    assert fake_bob.argvs() == [["agents", "update", "--help"]]

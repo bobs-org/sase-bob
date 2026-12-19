@@ -166,10 +166,12 @@ def test_agent_note_empty_strings_read_as_null() -> None:
     data["summary"] = ""
     data["progress"] = ""
     data["report_artifact"] = ""
+    data["gate_id"] = ""
     note = AgentNote.from_json(data)
     assert note.summary is None
     assert note.progress is None
     assert note.report_artifact is None
+    assert note.gate_id is None
 
 
 def test_agent_note_parses_progress_and_report_artifact() -> None:
@@ -177,14 +179,17 @@ def test_agent_note_parses_progress_and_report_artifact() -> None:
     base = AgentNote.from_json(data)
     assert base.progress is None
     assert base.report_artifact is None
+    assert base.gate_id is None
     enriched = dict(
         data,
         progress="2/4",
         report_artifact="file:explicit:99ab",
+        gate_id="n-bob-launch-sase-1",
     )
     note = AgentNote.from_json(enriched)
     assert note.progress == "2/4"
     assert note.report_artifact == "file:explicit:99ab"
+    assert note.gate_id == "n-bob-launch-sase-1"
 
 
 def test_bind_and_update_results() -> None:

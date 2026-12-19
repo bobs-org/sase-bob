@@ -760,6 +760,37 @@ def test_sase_host_completion_unknown_on_lookup_failure(
     )
 
 
+def test_copy_host_completion_reads_pending_gate_fields() -> None:
+    from bob_sase.sase_api import HostCompletionRecord, _copy_host_completion
+
+    class New:
+        verdict = "needs_you"
+        waiting = True
+        pending_gate_id = "g-1"
+        pending_notification_id = "n-bob-1"
+
+    found = _copy_host_completion(New(), New)
+    assert found == HostCompletionRecord(
+        verdict="needs_you",
+        waiting=True,
+        pending_gate_id="g-1",
+        pending_notification_id="n-bob-1",
+    )
+
+
+def test_copy_host_completion_tolerates_older_sase_without_pending_fields() -> None:
+    from bob_sase.sase_api import HostCompletionRecord, _copy_host_completion
+
+    class Old:
+        verdict = "settled"
+        waiting = False
+
+    found = _copy_host_completion(Old(), Old)
+    assert found == HostCompletionRecord(verdict="settled")
+    assert found.pending_gate_id is None
+    assert found.pending_notification_id is None
+
+
 def test_named_agent_waiting_sees_pending_question_json(tmp_path: Path) -> None:
     from bob_sase.sase_api import PENDING_QUESTION_FILE, NamedAgentRecord
 

@@ -37,6 +37,8 @@ bob_sase:
   modes:
     plan: false # #agent_plan; requires enforcement and delegated-close support
     research: false # #agent_research; requires enforcement and research APIs
+  gateway:
+    gate_id: false # sparse Agent Note gate_id; harvest ignores it when off
 ```
 
 | Key                            | Type                | Meaning                                                                    |
@@ -54,6 +56,7 @@ bob_sase:
 | `enforcement.enabled`          | `true` / `false`    | the return contract; off keeps epic 2's spec, prompt, and harvest mapping  |
 | `modes.plan`                   | `true` / `false`    | allow `#agent_plan`; requires enforcement and delegated-parent-close support |
 | `modes.research`               | `true` / `false`    | allow `#agent_research`; requires enforcement and research APIs             |
+| `gateway.gate_id`              | `true` / `false`    | publish the pending SASE notification ID on `needs_you` notes               |
 
 A bad value never crashes anything: that one key keeps its default and
 `sase bob doctor` names the problem. An unknown key under `dispatch:` is reported with
@@ -504,9 +507,17 @@ The last tick's counts-only summary is stored in ledger `meta` (`last_tick`; no 
 bump). `sase bob dispatch status` prints intake, the trip, today's New York-day budget,
 counts by ledger state, and that last tick. `sase bob doctor` adds
 `dispatch.ledger`, `dispatch.trip`, `dispatch.intake`, `dispatch.routine`,
-`dispatch.writer`, and `enforcement.sase` checks. `enforcement.sase` is an error when
-enforcement is on but this sase lacks `sase bead return` or
-`sase.agent.host_completion`.
+`dispatch.writer`, `enforcement.sase`, and `gateway.gate_id` checks.
+`enforcement.sase` is an error when enforcement is on but this sase lacks
+`sase bead return` or `sase.agent.host_completion`. `gateway.gate_id` is `ok` / off
+when the switch is disabled; when it is on, doctor checks that Bob ships `--gate-id`
+and that `HostCompletion.pending_notification_id` is available.
+
+When `bob_sase.gateway.gate_id` is on and both capabilities hold, harvest and the
+launch gate write the single unambiguous pending SASE notification ID on `needs_you`
+notes and clear it on every other state. Missing capabilities, an invalid ID, or more
+than one distinct pending ID fail closed: `--gate-id` is omitted, or an empty string
+clears a previous value. Credentials, gateway URLs, and gate options never go on notes.
 
 ### Plan requests
 

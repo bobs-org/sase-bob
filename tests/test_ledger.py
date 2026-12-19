@@ -150,7 +150,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 6
+    assert ledger.schema_version == SCHEMA_VERSION == 7
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -265,7 +265,7 @@ def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> Non
     assert "grant_state" not in names and "granted_at" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 6
+    assert ledger.schema_version == SCHEMA_VERSION == 7
     assert ledger.launch_authority() == "gate"
     assert ledger.launch_decisions_enabled()
     conn = _raw(ledger)
@@ -285,7 +285,7 @@ def test_v5_adds_redo_change_id_defaulting_to_null(tmp_path: Path) -> None:
     assert "redo_change_id" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 6
+    assert ledger.schema_version == SCHEMA_VERSION == 7
     conn = _raw(ledger)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
     assert "redo_change_id" in columns
@@ -332,13 +332,15 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 6
+    assert ledger.schema_version == SCHEMA_VERSION == 7
     migrated = ledger.request("req-v5")
     assert migrated is not None
     assert migrated.mode == "direct"
     assert migrated.lead_agent is None
     assert migrated.note_progress is None
     assert migrated.report_artifact is None
+    assert migrated.gate_notification_id is None
+    assert migrated.note_gate_id is None
 
     # Reserve research mode, annotate v6 columns, and verify redo preserves mode.
     obs = ledger.observe(
@@ -389,6 +391,57 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     assert redo.request.generation == 2
     assert redo.request.lead_agent is None
     assert redo.request.report_artifact is None
+    ledger.close()
+
+
+def test_v7_migrates_v6_rows_with_null_gate_id_columns(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:6])
+    assert schema_version(conn) == 6
+    names = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+    assert not {"gate_notification_id", "note_gate_id"} & names
+    at = "2026-12-15T17:00:00.000000+00:00"
+    conn.execute(
+        "INSERT INTO requests (request_id, digest12, anchor, generation, block_id, "
+        "residence, intent_digest, project_key, project_name, visibility, "
+        "fingerprint, budget_day, state, created_at, state_since, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "req-v6",
+            "f" * 12,
+            "bob.md#^old",
+            1,
+            "old",
+            "bob.md",
+            "intent-v6",
+            "gh_bobs-org__bob-cli",
+            "bob-cli",
+            "private",
+            "fp-v6",
+            "2026-12-15",
+            "claimed",
+            at,
+            at,
+            at,
+        ),
+    )
+    conn.close()
+
+    ledger = Ledger.connect(path)
+    assert ledger.schema_version == SCHEMA_VERSION == 7
+    migrated = ledger.request("req-v6")
+    assert migrated is not None
+    assert migrated.gate_notification_id is None
+    assert migrated.note_gate_id is None
+    annotated = ledger.annotate(
+        migrated.request_id,
+        expect=S.CLAIMED,
+        gate_notification_id="n-bob-launch-bob-cli-1",
+        note_gate_id="n-bob-launch-bob-cli-1",
+    )
+    assert annotated.gate_notification_id == "n-bob-launch-bob-cli-1"
+    assert annotated.note_gate_id == "n-bob-launch-bob-cli-1"
     ledger.close()
 
 

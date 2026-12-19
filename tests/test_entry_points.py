@@ -144,6 +144,7 @@ def test_installed_sase_merges_the_plugin_defaults(tmp_path: Path) -> None:
         "enforcement": {"enabled": False},
         "modes": {"plan": False, "research": False},
         "research": {"linker": False},
+        "gateway": {"gate_id": False},
         "issues": [],
     }
 

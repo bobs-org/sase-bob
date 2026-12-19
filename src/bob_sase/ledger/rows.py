@@ -232,6 +232,10 @@ class Request:
     note_progress: str | None = None
     #: Canonical ``file:explicit:<id>`` report artifact written on review (v6).
     report_artifact: str | None = None
+    #: SASE notification ID of the current launch gate (schema v7).
+    gate_notification_id: str | None = None
+    #: Sparse ``gate_id`` last written on the agent note (schema v7).
+    note_gate_id: str | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -309,6 +313,8 @@ class Request:
             lead_agent=_maybe_column(row, "lead_agent"),
             note_progress=_maybe_column(row, "note_progress"),
             report_artifact=_maybe_column(row, "report_artifact"),
+            gate_notification_id=_maybe_column(row, "gate_notification_id"),
+            note_gate_id=_maybe_column(row, "note_gate_id"),
         )
 
 

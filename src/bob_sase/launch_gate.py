@@ -62,6 +62,11 @@ from typing import Any, Final, Literal, Protocol
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import GONE_CODES, DispatchBob
 from bob_sase.errors import BobCommandError
+from bob_sase.gateway import (
+    GatewaySupport,
+    detect_gateway_support,
+    resolve_pending_gate_id,
+)
 from bob_sase.intake import (
     CHANGED,
     UNREVIEWED_STATES,
@@ -167,7 +172,13 @@ class GateBob(DispatchBob, Protocol):
     """The ``bob`` verbs the launch gate calls."""
 
     def dispatch_update(
-        self, *, agent: str, request: str, state: str, reason: str | None = None
+        self,
+        *,
+        agent: str,
+        request: str,
+        state: str,
+        reason: str | None = None,
+        gate_id: str | None = None,
     ) -> UpdateResult: ...
 
 
@@ -341,6 +352,7 @@ class LaunchDesk:
         launcher: Launcher,
         admission: Admission | None = None,
         skip_grants: bool = False,
+        gateway_support: GatewaySupport | None = None,
     ) -> None:
         self.ledger = ledger
         self.bob = bob
@@ -351,6 +363,7 @@ class LaunchDesk:
         self.launcher = launcher
         self.admission = admission
         self.skip_grants = skip_grants
+        self.gateway_support = gateway_support
         self.counts: Counter[str] = Counter()
         self._unreviewed: int | None = None
         self._note_states: dict[str, str] | None = None
@@ -615,23 +628,35 @@ class LaunchDesk:
     def _stage(
         self, gate_id: str, members: Sequence[tuple[Request, GateMember]]
     ) -> None:
+        ids: list[str] = []
         for request, _ in members:
             self.ledger.stage_gate(
                 request.request_id, expect=request.state, gate_request_id=gate_id
             )
+            ids.append(request.request_id)
             if request.state is S.CLAIMED:
                 self.counts["gated"] += 1
             else:
                 self.counts["restaged"] += 1
-        self._create(gate_id, [member for _, member in members])
+        notification_id = self._create(gate_id, [member for _, member in members])
+        if notification_id is None:
+            return
+        stored = notification_id or None
+        for rid in ids:
+            found = self.ledger.request(rid)
+            if found is None:
+                continue
+            self.ledger.annotate(rid, expect=found.state, gate_notification_id=stored)
 
-    def _create(self, gate_id: str, members: Sequence[GateMember]) -> None:
+    def _create(self, gate_id: str, members: Sequence[GateMember]) -> str | None:
         try:
             spec = gate_spec(gate_id, members, command_script=self.gates.command_script)
-            self.gates.create(spec)
+            ref = self.gates.create(spec)
         except SaseApiError:
             # Recorded as gated already: the next tick creates the missing gate.
             self.counts["deferred"] += 1
+            return None
+        return getattr(ref, "notification_id", None) or ""
 
     def _member(self, request: Request) -> GateMember | None:
         """The gate's view of a request, from its bead; holds a lost bead."""
@@ -739,9 +764,14 @@ class LaunchDesk:
                 continue
             if self._note_dropped(request):
                 continue
-            if desired == (request.note_state, request.note_reason):
+            state, reason = desired
+            gate_id = self._resolved_gate_id(request, state)
+            extra = gate_id is not None and (gate_id or None) != (
+                request.note_gate_id or None
+            )
+            if desired == (request.note_state, request.note_reason) and not extra:
                 continue
-            self._write_note(request, *desired)
+            self._write_note(request, state, reason, gate_id=gate_id)
 
     def _note_dropped(self, request: Request) -> bool:
         """Whether the current card state is a Drop that reactions must see."""
@@ -760,9 +790,41 @@ class LaunchDesk:
             self._note_states = None
         return self._note_states is not None
 
-    def _write_note(self, request: Request, state: str, reason: str | None) -> None:
+    def _publish_gate_id(self) -> bool:
+        if not self.config.gateway.gate_id:
+            return False
+        if self.gateway_support is None:
+            self.gateway_support = detect_gateway_support(self.bob)
+        return self.gateway_support.ready
+
+    def _resolved_gate_id(self, request: Request, state: str) -> str | None:
+        if not self._publish_gate_id():
+            return None
+        return resolve_pending_gate_id(
+            state=state,
+            launch_notification_id=request.gate_notification_id,
+        )
+
+    def _write_note(
+        self,
+        request: Request,
+        state: str,
+        reason: str | None,
+        *,
+        gate_id: str | None = None,
+    ) -> None:
         assert request.bead_id is not None
+        kwargs: dict[str, object] = {
+            "agent": request.bead_id,
+            "request": request.request_id,
+            "state": state,
+            "reason": reason,
+        }
+        if gate_id is not None:
+            kwargs["gate_id"] = gate_id
         try:
+            self.bob.dispatch_update(**kwargs)  # type: ignore[arg-type]
+        except TypeError:
             self.bob.dispatch_update(
                 agent=request.bead_id,
                 request=request.request_id,
@@ -784,11 +846,16 @@ class LaunchDesk:
             else:
                 self.counts["deferred"] += 1
             return
+        annotations: dict[str, object] = {
+            "note_state": state,
+            "note_reason": reason,
+        }
+        if gate_id is not None:
+            annotations["note_gate_id"] = gate_id or None
         self.ledger.annotate(
             request.request_id,
             expect=request.state,
-            note_state=state,
-            note_reason=reason,
+            **annotations,
         )
         self.counts["notes"] += 1
 
@@ -1158,6 +1225,7 @@ def run_gates(
     launcher: Launcher,
     admission: Admission | None = None,
     skip_grants: bool = False,
+    gateway_support: GatewaySupport | None = None,
 ) -> dict[str, int]:
     """One tick's launch-gate pass; counts only."""
     desk = LaunchDesk(
@@ -1170,6 +1238,7 @@ def run_gates(
         launcher=launcher,
         admission=admission,
         skip_grants=skip_grants,
+        gateway_support=gateway_support,
     )
     return dict(desk.run_stage())
 

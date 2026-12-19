@@ -72,6 +72,8 @@ ANNOTATIONS: Final = frozenset(
         "lead_agent",
         "note_progress",
         "report_artifact",
+        "gate_notification_id",
+        "note_gate_id",
     }
 )
 #: Which path may launch a request. ``gate`` until the handoff phase commits

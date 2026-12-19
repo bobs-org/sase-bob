@@ -436,6 +436,8 @@ class AgentNote:
     #: report artifact ref (``file:explicit:<id>``), absent on older bob builds.
     progress: str | None = None
     report_artifact: str | None = None
+    #: Sparse pending SASE notification ID on ``needs_you`` notes.
+    gate_id: str | None = None
 
     @property
     def is_active(self) -> bool:
@@ -492,6 +494,7 @@ class AgentNote:
             change_request=change,
             progress=_opt_str(data, "progress", context),
             report_artifact=_opt_str(data, "report_artifact", context),
+            gate_id=_opt_str(data, "gate_id", context),
         )
 
 

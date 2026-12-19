@@ -898,6 +898,8 @@ class HostCompletionRecord:
     ended_at: float | None = None
     latest_turn: str | None = None
     waiting: bool = False
+    pending_gate_id: str | None = None
+    pending_notification_id: str | None = None
 
 
 class HostCompletionLookup(Protocol):
@@ -928,6 +930,10 @@ def _copy_host_completion(
         ),
         latest_turn=_optional_text(getattr(found, "latest_turn", None)),
         waiting=getattr(found, "waiting", False) is True,
+        pending_gate_id=_optional_text(getattr(found, "pending_gate_id", None)),
+        pending_notification_id=_optional_text(
+            getattr(found, "pending_notification_id", None)
+        ),
     )
 
 

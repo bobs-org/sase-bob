@@ -177,6 +177,14 @@ _V6: Final = (
     "ALTER TABLE requests ADD COLUMN report_artifact TEXT",
 )
 
+#: v7 (gateway.gate_id): the launch gate's SASE notification ID and the
+#: Agent Note ``gate_id`` last written, so skip-write and harvest can
+#: publish or clear one pending notification without restaging.
+_V7: Final = (
+    "ALTER TABLE requests ADD COLUMN gate_notification_id TEXT",
+    "ALTER TABLE requests ADD COLUMN note_gate_id TEXT",
+)
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     (1, _V1),
     (2, _V2),
@@ -184,6 +192,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (4, _V4),
     (5, _V5),
     (6, _V6),
+    (7, _V7),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 

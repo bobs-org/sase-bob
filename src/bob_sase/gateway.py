@@ -1,0 +1,119 @@
+"""Capability probes and pending-notification-ID resolution for Agent Notes.
+
+``bob_sase.gateway.gate_id`` ships off. When it is on, harvest and the launch
+gate publish one opaque SASE notification ID on ``needs_you`` notes (and clear
+it on every other state) only when both Bob and sase can honour the contract.
+Missing capabilities, an ambiguous set of pending IDs, or a value that is not
+an opaque notification ID fail closed: the ``--gate-id`` flag is omitted, or
+an empty string is passed so a previous value clears.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Final
+
+from bob_sase.sase_api import HostCompletionRecord
+
+#: Opaque SASE notification IDs the Agent Note ``gate_id`` key may hold.
+_NOTIFICATION_ID: Final = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+@dataclass(frozen=True)
+class GatewaySupport:
+    """Whether Bob and sase can publish a pending notification ID."""
+
+    bob_gate_id: bool
+    pending_gate: bool
+
+    @property
+    def ready(self) -> bool:
+        return self.bob_gate_id and self.pending_gate
+
+
+def opaque_notification_id(value: str | None) -> str:
+    """Return ``value`` when it is an opaque notification ID, else ``""``."""
+    if not value or not _NOTIFICATION_ID.fullmatch(value):
+        return ""
+    return value
+
+
+def resolve_pending_gate_id(
+    *,
+    state: str,
+    completion: HostCompletionRecord | None = None,
+    launch_notification_id: str | None = None,
+    unique_ids: Sequence[str] | None = None,
+) -> str:
+    """The ``gate_id`` to pass for one Agent Note write.
+
+    Non-``needs_you`` states always clear. When ``unique_ids`` is provided
+    (child-epic phases, research clan members), a single remaining opaque ID
+    is published and any other count fails closed. Otherwise the completion's
+    ``pending_notification_id`` wins, then the launch-gate notification ID.
+    """
+    if state != "needs_you":
+        return ""
+    if unique_ids is not None:
+        ids = tuple(
+            dict.fromkeys(opaque_notification_id(item) for item in unique_ids if item)
+        )
+        ids = tuple(item for item in ids if item)
+        return ids[0] if len(ids) == 1 else ""
+    pending = ""
+    if completion is not None:
+        pending = opaque_notification_id(
+            getattr(completion, "pending_notification_id", None)
+        )
+    if pending:
+        return pending
+    return opaque_notification_id(launch_notification_id)
+
+
+def bob_supports_gate_id(bob: object | None) -> bool:
+    """True when ``bob agents update --help`` lists ``--gate-id``."""
+    if bob is None:
+        return False
+    help_fn = getattr(bob, "agents_update_help", None)
+    if not callable(help_fn):
+        return False
+    try:
+        text = help_fn()
+    except Exception:
+        return False
+    return isinstance(text, str) and "--gate-id" in text
+
+
+def sase_supports_pending_gate() -> bool:
+    """True when installed ``HostCompletion`` carries pending-gate fields."""
+    try:
+        from sase.agent.host_completion import HostCompletion
+    except ImportError:
+        return False
+    fields = getattr(HostCompletion, "__dataclass_fields__", {})
+    return "pending_notification_id" in fields
+
+
+def detect_gateway_support(
+    bob: object | None = None,
+    *,
+    has_bob_gate_id: Callable[[], bool] | None = None,
+    has_pending_gate: Callable[[], bool] | None = None,
+) -> GatewaySupport:
+    """Feature-detect Bob ``--gate-id`` and sase pending-gate identity."""
+    return GatewaySupport(
+        bob_gate_id=(has_bob_gate_id or (lambda: bob_supports_gate_id(bob)))(),
+        pending_gate=(has_pending_gate or sase_supports_pending_gate)(),
+    )
+
+
+__all__ = [
+    "GatewaySupport",
+    "bob_supports_gate_id",
+    "detect_gateway_support",
+    "opaque_notification_id",
+    "resolve_pending_gate_id",
+    "sase_supports_pending_gate",
+]

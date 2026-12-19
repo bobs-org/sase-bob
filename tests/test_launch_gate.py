@@ -14,6 +14,7 @@ import pytest
 from bob_sase import launch_gate
 from bob_sase.config import BobSaseConfig, parse_config
 from bob_sase.draft import run_claim, run_draft
+from bob_sase.gateway import GatewaySupport
 from bob_sase.intake import CHANGED, NotWriterError, run_intake
 from bob_sase.launch_gate import (
     DAILY_CAP,
@@ -94,6 +95,7 @@ class Harness:
         self.launcher = FakeLauncher()
         self.admission = FakeAdmission()
         self.directory = Directory()
+        self.gateway_support = GatewaySupport(bob_gate_id=True, pending_gate=True)
         self.block: dict[str, Any] = {
             "dispatch_ok": ["bob-cli", "sase"],
             "dispatch": {"enabled": True, "settle_seconds": 60},
@@ -114,6 +116,7 @@ class Harness:
             gates=self.gates,
             launcher=self.launcher,
             admission=self.admission,
+            gateway_support=self.gateway_support,
         )
 
     def intake(self, *, advance: float = 60) -> None:
@@ -159,6 +162,7 @@ class Harness:
                 gates=self.gates,
                 launcher=self.launcher,
                 admission=self.admission,
+                gateway_support=self.gateway_support,
             )
         )
 
@@ -924,3 +928,48 @@ def test_outputs_carry_no_vault_text(h: Harness) -> None:
     assert "SECRET" not in json.dumps(outcome.to_json())
     dump = "\n".join(str(tuple(row)) for row in h.ledger._conn.iterdump())
     assert "SECRET" not in dump
+
+
+# --------------------------------------------------------------------------- #
+# Gateway gate_id on launch-gate notes
+# --------------------------------------------------------------------------- #
+
+
+def test_launch_gate_omits_gate_id_when_gateway_is_off(h: Harness) -> None:
+    (request,) = h.gated("Water the plants")
+    assert request.gate_notification_id == f"n-{request.gate_request_id}"
+    assert h.vault.note(request.bead_id) == ("needs_you", "launch")
+    assert "gate_id" not in h.vault.claims[request.bead_id]
+
+
+def test_launch_gate_publishes_notification_id_when_gateway_is_on(h: Harness) -> None:
+    h.block["gateway"] = {"gate_id": True}
+    (request,) = h.gated("Water the plants")
+    expected = f"n-{request.gate_request_id}"
+    assert request.gate_notification_id == expected
+    assert h.vault.note(request.bead_id) == ("needs_you", "launch")
+    assert h.vault.claims[request.bead_id]["gate_id"] == expected
+    assert request.note_gate_id == expected
+    h.vault.calls.clear()
+    assert h.gates_stage() == Counter()
+    assert h.vault.calls == [("list",)]
+
+
+def test_launch_gate_clears_gate_id_when_leaving_needs_you(h: Harness) -> None:
+    h.block["gateway"] = {"gate_id": True}
+    h.gated("Water the plants")
+    assert h.vault.claims["bob-cli-1"]["gate_id"] == f"n-{GATE}"
+    outcome = h.answer("launch")
+    assert outcome == GateOutcome("ok", "launched 1")
+    assert h.vault.note("bob-cli-1") == ("queued", "")
+    assert "gate_id" not in h.vault.claims["bob-cli-1"]
+    assert h.request().note_gate_id is None
+
+
+def test_launch_gate_omits_gate_id_when_capabilities_are_missing(h: Harness) -> None:
+    h.block["gateway"] = {"gate_id": True}
+    h.gateway_support = GatewaySupport(bob_gate_id=False, pending_gate=False)
+    (request,) = h.gated("Water the plants")
+    assert request.gate_notification_id == f"n-{request.gate_request_id}"
+    assert h.vault.note(request.bead_id) == ("needs_you", "launch")
+    assert "gate_id" not in h.vault.claims[request.bead_id]

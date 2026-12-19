@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -21,6 +22,7 @@ from bob_sase.enforcement import (
     PlanSupport,
     ResearchSupport,
 )
+from bob_sase.gateway import GatewaySupport
 from bob_sase.harvest import (
     LAST_TICK_KEY,
     PAUSED,
@@ -64,6 +66,7 @@ PRIVATE = StoreVisibility("o/r", "private", "gh")
 READY = EnforcementSupport(bead_return=True, host_completion=True)
 PLAN_READY = PlanSupport(delegated_parent_close=True)
 RESEARCH_READY = ResearchSupport(lookup_clan=True, lookup_report=True)
+GATEWAY_READY = GatewaySupport(bob_gate_id=True, pending_gate=True)
 DONE_RETURN = BeadReturnFacts(
     outcome="done",
     summary="Pictures copy into img/",
@@ -124,6 +127,7 @@ class Harness:
         self.support = READY
         self.plan_support = PLAN_READY
         self.research_support = RESEARCH_READY
+        self.gateway_support = GATEWAY_READY
         self.directory = Directory()
         self.block: dict[str, Any] = {
             "dispatch_ok": ["bob-cli", "sase"],
@@ -220,6 +224,7 @@ class Harness:
                 support=self.support,
                 research_support=self.research_support,
                 plan_support=self.plan_support,
+                gateway_support=self.gateway_support,
                 admission=self.admission,
                 directory=self.directory,
                 launcher=self.launcher,
@@ -1233,11 +1238,12 @@ def _launch_research(
     h.block["modes"] = {"research": True}
     if linker:
         h.block["research"] = {"linker": True}
-    h.intake(advance=0)
-    h.vault.add("bob.md", tagged(title, mode="agent_research"))
-    h.intake()
-    h.intake()
-    h.draft_and_claim()
+    with patch("bob_sase.enforcement.detect_research_swarm_macro", return_value=True):
+        h.intake(advance=0)
+        h.vault.add("bob.md", tagged(title, mode="agent_research"))
+        h.intake()
+        h.intake()
+        h.draft_and_claim()
     req = h.ledger.requests(S.CLAIMED)[0]
     req = h.to_launching(req, acked=True)
     assert req.bead_id is not None
@@ -1565,3 +1571,232 @@ def test_research_harvest_grant_proof_and_declined_via_tick(
         admission=h.admission,
     )
     assert result.outcome in {"ok", "no_op"}
+
+
+# --------------------------------------------------------------------------- #
+# Gateway gate_id harvest
+# --------------------------------------------------------------------------- #
+
+
+def test_harvest_omits_gate_id_when_gateway_is_off(h: Harness) -> None:
+    req = _enforced(h)
+    h.host_completion.seed(
+        req.bead_id, "needs_you", pending_notification_id="n-direct-1"
+    )
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("needs_you", WAITING_REASON)
+    assert "gate_id" not in h.vault.claims[req.bead_id]
+
+
+def test_harvest_publishes_direct_pending_notification_id(h: Harness) -> None:
+    h.block["gateway"] = {"gate_id": True}
+    req = _enforced(h)
+    h.host_completion.seed(
+        req.bead_id, "needs_you", pending_notification_id="n-direct-1"
+    )
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("needs_you", WAITING_REASON)
+    assert h.vault.claims[req.bead_id]["gate_id"] == "n-direct-1"
+    assert h.request(req.bead_id).note_gate_id == "n-direct-1"
+
+
+def test_harvest_clears_gate_id_when_leaving_needs_you(h: Harness) -> None:
+    h.block["gateway"] = {"gate_id": True}
+    req = _enforced(h)
+    h.host_completion.seed(
+        req.bead_id, "needs_you", pending_notification_id="n-direct-1"
+    )
+    h.harvest()
+    assert h.vault.claims[req.bead_id]["gate_id"] == "n-direct-1"
+
+    h.host_completion.seed(req.bead_id, "running", host="athena")
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("running", "")
+    assert "gate_id" not in h.vault.claims[req.bead_id]
+    assert h.request(req.bead_id).note_gate_id is None
+
+    h.beads.close_done(req.bead_id, return_record=DONE_RETURN)
+    h.host_completion.seed(req.bead_id, "settled", outcome="completed")
+    h.harvest()
+    assert h.vault.note(req.bead_id)[0] == "review"
+    assert "gate_id" not in h.vault.claims[req.bead_id]
+
+
+def test_harvest_clears_gate_id_on_failed(h: Harness) -> None:
+    h.block["gateway"] = {"gate_id": True}
+    req = _enforced(h)
+    h.host_completion.seed(
+        req.bead_id, "needs_you", pending_notification_id="n-direct-1"
+    )
+    h.harvest()
+    h.host_completion.seed(req.bead_id, "failed", outcome="timeout")
+    h.harvest()
+    assert h.vault.note(req.bead_id)[0] == "failed"
+    assert "gate_id" not in h.vault.claims[req.bead_id]
+
+
+def test_harvest_omits_gate_id_when_capabilities_are_missing(h: Harness) -> None:
+    h.block["gateway"] = {"gate_id": True}
+    h.gateway_support = GatewaySupport(bob_gate_id=False, pending_gate=False)
+    req = _enforced(h)
+    h.host_completion.seed(
+        req.bead_id, "needs_you", pending_notification_id="n-direct-1"
+    )
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("needs_you", WAITING_REASON)
+    assert "gate_id" not in h.vault.claims[req.bead_id]
+
+
+def test_harvest_probes_bob_when_gateway_support_is_not_injected(h: Harness) -> None:
+    h.block["gateway"] = {"gate_id": True}
+    h.gateway_support = None
+    req = _enforced(h)
+    h.host_completion.seed(
+        req.bead_id, "needs_you", pending_notification_id="n-direct-1"
+    )
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("needs_you", WAITING_REASON)
+    assert "gate_id" not in h.vault.claims[req.bead_id]
+
+
+def test_harvest_fails_closed_on_an_invalid_pending_notification_id(h: Harness) -> None:
+    h.block["gateway"] = {"gate_id": True}
+    req = _enforced(h)
+    h.host_completion.seed(
+        req.bead_id, "needs_you", pending_notification_id="https://gateway/n"
+    )
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("needs_you", WAITING_REASON)
+    assert "gate_id" not in h.vault.claims[req.bead_id]
+
+
+def test_harvest_uses_launch_gate_notification_id_when_waiting(
+    h: Harness, tmp_path: Path
+) -> None:
+    h.block["gateway"] = {"gate_id": True}
+    req = h.to_launching(h.claim("Water")[0], acked=True)
+    h.ledger.annotate(
+        req.request_id,
+        expect=S.LAUNCHED,
+        gate_notification_id="n-bob-launch-bob-cli-1",
+    )
+    h.agents.seed(
+        req.bead_id,
+        is_live=True,
+        pending_gate=True,
+        artifacts_dir=_meta(tmp_path / "run"),
+    )
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("needs_you", WAITING_REASON)
+    assert h.vault.claims[req.bead_id]["gate_id"] == "n-bob-launch-bob-cli-1"
+
+
+def test_harvest_publishes_plan_approval_notification_id(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    h.block["gateway"] = {"gate_id": True}
+    h.host_completion.seed(
+        request.bead_id, "needs_you", pending_notification_id="n-plan-gate"
+    )
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "plan approval")
+    assert h.vault.claims[request.bead_id]["gate_id"] == "n-plan-gate"
+
+
+def test_harvest_publishes_unique_plan_phase_notification_id(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    h.block["gateway"] = {"gate_id": True}
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    h.host_completion.seed(phase.id, "needs_you", pending_notification_id="n-phase-1")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert h.vault.claims[request.bead_id]["gate_id"] == "n-phase-1"
+
+
+def test_harvest_publishes_shared_plan_phase_notification_id(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    h.block["gateway"] = {"gate_id": True}
+    epic = _seed_plan_epic(h, request)
+    first = _seed_plan_phase(h, request, epic)
+    second = _seed_plan_phase(h, request, epic, ident="2")
+    h.host_completion.seed(first.id, "needs_you", pending_notification_id="n-shared")
+    h.host_completion.seed(second.id, "needs_you", pending_notification_id="n-shared")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert h.vault.claims[request.bead_id]["gate_id"] == "n-shared"
+
+
+def test_harvest_fails_closed_when_plan_phase_notification_ids_differ(
+    h: Harness,
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    h.block["gateway"] = {"gate_id": True}
+    epic = _seed_plan_epic(h, request)
+    first = _seed_plan_phase(h, request, epic)
+    second = _seed_plan_phase(h, request, epic, ident="2")
+    h.host_completion.seed(first.id, "needs_you", pending_notification_id="n-phase-1")
+    h.host_completion.seed(second.id, "needs_you", pending_notification_id="n-phase-2")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert "gate_id" not in h.vault.claims[request.bead_id]
+
+
+def test_harvest_publishes_unique_research_clan_notification_id(h: Harness) -> None:
+    req, clan, lead = _launch_research(h)
+    h.block["gateway"] = {"gate_id": True}
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=HostCompletionRecord(verdict="unknown", waiting=True),
+        researchers={
+            f"{clan}.cdx": HostCompletionRecord(
+                verdict="needs_you", pending_notification_id="n-researcher"
+            ),
+            f"{clan}.cld": HostCompletionRecord(verdict="running"),
+        },
+    )
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("needs_you", "waiting")
+    assert h.vault.claims[req.bead_id]["gate_id"] == "n-researcher"
+
+
+def test_harvest_fails_closed_when_research_notification_ids_differ(
+    h: Harness,
+) -> None:
+    req, clan, lead = _launch_research(h)
+    h.block["gateway"] = {"gate_id": True}
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=HostCompletionRecord(verdict="unknown", waiting=True),
+        researchers={
+            f"{clan}.cdx": HostCompletionRecord(
+                verdict="needs_you", pending_notification_id="n-a"
+            ),
+            f"{clan}.cld": HostCompletionRecord(
+                verdict="needs_you", pending_notification_id="n-b"
+            ),
+        },
+    )
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("needs_you", "waiting")
+    assert "gate_id" not in h.vault.claims[req.bead_id]
+
+
+def test_harvest_tolerates_older_dispatch_update_without_gate_id(h: Harness) -> None:
+    h.block["gateway"] = {"gate_id": True}
+    req = _enforced(h)
+    h.host_completion.seed(
+        req.bead_id, "needs_you", pending_notification_id="n-direct-1"
+    )
+    original = h.vault.dispatch_update
+
+    def older(**kwargs: object) -> object:
+        if "gate_id" in kwargs:
+            raise TypeError("unexpected keyword argument 'gate_id'")
+        return original(**kwargs)
+
+    h.vault.dispatch_update = older  # type: ignore[method-assign]
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("needs_you", WAITING_REASON)
+    assert "gate_id" not in h.vault.claims[req.bead_id]

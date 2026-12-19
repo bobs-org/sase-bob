@@ -489,6 +489,8 @@ def test_doctor_reports_dispatch_checks(
     assert "✓ dispatch.writer" in out
     assert "✓ enforcement.sase" in out
     assert "enforcement is off" in out
+    assert "✓ gateway.gate_id" in out
+    assert "gate_id harvest is off" in out
 
 
 def test_doctor_errors_when_enforcement_is_on_without_sase(fake_bob: FakeBob) -> None:
@@ -578,6 +580,55 @@ def test_doctor_checks_research_and_plan_mode_prerequisites(
         client=BobClient(),
         support=EnforcementSupport(bead_return=True, host_completion=True),
         research_support=ResearchSupport(lookup_clan=True, lookup_report=True),
+        research_swarm_macro=True,
     )
     ready_check = next(item for item in ready.checks if item.id == "modes.research")
     assert ready_check.status == "ok"
+
+
+def test_doctor_errors_when_gate_id_is_on_without_support(fake_bob: FakeBob) -> None:
+    from bob_sase.bob_client import BobClient
+    from bob_sase.config import parse_config
+    from bob_sase.gateway import GatewaySupport
+    from bob_sase.health import collect
+
+    fake_bob.modern()
+    report = collect(
+        parse_config({"gateway": {"gate_id": True}}, source="test"),
+        client=BobClient(),
+        gateway_support=GatewaySupport(bob_gate_id=False, pending_gate=False),
+    )
+    check = next(item for item in report.checks if item.id == "gateway.gate_id")
+    assert check.status == "error"
+    assert "bob --gate-id" in check.summary
+    assert "HostCompletion.pending_notification_id" in check.summary
+    assert report.worst == "error"
+
+    bob_only = collect(
+        parse_config({"gateway": {"gate_id": True}}, source="test"),
+        client=BobClient(),
+        gateway_support=GatewaySupport(bob_gate_id=False, pending_gate=True),
+    )
+    bob_check = next(item for item in bob_only.checks if item.id == "gateway.gate_id")
+    assert bob_check.status == "error"
+    assert bob_check.summary.endswith("bob --gate-id")
+    assert "HostCompletion.pending_notification_id" not in bob_check.summary
+
+
+def test_doctor_is_ok_when_gate_id_is_on_and_support_is_ready(
+    fake_bob: FakeBob,
+) -> None:
+    from bob_sase.bob_client import BobClient
+    from bob_sase.config import parse_config
+    from bob_sase.gateway import GatewaySupport
+    from bob_sase.health import collect
+
+    fake_bob.modern()
+    report = collect(
+        parse_config({"gateway": {"gate_id": True}}, source="test"),
+        client=BobClient(),
+        gateway_support=GatewaySupport(bob_gate_id=True, pending_gate=True),
+    )
+    check = next(item for item in report.checks if item.id == "gateway.gate_id")
+    assert check.status == "ok"
+    assert "pending_notification_id" in check.summary

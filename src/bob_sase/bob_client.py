@@ -28,6 +28,7 @@ from bob_sase.errors import (
     BobCommandError,
     BobContractError,
     BobNotFoundError,
+    BobSaseError,
     BobSchemaVersionError,
 )
 from bob_sase.models import (
@@ -220,6 +221,16 @@ class BobClient:
         """True when this bob has the ``bob agents`` noun."""
         return self.agents_help() is not None
 
+    def agents_update_help(self) -> str | None:
+        """``bob agents update --help``; ``None`` when the verb is missing."""
+        try:
+            proc = self._run(("agents", "update", "--help"))
+        except BobSaseError:
+            return None
+        if proc.returncode == 0:
+            return proc.stdout
+        return None
+
     # ------------------------------------------------------------------ #
     # Read verbs
     # ------------------------------------------------------------------ #
@@ -405,6 +416,7 @@ class BobClient:
         visibility: str | None = None,
         progress: str | None = None,
         report_artifact: str | None = None,
+        gate_id: str | None = None,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch``: one dispatch-state write.
 
@@ -435,6 +447,7 @@ class BobClient:
             ("--visibility", visibility),
             ("--progress", progress),
             ("--report-artifact", report_artifact),
+            ("--gate-id", gate_id),
         )
         if evidence is None:
             data, version = self._run_json("agents update", args)

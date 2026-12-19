@@ -233,12 +233,17 @@ class FakeVault:
                 "reason",
                 "progress",
                 "report_artifact",
+                "gate_id",
                 "mode",
             ):
                 if note.get(key) is not None:
                     row[key] = note[key]
             agents.append(row)
         return AgentList.from_json({"agents": agents}, 1)
+
+    def agents_update_help(self) -> str | None:
+        """Capability probe: tests inject GatewaySupport instead of probing."""
+        return None
 
     def set_note_state(self, agent: str, state: str, reason: str = "") -> None:
         """Move a claimed note to ``state`` (accept, drop, review, ...)."""
@@ -462,6 +467,7 @@ class FakeVault:
         visibility: str | None = None,
         progress: str | None = None,
         report_artifact: str | None = None,
+        gate_id: str | None = None,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch`` on a claimed note."""
         facts = {
@@ -498,6 +504,8 @@ class FakeVault:
             sparse["progress"] = progress or None
         if report_artifact is not None:
             sparse["report_artifact"] = report_artifact or None
+        if gate_id is not None:
+            sparse["gate_id"] = gate_id or None
         changed = not older and (
             before != (state, reason or "")
             or bool(recorded)
@@ -525,6 +533,8 @@ class FakeVault:
             agent_note["progress"] = note["progress"]
         if note.get("report_artifact") is not None:
             agent_note["report_artifact"] = note["report_artifact"]
+        if note.get("gate_id") is not None:
+            agent_note["gate_id"] = note["gate_id"]
         data: dict[str, Any] = {
             "changed": changed,
             "state": note.get("state", "claimed"),

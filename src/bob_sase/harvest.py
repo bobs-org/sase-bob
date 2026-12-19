@@ -52,6 +52,11 @@ from bob_sase.enforcement import (
     research_lead_name,
 )
 from bob_sase.errors import BobCommandError, BobSaseError
+from bob_sase.gateway import (
+    GatewaySupport,
+    detect_gateway_support,
+    resolve_pending_gate_id,
+)
 from bob_sase.intake import CHANGED, Directory, NotWriterError
 from bob_sase.launch import host_slug, read_agent_meta
 from bob_sase.launch_gate import (
@@ -177,6 +182,7 @@ class HarvestBob(GateBob, Protocol):
         evidence: object | None = None,
         progress: str | None = None,
         report_artifact: str | None = None,
+        gate_id: str | None = None,
     ) -> UpdateResult: ...
 
 
@@ -204,6 +210,7 @@ class Harvest:
     support: EnforcementSupport | None = None
     research_support: ResearchSupport | None = None
     plan_support: PlanSupport | None = None
+    gateway_support: GatewaySupport | None = None
     counts: Counter[str] = field(default_factory=Counter)
     _tripped: bool = False
     _grant_decisions: dict[tuple[str, str], dict[str, object]] | None = None
@@ -902,19 +909,21 @@ class Harvest:
         ]
         land = self._host().lookup(f"{child_epic['id']}.land")
         checks.append(land)
-        if any(item is not None and item.verdict == "needs_you" for item in checks):
+        waiting = [
+            item for item in checks if item is not None and item.verdict == "needs_you"
+        ]
+        if waiting:
             self._write_plan_note(
                 request,
                 "needs_you",
                 "waiting",
                 bead,
-                next(
-                    item
-                    for item in checks
-                    if item is not None and item.verdict == "needs_you"
-                ),
+                waiting[0],
                 lookup,
                 progress=progress,
+                unique_ids=tuple(
+                    item.pending_notification_id or "" for item in waiting
+                ),
             )
             return
 
@@ -994,6 +1003,7 @@ class Harvest:
         *,
         write_return: bool = False,
         progress: str,
+        unique_ids: Sequence[str] | None = None,
     ) -> None:
         if state in REVIEW_NOTES and (
             completion is None
@@ -1031,6 +1041,8 @@ class Harvest:
             verify=returning.verify,
             evidence=returning.evidence,
             progress=progress,
+            completion=completion,
+            unique_ids=unique_ids,
         )
         self.counts["harvested"] += 1
         if state == "failed":
@@ -1093,6 +1105,7 @@ class Harvest:
             summary=returning.summary,
             verify=returning.verify,
             evidence=returning.evidence,
+            completion=completion,
         )
         self.counts["harvested"] += 1
         if mapped.state == "failed":
@@ -1185,6 +1198,18 @@ class Harvest:
         )
         recorded = None if bead is None else bead.return_record
         returning = _return_write(recorded, write=mapped.write_return)
+        unique_ids: tuple[str, ...] | None = None
+        if mapped.state == "needs_you" and clan is not None:
+            members = [
+                *clan.researchers.values(),
+                *(() if clan.lead is None else (clan.lead,)),
+                *(() if clan.linker is None else (clan.linker,)),
+            ]
+            unique_ids = tuple(
+                member.pending_notification_id or ""
+                for member in members
+                if member.verdict == "needs_you"
+            )
         self._write_note(
             request,
             mapped.state,
@@ -1195,6 +1220,7 @@ class Harvest:
             verify=returning.verify,
             evidence=returning.evidence,
             report_artifact=mapped.report_artifact,
+            unique_ids=unique_ids,
         )
         self.counts["harvested"] += 1
         if mapped.state == "failed":
@@ -1215,6 +1241,31 @@ class Harvest:
             self.research_support = detect_research_support()
         return self.research_support.ready
 
+    def _publish_gate_id(self) -> bool:
+        if not self.config.gateway.gate_id:
+            return False
+        if self.gateway_support is None:
+            self.gateway_support = detect_gateway_support(self.bob)
+        return self.gateway_support.ready
+
+    def _resolved_gate_id(
+        self,
+        request: Request,
+        state: str,
+        *,
+        completion: HostCompletionRecord | None = None,
+        unique_ids: Sequence[str] | None = None,
+        publish: bool = True,
+    ) -> str | None:
+        if not publish or not self._publish_gate_id():
+            return None
+        return resolve_pending_gate_id(
+            state=state,
+            completion=completion,
+            launch_notification_id=request.gate_notification_id,
+            unique_ids=unique_ids,
+        )
+
     def _host(self) -> HostCompletionLookup:
         if self.host_completion is None:
             self.host_completion = SaseHostCompletion()
@@ -1234,6 +1285,7 @@ class Harvest:
             state,
             request.note_reason,
             facts={"observed_at": iso(self.ledger.now())},
+            publish_gate=False,
         )
 
     def _write_running(self, request: Request, agent: NamedAgentRecord) -> None:
@@ -1370,6 +1422,9 @@ class Harvest:
         evidence: object | None = None,
         progress: str | None = None,
         report_artifact: str | None = None,
+        completion: HostCompletionRecord | None = None,
+        unique_ids: Sequence[str] | None = None,
+        publish_gate: bool = True,
     ) -> None:
         if request.bead_id is None or not request.has_note:
             return
@@ -1379,11 +1434,23 @@ class Harvest:
         returning = any(
             value is not None for value in (outcome, summary, verify, evidence)
         )
+        gate_id = self._resolved_gate_id(
+            request,
+            state,
+            completion=completion,
+            unique_ids=unique_ids,
+            publish=publish_gate,
+        )
         extra_changed = (
-            progress is not None and (progress or None) != request.note_progress
-        ) or (
-            report_artifact is not None
-            and (report_artifact or None) != request.report_artifact
+            (progress is not None and (progress or None) != request.note_progress)
+            or (
+                report_artifact is not None
+                and (report_artifact or None) != request.report_artifact
+            )
+            or (
+                gate_id is not None
+                and (gate_id or None) != (request.note_gate_id or None)
+            )
         )
         if (
             (state, reason) == (request.note_state, request.note_reason)
@@ -1414,6 +1481,8 @@ class Harvest:
             kwargs["progress"] = progress
         if report_artifact is not None:
             kwargs["report_artifact"] = report_artifact
+        if gate_id is not None:
+            kwargs["gate_id"] = gate_id
         try:
             result = self.bob.dispatch_update(**kwargs)  # type: ignore[arg-type]
         except TypeError:
@@ -1447,6 +1516,8 @@ class Harvest:
             annotations["note_progress"] = progress or None
         if report_artifact is not None:
             annotations["report_artifact"] = report_artifact or None
+        if gate_id is not None:
+            annotations["note_gate_id"] = gate_id or None
         self.ledger.annotate(
             request.request_id,
             expect=request.state,
@@ -1854,6 +1925,7 @@ def run_harvest(
     support: EnforcementSupport | None = None,
     research_support: ResearchSupport | None = None,
     plan_support: PlanSupport | None = None,
+    gateway_support: GatewaySupport | None = None,
     admission: Admission | None = None,
     directory: Directory | None = None,
     launcher: Launcher | None = None,
@@ -1872,6 +1944,7 @@ def run_harvest(
         support=support,
         research_support=research_support,
         plan_support=plan_support,
+        gateway_support=gateway_support,
         admission=admission,
         directory=directory,
         launcher=launcher,
