@@ -348,7 +348,7 @@ def _materialize_turn(
     return {
         "agent_name": agent_name,
         "lookup_target": lookup_target,
-        "artifacts_dir": artifacts,
+        "artifacts_dir": str(artifacts),
         "timestamp": timestamp,
         "verdict": getattr(completion, "verdict", None),
         "outcome": getattr(completion, "outcome", None),

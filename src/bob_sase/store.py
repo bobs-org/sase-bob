@@ -7,9 +7,10 @@ initial note and an ``initial_attachments`` manifest, uploads every byte
 outside any bead lock, and creates the bead once with those attachments.
 
 The dispatch phase connects this preparation to ``Drafter._draft`` and
-``Reactor._draft_redo``; until then the live draft path stays on titles and
-open requirements. Every helper here is side-effect free except the
-explicit ``upload`` and ``create`` steps, so dispatch can:
+``Reactor._draft_redo``. Live first-draft and redo both use
+:func:`~bob_sase.draft.prepare_bead_projection` plus this module. Every
+helper here is side-effect free except the explicit ``upload`` and
+``create`` steps, so dispatch can:
 
 - preflight dedupe and ownership before any side effect (lookup-only),
 - prepare and validate the whole set before uploading any byte,
@@ -373,13 +374,60 @@ def beads_store_fresh(directory: Any, project: Any) -> Any:
     return directory.visibility(project)
 
 
+def _unverifiable_store(exc: BaseException) -> bool:
+    message = str(exc).casefold()
+    return "could not be verified" in message or "visibility is unknown" in message
+
+
+def _map_host_prepare_error(exc: BaseException) -> StoreError:
+    """Classify a SASE prepare failure without leaking vault paths or bytes."""
+    from bob_sase import sase_api
+
+    errors = sase_api.task_image_errors()
+    if isinstance(exc, errors.validation):
+        return StoreError("image_refused", "image validation refused", transient=False)
+    if isinstance(exc, errors.policy):
+        return StoreError("image_refused", "image request refused", transient=False)
+    if isinstance(exc, errors.store):
+        if _unverifiable_store(exc):
+            return StoreError(
+                "store_unknown", "destination visibility is unknown", transient=False
+            )
+        return StoreError("image_refused", "image request refused", transient=False)
+    if isinstance(exc, errors.upload):
+        return StoreError(
+            "upload_incomplete", "image upload incomplete", transient=True
+        )
+    return StoreError(
+        "store_unavailable", "attachment store unavailable", transient=True
+    )
+
+
+def _map_host_upload_error(exc: BaseException) -> StoreError:
+    """Classify a SASE upload failure without leaking vault paths or bytes."""
+    from bob_sase import sase_api
+
+    errors = sase_api.task_image_errors()
+    if isinstance(exc, errors.validation):
+        return StoreError("image_refused", "image validation refused", transient=False)
+    if isinstance(exc, errors.policy):
+        return StoreError("image_refused", "image request refused", transient=False)
+    if isinstance(exc, errors.store):
+        if _unverifiable_store(exc):
+            return StoreError(
+                "store_unknown", "destination visibility is unknown", transient=False
+            )
+        return StoreError("image_refused", "image request refused", transient=False)
+    return StoreError("upload_incomplete", "image upload incomplete", transient=True)
+
+
 @dataclass
 class HostUploader:
     """Synchronous host upload bound to one destination and provenance.
 
     Delegates policy, CAS staging, placement, upload, and remote confirmation
-    to the tested ``sase.bead.attachments.task_import`` adapter. SASE imports
-    stay inside the methods so importing this module never needs sase.
+    to the tested SASE task-image adapter through :mod:`bob_sase.sase_api`.
+    This module never imports ``sase``.
     """
 
     destination_context: Any
@@ -396,7 +444,7 @@ class HostUploader:
     ) -> Mapping[str, Any]:
         from io import BytesIO
 
-        from sase.bead.attachments.task_import import prepare_task_image_import
+        from bob_sase import sase_api
 
         if visibility not in ("public", "private"):
             raise StoreError("image_refused", "image audience refused", transient=False)
@@ -407,24 +455,12 @@ class HostUploader:
             source_path=source_path,
         )
         try:
-            prepared = prepare_task_image_import(
+            prepared = sase_api.prepare_task_image_import(
                 self.destination_context, provenance, BytesIO(data)
             )
         except Exception as exc:
-            rule = getattr(exc, "rule", None)
-            if rule in ("invalid_image", "non_image_media", "unreadable_object"):
-                raise StoreError(
-                    "image_refused", "image validation refused", transient=False
-                ) from exc
-            if getattr(exc, "outcome", None) == "refuse":
-                raise StoreError(
-                    "image_refused", "image request refused", transient=False
-                ) from exc
-            raise StoreError(
-                "store_unavailable",
-                "attachment store unavailable",
-                transient=True,
-            ) from exc
+            mapped = _map_host_prepare_error(exc)
+            raise mapped from exc
         if prepared.visibility != visibility:
             raise StoreError("image_refused", "image audience refused", transient=False)
         wire = dict(prepared.wire)
@@ -432,7 +468,7 @@ class HostUploader:
         return wire
 
     def upload(self, wire: Mapping[str, Any]) -> None:
-        from sase.bead.attachments.task_import import upload_prepared_task_image
+        from bob_sase import sase_api
 
         digest = str(wire.get("sha256", ""))
         prepared = self._prepared.get(digest)
@@ -441,27 +477,20 @@ class HostUploader:
                 "image_refused", "image needs preparation first", transient=False
             )
         try:
-            upload_prepared_task_image(prepared)
+            sase_api.upload_prepared_task_image(prepared)
         except Exception as exc:
-            raise StoreError(
-                "upload_incomplete", "image upload incomplete", transient=True
-            ) from exc
+            mapped = _map_host_upload_error(exc)
+            raise mapped from exc
 
     def verify(self, wire: Mapping[str, Any]) -> bool:
-        from sase.bead.attachments._task_import_stores import confirm_digest_in_store
+        from bob_sase import sase_api
 
         digest = str(wire.get("sha256", ""))
         prepared = self._prepared.get(digest)
         if prepared is None:
             return False
         try:
-            confirm_digest_in_store(
-                prepared.stores[prepared.tier_name],
-                sha256=prepared.sha256,
-                mime_type=prepared.mime_type,
-                layout=prepared.visibility,
-                tier_name=prepared.tier_name,
-            )
+            sase_api.confirm_prepared_task_image(prepared)
         except Exception:
             return False
         return True
@@ -486,8 +515,7 @@ def owner_authorizes_public(config: Any, project: Any) -> bool:
 
 def host_uploader_for(project: Any, config: Any, visibility: str) -> HostUploader:
     """Build the host-mediated image writer for one canonical destination."""
-    from sase.bead.attachments import TaskImageSourceProvenance
-    from sase.config import get_machine_name
+    from bob_sase import sase_api
 
     if visibility not in ("public", "private"):
         raise StoreError("store_unknown", "destination visibility is unknown")
@@ -496,9 +524,9 @@ def host_uploader_for(project: Any, config: Any, visibility: str) -> HostUploade
         raise StoreError(
             "image_refused", "public image publication is not owner-authorized"
         )
-    provenance = TaskImageSourceProvenance(
+    provenance = sase_api.task_image_source_provenance(
         caller="host",
-        writer=get_machine_name() or "",
+        writer=sase_api.machine_name(),
         owner_authorized=authorized,
         destination=cast(Literal["public", "private"], visibility),
     )

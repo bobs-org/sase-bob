@@ -260,7 +260,7 @@ bead's stored description carries everything it needs (nothing relies on a
 - the cleaned snapshot, as quoted data inside one text fence: the title and at most 12
   **open** requirement lines, each at most 240 characters, plus cleaned note context
   in source order. Links are stripped whole, target and alias alike. Image embeds are
-  represented by generated `image-N.png` names; the initial note links to the mirrored
+  represented by generated `image-N.<ext>` names; the initial note links to the mirrored
   attachment. Source paths and raw image bytes never enter bead text or the manifest.
   Met, dropped, or carried requirements, mail, and sibling or child tasks never cross;
 - the return contract. With `enforcement.enabled` off, that is a fenced

@@ -101,7 +101,7 @@ and YAML LSP completion. Override the defaults in `~/.config/sase/sase.yml`:
 ```yaml
 bob_sase:
   bob_bin: bob # the bob executable; a bare name is looked up on PATH
-  public_ok: [] # projects whose public bead stores may receive Bob task text
+  public_ok: [] # public bead stores that may receive sanitized Bob task text, notes, and attached images
   routes: {} # Bob note stem -> SASE project, beating every other signal on that note
   dispatch_ok: [] # projects open for #agent dispatch; empty = none
   private_sources: [] # note stems whose subtree never routes to a 🌐 project
@@ -111,7 +111,10 @@ bob_sase:
 ```
 
 - `public_ok` ships empty, so every public bead store refuses until you allow it
-  (fail closed). Lists in your `sase.yml` replace the default; they do not append.
+  (fail closed). Listing a project authorizes that project's **public** bead
+  store to receive sanitized Bob task text, notes, and attached images;
+  private bead stores keep attachments private even when the project is listed.
+  Lists in your `sase.yml` replace the default; they do not append.
 - The `#agent` dispatch keys ship inert: intake is off and no project is open. See
   [docs/dispatch.md](docs/dispatch.md) for every key, the athena-local dispatch
   ledger, the "Launch <bead>?" gate that is the only launch authority, and the `bob`

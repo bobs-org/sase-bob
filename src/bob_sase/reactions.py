@@ -38,7 +38,7 @@ from bob_sase.draft import (
 )
 from bob_sase.enforcement import research_lead_name
 from bob_sase.errors import BobCommandError, BobImageUnavailableError, BobSaseError
-from bob_sase.intake import DIRECT_MODE, UNREVIEWED_STATES
+from bob_sase.intake import CHANGED, DIRECT_MODE, UNREVIEWED_STATES
 from bob_sase.launch import read_agent_meta
 from bob_sase.launch_gate import journal_rows, lookup_owned_grant, read_admission_status
 from bob_sase.ledger import Ledger, LedgerState, Request
@@ -636,6 +636,9 @@ class Reactor:
             if prepared.wires:
                 current = self._checked_redo_line(made, prior)
                 if current is None:
+                    return False
+                if current.digest != line.digest:
+                    self._hold_redo(made, CHANGED)
                     return False
                 project = next(
                     (

@@ -22,6 +22,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "completion",
         "redo",
         "privacy",
+        "privacy_mirror",
         "sandbox",
         "sandbox-reopen",
         "research",
@@ -58,6 +59,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         git_link.symlink_to(git_bin)
     if mode in {
         "privacy",
+        "privacy_mirror",
         "sandbox",
         "sandbox-reopen",
         "research",
@@ -266,6 +268,18 @@ def main() -> int:
             try:
                 mixed.setup_mixed(enforcement=True)
                 report = run_privacy_proofs(mixed)
+            finally:
+                mixed.close()
+            suite.close()
+            suite = mixed
+        elif mode == "privacy_mirror":
+            from e2e.real_sase_privacy import run_mirror_acceptance_proofs
+            from e2e.real_sase_sandbox import MixedSaseWorld
+
+            mixed = MixedSaseWorld(world, bob_bin)
+            try:
+                mixed.setup_mixed(enforcement=True)
+                report = run_mirror_acceptance_proofs(mixed)
             finally:
                 mixed.close()
             suite.close()

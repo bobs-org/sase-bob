@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import shutil
 import struct
 import subprocess
 import zlib
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -2121,4 +2124,585 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         set_remote_visibility_prober(None)
 
 
-__all__ = ["run_privacy_proofs"]
+_MIRROR_TWO_NOTES = "MIRROR_TWO_NOTES"
+_MIRROR_NOTE_ALPHA = "MIRROR_NOTE_ALPHA"
+_MIRROR_NOTE_BETA = "MIRROR_NOTE_BETA"
+_MIRROR_IMAGE_ONLY = "MIRROR_IMAGE_ONLY"
+_MIRROR_JPEG = "MIRROR_JPEG"
+_MIRROR_MIXED_VIS = "MIRROR_MIXED_VIS"
+_MIRROR_UNKNOWN = "MIRROR_UNKNOWN"
+_MIRROR_REFUSED = "MIRROR_REFUSED"
+_RAW_URL = re.compile(
+    r"https://raw\.githubusercontent\.com/"
+    r"(?P<owner>[^/]+)/(?P<repo>[^/]+)/(?P<branch>[^/]+)/(?P<path>\S+)"
+)
+
+
+def _mirror_slug_map() -> dict[str, str]:
+    from e2e.real_sase_sandbox import BODY_SLUG, SASE_SLUG, SIDECAR_ROLES
+
+    mapping = {
+        BODY_SLUG: "PUBLIC",
+        SASE_SLUG: "PUBLIC",
+        f"{BODY_SLUG}--beads": "PRIVATE",
+        f"{BODY_SLUG}--research": "PRIVATE",
+        f"{BODY_SLUG}--attachments-private": "PRIVATE",
+        f"{SASE_SLUG}--attachments": "PUBLIC",
+    }
+    for role in SIDECAR_ROLES:
+        mapping.setdefault(
+            f"{BODY_SLUG}--{role}",
+            "PRIVATE" if role in {"beads", "research"} else "PUBLIC",
+        )
+        mapping.setdefault(f"{SASE_SLUG}--{role}", "PUBLIC")
+    return mapping
+
+
+def _apply_mirror_visibility(mixed: Any, slug_map: dict[str, str]) -> Path:
+    from e2e.real_sase_routes import _install_mapped_gh_responder
+
+    map_path = _install_mapped_gh_responder(mixed, slug_map)
+    cache = mixed.sase_home / "bob_sase" / "store_visibility.json"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    payload = {
+        "schema_version": 1,
+        "repos": {
+            slug: {"visibility": vis.lower(), "checked_at": now}
+            for slug, vis in slug_map.items()
+        },
+    }
+    cache.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+    return map_path
+
+
+def _set_public_ok(mixed: Any, names: list[str]) -> None:
+    config_path = mixed.home / ".config" / "sase" / "sase.yml"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["bob_sase"]["public_ok"] = list(names)
+    config_path.write_text(json.dumps(config) + "\n", encoding="utf-8")
+    from sase.config.core import clear_config_cache
+
+    clear_config_cache()
+
+
+def _jpeg_bytes() -> bytes:
+    from io import BytesIO
+
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (4, 3), color=(200, 30, 30)).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def _settle_dispatch(mixed: Any, label: str) -> None:
+    first = mixed.tick()
+    mixed.advance(61)
+    second = mixed.tick()
+    if first.errors or second.errors:
+        raise AssertionError(f"{label} tick failed: {first.errors!r} {second.errors!r}")
+
+
+def _request_for_note(mixed: Any, note: Path) -> Any:
+    residence = note.relative_to(mixed.vault).as_posix()
+    matches = [row for row in mixed.requests() if row.residence == residence]
+    if len(matches) != 1:
+        raise AssertionError(
+            f"expected one request for {residence}, got {len(matches)}"
+        )
+    return matches[0]
+
+
+def _bead_for(mixed: Any, project_key: str, request: Any) -> Any:
+    bead_id = str(request.bead_id or "")
+    if not bead_id:
+        raise AssertionError(f"request {request.residence} has no bead")
+    record = mixed.beads.bead(project_key, bead_id)
+    if record is None:
+        raise AssertionError(f"bead {bead_id} is not durable")
+    return record
+
+
+def _beads_with_marker(mixed: Any, project_key: str, marker: str) -> list[Any]:
+    found: list[Any] = []
+    for issue in mixed.beads.issues(project_key):
+        record = mixed.beads.bead(project_key, str(issue.get("id") or ""))
+        if record is not None and marker in record.title:
+            found.append(record)
+    return found
+
+
+def _read_issue(
+    mixed: Any, bead_id: str, project_key: str, cwd: Path
+) -> dict[str, Any]:
+    cli = mixed.cli(
+        "bead",
+        "read",
+        bead_id,
+        "-P",
+        project_key,
+        "-r",
+        "Verify mirrored Bob notes",
+        "--format",
+        "json",
+        cwd=cwd,
+        check=True,
+    )
+    payload = json.loads(cli.stdout)
+    issue = payload.get("issue", payload)
+    if not isinstance(issue, dict):
+        raise AssertionError("bead read omitted issue fields")
+    return issue
+
+
+def _refresh_page(mixed: Any, bead_id: str, cwd: Path, beads_dir: Path) -> str:
+    from sase.bead_pages.paths import bead_page_path
+
+    mixed.cli(
+        "bead",
+        "pages",
+        "refresh",
+        "--write",
+        "--bead",
+        bead_id,
+        cwd=cwd,
+        check=True,
+    )
+    page = Path(beads_dir) / bead_page_path(bead_id)
+    if not page.is_file():
+        raise AssertionError(f"bead page was not written: {page}")
+    return page.read_text(encoding="utf-8")
+
+
+def _wipe_local_cas(root: Path | None = None) -> None:
+    from sase.bead.attachments.store import LocalAttachmentStore
+
+    store = LocalAttachmentStore(root)
+    if store.root.exists():
+        shutil.rmtree(store.root)
+
+
+def _attachment_path_bytes(
+    mixed: Any,
+    bead_id: str,
+    name: str,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+) -> bytes:
+    if env is None:
+        result = mixed.cli(
+            "bead",
+            "attachment",
+            "path",
+            bead_id,
+            name,
+            cwd=cwd,
+            check=True,
+        )
+    else:
+        argv = [
+            mixed.env["SASE_BIN"],
+            "bead",
+            "attachment",
+            "path",
+            bead_id,
+            name,
+        ]
+        result = subprocess.run(
+            argv,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            check=False,
+            timeout=120,
+        )
+        if result.returncode != 0:
+            raise AssertionError(
+                "attachment path failed: "
+                f"{result.stderr.strip() or result.stdout.strip()}"
+            )
+    printed = result.stdout.strip().splitlines()
+    if not printed:
+        raise AssertionError("attachment path printed no view path")
+    path = Path(printed[-1])
+    if not path.is_file():
+        raise AssertionError(f"attachment view is missing: {path}")
+    return path.read_bytes()
+
+
+def _parse_raw_url(text: str) -> dict[str, str]:
+    match = _RAW_URL.search(text)
+    if match is None:
+        raise AssertionError("public bead page omitted a raw GitHub URL")
+    path = match.group("path").rstrip(").]'\"")
+    return {
+        "owner": match.group("owner"),
+        "repo": match.group("repo"),
+        "branch": match.group("branch"),
+        "path": path,
+        "url": (
+            "https://raw.githubusercontent.com/"
+            f"{match.group('owner')}/{match.group('repo')}/"
+            f"{match.group('branch')}/{path}"
+        ),
+    }
+
+
+def _git_show_remote(sidecar: Path, relpath: str) -> bytes:
+    fetched = subprocess.run(
+        ["git", "fetch", "--quiet", "origin", "main"],
+        cwd=sidecar,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    if fetched.returncode != 0:
+        raise AssertionError("attachment remote could not be refreshed")
+    blob = subprocess.run(
+        ["git", "show", f"FETCH_HEAD:{relpath}"],
+        cwd=sidecar,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    if blob.returncode != 0:
+        raise AssertionError(f"remote object {relpath} could not be read")
+    return blob.stdout
+
+
+def run_mirror_acceptance_proofs(mixed: Any) -> dict[str, Any]:
+    """Prove remaining Section 6 note, JPEG, page, mixed-vis, and replay cases."""
+    from sase.bead.sync import refresh_bead_store
+
+    from e2e.real_sase_research import setup_research_sidecars
+    from e2e.real_sase_sandbox import (
+        BODY_DISPLAY,
+        BODY_KEY,
+        SASE_DISPLAY,
+        SASE_KEY,
+        SASE_SLUG,
+    )
+
+    sidecars = setup_research_sidecars(mixed, include_agents=True)
+    _prepare_attachment_sidecars(mixed, sidecars)
+    mixed.image_uploader = None
+    slug_map = _mirror_slug_map()
+    _apply_mirror_visibility(mixed, slug_map)
+    _set_public_ok(mixed, [SASE_DISPLAY, BODY_DISPLAY])
+
+    image_root = mixed.vault / "img"
+    image_root.mkdir(parents=True, exist_ok=True)
+    two_png = _png_bytes((64, 120, 180))
+    only_png = _png_bytes((10, 20, 30))
+    jpeg = _jpeg_bytes()
+    mixed_png = _png_bytes((200, 80, 32))
+    (image_root / "mirror-two.png").write_bytes(two_png)
+    (image_root / "mirror-only.png").write_bytes(only_png)
+    (image_root / "mirror-jpeg.jpg").write_bytes(jpeg)
+    (image_root / "mirror-mixed.png").write_bytes(mixed_png)
+
+    two_note = _write_area_note(
+        mixed,
+        relative="areas/sase-two-notes.md",
+        project_name=SASE_DISPLAY,
+        body=(
+            "# Sase Lab two notes\n\n"
+            f"- [ ] #task two notes {_MIRROR_TWO_NOTES} #agent\n"
+            f"  - first note {_MIRROR_NOTE_ALPHA}\n"
+            f"  - second note {_MIRROR_NOTE_BETA}\n"
+            "  - ![[img/mirror-two.png]]\n"
+        ),
+    )
+    only_note = _write_area_note(
+        mixed,
+        relative="areas/sase-image-only.md",
+        project_name=SASE_DISPLAY,
+        body=(
+            "# Sase Lab image only\n\n"
+            f"- [ ] #task image only {_MIRROR_IMAGE_ONLY} #agent\n"
+            "  - ![[img/mirror-only.png|400]]\n"
+        ),
+    )
+    jpeg_note = _write_area_note(
+        mixed,
+        relative="areas/sase-jpeg.md",
+        project_name=SASE_DISPLAY,
+        body=(
+            "# Sase Lab jpeg\n\n"
+            f"- [ ] #task jpeg {_MIRROR_JPEG} #agent\n"
+            "  - context: jpeg fixture\n"
+            "  - ![[img/mirror-jpeg.jpg]]\n"
+        ),
+    )
+    mixed_note = _write_area_note(
+        mixed,
+        relative="areas/body-mixed-vis.md",
+        project_name=BODY_DISPLAY,
+        body=(
+            "# Body Lab mixed visibility\n\n"
+            f"- [ ] #task mixed vis {_MIRROR_MIXED_VIS} #agent\n"
+            "  - ![[img/mirror-mixed.png]]\n"
+        ),
+    )
+
+    try:
+        _settle_dispatch(mixed, "mirror acceptance")
+        sase_root = mixed.sase_root
+        body_root = mixed.body_root
+        sase_beads = mixed.sase_beads_dir
+        body_beads = mixed.body_beads_dir
+        if sase_root is None or body_root is None:
+            raise AssertionError("mixed checkouts are not open")
+        if sase_beads is None or body_beads is None:
+            raise AssertionError("mixed bead stores are not open")
+        refresh_bead_store(sase_beads)
+        refresh_bead_store(body_beads)
+
+        two_req = _request_for_note(mixed, two_note)
+        only_req = _request_for_note(mixed, only_note)
+        jpeg_req = _request_for_note(mixed, jpeg_note)
+        mixed_req = _request_for_note(mixed, mixed_note)
+        if two_req.destination.key != SASE_KEY:
+            raise AssertionError("two-notes task did not route to Sase Lab")
+        if mixed_req.destination.key != BODY_KEY:
+            raise AssertionError("mixed-vis task did not route to Body Lab")
+
+        two_bead = _bead_for(mixed, SASE_KEY, two_req)
+        two_issue = _read_issue(mixed, two_bead.id, SASE_KEY, sase_root)
+        two_text = json.dumps(two_issue)
+        if _MIRROR_NOTE_ALPHA not in two_text or _MIRROR_NOTE_BETA not in two_text:
+            raise AssertionError("two distinct notes were not preserved")
+        if "img/mirror-two.png" in two_text or "areas/sase-two-notes.md" in two_text:
+            raise AssertionError("two-notes read leaked a source path")
+
+        only_bead = _bead_for(mixed, SASE_KEY, only_req)
+        only_issue = _read_issue(mixed, only_bead.id, SASE_KEY, sase_root)
+        only_desc = str(only_issue.get("description", ""))
+        if "@attachment:image-1.png" not in only_bead.initial_note:
+            raise AssertionError("image-only note missed @attachment:image-1.png")
+        if "image-1.png" not in only_desc:
+            raise AssertionError("image-only quoted note missed image-1.png")
+        if "Open requirements:" in only_desc:
+            raise AssertionError("image-only task quoted open requirements")
+        leaked = (
+            "img/mirror-only.png",
+            "|400",
+            "areas/sase-image-only.md",
+        )
+        if any(
+            marker in only_desc or marker in only_bead.initial_note for marker in leaked
+        ):
+            raise AssertionError("image-only snapshot leaked a source path")
+
+        jpeg_bead = _bead_for(mixed, SASE_KEY, jpeg_req)
+        if "@attachment:image-1.jpg" not in jpeg_bead.initial_note:
+            raise AssertionError("jpeg note missed @attachment:image-1.jpg")
+        if (
+            len(jpeg_bead.attachments) != 1
+            or jpeg_bead.attachments[0].name != "image-1.jpg"
+            or jpeg_bead.attachments[0].visibility != "public"
+        ):
+            raise AssertionError("jpeg attachment manifest is incomplete")
+        jpeg_digest = hashlib.sha256(jpeg).hexdigest()
+        jpeg_remote = _read_remote_attachment(
+            sidecars[SASE_KEY]["attachments-hidden"], jpeg_digest
+        )
+        if jpeg_remote != jpeg:
+            raise AssertionError("jpeg bytes missed the public destination remote")
+
+        public_page = _refresh_page(
+            mixed,
+            two_bead.id,
+            sase_root,
+            sase_beads,
+        )
+        raw = _parse_raw_url(public_page)
+        if raw["owner"] != "e2e-org" or raw["repo"] != "sase-lab--attachments":
+            raise AssertionError(f"public page URL mapped to {raw['url']}")
+        page_bytes = _git_show_remote(
+            sidecars[SASE_KEY]["attachments-hidden"], raw["path"]
+        )
+        if page_bytes != two_png:
+            raise AssertionError("public page URL did not serve the fixture bytes")
+
+        _wipe_local_cas()
+        listed = mixed.cli(
+            "bead",
+            "attachment",
+            "list",
+            two_bead.id,
+            "--json",
+            cwd=sase_root,
+            check=True,
+        )
+        listed_payload = json.loads(listed.stdout)
+        names = [
+            str(row.get("name"))
+            for row in listed_payload.get("attachments", [])
+            if isinstance(row, dict)
+        ]
+        if "image-1.png" not in names:
+            raise AssertionError("empty-CAS attachment list omitted image-1.png")
+        fetched = _attachment_path_bytes(
+            mixed,
+            two_bead.id,
+            "image-1.png",
+            sase_root,
+        )
+        if fetched != two_png:
+            raise AssertionError("empty-CAS attachment path missed fixture bytes")
+
+        mixed_bead = _bead_for(mixed, BODY_KEY, mixed_req)
+        if (
+            len(mixed_bead.attachments) != 1
+            or mixed_bead.attachments[0].visibility != "private"
+            or "@attachment:image-1.png" not in mixed_bead.initial_note
+        ):
+            raise AssertionError("mixed-vis Body Lab image was not private")
+        mixed_digest = hashlib.sha256(mixed_png).hexdigest()
+        private_copy = _read_remote_attachment(
+            sidecars[BODY_KEY]["attachments-private"], mixed_digest
+        )
+        public_copy = _read_remote_attachment(
+            sidecars[SASE_KEY]["attachments-hidden"], mixed_digest
+        )
+        if private_copy != mixed_png or public_copy is not None:
+            raise AssertionError("mixed-vis image crossed into a public remote")
+        private_page = _refresh_page(
+            mixed,
+            mixed_bead.id,
+            body_root,
+            body_beads,
+        )
+        if "raw.githubusercontent.com" in private_page:
+            raise AssertionError("private mixed-vis page published a raw URL")
+
+        reader_home = mixed.root / "reader-home"
+        if reader_home.exists():
+            shutil.rmtree(reader_home)
+        reader_home.mkdir()
+        shutil.copytree(mixed.sase_home / "projects", reader_home / "projects")
+        (reader_home / "attachments").mkdir()
+        reader_env = dict(mixed.env)
+        reader_env["SASE_HOME"] = str(reader_home)
+        reader_bytes = _attachment_path_bytes(
+            mixed,
+            mixed_bead.id,
+            "image-1.png",
+            body_root,
+            env=reader_env,
+        )
+        if reader_bytes != mixed_png:
+            raise AssertionError("authorized second reader missed private bytes")
+
+        before_replay = {
+            marker: [record.id for record in _beads_with_marker(mixed, key, marker)]
+            for key, marker in (
+                (SASE_KEY, _MIRROR_TWO_NOTES),
+                (SASE_KEY, _MIRROR_IMAGE_ONLY),
+                (SASE_KEY, _MIRROR_JPEG),
+                (BODY_KEY, _MIRROR_MIXED_VIS),
+            )
+        }
+        mixed.tick()
+        mixed.tick()
+        for key, marker in (
+            (SASE_KEY, _MIRROR_TWO_NOTES),
+            (SASE_KEY, _MIRROR_IMAGE_ONLY),
+            (SASE_KEY, _MIRROR_JPEG),
+            (BODY_KEY, _MIRROR_MIXED_VIS),
+        ):
+            found = _beads_with_marker(mixed, key, marker)
+            if [record.id for record in found] != before_replay[marker]:
+                raise AssertionError(f"replay minted a second {marker} bead")
+            if len(found) != 1 or len(found[0].attachments) != 1:
+                raise AssertionError(f"replay changed the {marker} roster")
+        claimed = [
+            row
+            for row in mixed.requests()
+            if row.residence
+            in {
+                two_note.relative_to(mixed.vault).as_posix(),
+                only_note.relative_to(mixed.vault).as_posix(),
+                jpeg_note.relative_to(mixed.vault).as_posix(),
+                mixed_note.relative_to(mixed.vault).as_posix(),
+            }
+        ]
+        live_states = {"claimed", "gated", "launching", "launched"}
+        if len(claimed) != 4 or any(
+            row.state.value not in live_states for row in claimed
+        ):
+            raise AssertionError("replay did not keep one claim per image task")
+        if len({row.bead_id for row in claimed}) != 4:
+            raise AssertionError("replay reused a bead across image tasks")
+
+        public_roots = _public_repositories(mixed, sidecars)
+        before = _public_store_fingerprints(public_roots)
+
+        unknown_map = dict(slug_map)
+        del unknown_map[f"{SASE_SLUG}--beads"]
+        _apply_mirror_visibility(mixed, unknown_map)
+        unknown_png = _png_bytes((1, 2, 3))
+        (image_root / "mirror-unknown.png").write_bytes(unknown_png)
+        _write_area_note(
+            mixed,
+            relative="areas/sase-unknown.md",
+            project_name=SASE_DISPLAY,
+            body=(
+                "# Sase Lab unknown vis\n\n"
+                f"- [ ] #task unknown vis {_MIRROR_UNKNOWN} #agent\n"
+                "  - ![[img/mirror-unknown.png]]\n"
+            ),
+        )
+        _settle_dispatch(mixed, "unknown visibility")
+        if _beads_with_marker(mixed, SASE_KEY, _MIRROR_UNKNOWN):
+            raise AssertionError("unknown visibility drafted a public image bead")
+        if _public_store_fingerprints(public_roots) != before:
+            raise AssertionError("unknown visibility wrote a public store")
+
+        _apply_mirror_visibility(mixed, slug_map)
+        _set_public_ok(mixed, [BODY_DISPLAY])
+        refused_png = _png_bytes((9, 8, 7))
+        (image_root / "mirror-refused.png").write_bytes(refused_png)
+        _write_area_note(
+            mixed,
+            relative="areas/sase-refused.md",
+            project_name=SASE_DISPLAY,
+            body=(
+                "# Sase Lab refused dest\n\n"
+                f"- [ ] #task refused dest {_MIRROR_REFUSED} #agent\n"
+                "  - ![[img/mirror-refused.png]]\n"
+            ),
+        )
+        _settle_dispatch(mixed, "refused public destination")
+        if _beads_with_marker(mixed, SASE_KEY, _MIRROR_REFUSED):
+            raise AssertionError("refused destination drafted a public image bead")
+        if _public_store_fingerprints(public_roots) != before:
+            raise AssertionError("refused destination wrote a public store")
+
+        mixed.assert_paths_isolated()
+        return {
+            "driver_mode": "privacy_mirror",
+            "two_notes": True,
+            "image_only": True,
+            "jpeg": True,
+            "public_page_raw_url": True,
+            "public_cli_empty_cas": True,
+            "mixed_vis_private": True,
+            "second_reader": True,
+            "replay_idempotent": True,
+            "unknown_zero_public_writes": True,
+            "refused_zero_public_writes": True,
+        }
+    finally:
+        from sase.bead.attachments.remote_visibility import (
+            set_remote_visibility_prober,
+        )
+
+        set_remote_visibility_prober(None)
+
+
+__all__ = ["run_mirror_acceptance_proofs", "run_privacy_proofs"]

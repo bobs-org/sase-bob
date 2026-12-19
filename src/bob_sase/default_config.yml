@@ -7,8 +7,10 @@
 bob_sase:
   # The `bob` executable sase-bob calls. A bare name is looked up on PATH.
   bob_bin: bob
-  # SASE projects whose bead stores may receive Bob task text even when the
-  # store is public. Empty means every public store refuses (fail closed).
+  # SASE projects whose public bead stores may receive sanitized Bob task
+  # text, notes, and attached images on dispatched tasks. Empty means every
+  # public store refuses (fail closed). Private bead stores keep attachments
+  # private even when their project is listed here.
   public_ok: []
   # Route overrides for `sase bob scan`: Bob note stem -> SASE project name.
   # On its note, an override beats the stem, project_name_aliases, and

@@ -767,6 +767,17 @@ def _intercepted_spawn(
         _, directives = extract_prompt_directives(prompt)
         planned = (extra_env or {}).get("SASE_AGENT_PLANNED_NAME")
         agent_name = planned or directives.name
+        if not agent_name:
+            attach = (extra_env or {}).get("SASE_AGENT_SESSION_ATTACH")
+            if attach:
+                try:
+                    payload = json.loads(attach)
+                except json.JSONDecodeError:
+                    payload = None
+                if isinstance(payload, dict):
+                    recovered = payload.get("agent_name")
+                    if isinstance(recovered, str) and recovered.strip():
+                        agent_name = recovered.strip()
         artifacts = Path(
             canonical_agent_artifact_path(
                 project_name or SASE_KEY, "ace-run", ts, projects_root=projects_root_dir

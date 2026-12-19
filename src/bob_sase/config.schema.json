@@ -18,7 +18,7 @@
         },
         "public_ok": {
           "type": "array",
-          "description": "SASE projects whose public bead stores may receive Bob task text.",
+          "description": "SASE projects whose public bead stores may receive sanitized Bob task text, notes, and attached images on dispatched tasks. Private bead stores keep attachments private even when their project is listed here.",
           "items": {"type": "string", "description": "A SASE project name.", "minLength": 1, "pattern": "\\S"},
           "default": []
         },

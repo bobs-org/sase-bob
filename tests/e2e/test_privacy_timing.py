@@ -98,7 +98,7 @@ def test_worker_read_is_the_cleaned_snapshot(e2e: Suite) -> None:
     compact = " ".join(rendered.split())
     assert "Water the ferns" in compact
     assert f"Attach the signed copy {SNAPSHOT_MARKER} today" in compact
-    assert "@attachment:image-1.png" in rendered
+    assert "image-1.png" in rendered
     assert " ".join(VAULT_INSTRUCTIONS.split()) in compact
     assert f"```{FENCE_INFO}" in rendered
     for key in ("outcome:", "summary:", "verify:", "evidence:", "no_evidence:"):

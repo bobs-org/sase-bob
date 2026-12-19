@@ -419,7 +419,7 @@ def test_projection_reuses_a_name_for_repeated_bytes() -> None:
     projection = prepare_bead_projection(snapshot, (first, second, third))
     assert [item.name for item in projection.manifest] == [
         "image-1.png",
-        "image-2.png",
+        "image-2.jpg",
     ]
     assert projection.manifest[0].indexes == (1, 3)
     assert projection.manifest[0].mime_type == "image/png"
@@ -427,9 +427,9 @@ def test_projection_reuses_a_name_for_repeated_bytes() -> None:
     assert "img/" not in (projection.initial_note or "")
     assert projection.initial_note is not None
     assert "@attachment:image-1.png" in projection.initial_note
-    assert "@attachment:image-2.png" in projection.initial_note
+    assert "@attachment:image-2.jpg" in projection.initial_note
     assert projection.worker.notes[0] == "- image-1.png"
-    assert projection.worker.notes[1] == "- image-2.png"
+    assert projection.worker.notes[1] == "- image-2.jpg"
     assert projection.worker.notes[2] == "- again image-1.png"
     assert "bob.md" not in projection.worker.notes[0]
     assert "Keep Photo" not in "\n".join(projection.worker.notes)
@@ -501,6 +501,54 @@ def test_projection_detects_gif_webp_and_unknown_image_bytes() -> None:
         "image/webp",
         "image/png",
     ]
+    assert [item.name for item in projection.manifest] == [
+        "image-1.gif",
+        "image-2.webp",
+        "image-3.png",
+    ]
+
+
+def test_projection_detects_bmp_tiff_and_isobmff_image_bytes() -> None:
+    bmp = _exported(index=1, data=b"BM" + b"\x00" * 8)
+    tiff_le = _exported(index=2, data=b"II*\x00" + b"\x00" * 4)
+    heic = _exported(index=3, data=b"\x00\x00\x00\x18ftypheic" + b"\x00" * 12)
+    avif = _exported(index=4, data=b"\x00\x00\x00\x18ftypavif" + b"\x00" * 12)
+    snapshot = _snapshot(images=["a.bmp", "b.tiff", "c.heic", "d.avif"])
+    projection = prepare_bead_projection(snapshot, (bmp, tiff_le, heic, avif))
+    assert [item.mime_type for item in projection.manifest] == [
+        "image/bmp",
+        "image/tiff",
+        "image/heic",
+        "image/avif",
+    ]
+    assert [item.name for item in projection.manifest] == [
+        "image-1.bmp",
+        "image-2.tiff",
+        "image-3.heic",
+        "image-4.avif",
+    ]
+
+
+def test_projection_skips_remote_and_data_embeds_when_numbering() -> None:
+    snapshot = _snapshot(
+        notes=[
+            _note(
+                "see ![](https://example.invalid/x.png) then ![[img/a.png]] "
+                "and ![x](data:image/png;base64,abc)"
+            )
+        ],
+        images=["img/a.png"],
+    )
+    first = _exported(
+        index=1,
+        positions=(ImagePosition("note", 1, 1, line=12),),
+    )
+    projection = prepare_bead_projection(snapshot, (first,))
+    assert projection.worker.notes[0] == "- see then image-1.png and"
+    assert "example.invalid" not in projection.worker.notes[0]
+    assert "data:image" not in projection.worker.notes[0]
+    assert projection.manifest[0].name == "image-1.png"
+    assert not leaks_links(bead_description(projection.worker))
 
 
 def test_bead_draft_and_redo_share_the_projection(h: Harness) -> None:
@@ -786,10 +834,47 @@ def test_image_bytes_changed_under_the_same_source_holds_the_replay(
 
     counts = Counter(h.draft())
     assert counts["held"] == 1
+    assert counts.get("adopted", 0) == 0
     assert h.request().state is S.HELD
     assert h.request().reason == "manifest_mismatch"
     assert h.image_uploader.uploads == 1
     assert len(h.beads.all()) == 1
+
+
+def test_held_recovery_does_not_count_as_adopted(h: Harness) -> None:
+    h.reserve(tagged("Water", images=["img/secret.png"]))
+    h.beads.crash_after_create = True
+    assert Counter(h.draft())["deferred"] == 1
+    h.image_uploader.fail_verify = True
+
+    counts = Counter(h.draft())
+    assert counts["held"] == 1
+    assert counts.get("adopted", 0) == 0
+    assert h.request().state is S.HELD
+    assert h.request().reason == "unpublished_bytes"
+
+
+def test_digest_change_between_export_and_upload_holds(h: Harness) -> None:
+    task = tagged(
+        "Water",
+        block_id="abc123",
+        notes=[{"text": "See ![[img/a.png]]", "depth": 1}],
+        images=["img/a.png"],
+    )
+    h.reserve(task)
+    original = h.image_uploader.prepare
+
+    def mutate_after_prepare(*args: Any, **kwargs: Any) -> Any:
+        wire = original(*args, **kwargs)
+        task.row = "edited-after-export"
+        return wire
+
+    h.image_uploader.prepare = mutate_after_prepare  # type: ignore[method-assign]
+    counts = Counter(h.draft())
+    assert counts["held"] == 1
+    assert h.request().reason == CHANGED
+    assert h.image_uploader.uploads == 0
+    assert h.beads.all() == []
 
 
 def test_legacy_bob_holds_an_image_task_without_creating_a_bead(h: Harness) -> None:
@@ -1272,7 +1357,12 @@ def test_redo_generations_skip_normal_draft_and_claim(h: Harness) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_research_mode_intake_draft_and_claim_default_and_linker(h: Harness) -> None:
+def test_research_mode_intake_draft_and_claim_default_and_linker(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "bob_sase.enforcement.detect_research_swarm_macro", lambda: True
+    )
     h.intake(advance=0)
     # Default off -> refuses with later_epic after settle.
     h.vault.add("bob.md", tagged("Compare storage engines", mode="agent_research"))
@@ -1324,7 +1414,12 @@ def test_research_mode_intake_draft_and_claim_default_and_linker(h: Harness) -> 
     assert not leaks_links(linker_bead.description)
 
 
-def test_research_reclaim_recognizes_restored_research_tag(h: Harness) -> None:
+def test_research_reclaim_recognizes_restored_research_tag(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "bob_sase.enforcement.detect_research_swarm_macro", lambda: True
+    )
     h.block["enforcement"] = {"enabled": True}
     h.block["modes"] = {"research": True}
     h.intake(advance=0)

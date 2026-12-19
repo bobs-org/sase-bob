@@ -163,6 +163,49 @@ def test_real_privacy_sentinels_cover_return_redo_grants_and_logs(
     assert report["source_modules"]["gh_available"] is False
 
 
+def test_real_privacy_mirror_acceptance_covers_notes_jpeg_pages_and_mixed_vis(
+    bob_e2e_bin: Path,
+    source_sase_runtime: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    world = (tmp_path / "world").resolve()
+    override = json.dumps(
+        {
+            "gh_e2e-org__body-lab/primary": "public",
+            "gh_e2e-org__body-lab/plans": "public",
+            "gh_e2e-org__body-lab/agents": "public",
+            "gh_e2e-org__body-lab/beads": "private",
+            "gh_e2e-org__body-lab/research": "private",
+            "gh_e2e-org__sase-lab/primary": "public",
+            "gh_e2e-org__sase-lab/plans": "public",
+            "gh_e2e-org__sase-lab/agents": "public",
+            "gh_e2e-org__sase-lab/beads": "public",
+            "gh_e2e-org__sase-lab/research": "public",
+        }
+    )
+    proc = run_real_sase_case(
+        world,
+        bob_bin=bob_e2e_bin,
+        runtime=source_sase_runtime,
+        mode="privacy_mirror",
+        extra_env={"E2E_SANDBOX_VISIBILITY_JSON": override},
+        timeout=420,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    report: dict[str, Any] = json.loads(proc.stdout)
+    assert report["driver_mode"] == "privacy_mirror"
+    assert report["two_notes"] is True
+    assert report["image_only"] is True
+    assert report["jpeg"] is True
+    assert report["public_page_raw_url"] is True
+    assert report["public_cli_empty_cas"] is True
+    assert report["mixed_vis_private"] is True
+    assert report["second_reader"] is True
+    assert report["replay_idempotent"] is True
+    assert report["unknown_zero_public_writes"] is True
+    assert report["refused_zero_public_writes"] is True
+
+
 def test_bob_request_collection_scans_warnings_and_unrelated_commands() -> None:
     title = PRIVATE_TITLE_MARKERS["direct"]
     requirement = PRIVATE_REQUIREMENT_MARKERS["direct"]

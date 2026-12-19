@@ -102,6 +102,9 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
     assert set(properties["modes"]["properties"]) == set(MODES_KEYS)
     assert set(properties["research"]["properties"]) == set(RESEARCH_KEYS)
     assert set(properties["gateway"]["properties"]) == set(GATEWAY_KEYS)
+    public_ok_description = properties["public_ok"]["description"].casefold()
+    assert "attached images" in public_ok_description
+    assert "private" in public_ok_description
 
     defaults_text = (
         resources.files("bob_sase").joinpath("default_config.yml").read_text()

@@ -2124,6 +2124,79 @@ class FakeAdmission:
         return dict(row)
 
 
+@dataclass(frozen=True)
+class TaskImageErrors:
+    """The SASE task-image exception types, loaded lazily for ``store.py``."""
+
+    validation: type[BaseException]
+    policy: type[BaseException]
+    store: type[BaseException]
+    upload: type[BaseException]
+    import_error: type[BaseException]
+
+
+def task_image_errors() -> TaskImageErrors:
+    """Exception types for HostUploader classification; never imported by store."""
+    from sase.bead.attachments.task_import import (
+        TaskImageImportError,
+        TaskImagePolicyError,
+        TaskImageStoreError,
+        TaskImageUploadError,
+        TaskImageValidationError,
+    )
+
+    return TaskImageErrors(
+        validation=TaskImageValidationError,
+        policy=TaskImagePolicyError,
+        store=TaskImageStoreError,
+        upload=TaskImageUploadError,
+        import_error=TaskImageImportError,
+    )
+
+
+def task_image_source_provenance(**kwargs: Any) -> Any:
+    """Construct ``TaskImageSourceProvenance`` without importing sase at module load."""
+    from sase.bead.attachments.task_import import TaskImageSourceProvenance
+
+    return TaskImageSourceProvenance(**kwargs)
+
+
+def machine_name() -> str:
+    """The SASE machine name, or ``""`` when unset."""
+    from sase.config import get_machine_name
+
+    return get_machine_name() or ""
+
+
+def prepare_task_image_import(
+    destination_context: Any, provenance: Any, stream: Any
+) -> Any:
+    """Prepare one verified task image; SASE errors propagate for HostUploader."""
+    from sase.bead.attachments.task_import import (
+        prepare_task_image_import as impl,
+    )
+
+    return impl(destination_context, provenance, stream)
+
+
+def upload_prepared_task_image(prepared: Any) -> Any:
+    """Upload one prepared task image; SASE errors propagate for HostUploader."""
+    from sase.bead.attachments.task_import import (
+        upload_prepared_task_image as impl,
+    )
+
+    return impl(prepared)
+
+
+def confirm_prepared_task_image(prepared: Any) -> None:
+    """Confirm one prepared task image landed in its destination store."""
+    from sase.bead.attachments.task_import import (
+        confirm_prepared_task_image as impl,
+    )
+
+    impl(prepared)
+
+
 __all__ = [
     "ADMISSION_INTAKES",
     "ADMISSION_VIA",
@@ -2174,6 +2247,7 @@ __all__ = [
     "SaseResearchClan",
     "StoreOpener",
     "StoredAttachment",
+    "TaskImageErrors",
     "TurnBeadConflictError",
     "assign_in_progress_in_store",
     "bead_in_store",
@@ -2181,13 +2255,19 @@ __all__ = [
     "bob_field_problems",
     "close_in_store",
     "complete_verified_research_in_store",
+    "confirm_prepared_task_image",
     "draft_bead",
     "draft_in_store",
     "draft_manifest_matches",
     "gate_state",
     "issue_tree_in_store",
     "issues_in_store",
+    "machine_name",
     "machine_store",
+    "prepare_task_image_import",
     "ready_in_store",
+    "task_image_errors",
+    "task_image_source_provenance",
+    "upload_prepared_task_image",
     "validate_gate_spec",
 ]

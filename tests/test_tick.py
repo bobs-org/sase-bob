@@ -311,6 +311,11 @@ def test_default_directory_reads_the_sase_cli_lazily(
     projects = directory.projects()
     assert projects
     directory.visibility(projects[0])
+    lookup = directory._visibility
+    assert lookup is not None
+    assert callable(getattr(lookup, "for_store", None))
+    store = directory.beads_store(projects[0])
+    assert store.visibility in {"public", "private", "unknown"}
 
 
 # --------------------------------------------------------------------------- #

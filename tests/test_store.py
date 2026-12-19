@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -581,9 +586,9 @@ def test_host_uploader_requires_owner_authorization_for_public_images(
 def test_host_uploader_prepares_uploads_and_confirms_the_destination(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import sase.bead.attachments._task_import_stores as stores
-    import sase.bead.attachments.task_import as task_import
     from sase.bead.attachments.task_import import TaskImageSourceProvenance
+
+    from bob_sase import sase_api
 
     calls: dict[str, Any] = {}
     target_store = object()
@@ -606,12 +611,12 @@ def test_host_uploader_prepares_uploads_and_confirms_the_destination(
     def upload(prepared: Any) -> None:
         calls["uploaded"] = prepared is imported
 
-    def confirm(store: Any, **kwargs: Any) -> None:
-        calls["confirmed"] = (store, kwargs)
+    def confirm(prepared: Any) -> None:
+        calls["confirmed"] = prepared
 
-    monkeypatch.setattr(task_import, "prepare_task_image_import", prepare)
-    monkeypatch.setattr(task_import, "upload_prepared_task_image", upload)
-    monkeypatch.setattr(stores, "confirm_digest_in_store", confirm)
+    monkeypatch.setattr(sase_api, "prepare_task_image_import", prepare)
+    monkeypatch.setattr(sase_api, "upload_prepared_task_image", upload)
+    monkeypatch.setattr(sase_api, "confirm_prepared_task_image", confirm)
     provenance = TaskImageSourceProvenance(
         caller="host", writer="athena", owner_authorized=True
     )
@@ -630,45 +635,72 @@ def test_host_uploader_prepares_uploads_and_confirms_the_destination(
     uploader.upload(made)
     assert calls["uploaded"] is True
     assert uploader.verify(made) is True
-    assert calls["confirmed"] == (
-        target_store,
-        {
-            "sha256": wire["sha256"],
-            "mime_type": "image/png",
-            "layout": "private",
-            "tier_name": "git",
-        },
-    )
+    assert calls["confirmed"] is imported
+
+
+def _task_image_exc(name: str, message: str, **kwargs: Any) -> BaseException:
+    import sase.bead.attachments.task_import as task_import
+
+    return getattr(task_import, name)(message, **kwargs)
 
 
 @pytest.mark.parametrize(
-    ("rule", "outcome", "reason", "transient"),
+    ("factory", "reason", "transient"),
     [
-        ("invalid_image", None, "image_refused", False),
-        (None, "refuse", "image_refused", False),
-        (None, None, "store_unavailable", True),
+        (
+            lambda: _task_image_exc(
+                "TaskImageValidationError", "empty stream at /vault/secret.png"
+            ),
+            "image_refused",
+            False,
+        ),
+        (
+            lambda: _task_image_exc(
+                "TaskImagePolicyError",
+                "refused /vault/secret.png",
+                outcome="refuse",
+            ),
+            "image_refused",
+            False,
+        ),
+        (
+            lambda: _task_image_exc(
+                "TaskImageStoreError",
+                "attachments role disabled for /vault/secret.png",
+            ),
+            "image_refused",
+            False,
+        ),
+        (
+            lambda: _task_image_exc(
+                "TaskImageStoreError",
+                "destination public attachments store remote visibility "
+                "could not be verified as public",
+            ),
+            "store_unknown",
+            False,
+        ),
+        (
+            lambda: RuntimeError("disk path /vault/secret.png"),
+            "store_unavailable",
+            True,
+        ),
     ],
 )
 def test_host_uploader_maps_preparation_errors_without_exposing_details(
     monkeypatch: pytest.MonkeyPatch,
-    rule: str | None,
-    outcome: str | None,
+    factory: Any,
     reason: str,
     transient: bool,
 ) -> None:
-    import sase.bead.attachments.task_import as task_import
     from sase.bead.attachments.task_import import TaskImageSourceProvenance
 
-    class _ImportFailure(Exception):
-        def __init__(self) -> None:
-            super().__init__("private path and bytes")
-            self.rule = rule
-            self.outcome = outcome
+    from bob_sase import sase_api
 
     def fail(*args: Any) -> Any:
-        raise _ImportFailure()
+        raise factory()
 
-    monkeypatch.setattr(task_import, "prepare_task_image_import", fail)
+    monkeypatch.setattr(sase_api, "prepare_task_image_import", fail)
     uploader = HostUploader(
         "destination", TaskImageSourceProvenance(caller="host", writer="athena")
     )
@@ -678,15 +710,16 @@ def test_host_uploader_maps_preparation_errors_without_exposing_details(
         )
     assert excinfo.value.reason == reason
     assert excinfo.value.transient is transient
-    assert "private path" not in str(excinfo.value)
+    assert "secret.png" not in str(excinfo.value)
+    assert "/vault" not in str(excinfo.value)
 
 
 def test_host_uploader_refuses_unprepared_or_failed_uploads_and_verification(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import sase.bead.attachments._task_import_stores as stores
-    import sase.bead.attachments.task_import as task_import
     from sase.bead.attachments.task_import import TaskImageSourceProvenance
+
+    from bob_sase import sase_api
 
     uploader = HostUploader(
         "destination", TaskImageSourceProvenance(caller="host", writer="athena")
@@ -706,7 +739,7 @@ def test_host_uploader_refuses_unprepared_or_failed_uploads_and_verification(
         mime_type="image/png",
     )
     monkeypatch.setattr(
-        task_import,
+        sase_api,
         "prepare_task_image_import",
         lambda *args: imported,
     )
@@ -719,17 +752,169 @@ def test_host_uploader_refuses_unprepared_or_failed_uploads_and_verification(
     def fail_upload(prepared: Any) -> None:
         raise RuntimeError("remote write detail")
 
-    monkeypatch.setattr(task_import, "upload_prepared_task_image", fail_upload)
+    monkeypatch.setattr(sase_api, "upload_prepared_task_image", fail_upload)
     with pytest.raises(StoreError) as excinfo:
         uploader.upload(wire)
     assert excinfo.value.reason == "upload_incomplete"
     assert excinfo.value.transient is True
 
-    def fail_confirm(*args: Any, **kwargs: Any) -> None:
+    def fail_confirm(prepared: Any) -> None:
         raise RuntimeError("private store detail")
 
-    monkeypatch.setattr(stores, "confirm_digest_in_store", fail_confirm)
+    monkeypatch.setattr(sase_api, "confirm_prepared_task_image", fail_confirm)
     assert uploader.verify(wire) is False
+
+
+def test_store_module_has_no_sase_imports() -> None:
+    import bob_sase.store as store_mod
+
+    source = Path(store_mod.__file__).read_text(encoding="utf-8")
+    for line in source.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        assert not stripped.startswith("from sase")
+        assert not stripped.startswith("import sase")
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def _private_image_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, Any]:
+    """A private-only destination project for HostUploader contract tests."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for key in (
+        "SASE_AGENT",
+        "SASE_AGENT_NAME",
+        "SASE_MONITOR_ID",
+        "SASE_ARTIFACTS_DIR",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "sase-bob tests")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "tests@example.invalid")
+
+    from sase.bead.cross_project import BeadStoreOrigin
+    from sase.bead.project import BeadProject
+    from sase.core.paths import sase_projects_dir
+    from sase.sdd._sidecar_bare import ensure_attachments_private_bare_clone
+
+    project_name = "jpegdest"
+    sandbox = Path(os.environ["SASE_PYTEST_SANDBOX_DIR"])
+    project_root = Path(tempfile.mkdtemp(prefix="jpegdest-", dir=sandbox))
+    _git(project_root, "init", "-b", "main")
+    _git(project_root, "config", "user.name", "Tests")
+    _git(project_root, "config", "user.email", "tests@example.test")
+    remotes = tmp_path / "remotes"
+    remotes.mkdir()
+    private_remote = remotes / f"{project_name}-attachments-private.git"
+    _git(remotes, "init", "--bare", "-b", "main", private_remote.name)
+    _git(private_remote, "config", "uploadpack.allowFilter", "true")
+    _git(private_remote, "config", "uploadpack.allowAnySHA1InWant", "true")
+    beads_remote = remotes / f"{project_name}-beads.git"
+    _git(remotes, "init", "--bare", "-b", "main", beads_remote.name)
+    (project_root / "sase").mkdir()
+    (project_root / "sase" / "sase.yml").write_text(
+        "\n".join(
+            [
+                "vcs_provider: bare_git",
+                "repos:",
+                "  sidecar:",
+                "    builtin:",
+                "      beads:",
+                f"        remote_url: file://{beads_remote}",
+                "    custom:",
+                "      attachments-private:",
+                f"        remote_url: file://{private_remote}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    beads_proj = BeadProject.init(project_root, beads_dirname="sase/repos/beads")
+    proj_dir = sase_projects_dir() / project_name
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    (proj_dir / f"{project_name}.sase").write_text(
+        f"WORKSPACE_DIR: {project_root}/\n", encoding="utf-8"
+    )
+    priv_clone = proj_dir / "repos" / "attachments-private"
+    ensure_attachments_private_bare_clone(priv_clone, f"file://{private_remote}")
+    (project_root / ".sase").mkdir(exist_ok=True)
+    (project_root / ".sase" / "sdd-store.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "storage": "sidecar_repos",
+                "sidecars": {
+                    "beads": {
+                        "repo": f"{project_name}-beads",
+                        "remote_url": f"file://{beads_remote}",
+                    },
+                    "attachments-private": {
+                        "repo": f"{project_name}-attachments-private",
+                        "remote_url": f"file://{private_remote}",
+                    },
+                },
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    origin = BeadStoreOrigin(
+        project_key=project_name,
+        project_label=project_name,
+        primary_workspace=project_root,
+        beads_dir=beads_proj.beads_dir,
+    )
+    return {"origin": origin, "private_remote": private_remote}
+
+
+def test_host_uploader_round_trips_jpeg_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+    from sase.bead.attachments.task_import import TaskImageSourceProvenance
+
+    from bob_sase.sase_api import task_image_source_provenance
+
+    setup = _private_image_destination(tmp_path, monkeypatch)
+    buf = BytesIO()
+    Image.new("RGB", (4, 3), color=(200, 30, 30)).save(buf, format="JPEG")
+    jpeg = buf.getvalue()
+    provenance = task_image_source_provenance(
+        caller="host",
+        writer="athena",
+        owner_authorized=True,
+        destination="private",
+    )
+    assert isinstance(provenance, TaskImageSourceProvenance)
+    uploader = HostUploader(setup["origin"], provenance)
+    wire = uploader.prepare(
+        data=jpeg,
+        candidate_name="image-1.jpg",
+        visibility="private",
+    )
+    assert wire["name"] == "image-1.jpg"
+    assert wire["mime_type"] == "image/jpeg"
+    uploader.upload(wire)
+    assert uploader.verify(wire) is True
 
 
 # --------------------------------------------------------------------------- #

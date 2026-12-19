@@ -256,6 +256,34 @@ class RealSaseWorld(Suite):
             },
         }
         cache.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+        # Live ``beads_store(..., fresh=True)`` skips the cache and probes
+        # ``gh``. Without a responder the in-tree beads store is unknown and
+        # image drafts hold ``image_refused``.
+        tools_bin = self.root / "tools-bin"
+        tools_bin.mkdir(exist_ok=True)
+        gh_path = tools_bin / "gh"
+        gh_path.write_text(
+            "\n".join(
+                [
+                    "#!/usr/bin/env python3",
+                    "import json, sys",
+                    "args = sys.argv[1:]",
+                    "if (",
+                    "    len(args) >= 5",
+                    '    and args[0:2] == ["repo", "view"]',
+                    '    and args[-2:] == ["--json", "visibility"]',
+                    '    and args[2] == "e2e-org/garden-lab"',
+                    "):",
+                    '    print(json.dumps({"visibility": "PRIVATE"}))',
+                    "    raise SystemExit(0)",
+                    'print("sandbox gh refuses unexpected call", file=sys.stderr)',
+                    "raise SystemExit(1)",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        gh_path.chmod(0o755)
 
     def _open_adapters(self) -> None:
         self.beads = SaseBeads(open_store=self._open_store)

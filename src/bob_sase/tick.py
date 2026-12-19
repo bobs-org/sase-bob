@@ -468,7 +468,10 @@ def default_directory(env: Mapping[str, str] | None = None) -> SaseDirectory:
     sase = SaseClient(env=env)
 
     def visibility() -> VisibilityLookup:
-        return VisibilityResolver(sase.repos(), env=env).for_project_mode
+        # Return the resolver itself so ``SaseDirectory.beads_store`` can call
+        # ``for_store``. The bound ``for_project_mode`` method is mode-wide and
+        # would publish a mixed-visibility project's private bead images.
+        return VisibilityResolver(sase.repos(), env=env)
 
     return SaseDirectory(sase.projects, visibility)
 

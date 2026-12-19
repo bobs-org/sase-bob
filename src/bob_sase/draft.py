@@ -14,9 +14,9 @@ its persisted destination project, through :mod:`bob_sase.sase_api`:
 - Otherwise the bead is created ``open`` (never ``ready``: that would race
   TaskTriage), size ``medium``, with the ``bob`` fields and a description the
   worker reads through ``sase bead read``: the vault rules, the snapshot as
-  quoted data (the title and at most 12 open requirement lines, links and
-  images stripped; :func:`prepare_bead_projection` also quotes cleaned notes
-  and stable image labels), and the ``bob-return`` contract.
+  quoted data (the title, at most 12 open requirement lines, and cleaned
+  notes with stable ``image-N.<ext>`` labels; links and raw image targets
+  stripped), and the ``bob-return`` contract.
 - The ledger records the bead ID and moves to ``drafted``. A bead whose
   commit did not reach its store's remote is recorded as ``unpublished``,
   and claim waits until a lookup sees it under that ID.
@@ -39,9 +39,9 @@ after draft keeps the original bead.
 sync restored an older copy) is handed back by intake (``joined``); claim
 re-runs the same bind, which bob answers idempotently.
 
-Nothing here puts vault text in the ledger or the counts. The only vault text
-that leaves the vault is the snapshot title and open requirement lines, in
-the bead.
+Nothing here puts vault text in the ledger or the counts. The only vault
+text that leaves the vault is the quoted snapshot (title, open
+requirements, and cleaned notes with stable image labels) in the bead.
 """
 
 from __future__ import annotations
@@ -204,12 +204,13 @@ class WorkerSnapshot:
 
     @classmethod
     def of(cls, snapshot: TaskSnapshot) -> WorkerSnapshot:
-        """Keep the title and open requirement lines; drop everything else.
+        """Keep the title and open requirement lines.
 
-        This is the live draft path until dispatch switches both first-draft
-        and redo onto :func:`prepare_bead_projection`. Notes, images, child
-        tasks, and mail never cross. Each kept line loses its links and
-        images and is capped at :data:`SNAPSHOT_REQ_CHARS`.
+        Live first-draft and redo dispatch quote notes and stable image
+        labels through :func:`prepare_bead_projection`. This helper remains
+        the title and open-requirement cap used by that projection. Each
+        kept line loses its links and images and is capped at
+        :data:`SNAPSHOT_REQ_CHARS`.
         """
         title = _cap(clean_line(snapshot.title), TITLE_CHARS) or UNTITLED
         reqs: list[str] = []
@@ -226,7 +227,7 @@ class WorkerSnapshot:
 
 @dataclass(frozen=True)
 class ProjectedImage:
-    """One distinct image the projection would attach, named ``image-N.png``."""
+    """One distinct image the projection would attach, named ``image-N.<ext>``."""
 
     name: str
     sha256: str
@@ -268,9 +269,45 @@ class ImageBob(Protocol):
     ) -> RequestImage: ...
 
 
-def image_label(index: int) -> str:
+def image_label(index: int, ext: str = "png") -> str:
     """Stable generated attachment name for 1-based snapshot image ``index``."""
-    return f"image-{index}.png"
+    suffix = ext.lstrip(".") or "png"
+    return f"image-{index}.{suffix}"
+
+
+#: Canonical MIME → extension map matching sase-core ``CANONICAL_EXTENSIONS``.
+_CANONICAL_EXTENSIONS: Final[dict[str, str]] = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/gif": "gif",
+    "image/webp": "webp",
+    "image/bmp": "bmp",
+    "image/tiff": "tiff",
+    "image/heic": "heic",
+    "image/heif": "heif",
+    "image/avif": "avif",
+}
+
+_HEIC_BRANDS: Final = frozenset({b"heic", b"heix", b"hevc", b"hevx"})
+_HEIF_BRANDS: Final = frozenset({b"mif1", b"msf1", b"heif", b"heim", b"heis"})
+_AVIF_BRANDS: Final = frozenset({b"avif", b"avis"})
+
+
+def _isobmff_image_mime(data: bytes) -> str | None:
+    if len(data) < 12 or data[4:8] != b"ftyp":
+        return None
+    size = int.from_bytes(data[:4], "big")
+    end = len(data) if size < 16 else min(len(data), size)
+    brands = {data[8:12]}
+    for offset in range(16, end - 3, 4):
+        brands.add(data[offset : offset + 4])
+    if brands & _HEIC_BRANDS:
+        return "image/heic"
+    if brands & _HEIF_BRANDS:
+        return "image/heif"
+    if brands & _AVIF_BRANDS:
+        return "image/avif"
+    return None
 
 
 def _image_mime(data: bytes) -> str:
@@ -282,7 +319,23 @@ def _image_mime(data: bytes) -> str:
         return "image/gif"
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
+    if data.startswith(b"BM"):
+        return "image/bmp"
+    if data.startswith((b"II*\x00", b"MM\x00*")):
+        return "image/tiff"
+    isobmff = _isobmff_image_mime(data)
+    if isobmff is not None:
+        return isobmff
     return "image/png"
+
+
+def _canonical_ext(mime: str) -> str:
+    return _CANONICAL_EXTENSIONS.get(mime, "png")
+
+
+def _skip_embed_target(target: str) -> bool:
+    needle = target.strip()
+    return "://" in needle or needle.startswith("data:")
 
 
 def _image_embeds(text: str) -> tuple[tuple[int, int, str], ...]:
@@ -294,6 +347,8 @@ def _image_embeds(text: str) -> tuple[tuple[int, int, str], ...]:
         else:
             raw = (match.group(3) or "").strip()
             target = raw.split()[0].strip('"').strip("'") if raw else ""
+        if _skip_embed_target(target):
+            continue
         found.append((match.start(), match.end(), target))
     return tuple(found)
 
@@ -425,7 +480,7 @@ def _name_images(
         if image.sha256 in digest_name:
             names[image.index] = digest_name[image.sha256]
             continue
-        name = image_label(next_n)
+        name = image_label(next_n, _canonical_ext(_image_mime(image.data)))
         next_n += 1
         digest_name[image.sha256] = name
         names[image.index] = name
@@ -469,7 +524,7 @@ def prepare_bead_projection(
 
     Title and open-requirement caps stay on :meth:`WorkerSnapshot.of`. Notes
     keep source order, duplicates, indentation, stamps, and cleaned prose.
-    Image embeds become stable ``image-N.png`` labels. Vault paths, raw
+    Image embeds become stable ``image-N.<ext>`` labels. Vault paths, raw
     targets, and image bytes never enter the quoted text or generated note.
     """
     worker = WorkerSnapshot.of(snapshot)
@@ -830,7 +885,6 @@ class Drafter:
                     return self._hold(request, ID_COLLISION)
                 bead = adopted.id
                 reason = None
-                self.counts["adopted"] += 1
                 if not drifted and line is not None:
                     draft, prepared, uploader = self._prepare_dispatch_draft(
                         request, line, enforced=enforced
@@ -840,12 +894,13 @@ class Drafter:
                         self._check_image_destination(
                             request, current, prepared.visibility
                         )
-                        if changed or current is None:
+                        if changed or current is None or current.digest != line.digest:
                             return self._hold(request, CHANGED)
                     if not recovered_draft_matches(draft, adopted):
                         return self._hold(request, "manifest_mismatch")
                     if not verify_recovered(adopted, uploader=uploader):
                         return self._hold(request, "unpublished_bytes")
+                self.counts["adopted"] += 1
             elif drifted or line is None:
                 bead, reason = None, CHANGED
             else:
@@ -857,7 +912,7 @@ class Drafter:
                 current, changed = self._check(request)
                 if prepared.wires:
                     self._check_image_destination(request, current, prepared.visibility)
-                if changed or current is None:
+                if changed or current is None or current.digest != line.digest:
                     return self._hold(request, CHANGED)
                 from bob_sase.store import upload_all
 
