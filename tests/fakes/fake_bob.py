@@ -33,6 +33,32 @@ LEGACY_VERSION = "bob 0.9.0+24.g2f5437d"
 #: ship every ``bob agents`` verb.
 DEV_BUILD_VERSION = "bob 0.9.1+17.g2a10fd6"
 
+#: ``bob agents requests --help`` including the image-export flags.
+REQUESTS_HELP = """\
+List live tasks tagged #agent, #agent_plan, or #agent_research
+
+Usage: bob agents requests [OPTIONS]
+
+Options:
+  -e, --expect <DIGEST>      Require this current task block digest for an image read
+  -f, --format <FORMAT>      Output format: text or json
+  -h, --help                 Show help
+  -i, --image-index <N>      Read one 1-based image from this targeted task (JSON only)
+  -t, --task <LOCATOR>       Report this one task, tagged or not
+"""
+
+#: An older requests help that cannot export images.
+REQUESTS_HELP_NO_IMAGE = """\
+List live tasks tagged #agent, #agent_plan, or #agent_research
+
+Usage: bob agents requests [OPTIONS]
+
+Options:
+  -f, --format <FORMAT>      Output format: text or json
+  -h, --help                 Show help
+  -t, --task <LOCATOR>       Report this one task, tagged or not
+"""
+
 #: ``bob agents --help`` as bob-cli's clap prints it, one line per verb.
 _AGENTS_HELP_VERBS = {
     "bind": "Bind an agent run to its task: one guarded task-line write",
@@ -244,6 +270,7 @@ class FakeBob(FakeCli):
         self.respond(["--version"], stdout=f"{MODERN_VERSION}\n")
         self.respond(["agents", "--help"], stdout="Usage: bob agents <COMMAND>\n")
         self.respond(["agents", "requests"], fixture="agents_requests.json")
+        self.respond(["agents", "requests", "--help"], stdout=REQUESTS_HELP)
         self.respond(
             ["agents", "requests", "--task"], fixture="agents_requests_task.json"
         )
@@ -258,6 +285,12 @@ class FakeBob(FakeCli):
         self.modern()
         self.respond(["--version"], stdout=f"{DEV_BUILD_VERSION}\n")
         self.respond(["agents", "--help"], stdout=agents_help(missing))
+        return self
+
+    def without_image_export(self) -> FakeBob:
+        """A modern bob whose requests help has no ``--image-index``."""
+        self.modern()
+        self.respond(["agents", "requests", "--help"], stdout=REQUESTS_HELP_NO_IMAGE)
         return self
 
     def legacy(self) -> FakeBob:

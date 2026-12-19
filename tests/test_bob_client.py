@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from bob_sase.errors import (
     BobAgentsUnavailableError,
     BobCommandError,
     BobContractError,
+    BobImageUnavailableError,
     BobNotFoundError,
     BobSchemaVersionError,
 )
@@ -182,6 +184,174 @@ def test_request_for_note_line_requires_request_object(fake_bob: FakeBob) -> Non
     fake_bob.respond(["agents", "requests"], fixture="agents_requests.json")
     with pytest.raises(BobContractError, match="no `request` object"):
         _client().request_for_note_line("bob.md", 10)
+
+
+def test_request_image_streams_one_payload(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    fake_bob.respond(
+        [
+            "agents",
+            "requests",
+            "--task",
+            "bob.md#^gkeep-images",
+            "--image-index",
+        ],
+        fixture="agents_requests_image.json",
+    )
+    image = _client().request_image(
+        "bob.md#^gkeep-images", expect="234ada6d5833", index=1
+    )
+    assert image.index == 1
+    assert image.size == 70
+    assert image.data.startswith(b"\x89PNG")
+    assert "bob.md" not in repr(image)
+    assert fake_bob.argvs() == [
+        [
+            "agents",
+            "requests",
+            "--task",
+            "bob.md#^gkeep-images",
+            "--image-index",
+            "1",
+            "--expect",
+            "234ada6d5833",
+            "-f",
+            "json",
+        ]
+    ]
+
+
+def test_request_image_redacts_bytes_from_errors(fake_bob: FakeBob) -> None:
+    blob = "A" * 80
+    fake_bob.respond(
+        ["agents", "requests", "--task", "x", "--image-index"],
+        json_data={
+            "ok": False,
+            "schema_version": 1,
+            "error": {"code": "not_writer", "message": "not the writer"},
+            "image": {"base64": blob},
+        },
+        exit=2,
+    )
+    with pytest.raises(BobCommandError) as excinfo:
+        _client().request_image("x", expect="234ada6d5833", index=1)
+    error = excinfo.value
+    assert error.error_code == "not_writer"
+    assert error.payload is not None
+    assert error.payload["image"]["base64"] == "<redacted>"
+    assert blob not in str(error)
+    assert blob not in repr(error)
+
+
+def test_request_image_missing_capability_is_actionable(fake_bob: FakeBob) -> None:
+    fake_bob.without_image_export()
+    fake_bob.respond(
+        ["agents", "requests", "--task", "x", "--image-index"],
+        stderr="error: unexpected argument '--image-index' found\n",
+        exit=2,
+    )
+    with pytest.raises(BobImageUnavailableError, match="cannot export task images"):
+        _client().request_image("x", expect="234ada6d5833", index=1)
+
+
+def test_image_export_available(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    assert _client().image_export_available() is True
+    fake_bob.without_image_export()
+    assert _client().image_export_available() is False
+
+
+def test_request_image_rejects_a_zero_index(fake_bob: FakeBob) -> None:
+    with pytest.raises(ValueError, match="positive 1-based"):
+        _client().request_image("x", expect="234ada6d5833", index=0)
+
+
+def test_request_image_rejects_an_empty_expect(fake_bob: FakeBob) -> None:
+    with pytest.raises(ValueError, match="current task block digest"):
+        _client().request_image("x", expect="", index=1)
+
+
+def _image_payload() -> dict[str, object]:
+    payload: dict[str, object] = copy.deepcopy(
+        fixture_json("agents_requests_image.json")
+    )
+    return payload
+
+
+def test_request_image_rejects_a_stale_digest(fake_bob: FakeBob) -> None:
+    payload = _image_payload()
+    request = payload["request"]
+    assert isinstance(request, dict)
+    request["digest"] = "deadbeefdead"
+    fake_bob.respond(
+        ["agents", "requests", "--task", "bob.md#^gkeep-images", "--image-index"],
+        json_data=payload,
+    )
+    with pytest.raises(BobContractError, match="does not match --expect"):
+        _client().request_image("bob.md#^gkeep-images", expect="234ada6d5833", index=1)
+
+
+def test_request_image_rejects_an_index_mismatch(fake_bob: FakeBob) -> None:
+    payload = _image_payload()
+    image = payload["image"]
+    assert isinstance(image, dict)
+    image["index"] = 2
+    fake_bob.respond(
+        ["agents", "requests", "--task", "bob.md#^gkeep-images", "--image-index"],
+        json_data=payload,
+    )
+    with pytest.raises(BobContractError, match="does not match --image-index"):
+        _client().request_image("bob.md#^gkeep-images", expect="234ada6d5833", index=1)
+
+
+def test_request_image_rejects_an_out_of_range_index(fake_bob: FakeBob) -> None:
+    payload = _image_payload()
+    request = payload["request"]
+    assert isinstance(request, dict)
+    snapshot = request["snapshot"]
+    assert isinstance(snapshot, dict)
+    snapshot["images"] = []
+    fake_bob.respond(
+        ["agents", "requests", "--task", "bob.md#^gkeep-images", "--image-index"],
+        json_data=payload,
+    )
+    with pytest.raises(BobContractError, match="outside this task's image range"):
+        _client().request_image("bob.md#^gkeep-images", expect="234ada6d5833", index=1)
+
+
+def test_request_image_rejects_a_residence_mismatch(fake_bob: FakeBob) -> None:
+    payload = _image_payload()
+    image = payload["image"]
+    assert isinstance(image, dict)
+    image["note"] = "other.md"
+    fake_bob.respond(
+        ["agents", "requests", "--task", "bob.md#^gkeep-images", "--image-index"],
+        json_data=payload,
+    )
+    with pytest.raises(BobContractError, match="does not match the task residence"):
+        _client().request_image("bob.md#^gkeep-images", expect="234ada6d5833", index=1)
+
+
+def test_request_image_requires_an_image_object(fake_bob: FakeBob) -> None:
+    payload = _image_payload()
+    del payload["image"]
+    fake_bob.respond(
+        ["agents", "requests", "--task", "bob.md#^gkeep-images", "--image-index"],
+        json_data=payload,
+    )
+    with pytest.raises(BobContractError, match="no `image` object"):
+        _client().request_image("bob.md#^gkeep-images", expect="234ada6d5833", index=1)
+
+
+def test_request_image_requires_a_request_object(fake_bob: FakeBob) -> None:
+    payload = _image_payload()
+    del payload["request"]
+    fake_bob.respond(
+        ["agents", "requests", "--task", "bob.md#^gkeep-images", "--image-index"],
+        json_data=payload,
+    )
+    with pytest.raises(BobContractError, match="no `request` object"):
+        _client().request_image("bob.md#^gkeep-images", expect="234ada6d5833", index=1)
 
 
 def test_list_agents(fake_bob: FakeBob) -> None:

@@ -1,0 +1,101 @@
+{
+  "ok": true,
+  "request": {
+    "agent_links": [],
+    "block_id": "gkeep-images",
+    "blocked_reason": null,
+    "digest": "234ada6d5833",
+    "eligible": true,
+    "flags": {
+      "gmail": false,
+      "prj_line": false,
+      "recurring": false
+    },
+    "intent_digest": "c0271fa42141",
+    "lane": "ready",
+    "line": 10,
+    "locator": "bob.md#^gkeep-images",
+    "mode": "agent",
+    "note_revision": "d1230be6d9f7fa4f",
+    "occurrence": 0,
+    "parent_chain": [
+      {
+        "kind": "project",
+        "path": "bob.md",
+        "project_name_aliases": [
+          "bob-cli"
+        ],
+        "sase_project": "bob-cli",
+        "stem": "bob"
+      },
+      {
+        "kind": "project",
+        "path": "dev.md",
+        "project_name_aliases": [],
+        "sase_project": null,
+        "stem": "dev"
+      }
+    ],
+    "residence": "bob.md",
+    "snapshot": {
+      "images": [
+        "img/gkeep-20261214-1.png"
+      ],
+      "notes": [
+        {
+          "depth": 1,
+          "signer": null,
+          "stamp": null,
+          "text": "The image should be rendered (like `%c` does)! ![[img/gkeep-20261214-1.png]]"
+        },
+        {
+          "depth": 1,
+          "signer": null,
+          "stamp": "2026-12-14 18:20",
+          "text": "Seen on the Mac too"
+        }
+      ],
+      "reqs": [
+        {
+          "depth": 1,
+          "n": 1,
+          "path": "1",
+          "state": "pending",
+          "text": "render the image inline"
+        },
+        {
+          "depth": 1,
+          "n": 2,
+          "path": "2",
+          "state": "pending",
+          "text": "make `Z` work on that line"
+        }
+      ],
+      "title": "Fix images from Google Keep!"
+    },
+    "status_symbol": " "
+  },
+  "image": {
+    "index": 1,
+    "note": "bob.md",
+    "positions": [
+      {
+        "owner_kind": "note",
+        "owner_position": 1,
+        "embed_position": 1,
+        "line": 12
+      },
+      {
+        "owner_kind": "title",
+        "owner_position": 1,
+        "embed_position": 1,
+        "line": 10
+      }
+    ],
+    "size": 70,
+    "sha256": "94d24ce16470e85b9fcb41de06b3009cc835ad1138f8012845e6ab99d007dd6c",
+    "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwADhQGAWjR9awAAAABJRU5ErkJggg=="
+  },
+  "schema_version": 1,
+  "warnings": []
+}

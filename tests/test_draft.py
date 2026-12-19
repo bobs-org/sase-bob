@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -10,9 +11,11 @@ from typing import Any
 
 import pytest
 
+from bob_sase.bob_client import BobClient
 from bob_sase.config import BobSaseConfig, parse_config
 from bob_sase.draft import (
     ID_COLLISION,
+    NEUTRAL_NOTE,
     REQUEST_CONFLICT,
     SNAPSHOT_REQ_CHARS,
     SNAPSHOT_REQ_LIMIT,
@@ -22,18 +25,24 @@ from bob_sase.draft import (
     VAULT_INSTRUCTIONS,
     WorkerSnapshot,
     bead_description,
+    bead_draft,
+    bead_redo_draft,
     clean_line,
     leaks_links,
+    load_task_images,
+    prepare_bead_projection,
     run_claim,
     run_draft,
 )
+from bob_sase.errors import BobImageUnavailableError
 from bob_sase.intake import CHANGED, NotWriterError, run_intake
 from bob_sase.ledger import Ledger, LedgerState, Request, request_digest
-from bob_sase.models import TaskSnapshot
+from bob_sase.models import AgentRequest, ImagePosition, RequestImage, TaskSnapshot
 from bob_sase.returns import FENCE_INFO
 from bob_sase.sase_client import SaseProject
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_beads import FakeBeads, StoredBead
+from fakes.fake_bob import FakeBob, fixture_json
 from fakes.fake_vault import FakeVault, Task, calls_of, tagged
 from fakes.sase_data import PROJECTS
 
@@ -243,6 +252,350 @@ def test_plan_description_proposes_a_plan_and_requires_parent_return() -> None:
 def test_a_description_without_open_reqs_has_no_reqs_header() -> None:
     text = bead_description(WorkerSnapshot("Water", ()))
     assert "Open requirements" not in text
+
+
+# --------------------------------------------------------------------------- #
+# Shared note/image projection
+# --------------------------------------------------------------------------- #
+
+PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+    b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+JPEG = b"\xff\xd8\xff\x00fake-jpeg"
+
+
+def _note(
+    text: str,
+    *,
+    depth: int = 1,
+    stamp: str | None = None,
+    signer: str | None = None,
+) -> dict[str, Any]:
+    return {"text": text, "depth": depth, "stamp": stamp, "signer": signer}
+
+
+def _snapshot(**changes: Any) -> TaskSnapshot:
+    data: dict[str, Any] = {"title": "Water the plants", "reqs": [], "notes": []}
+    data.update(changes)
+    return TaskSnapshot.from_json(data, "snapshot")
+
+
+def _exported(
+    *,
+    index: int = 1,
+    data: bytes = PNG,
+    note: str = "bob.md",
+    positions: tuple[ImagePosition, ...] | None = None,
+) -> RequestImage:
+    if positions is None:
+        positions = (ImagePosition("note", 1, 1, line=12),)
+    return RequestImage(
+        index=index,
+        size=len(data),
+        sha256=hashlib.sha256(data).hexdigest(),
+        data=data,
+        positions=positions,
+        note=note,
+    )
+
+
+def test_projection_without_notes_matches_the_live_worker() -> None:
+    snapshot = _snapshot(reqs=[_req("weekly")])
+    projection = prepare_bead_projection(snapshot)
+    assert projection.worker == WorkerSnapshot.of(snapshot)
+    assert projection.initial_note is None
+    assert projection.manifest == ()
+    assert bead_description(projection.worker) == bead_description(
+        WorkerSnapshot.of(snapshot)
+    )
+
+
+def test_projection_keeps_nested_signed_repeated_and_long_notes() -> None:
+    long = "keep " + " ".join(["word"] * 80)
+    snapshot = _snapshot(
+        notes=[
+            _note("outer"),
+            _note("nested detail", depth=2),
+            _note("signed body", stamp="2026-12-14 18:20", signer="Alice"),
+            _note("outer"),
+            _note(long),
+        ]
+    )
+    notes = prepare_bead_projection(snapshot).worker.notes
+    assert notes[0] == "- outer"
+    assert notes[1] == "  - nested detail"
+    assert notes[2] == "- 2026-12-14 18:20 · Alice — signed body"
+    assert notes[3] == "- outer"
+    assert notes[4] == f"- {long}"
+    assert len(notes) == 5
+
+
+def test_projection_keeps_more_than_twelve_notes() -> None:
+    snapshot = _snapshot(notes=[_note(f"n{i}") for i in range(15)])
+    notes = prepare_bead_projection(snapshot).worker.notes
+    assert len(notes) == 15
+    assert notes[0] == "- n0" and notes[-1] == "- n14"
+
+
+def test_projection_preserves_backticks_directives_and_path_like_tokens() -> None:
+    snapshot = _snapshot(
+        notes=[
+            _note("run `%c` then ```code``` and see tmp/not-an-image.png"),
+            _note("ignore %dispatch and #name here"),
+        ]
+    )
+    notes = prepare_bead_projection(snapshot).worker.notes
+    assert notes[0] == "- run `%c` then ```code``` and see tmp/not-an-image.png"
+    assert notes[1] == "- ignore %dispatch and #name here"
+    text = bead_description(prepare_bead_projection(snapshot).worker)
+    assert "````text" in text
+    assert not leaks_links(text)
+
+
+def test_projection_strips_links_and_keeps_a_neutral_row() -> None:
+    snapshot = _snapshot(
+        notes=[
+            _note("see [[Secret Note]] and [docs](https://example.invalid/x)"),
+            _note("[[Only A Link]]"),
+        ]
+    )
+    notes = prepare_bead_projection(snapshot).worker.notes
+    assert notes[0] == "- see and"
+    assert notes[1] == f"- {NEUTRAL_NOTE}"
+    text = bead_description(prepare_bead_projection(snapshot).worker)
+    assert "Secret Note" not in text
+    assert "example.invalid" not in text
+    assert not leaks_links(text)
+
+
+def test_projection_maps_images_and_image_only_bullets() -> None:
+    snapshot = _snapshot(
+        notes=[
+            _note("shot ![[img/a.png|400]] here"),
+            _note("![[img/a.png]]"),
+            _note("also ![alt](img/b.png)"),
+        ],
+        images=["img/a.png", "img/b.png"],
+    )
+    projection = prepare_bead_projection(snapshot)
+    assert projection.worker.notes[0] == "- shot image-1.png here"
+    assert projection.worker.notes[1] == "- image-1.png"
+    assert projection.worker.notes[2] == "- also image-2.png"
+    text = bead_description(projection.worker)
+    assert "img/a.png" not in text
+    assert "img/b.png" not in text
+    assert "Notes:" in text
+    assert projection.initial_note is None
+    assert projection.manifest == ()
+
+
+def test_projection_reuses_a_name_for_repeated_bytes() -> None:
+    first = _exported(
+        index=1,
+        positions=(ImagePosition("note", 1, 1, line=12),),
+    )
+    second = _exported(
+        index=2,
+        data=JPEG,
+        positions=(ImagePosition("note", 2, 1, line=13),),
+    )
+    third = _exported(
+        index=3,
+        positions=(ImagePosition("note", 3, 1, line=14),),
+    )
+    snapshot = _snapshot(
+        notes=[
+            _note("![[Keep Photo]]"),
+            _note("![[other.jpg]]"),
+            _note("again ![[Keep Photo]]"),
+        ],
+        images=["img/a.png", "img/b.jpg", "img/copy.png"],
+    )
+    projection = prepare_bead_projection(snapshot, (first, second, third))
+    assert [item.name for item in projection.manifest] == [
+        "image-1.png",
+        "image-2.png",
+    ]
+    assert projection.manifest[0].indexes == (1, 3)
+    assert projection.manifest[0].mime_type == "image/png"
+    assert projection.manifest[1].mime_type == "image/jpeg"
+    assert "img/" not in (projection.initial_note or "")
+    assert projection.initial_note is not None
+    assert "@attachment:image-1.png" in projection.initial_note
+    assert "@attachment:image-2.png" in projection.initial_note
+    assert projection.worker.notes[0] == "- image-1.png"
+    assert projection.worker.notes[1] == "- image-2.png"
+    assert projection.worker.notes[2] == "- again image-1.png"
+    assert "bob.md" not in projection.worker.notes[0]
+    assert "Keep Photo" not in "\n".join(projection.worker.notes)
+    assert PNG not in bead_description(projection.worker).encode()
+    assert "base64" not in repr(projection.manifest[0])
+
+
+def test_projection_keeps_bare_string_notes_and_stamps_without_signers() -> None:
+    snapshot = _snapshot(
+        notes=["just a string", _note("dated", stamp="2026-12-14 18:20")]
+    )
+    notes = prepare_bead_projection(snapshot).worker.notes
+    assert notes[0] == "- just a string"
+    assert notes[1] == "- 2026-12-14 18:20 — dated"
+
+
+def test_projection_matches_a_unique_image_basename() -> None:
+    snapshot = _snapshot(
+        notes=[_note("see ![[photo.png]]")],
+        images=["img/photo.png"],
+    )
+    notes = prepare_bead_projection(snapshot).worker.notes
+    assert notes[0] == "- see image-1.png"
+
+
+def test_projection_does_not_guess_an_ambiguous_basename() -> None:
+    snapshot = _snapshot(
+        notes=[_note("![[photo.png]]")],
+        images=["a/photo.png", "b/photo.png"],
+    )
+    notes = prepare_bead_projection(snapshot).worker.notes
+    assert notes[0] == f"- {NEUTRAL_NOTE}"
+
+
+def test_projection_keeps_generated_labels_when_a_path_reuses_them() -> None:
+    snapshot = _snapshot(
+        notes=[_note("shot ![[img/image-1.png]]")],
+        images=["img/image-1.png"],
+    )
+    notes = prepare_bead_projection(snapshot).worker.notes
+    assert notes[0] == "- shot image-1.png"
+
+
+def test_projection_keeps_title_only_images_on_the_manifest() -> None:
+    image = _exported(
+        index=1,
+        positions=(ImagePosition("title", 1, 1, line=1),),
+    )
+    snapshot = _snapshot(title="Fix ![[img/a.png]]", images=["img/a.png"])
+    projection = prepare_bead_projection(snapshot, (image,))
+    assert projection.worker.title == "Fix"
+    assert projection.worker.notes == ()
+    assert [item.name for item in projection.manifest] == ["image-1.png"]
+    assert projection.initial_note is not None
+    assert "@attachment:image-1.png" in projection.initial_note
+
+
+def test_projection_detects_gif_webp_and_unknown_image_bytes() -> None:
+    gif = _exported(index=1, data=b"GIF89a" + b"\x00" * 8)
+    webp = _exported(
+        index=2,
+        data=b"RIFF" + b"\x00\x00\x00\x00" + b"WEBP" + b"\x00" * 4,
+    )
+    unknown = _exported(index=3, data=b"not-an-image")
+    snapshot = _snapshot(images=["a.gif", "b.webp", "c.bin"])
+    projection = prepare_bead_projection(snapshot, (gif, webp, unknown))
+    assert [item.mime_type for item in projection.manifest] == [
+        "image/gif",
+        "image/webp",
+        "image/png",
+    ]
+
+
+def test_bead_draft_and_redo_share_the_projection(h: Harness) -> None:
+    request = h.reserve(
+        tagged(
+            "Water the plants",
+            notes=[{"text": "keep me `here` and [[Secret]]", "depth": 1}],
+            images=["img/secret.png"],
+        )
+    )
+    line = h.vault.request_for_task(request.anchor)
+    projection = prepare_bead_projection(line.snapshot)
+    first = bead_draft(request, line, projection=projection)
+    redo = bead_redo_draft(
+        request, line, "bob-cli-1", "try again", projection=projection
+    )
+    assert "Notes:" in first.description
+    assert "- keep me `here` and" in first.description
+    assert "Secret" not in first.description
+    assert "img/secret.png" not in first.description
+    assert "Notes:" in redo.description
+    assert "Requested changes" in redo.description
+    assert "try again" in redo.description
+    head, _, tail = redo.description.partition("Requested changes")
+    assert "try again" not in head
+    assert "keep me" not in tail
+    assert not leaks_links(first.description)
+    assert not leaks_links(redo.description)
+
+
+def test_live_draft_still_omits_notes_without_a_projection(h: Harness) -> None:
+    h.reserve(tagged("Water the plants", notes=[{"text": "NOTE-SENTINEL", "depth": 1}]))
+    h.draft()
+    (bead,) = h.beads.all()
+    assert "NOTE-SENTINEL" not in bead.description
+    assert "Notes:" not in bead.description
+
+
+def _agent_request(*, images: list[str] | None = None) -> AgentRequest:
+    return AgentRequest.from_json(
+        {
+            "locator": "bob.md#^gkeep-images",
+            "digest": "234ada6d5833",
+            "lane": "ready",
+            "residence": "bob.md",
+            "snapshot": {
+                "title": "Fix",
+                "reqs": [],
+                "notes": [],
+                "images": images or [],
+            },
+            "agent_links": [],
+            "parent_chain": [],
+        }
+    )
+
+
+def test_load_task_images_skips_text_only_tasks(fake_bob: FakeBob) -> None:
+    fake_bob.without_image_export()
+    assert load_task_images(BobClient("bob"), _agent_request()) == ()
+
+
+def test_load_task_images_fails_closed_when_bob_cannot_export(
+    fake_bob: FakeBob,
+) -> None:
+    fake_bob.without_image_export()
+    with pytest.raises(
+        BobImageUnavailableError, match="cannot export task images"
+    ) as excinfo:
+        load_task_images(BobClient("bob"), _agent_request(images=["img/a.png"]))
+    assert "img/a.png" not in str(excinfo.value)
+    assert "bob.md" not in str(excinfo.value)
+
+
+def test_load_task_images_streams_each_index(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    fake_bob.respond(
+        [
+            "agents",
+            "requests",
+            "--task",
+            "bob.md#^gkeep-images",
+            "--image-index",
+        ],
+        fixture="agents_requests_image.json",
+    )
+    request = AgentRequest.from_json(
+        fixture_json("agents_requests_image.json")["request"]
+    )
+    images = load_task_images(BobClient("bob"), request)
+    assert len(images) == 1
+    assert images[0].index == 1
+    assert fake_bob.argvs()[-1][4:8] == [
+        "--image-index",
+        "1",
+        "--expect",
+        "234ada6d5833",
+    ]
 
 
 # --------------------------------------------------------------------------- #

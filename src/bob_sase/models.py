@@ -11,6 +11,9 @@ documented in ``docs/bob-contracts.md``.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -107,6 +110,24 @@ def _opt_int(data: Json, key: str, context: str) -> int | None:
             f"{_where(context, key)}: expected a whole number, got {value!r}"
         )
     return value
+
+
+def _req_positive_int(data: Json, key: str, context: str) -> int:
+    value = data.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise BobContractError(
+            f"{_where(context, key)}: expected a positive whole number, got {value!r}"
+        )
+    return value
+
+
+def _req_sha256(data: Json, key: str, context: str) -> str:
+    value = _req_str(data, key, context)
+    if len(value) != 64 or any(char not in "0123456789abcdefABCDEF" for char in value):
+        raise BobContractError(
+            f"{_where(context, key)}: expected a 64-hex SHA-256 digest"
+        )
+    return value.lower()
 
 
 def _list(data: Json, key: str, context: str) -> Sequence[Any]:
@@ -237,6 +258,96 @@ class TaskSnapshot:
             reqs=tuple(reqs),
             notes=tuple(notes),
             images=_str_list(data, "images", context),
+        )
+
+
+#: Owner kinds bob reports for one task-owned image embed.
+IMAGE_OWNER_KINDS: Final[frozenset[str]] = frozenset(
+    {"title", "note", "requirement", "checklist"}
+)
+
+
+@dataclass(frozen=True)
+class ImagePosition:
+    """One embed of a task-owned image (``owner_kind`` + 1-based positions)."""
+
+    owner_kind: str
+    owner_position: int
+    embed_position: int
+    line: int | None = field(default=None, repr=False)
+
+    @classmethod
+    def from_json(cls, value: object, context: str) -> ImagePosition:
+        data = require_mapping(value, context)
+        kind = _req_str(data, "owner_kind", context)
+        if kind not in IMAGE_OWNER_KINDS:
+            raise BobContractError(
+                f"{context}.owner_kind: expected one of "
+                f"{sorted(IMAGE_OWNER_KINDS)}, got {kind!r}"
+            )
+        return cls(
+            owner_kind=kind,
+            owner_position=_req_positive_int(data, "owner_position", context),
+            embed_position=_req_positive_int(data, "embed_position", context),
+            line=_opt_int(data, "line", context),
+        )
+
+
+@dataclass(frozen=True)
+class RequestImage:
+    """One bounded image from ``bob agents requests --image-index``.
+
+    ``data`` and the source ``note`` stay out of :meth:`__repr__`. Callers must
+    not copy either into logs, errors, or durable request fields.
+    """
+
+    index: int
+    size: int
+    sha256: str
+    data: bytes = field(repr=False)
+    positions: tuple[ImagePosition, ...]
+    note: str = field(repr=False)
+
+    def __repr__(self) -> str:
+        return (
+            f"RequestImage(index={self.index}, size={self.size}, "
+            f"sha256={self.sha256!r}, positions={self.positions!r})"
+        )
+
+    @classmethod
+    def from_json(cls, value: object, context: str = "image") -> RequestImage:
+        data = require_mapping(value, context)
+        index = _req_positive_int(data, "index", context)
+        size = _req_positive_int(data, "size", context)
+        sha256 = _req_sha256(data, "sha256", context)
+        encoded = _req_str(data, "base64", context)
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise BobContractError(
+                f"{context}.base64: expected standard base64 image bytes"
+            ) from exc
+        if len(raw) != size:
+            raise BobContractError(
+                f"{context}: decoded length {len(raw)} does not match size"
+            )
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest != sha256:
+            raise BobContractError(f"{context}: decoded bytes do not match sha256")
+        items = _list(data, "positions", context)
+        if not items:
+            raise BobContractError(f"{context}.positions: expected a non-empty list")
+        positions = tuple(
+            ImagePosition.from_json(item, f"{context}.positions[{i}]")
+            for i, item in enumerate(items)
+        )
+        return cls(
+            index=index,
+            size=size,
+            sha256=sha256,
+            data=raw,
+            positions=positions,
+            note=_req_str(data, "note", context),
         )
 
 
@@ -699,6 +810,7 @@ def normalize_locator(text: str) -> str:
 __all__ = [
     "ACTIVE_AGENT_STATES",
     "AGENT_STATES",
+    "IMAGE_OWNER_KINDS",
     "REFUSE_ACTIONS",
     "REQUEST_MODES",
     "AgentList",
@@ -706,9 +818,11 @@ __all__ = [
     "AgentRequest",
     "AnchorResult",
     "BindResult",
+    "ImagePosition",
     "ParentChainEntry",
     "RefuseResult",
     "RequestFlags",
+    "RequestImage",
     "RequestMode",
     "RequestsReport",
     "TaskNote",

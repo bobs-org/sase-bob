@@ -54,3 +54,5 @@ Hand-derived variants (edit by hand, keep the real envelope):
 
 - `agents_list_unknown_state.json`: one note in a state this sase-bob does not know.
 - `agents_requests_v2.json`: a future `schema_version: 2` answer.
+- `agents_requests_image.json`: `requests -t … -f json --image-index 1 --expect …`
+  with a synthetic 1×1 PNG (never a vault screenshot).

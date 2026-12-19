@@ -27,6 +27,7 @@ from bob_sase.errors import (
     BobAgentsUnavailableError,
     BobCommandError,
     BobContractError,
+    BobImageUnavailableError,
     BobNotFoundError,
     BobSaseError,
     BobSchemaVersionError,
@@ -38,6 +39,7 @@ from bob_sase.models import (
     AnchorResult,
     BindResult,
     RefuseResult,
+    RequestImage,
     RequestsReport,
     UpdateResult,
     require_mapping,
@@ -51,6 +53,10 @@ BOB_AGENTS_RELEASE: Final = "0.10.0"
 DEFAULT_TIMEOUT_SECONDS: Final = 60.0
 
 _UNRECOGNIZED_AGENTS = re.compile(r"unrecognized subcommand '?agents'?")
+_UNRECOGNIZED_IMAGE_INDEX = re.compile(
+    r"unexpected argument '--image-index'|unrecognized arguments?:.*--image-index",
+    re.IGNORECASE,
+)
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:[-+]([0-9A-Za-z.+-]+))?")
 
 
@@ -231,6 +237,21 @@ class BobClient:
             return proc.stdout
         return None
 
+    def agents_requests_help(self) -> str | None:
+        """``bob agents requests --help``; ``None`` when the verb is missing."""
+        try:
+            proc = self._run(("agents", "requests", "--help"))
+        except BobSaseError:
+            return None
+        if proc.returncode == 0:
+            return proc.stdout
+        return None
+
+    def image_export_available(self) -> bool:
+        """True when this bob's requests help lists ``--image-index``."""
+        help_text = self.agents_requests_help()
+        return bool(help_text and "--image-index" in help_text)
+
     # ------------------------------------------------------------------ #
     # Read verbs
     # ------------------------------------------------------------------ #
@@ -263,6 +284,53 @@ class BobClient:
                 hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
             )
         return AgentRequest.from_json(data["request"], "request")
+
+    def request_image(self, locator: str, *, expect: str, index: int) -> RequestImage:
+        """``bob agents requests --task --image-index --expect``: one image.
+
+        Streams a single bounded payload. The decoded bytes stay on the
+        returned object and out of logs, repr, and error payloads. A bob
+        that does not list ``--image-index`` raises
+        :class:`~bob_sase.errors.BobImageUnavailableError`.
+        """
+        if isinstance(index, bool) or index < 1:
+            raise ValueError("index must be a positive 1-based image index")
+        if not expect or not isinstance(expect, str):
+            raise ValueError("expect must be the current task block digest")
+        extra = (
+            "--task",
+            locator,
+            "--image-index",
+            str(index),
+            "--expect",
+            expect,
+        )
+        try:
+            data, _ = self._run_json("agents requests", extra)
+        except BobCommandError as exc:
+            if _image_capability_missing(exc):
+                raise BobImageUnavailableError(
+                    "this bob cannot export task images",
+                    hint=(
+                        "update bob-cli so `bob agents requests --help` "
+                        "lists --image-index"
+                    ),
+                ) from None
+            raise
+        if "image" not in data:
+            raise BobContractError(
+                "`bob agents requests --image-index -f json` has no `image` object",
+                hint="update bob-cli to a release that exports task images",
+            )
+        if "request" not in data:
+            raise BobContractError(
+                "`bob agents requests --image-index -f json` has no `request` object",
+                hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
+            )
+        request = AgentRequest.from_json(data["request"], "request")
+        image = RequestImage.from_json(data["image"], "image")
+        _verify_exported_image(request, image, expect=expect, index=index)
+        return image
 
     def list_agents(self) -> AgentList:
         """``bob agents list``: every agent note in the vault."""
@@ -533,6 +601,8 @@ class BobClient:
         payload: object | None = None,
     ) -> BobCommandError:
         mapping = payload if isinstance(payload, Mapping) else None
+        if mapping is not None:
+            mapping = _redact_image_payload(mapping)
         stderr = proc.stderr.strip()
         if _UNRECOGNIZED_AGENTS.search(stderr):
             return BobAgentsUnavailableError(
@@ -580,6 +650,51 @@ def check_schema_version(contract: Contract, data: Mapping[str, Any]) -> int:
         supported=contract.supported,
         hint=hint,
     )
+
+
+def _verify_exported_image(
+    request: AgentRequest,
+    image: RequestImage,
+    *,
+    expect: str,
+    index: int,
+) -> None:
+    """Check identity, digest, index, bounds, and note positions."""
+    if request.digest != expect:
+        raise BobContractError("exported image request digest does not match --expect")
+    if image.index != index:
+        raise BobContractError(
+            f"exported image index {image.index} does not match --image-index {index}"
+        )
+    bound = len(request.snapshot.images)
+    if image.index > bound:
+        raise BobContractError(
+            f"exported image index {image.index} is outside this task's image range"
+        )
+    if image.note != request.residence:
+        raise BobContractError("exported image note does not match the task residence")
+    if not image.positions:
+        raise BobContractError("exported image has no source positions")
+
+
+def _image_capability_missing(exc: BobCommandError) -> bool:
+    stderr = exc.stderr or ""
+    message = exc.message or ""
+    return bool(
+        _UNRECOGNIZED_IMAGE_INDEX.search(stderr)
+        or _UNRECOGNIZED_IMAGE_INDEX.search(message)
+    )
+
+
+def _redact_image_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop image bytes from a JSON envelope before it is stored on an error."""
+    data = dict(payload)
+    image = data.get("image")
+    if isinstance(image, Mapping) and "base64" in image:
+        redacted = dict(image)
+        redacted["base64"] = "<redacted>"
+        data["image"] = redacted
+    return data
 
 
 def _flags(*pairs: tuple[str, str | None]) -> list[str]:

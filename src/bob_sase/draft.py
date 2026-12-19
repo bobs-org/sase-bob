@@ -15,7 +15,8 @@ its persisted destination project, through :mod:`bob_sase.sase_api`:
   TaskTriage), size ``medium``, with the ``bob`` fields and a description the
   worker reads through ``sase bead read``: the vault rules, the snapshot as
   quoted data (the title and at most 12 open requirement lines, links and
-  images stripped), and the ``bob-return`` contract.
+  images stripped; :func:`prepare_bead_projection` also quotes cleaned notes
+  and stable image labels), and the ``bob-return`` contract.
 - The ledger records the bead ID and moves to ``drafted``. A bead whose
   commit did not reach its store's remote is recorded as ``unpublished``,
   and claim waits until a lookup sees it under that ID.
@@ -47,12 +48,12 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Final, Protocol
 
 from bob_sase.config import BobSaseConfig
-from bob_sase.errors import BobCommandError
+from bob_sase.errors import BobCommandError, BobImageUnavailableError
 from bob_sase.intake import (
     CHANGED,
     DIRECT_MODE,
@@ -62,7 +63,13 @@ from bob_sase.intake import (
 )
 from bob_sase.ledger import Ledger, LedgerState, Request
 from bob_sase.ledger.states import HOLDABLE
-from bob_sase.models import AgentRequest, BindResult, TaskSnapshot
+from bob_sase.models import (
+    AgentRequest,
+    BindResult,
+    RequestImage,
+    TaskNote,
+    TaskSnapshot,
+)
 from bob_sase.prompt import quote, return_instructions
 from bob_sase.sase_api import (
     BeadDraft,
@@ -94,6 +101,8 @@ SNAPSHOT_REQ_LIMIT: Final = 12
 SNAPSHOT_REQ_CHARS: Final = 240
 TITLE_CHARS: Final = 160
 UNTITLED: Final = "Untitled Bob task"
+#: A note row that would otherwise vanish after links are stripped.
+NEUTRAL_NOTE: Final = "·"
 #: Requirement states that are still open (``None``: bob sent a bare string).
 OPEN_REQ_STATES: Final = frozenset({None, "pending"})
 VAULT_INSTRUCTIONS: Final = (
@@ -156,6 +165,8 @@ _STRIPPED: Final = tuple(
         r"\bmailto:\S+",
     )
 )
+#: Image embeds only, so a projection can put a stable label in their place.
+_IMAGE_EMBEDS: Final = re.compile(r"!\[\[([^\]]*)\]\]|!\[([^\]]*)\]\(([^)]*)\)")
 
 
 def clean_line(text: str) -> str:
@@ -176,17 +187,20 @@ def _cap(text: str, limit: int) -> str:
 
 @dataclass(frozen=True)
 class WorkerSnapshot:
-    """The only vault text a ``bob`` bead carries: a title and open reqs."""
+    """The vault text a ``bob`` bead may quote: a title, open reqs, and notes."""
 
     title: str
     reqs: tuple[str, ...]
+    notes: tuple[str, ...] = ()
 
     @classmethod
     def of(cls, snapshot: TaskSnapshot) -> WorkerSnapshot:
         """Keep the title and open requirement lines; drop everything else.
 
-        Notes, images, child tasks, and mail never cross. Each kept line loses
-        its links and images and is capped at :data:`SNAPSHOT_REQ_CHARS`.
+        This is the live draft path until dispatch switches both first-draft
+        and redo onto :func:`prepare_bead_projection`. Notes, images, child
+        tasks, and mail never cross. Each kept line loses its links and
+        images and is capped at :data:`SNAPSHOT_REQ_CHARS`.
         """
         title = _cap(clean_line(snapshot.title), TITLE_CHARS) or UNTITLED
         reqs: list[str] = []
@@ -199,6 +213,289 @@ class WorkerSnapshot:
             if text:
                 reqs.append(text)
         return cls(title=title, reqs=tuple(reqs))
+
+
+@dataclass(frozen=True)
+class ProjectedImage:
+    """One distinct image the projection would attach, named ``image-N.png``."""
+
+    name: str
+    sha256: str
+    size: int
+    mime_type: str
+    data: bytes = field(repr=False)
+    indexes: tuple[int, ...]
+
+    def __repr__(self) -> str:
+        return (
+            f"ProjectedImage(name={self.name!r}, sha256={self.sha256!r}, "
+            f"size={self.size}, mime_type={self.mime_type!r}, "
+            f"indexes={self.indexes!r})"
+        )
+
+
+@dataclass(frozen=True)
+class TaskProjection:
+    """Shared snapshot for :func:`bead_draft` and :func:`bead_redo_draft`.
+
+    ``worker`` is the quoted description. ``initial_note`` and ``manifest``
+    are the generated bead note and one entry per distinct image; they stay
+    off :class:`~bob_sase.sase_api.BeadDraft` until the store phase.
+    """
+
+    worker: WorkerSnapshot
+    initial_note: str | None = None
+    manifest: tuple[ProjectedImage, ...] = ()
+
+
+class ImageBob(Protocol):
+    """The image-export verbs :func:`load_task_images` calls."""
+
+    def image_export_available(self) -> bool: ...
+
+    def request_image(
+        self, locator: str, *, expect: str, index: int
+    ) -> RequestImage: ...
+
+
+def image_label(index: int) -> str:
+    """Stable generated attachment name for 1-based snapshot image ``index``."""
+    return f"image-{index}.png"
+
+
+def _image_mime(data: bytes) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/png"
+
+
+def _image_embeds(text: str) -> tuple[tuple[int, int, str], ...]:
+    found: list[tuple[int, int, str]] = []
+    for match in _IMAGE_EMBEDS.finditer(text):
+        wiki = match.group(1)
+        if wiki is not None:
+            target = wiki.split("|", 1)[0].strip()
+        else:
+            raw = (match.group(3) or "").strip()
+            target = raw.split()[0].strip('"').strip("'") if raw else ""
+        found.append((match.start(), match.end(), target))
+    return tuple(found)
+
+
+def _index_for_target(target: str, paths: Sequence[str]) -> int | None:
+    needle = target.strip()
+    if not needle:
+        return None
+    for index, path in enumerate(paths, start=1):
+        if needle == path:
+            return index
+    name = needle.rsplit("/", 1)[-1]
+    matches = [
+        index
+        for index, path in enumerate(paths, start=1)
+        if path.rsplit("/", 1)[-1] == name
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _forget_image_paths(
+    text: str, paths: Sequence[str], *, keep: Sequence[str] = ()
+) -> str:
+    protected = frozenset(name for name in keep if name)
+    for path in paths:
+        if path and path not in protected:
+            text = text.replace(path, " ")
+            name = path.rsplit("/", 1)[-1]
+            if name and name != path and name not in protected:
+                text = text.replace(name, " ")
+    return text
+
+
+def _replace_image_embeds(
+    text: str, labels: Mapping[int, str]
+) -> tuple[str, tuple[str, ...]]:
+    """Replace 1-based image embeds with labels; return used labels in order."""
+    embeds = _image_embeds(text)
+    used: list[str] = []
+    if not embeds:
+        return text, ()
+    pieces: list[str] = []
+    cursor = 0
+    for position, (start, end, _target) in enumerate(embeds, start=1):
+        pieces.append(text[cursor:start])
+        label = labels.get(position)
+        if label:
+            pieces.append(label)
+            used.append(label)
+        else:
+            pieces.append(text[start:end])
+        cursor = end
+    pieces.append(text[cursor:])
+    return "".join(pieces), tuple(used)
+
+
+def _labels_for_note_text(
+    text: str,
+    snapshot: TaskSnapshot,
+    names: Mapping[int, str],
+    *,
+    note_index: int,
+    images: Sequence[RequestImage],
+) -> dict[int, str]:
+    labels: dict[int, str] = {}
+    for image in images:
+        name = names.get(image.index)
+        if name is None:
+            continue
+        for pos in image.positions:
+            if pos.owner_kind == "note" and pos.owner_position == note_index:
+                labels[pos.embed_position] = name
+    for embed_n, (_start, _end, target) in enumerate(_image_embeds(text), start=1):
+        if embed_n in labels:
+            continue
+        index = _index_for_target(target, snapshot.images)
+        if index is not None and index in names:
+            labels[embed_n] = names[index]
+    return labels
+
+
+def _clean_note_text(
+    text: str,
+    snapshot: TaskSnapshot,
+    names: Mapping[int, str],
+    *,
+    note_index: int,
+    images: Sequence[RequestImage],
+) -> str:
+    labels = _labels_for_note_text(
+        text, snapshot, names, note_index=note_index, images=images
+    )
+    replaced, used = _replace_image_embeds(text, labels)
+    replaced = _forget_image_paths(
+        replaced, snapshot.images, keep=tuple(names.values())
+    )
+    cleaned = clean_line(replaced)
+    if cleaned:
+        return cleaned
+    unique: list[str] = []
+    for label in used:
+        if label not in unique:
+            unique.append(label)
+    return " ".join(unique) if unique else NEUTRAL_NOTE
+
+
+def _format_note_line(note: TaskNote, cleaned: str) -> str:
+    indent = "  " * max(note.depth - 1, 0)
+    stamp = ""
+    if note.stamp:
+        signer = f" · {note.signer}" if note.signer else ""
+        stamp = f"{note.stamp}{signer} — "
+    return f"{indent}- {stamp}{cleaned}"
+
+
+def _name_images(
+    snapshot: TaskSnapshot, images: Sequence[RequestImage]
+) -> tuple[dict[int, str], tuple[ProjectedImage, ...]]:
+    names = {index: image_label(index) for index in range(1, len(snapshot.images) + 1)}
+    if not images:
+        return names, ()
+    digest_name: dict[str, str] = {}
+    digest_indexes: dict[str, list[int]] = {}
+    next_n = 1
+    order: list[str] = []
+    payloads: dict[str, RequestImage] = {}
+    for image in images:
+        digest_indexes.setdefault(image.sha256, []).append(image.index)
+        if image.sha256 in digest_name:
+            names[image.index] = digest_name[image.sha256]
+            continue
+        name = image_label(next_n)
+        next_n += 1
+        digest_name[image.sha256] = name
+        names[image.index] = name
+        order.append(image.sha256)
+        payloads[image.sha256] = image
+    manifest = tuple(
+        ProjectedImage(
+            name=digest_name[digest],
+            sha256=digest,
+            size=payloads[digest].size,
+            mime_type=_image_mime(payloads[digest].data),
+            data=payloads[digest].data,
+            indexes=tuple(digest_indexes[digest]),
+        )
+        for digest in order
+    )
+    return names, manifest
+
+
+def _initial_bead_note(manifest: Sequence[ProjectedImage]) -> str | None:
+    if not manifest:
+        return None
+    lines = ["Images mirrored from the Bob task.", ""]
+    lines.extend(f"@attachment:{item.name}" for item in manifest)
+    return "\n".join(lines) + "\n"
+
+
+def prepare_bead_projection(
+    snapshot: TaskSnapshot, images: Sequence[RequestImage] = ()
+) -> TaskProjection:
+    """Build the quoted snapshot, generated note, and distinct-image manifest.
+
+    Title and open-requirement caps stay on :meth:`WorkerSnapshot.of`. Notes
+    keep source order, duplicates, indentation, stamps, and cleaned prose.
+    Image embeds become stable ``image-N.png`` labels. Vault paths, raw
+    targets, and image bytes never enter the quoted text or generated note.
+    """
+    worker = WorkerSnapshot.of(snapshot)
+    names, manifest = _name_images(snapshot, images)
+    notes = tuple(
+        _format_note_line(
+            note,
+            _clean_note_text(
+                note.text,
+                snapshot,
+                names,
+                note_index=index,
+                images=images,
+            ),
+        )
+        for index, note in enumerate(snapshot.notes, start=1)
+    )
+    return TaskProjection(
+        worker=WorkerSnapshot(title=worker.title, reqs=worker.reqs, notes=notes),
+        initial_note=_initial_bead_note(manifest),
+        manifest=manifest,
+    )
+
+
+def load_task_images(bob: ImageBob, request: AgentRequest) -> tuple[RequestImage, ...]:
+    """Fetch each snapshot image, one at a time, or fail closed.
+
+    Text-only tasks skip the export. A bob without ``--image-index`` still
+    drafts text-only tasks; an image task raises a sanitized
+    :class:`~bob_sase.errors.BobImageUnavailableError`.
+    """
+    count = len(request.snapshot.images)
+    if count == 0:
+        return ()
+    if not bob.image_export_available():
+        raise BobImageUnavailableError(
+            "this bob cannot export task images",
+            hint=("update bob-cli so `bob agents requests --help` lists --image-index"),
+        )
+    exported: list[RequestImage] = []
+    for index in range(1, count + 1):
+        exported.append(
+            bob.request_image(request.locator, expect=request.digest, index=index)
+        )
+    return tuple(exported)
 
 
 def _research_delivery_instructions(*, research_linker: bool = False) -> list[str]:
@@ -270,6 +567,8 @@ def bead_description(
     quoted = [snapshot.title]
     if snapshot.reqs:
         quoted += ["", "Open requirements:", *(f"- {req}" for req in snapshot.reqs)]
+    if snapshot.notes:
+        quoted += ["", "Notes:", *snapshot.notes]
     lines = [VAULT_INSTRUCTIONS, "", QUOTE_LEAD_IN, ""]
     lines += [*quote("\n".join(quoted)), ""]
     if mode == "research":
@@ -297,9 +596,19 @@ def bead_draft(
     enforced: bool = False,
     research_linker: bool = False,
     derives_from: str | None = None,
+    projection: TaskProjection | None = None,
 ) -> BeadDraft:
-    """The ``bob`` bead one request drafts, from its line's current snapshot."""
-    snapshot = WorkerSnapshot.of(line.snapshot)
+    """The ``bob`` bead one request drafts, from its line's current snapshot.
+
+    Pass ``projection`` from :func:`prepare_bead_projection` to quote notes
+    and image labels. The live draft path still uses :meth:`WorkerSnapshot.of`
+    until dispatch switches first-draft and redo together.
+    """
+    snapshot = (
+        projection.worker
+        if projection is not None
+        else WorkerSnapshot.of(line.snapshot)
+    )
     mode = request.mode
     use_linker = mode == "research" and research_linker
     return BeadDraft(
@@ -357,9 +666,14 @@ def bead_redo_draft(
     *,
     enforced: bool = False,
     research_linker: bool = False,
+    projection: TaskProjection | None = None,
 ) -> BeadDraft:
     """The ``bob`` bead for generation N+1 of a redo, with lineage."""
-    snapshot = WorkerSnapshot.of(line.snapshot)
+    snapshot = (
+        projection.worker
+        if projection is not None
+        else WorkerSnapshot.of(line.snapshot)
+    )
     mode = request.mode
     use_linker = mode == "research" and research_linker
     return BeadDraft(
@@ -707,6 +1021,7 @@ __all__ = [
     "DRAFT_COUNT_KEYS",
     "GONE_CODES",
     "ID_COLLISION",
+    "NEUTRAL_NOTE",
     "OPEN_REQ_STATES",
     "REQUEST_CONFLICT",
     "SNAPSHOT_REQ_CHARS",
@@ -717,11 +1032,19 @@ __all__ = [
     "VAULT_INSTRUCTIONS",
     "DispatchBob",
     "Drafter",
+    "ImageBob",
+    "ProjectedImage",
+    "TaskProjection",
     "WorkerSnapshot",
     "bead_description",
     "bead_draft",
+    "bead_redo_description",
+    "bead_redo_draft",
     "clean_line",
+    "image_label",
     "leaks_links",
+    "load_task_images",
+    "prepare_bead_projection",
     "run_claim",
     "run_draft",
 ]

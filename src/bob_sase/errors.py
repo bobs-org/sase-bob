@@ -68,6 +68,10 @@ class BobContractError(BobSaseError):
     """``bob`` answered, but its JSON does not match the contract sase-bob reads."""
 
 
+class BobImageUnavailableError(BobSaseError):
+    """This bob cannot export a task-owned image."""
+
+
 class BobSchemaVersionError(BobContractError):
     """``bob`` reported a ``schema_version`` this sase-bob does not understand."""
 
@@ -90,6 +94,7 @@ __all__ = [
     "BobAgentsUnavailableError",
     "BobCommandError",
     "BobContractError",
+    "BobImageUnavailableError",
     "BobNotFoundError",
     "BobSaseError",
     "BobSchemaVersionError",

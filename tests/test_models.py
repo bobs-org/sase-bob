@@ -13,6 +13,7 @@ from bob_sase.models import (
     AgentNote,
     AgentRequest,
     BindResult,
+    RequestImage,
     RequestsReport,
     TaskNote,
     TaskReq,
@@ -66,6 +67,79 @@ def test_requests_report_parses_the_fixture() -> None:
     assert gmail.snapshot.notes == (TaskNote("Due Friday"),)
 
     assert research.mode == "agent_research"
+
+
+def test_request_image_parses_the_fixture() -> None:
+    payload = fixture_json("agents_requests_image.json")
+    image = RequestImage.from_json(payload["image"])
+    assert image.index == 1
+    assert image.size == 70
+    assert (
+        image.sha256
+        == "94d24ce16470e85b9fcb41de06b3009cc835ad1138f8012845e6ab99d007dd6c"
+    )
+    assert image.data.startswith(b"\x89PNG")
+    assert image.positions[0].owner_kind == "note"
+    assert image.positions[0].embed_position == 1
+    text = repr(image)
+    assert "base64" not in text
+    assert image.data not in text.encode()
+    assert "bob.md" not in text
+    assert payload["image"]["base64"] not in text
+
+
+def test_request_image_rejects_a_digest_mismatch() -> None:
+    payload = fixture_json("agents_requests_image.json")["image"]
+    payload = dict(payload)
+    payload["sha256"] = "0" * 64
+    with pytest.raises(BobContractError, match="do not match sha256"):
+        RequestImage.from_json(payload)
+
+
+def test_request_image_rejects_a_size_mismatch() -> None:
+    payload = fixture_json("agents_requests_image.json")["image"]
+    payload = dict(payload)
+    payload["size"] = 12
+    with pytest.raises(BobContractError, match="decoded length"):
+        RequestImage.from_json(payload)
+
+
+def test_request_image_rejects_invalid_base64() -> None:
+    payload = fixture_json("agents_requests_image.json")["image"]
+    payload = dict(payload)
+    payload["base64"] = "!!!!"
+    with pytest.raises(BobContractError, match="base64"):
+        RequestImage.from_json(payload)
+
+
+def test_request_image_rejects_empty_positions() -> None:
+    payload = fixture_json("agents_requests_image.json")["image"]
+    payload = dict(payload)
+    payload["positions"] = []
+    with pytest.raises(BobContractError, match="positions"):
+        RequestImage.from_json(payload)
+
+
+def test_request_image_rejects_an_unknown_owner_kind() -> None:
+    payload = fixture_json("agents_requests_image.json")["image"]
+    payload = dict(payload)
+    payload["positions"] = [
+        {
+            "owner_kind": "mail",
+            "owner_position": 1,
+            "embed_position": 1,
+        }
+    ]
+    with pytest.raises(BobContractError, match="owner_kind"):
+        RequestImage.from_json(payload)
+
+
+def test_request_image_rejects_a_malformed_digest() -> None:
+    payload = fixture_json("agents_requests_image.json")["image"]
+    payload = dict(payload)
+    payload["sha256"] = "not-a-digest"
+    with pytest.raises(BobContractError, match="64-hex SHA-256"):
+        RequestImage.from_json(payload)
 
 
 def test_snapshot_items_may_be_bare_strings() -> None:

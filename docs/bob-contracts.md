@@ -28,6 +28,7 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 | ---------------------- | ------- | ------ | -------------------------------------- | ---------------- |
 | `bob agents requests`  | 1       | no     | `requests[]`, `warnings[]`             | `RequestsReport` |
 | `… requests --task L`  | 1       | no     | `request`, `warnings[]`                | `AgentRequest`   |
+| `… requests --task L --image-index N --expect D` | 1 | no | `request`, `image`, `warnings[]` | `RequestImage` |
 | `bob agents list`      | 1       | no     | `agents[]`, `warnings[]`               | `AgentList`      |
 | `bob agents show`      | 1       | no     | `agent_note`                           | `AgentNote`      |
 | `bob agents bind`      | 1       | yes    | top level + `agent_note`               | `BindResult`     |
@@ -70,7 +71,8 @@ takes (`note:block-id`, `[[note#^block-id]]`, `note#^block-id`, or a stable key)
     `sase_project`;
   - `snapshot.reqs[]`: `{n, path, depth, state, text}` (bare strings also accepted);
   - `snapshot.notes[]`: `{stamp, signer, depth, text}` (bare strings also accepted);
-  - `snapshot.images[]` (vault-relative paths);
+  - `snapshot.images[]` (vault-relative paths). These paths never cross into a
+    bead; sase-bob fetches bytes through the opt-in image read below;
   - `flags`: `gmail`, `recurring`, `prj_line`;
   - `agent_links[]`: objects with `target` (also `stem` and `alias`);
   - the dispatch identity fields, which intake requires (a bob without them is too old
@@ -79,6 +81,31 @@ takes (`note:block-id`, `[[note#^block-id]]`, `note#^block-id`, or a stable key)
     - `note_revision`: 16 hex of SHA-256 over the residence note's bytes;
     - `intent_digest`: `digest` without managed `⚠️ AGENT:` rows, the line's own block
       ID, and agent links, so anchoring, binding, and refusal rows never change it.
+
+### Guarded image reads
+
+Ordinary request records are byte-free. `BobClient.request_image` opts into one
+image from a targeted JSON request:
+
+```bash
+bob agents requests --task <locator> --image-index N --expect <digest> -f json
+```
+
+The answer keeps the ordinary `request` object and adds `image`:
+
+- **Required:** `index` (the 1-based snapshot position), `note` (the residence
+  note, used only to check identity), `positions[]`
+  (`owner_kind` is `title`, `note`, `requirement`, or `checklist`;
+  `owner_position` and `embed_position` are 1-based; `line` is the source
+  line), `size`, `sha256` (64 hex), and standard `base64` bytes.
+- sase-bob verifies the sibling request's digest, the index bounds, the
+  residence note, decoded length, and content digest, then drops the bytes
+  from repr, error payloads, and durable request fields. It streams one
+  image per call.
+- A bob whose `requests --help` does not list `--image-index` still serves
+  text-only tasks. An image task raises `BobImageUnavailableError` with a
+  hint to update bob-cli. The failure names no vault path and includes no
+  bytes.
 
 ## Agent notes (`list`, `show`, and `agent_note` in bind and update results)
 
