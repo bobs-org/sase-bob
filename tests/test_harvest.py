@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Iterator
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -669,6 +670,287 @@ def test_enforced_unknown_or_missing_lookup_preserves_stale_observation(
     h.harvest()
     assert h.vault.note(req.bead_id) == before
     assert h.vault.facts(req.bead_id) == {}
+
+
+def _stopped_dispatch(h: Harness, mode: str) -> Request:
+    """Harvest real Running facts, then stop the worker without a final verdict."""
+    if mode == "plan":
+        req = h.claim_plan()
+        h.ledger.annotate(req.request_id, expect=S.CLAIMED, grant_state="granted")
+        h.admission.seed_grant(
+            project=req.destination.key, request_id=req.request_id, bead_id=req.bead_id
+        )
+        h.admission.seed_reservation(
+            project=req.destination.key,
+            request_id=req.request_id,
+            bead_id=req.bead_id,
+            state="launched",
+            proc_id="proc-plan",
+        )
+    else:
+        req = _enforced(h)
+    h.agents.seed(req.bead_id, is_live=True)
+    h.host_completion.seed(req.bead_id, "running", host="athena")
+    h.harvest()
+    launched = h.request(req.bead_id)
+    assert launched.state is S.LAUNCHED and launched.acknowledged
+    assert h.vault.note(req.bead_id) == ("running", "")
+    assert h.vault.facts(req.bead_id)["observed_at"]
+
+    h.agents.seed(req.bead_id, live_count=0, is_live=False, is_done=False)
+    h.host_completion.seed(req.bead_id, "unknown")
+    return launched
+
+
+@pytest.mark.parametrize("mode", ["plan", "direct"])
+@pytest.mark.parametrize("completion", ["unknown", "missing"])
+def test_canceled_sponsor_retires_stopped_dispatch_once(
+    h: Harness, mode: str, completion: str
+) -> None:
+    req = _stopped_dispatch(h, mode)
+    task = deepcopy(h.vault.task("bob.md"))
+    facts = h.vault.facts(req.bead_id)
+    if completion == "missing":
+        h.host_completion.miss(req.bead_id)
+    else:
+        h.clock.advance(hours=2, minutes=40)
+        h.harvest()
+        assert h.vault.note(req.bead_id) == ("running", "")
+        assert h.vault.facts(req.bead_id) == facts
+    h.beads.close_done(req.bead_id, resolution="canceled")
+    before = h.vault.writes()
+
+    counts = h.harvest()
+
+    assert h.vault.note(req.bead_id) == ("dropped", "bead canceled")
+    dropped = h.request(req.bead_id)
+    assert dropped.state is S.DROPPED and dropped.bead_settled == "closed"
+    assert dropped.note_state == "dropped"
+    assert dropped.note_reason == dropped.reason == "bead canceled"
+    assert counts["harvested"] == 1
+    assert h.vault.facts(req.bead_id) == facts
+    assert h.vault.recorded(req.bead_id) == {}
+
+    assert _next_dispatch_tick(h)["harvested"] == 0
+    assert h.vault.writes() == [
+        *before,
+        ("update", req.bead_id, req.request_id, "dropped", "bead canceled"),
+    ]
+    assert h.vault.task("bob.md") == task
+    assert not any(op == "close" for op, *_ in h.beads.ops)
+    assert not any(op == "revoke" for op, *_ in h.admission.calls)
+    assert not h.gates.cancels and not h.launcher.submits and not h.notifier.posts
+
+
+def _next_dispatch_tick(h: Harness) -> Counter[str]:
+    """Include launch-gate follow-through and card reactions before harvest."""
+    result = run_tick(
+        h.config,
+        clock=h.clock,
+        bob=h.vault,
+        directory=h.directory,
+        beads=h.beads,
+        gates=h.gates,
+        launcher=h.launcher,
+        agents=h.agents,
+        notifier=h.notifier,
+        host_completion=h.host_completion,
+        admission=h.admission,
+    )
+    assert result.outcome in {"ok", "no_op"}
+    return Counter(result.counts)
+
+
+def test_reactions_recover_an_interrupted_canceled_sponsor_drop(h: Harness) -> None:
+    req = _stopped_dispatch(h, "plan")
+    h.beads.close_done(req.bead_id, resolution="canceled")
+    with patch.object(
+        h.ledger, "transition", side_effect=IllegalTransitionError("interrupted")
+    ):
+        assert h.harvest()["deferred"] == 1
+    assert h.vault.note(req.bead_id) == ("dropped", "bead canceled")
+    pending = h.request(req.bead_id)
+    assert pending.state is S.LAUNCHED and pending.bead_settled == "closed"
+    before = h.vault.writes()
+
+    assert _next_dispatch_tick(h)["dropped"] == 1
+    assert h.request(req.bead_id).state is S.DROPPED
+    assert h.vault.writes() == before
+    assert not any(op == "close" for op, *_ in h.beads.ops)
+    assert not any(op == "revoke" for op, *_ in h.admission.calls)
+
+
+def test_missing_note_stays_absent_on_canceled_sponsor_drop(h: Harness) -> None:
+    req = _stopped_dispatch(h, "direct")
+    h.beads.close_done(req.bead_id, resolution="canceled")
+    del h.vault.claims[req.bead_id]
+    h.harvest()
+    found = h.request(req.bead_id)
+    assert found.state is S.DROPPED and not found.has_note
+    assert req.bead_id not in h.vault.claims
+
+
+@pytest.mark.parametrize("failure", ["transient", "stale_run"])
+def test_canceled_sponsor_retries_a_refused_note_update(
+    h: Harness, failure: str
+) -> None:
+    req = _stopped_dispatch(h, "plan")
+    h.beads.close_done(req.bead_id, resolution="canceled")
+    if failure == "stale_run":
+        h.vault.claims[req.bead_id]["request"] = "other-generation"
+    else:
+        h.vault.fail_next["update"] = failure
+
+    counts = h.harvest()
+    assert counts["deferred"] == 1 and counts["harvested"] == 0
+    pending = h.request(req.bead_id)
+    assert pending.state is S.LAUNCHED and pending.bead_settled is None
+    assert h.vault.note(req.bead_id) == ("running", "")
+
+    h.vault.claims[req.bead_id]["request"] = req.request_id
+    assert h.harvest()["harvested"] == 1
+    assert h.request(req.bead_id).state is S.DROPPED
+    assert h.vault.note(req.bead_id) == ("dropped", "bead canceled")
+
+
+def test_canceled_sponsor_on_definite_miss_clears_spent_gate(h: Harness) -> None:
+    h.block["gateway"] = {"gate_id": True}
+    req = _enforced(h)
+    h.host_completion.seed(req.bead_id, "needs_you", pending_notification_id="n-old")
+    h.harvest()
+    note = h.vault.claims[req.bead_id]
+    assert note["gate_id"] == "n-old"
+    note["progress"] = "Epic · 1/2"
+    h.beads.close_done(req.bead_id, resolution="canceled")
+    h.host_completion.miss(req.bead_id)
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("dropped", "bead canceled")
+    assert "gate_id" not in note and "progress" not in note
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("status", "in_progress"),
+        ("resolution", "done"),
+        ("resolution", "superseded"),
+        ("task_type", "bug"),
+        ("external_ref", "bob:req:other"),
+    ],
+)
+def test_only_this_requests_canceled_bob_bead_qualifies(
+    h: Harness, field: str, value: str
+) -> None:
+    req = _stopped_dispatch(h, "direct")
+    sponsor = h.beads.close_done(req.bead_id, resolution="canceled")
+    setattr(sponsor, field, value)
+    h.harvest()
+    assert h.request(req.bead_id).state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == ("running", "")
+    assert not any(op == "tree" for op, *_ in h.beads.ops)
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        {"unavailable": True},
+        {"is_live": True, "live_count": 0},
+        {"live_count": 1},
+        {"pending_gate": True},
+    ],
+)
+def test_canceled_sponsor_requires_a_confirmed_stop(
+    h: Harness, lookup: dict[str, Any]
+) -> None:
+    req = _stopped_dispatch(h, "direct")
+    h.beads.close_done(req.bead_id, resolution="canceled")
+    h.agents.seed(req.bead_id, **lookup)
+    before = h.vault.writes()
+    h.harvest()
+    assert h.request(req.bead_id).state is S.LAUNCHED
+    assert h.vault.writes() == before
+    assert not any(op == "tree" for op, *_ in h.beads.ops)
+
+
+@pytest.mark.parametrize("marker", ["waiting.json", "pending_question.json"])
+def test_canceled_sponsor_respects_worker_markers(
+    h: Harness, tmp_path: Path, marker: str
+) -> None:
+    req = _stopped_dispatch(h, "plan")
+    h.beads.close_done(req.bead_id, resolution="canceled")
+    (tmp_path / marker).write_text("{}")
+    h.agents.seed(req.bead_id, artifacts_dir=tmp_path)
+    h.harvest()
+    assert h.request(req.bead_id).state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == ("running", "")
+
+
+@pytest.mark.parametrize(
+    "verdict,fields,state",
+    [
+        ("unknown", {"waiting": True}, "queued"),
+        ("unknown", {"outcome": "monitored"}, "running"),
+        ("unknown", {"latest_turn": "worker--monitor"}, "running"),
+        ("needs_you", {"pending_gate_kind": "plan"}, "needs_you"),
+        ("failed", {"outcome": "stopped"}, "failed"),
+    ],
+)
+def test_session_evidence_takes_precedence_over_canceled_sponsor(
+    h: Harness, verdict: str, fields: dict[str, Any], state: str
+) -> None:
+    req = _stopped_dispatch(h, "direct")
+    h.beads.close_done(req.bead_id, resolution="canceled")
+    h.host_completion.seed(req.bead_id, verdict, **fields)
+    h.harvest()
+    assert h.vault.note(req.bead_id)[0] == state
+    assert h.request(req.bead_id).state is not S.DROPPED
+    assert sum(op == "tree" for op, *_ in h.beads.ops) == 1
+
+
+@pytest.mark.parametrize("mode", ["direct", "plan"])
+def test_canceled_sponsor_defers_until_tree_is_known(h: Harness, mode: str) -> None:
+    req = _stopped_dispatch(h, mode)
+    h.beads.close_done(req.bead_id, resolution="canceled")
+    h.beads.fail_list.add(req.destination.key)
+    before = h.vault.writes()
+    h.harvest()
+    h.beads.fail_list.clear()
+    with patch.object(h.beads, "issue_tree", return_value=[]):
+        h.harvest()
+    malformed = {
+        "id": "child",
+        "issue_type": None,
+        "parent_id": req.bead_id,
+        "status": "open",
+    }
+    with patch.object(h.beads, "issue_tree", return_value=[malformed]):
+        h.harvest()
+    assert h.request(req.bead_id).state is S.LAUNCHED
+    assert h.vault.writes() == before
+    h.harvest()
+    assert h.request(req.bead_id).state is S.DROPPED
+
+
+@pytest.mark.parametrize("mode", ["direct", "plan"])
+def test_child_work_survives_canceled_sponsor(h: Harness, mode: str) -> None:
+    req = _stopped_dispatch(h, mode)
+    h.beads.close_done(req.bead_id, resolution="canceled")
+    epic = _seed_plan_epic(h, req)
+    phase = _seed_plan_phase(h, req, epic)
+    if mode == "direct":
+        # Even if plan escalation is disabled, a child vetoes the Drop.
+        h.harvest()
+        assert h.request(req.bead_id).state is S.LAUNCHED
+        h.block["modes"] = {"plan": True}
+    h.host_completion.miss(req.bead_id)
+    h.host_completion.seed(phase.id, "running")
+    h.beads.ops.clear()
+    h.harvest()
+    found = h.request(req.bead_id)
+    assert found.mode == "plan" and found.state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == ("running", "")
+    assert found.note_progress == "Epic · 0/1"
+    assert sum(op == "tree" for op, *_ in h.beads.ops) == 1
 
 
 def test_enforced_without_sase_support_preserves_stale_observation(h: Harness) -> None:

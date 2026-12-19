@@ -93,6 +93,7 @@ from bob_sase.ledger.rows import iso
 from bob_sase.models import AgentList, AgentRequest, UpdateResult
 from bob_sase.run_end import DONE_FILE, FAILED_EVENT, end_update, read_run_end
 from bob_sase.sase_api import (
+    CANCELED_RESOLUTION,
     Admission,
     AgentLookup,
     Agents,
@@ -112,6 +113,7 @@ from bob_sase.sase_api import (
     SaseHostCompletion,
     SaseResearchClan,
 )
+from bob_sase.task_types import BOB_TASK_TYPE
 
 S = LedgerState
 
@@ -119,6 +121,8 @@ S = LedgerState
 UNPROVEN: Final = "launch unproven"
 #: Note-only reason while a worker gate or ``waiting.json`` is pending.
 WAITING_REASON: Final = "waiting"
+#: The sponsor was explicitly canceled after launch.
+BEAD_CANCELED: Final = "bead canceled"
 #: How long a refusal row may sit before harvest posts one notification.
 REFUSAL_HOLD: Final = timedelta(days=1)
 #: Agent-note states that need a ``done.json`` (a write without one is a trip).
@@ -802,6 +806,17 @@ class Harvest:
         self._clear_obsolete_launch_hold(request)
         return
 
+    def _issue_tree(self, request: Request) -> Sequence[Mapping[str, Any]] | None:
+        """Distinguish a validated tree without children from a failed read."""
+        read_tree = getattr(self.beads, "issue_tree", None)
+        if not callable(read_tree):
+            return None
+        try:
+            rows = read_tree(request.destination.key)
+        except SaseApiError:
+            return None
+        return rows if _valid_issue_tree(rows) else None
+
     def _map_plan(
         self,
         request: Request,
@@ -823,37 +838,24 @@ class Harvest:
         ):
             return
 
-        if issue_rows is None:
-            read_tree = getattr(self.beads, "issue_tree", None)
-            if not callable(read_tree):
-                return
-            try:
-                issue_rows = read_tree(request.destination.key)
-            except SaseApiError:
-                return
-        if not _valid_issue_tree(issue_rows):
-            return
-
-        children = [
-            row
-            for row in issue_rows
-            if row["parent_id"] == request.bead_id
-            and _canonical_issue_type(row["issue_type"]) == "plan"
-        ]
-        child_epic = (
-            max(children, key=lambda row: _issue_id_order(row["id"]))
-            if children
-            else None
-        )
         if request.worker_run is not None and not _agent_matches_generation(
             request, lookup.agent
         ):
             return
-        completion = parent_completion or self._host().lookup(
-            _worker_agent_for(request)
-        )
+        if issue_rows is None:
+            issue_rows = self._issue_tree(request)
+            if issue_rows is None:
+                return
+            completion = self._host().lookup(_worker_agent_for(request))
+        else:
+            # A direct upgrade already read both, including a possible miss.
+            completion = parent_completion
+        child_epic = _child_plan(issue_rows, request.bead_id)
 
         if child_epic is None:
+            if _stopped_cancellation(request, lookup, bead, completion):
+                self._drop_canceled(request)
+                return
             if completion is None:
                 # Only a missing session match permits the current named marker
                 # fallback. A matched but unknown host observation is opaque.
@@ -1384,23 +1386,15 @@ class Harvest:
         bead: BeadRecord,
         *,
         issue_rows: Sequence[Mapping[str, Any]],
-        completion: HostCompletionRecord,
+        completion: HostCompletionRecord | None,
     ) -> bool:
-        """Upgrade a mid-turn ``/sase_plan`` child epic from direct to plan."""
+        """Upgrade a validated child epic from direct to plan."""
         if (
             not self.config.modes.plan
             or not self.config.enforcement.enabled
             or not self._enforcement_ready()
             or not self._plan_ready()
             or request.bead_id is None
-        ):
-            return False
-        if not _valid_issue_tree(issue_rows):
-            return False
-        if not any(
-            row["parent_id"] == request.bead_id
-            and _canonical_issue_type(row["issue_type"]) == "plan"
-            for row in issue_rows
         ):
             return False
         try:
@@ -1478,6 +1472,31 @@ class Harvest:
             return
         completion = self._host().lookup(_worker_agent_for(request))
 
+        # A direct worker can hand off to a child before its sponsor closes.
+        # Only a cancellation candidate needs a tree read on a session gap.
+        canceled = _stopped_cancellation(request, lookup, bead, completion)
+        handoff = completion is not None and (
+            _reports_plan_handoff(completion) or completion.verdict == "settled"
+        )
+        if (
+            request.mode == "direct"
+            and (canceled or handoff)
+            and bead is not None
+            and request.bead_id is not None
+        ):
+            rows = self._issue_tree(request)
+            if rows is not None and _child_plan(rows, request.bead_id) is not None:
+                if self._escalate_direct_to_plan(
+                    request, lookup, bead, issue_rows=rows, completion=completion
+                ):
+                    return
+            elif canceled and rows is not None:
+                self._drop_canceled(request)
+            if canceled:
+                # Never fall back to the parent on an unreadable tree or
+                # when a child exists but the upgrade could not run.
+                return
+
         if completion is None:
             agent = lookup.agent
             if agent is None or agent.is_done:
@@ -1506,38 +1525,6 @@ class Harvest:
                     refresh_observation=request.note_state != QUEUED,
                 )
             return
-
-        # A direct worker may have handed its turn to a plan or monitor. Check
-        # for the child before interpreting the parent's stale terminal state,
-        # including after parent closure when a validated child exists.
-        should_check_child = _reports_plan_handoff(completion) or (
-            completion.verdict == "settled" and bead is not None
-        )
-        if request.mode == "direct" and should_check_child:
-            read_tree = getattr(self.beads, "issue_tree", None)
-            if callable(read_tree):
-                try:
-                    issue_rows = read_tree(request.destination.key)
-                except SaseApiError:
-                    issue_rows = None
-                if _valid_issue_tree(issue_rows) and request.bead_id is not None:
-                    has_child = any(
-                        row["parent_id"] == request.bead_id
-                        and _canonical_issue_type(row["issue_type"]) == "plan"
-                        for row in issue_rows
-                    )
-                    if (
-                        has_child
-                        and bead is not None
-                        and self._escalate_direct_to_plan(
-                            request,
-                            lookup,
-                            bead,
-                            issue_rows=issue_rows,
-                            completion=completion,
-                        )
-                    ):
-                        return
 
         if completion.verdict in ("", "unknown"):
             # Session priority: gate_answered outranks a stale named live
@@ -1915,6 +1902,22 @@ class Harvest:
             return exc.error_code == "task_closed"
         return line.lane in CLOSED_LANES
 
+    def _drop_canceled(self, request: Request) -> None:
+        """Retire a stopped launch without renewing its last sighting."""
+        if not self._write_note(
+            request, "dropped", BEAD_CANCELED, dropping=True, progress=""
+        ):
+            return
+        # The sponsor is already closed. Record that before gate follow-through
+        # can see a dropped request, just as for a successful card Drop.
+        self.ledger.annotate(
+            request.request_id, expect=S.LAUNCHED, bead_settled="closed"
+        )
+        self.ledger.transition(
+            request.request_id, expect=S.LAUNCHED, to=S.DROPPED, reason=BEAD_CANCELED
+        )
+        self.counts["harvested"] += 1
+
     def _drop_closed(self, request: Request) -> None:
         if request.grant_state in GRANT_JOURNAL and request.grant_state not in (
             "revoked",
@@ -2156,15 +2159,67 @@ TERMINAL_FROM: Final = frozenset(
 )
 
 
+def _stopped_cancellation(
+    request: Request,
+    lookup: AgentLookup,
+    bead: BeadRecord | None,
+    completion: HostCompletionRecord | None,
+) -> bool:
+    """A canceled sponsor can fill a session gap only after the worker stops."""
+    if (
+        request.state is not S.LAUNCHED
+        or bead is None
+        or not bead.is_closed
+        or bead.resolution != CANCELED_RESOLUTION
+        or bead.task_type != BOB_TASK_TYPE
+        or bead.id != request.bead_id
+        or bead.external_ref != request.external_ref
+    ):
+        return False
+    if (
+        lookup.unavailable
+        or lookup.live_count != 0
+        or (lookup.agent is not None and lookup.agent.is_live)
+        or lookup.waiting
+    ):
+        return False
+    return completion is None or (
+        completion.verdict in ("", "unknown")
+        and not completion.outcome
+        and not _reports_plan_handoff(completion)
+        and not completion.pending_gate_id
+        and not completion.pending_gate_kind
+        and not completion.pending_notification_id
+    )
+
+
 def _valid_issue_tree(rows: object) -> bool:
     """Require the structural facts needed to distinguish tales and epics."""
-    return isinstance(rows, Sequence) and all(
+    # A complete project listing includes at least the sponsor.
+    if not isinstance(rows, Sequence) or not rows:
+        return False
+    return all(
         isinstance(row, Mapping)
-        and all(key in row for key in ("id", "issue_type", "parent_id", "status"))
-        and isinstance(row.get("id"), str)
-        and isinstance(row.get("status"), str)
+        and all(
+            isinstance(row.get(key), str) and row[key].strip()
+            for key in ("id", "issue_type", "status")
+        )
+        and "parent_id" in row
+        and (row["parent_id"] is None or isinstance(row["parent_id"], str))
         for row in rows
     )
+
+
+def _child_plan(
+    rows: Sequence[Mapping[str, Any]], bead_id: str
+) -> Mapping[str, Any] | None:
+    children = (
+        row
+        for row in rows
+        if row["parent_id"] == bead_id
+        and _canonical_issue_type(row["issue_type"]) == "plan"
+    )
+    return max(children, key=lambda row: _issue_id_order(row["id"]), default=None)
 
 
 def _canonical_issue_type(value: object) -> str:

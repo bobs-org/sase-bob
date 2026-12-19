@@ -490,10 +490,9 @@ Host-attested facts come from `agent_meta.json` (`host`, `launched_at`, `model`)
 `bob_sase.enforcement.enabled`) map from `sase.agent.host_completion.lookup` plus the
 bead's return instead of `done.json`. In-flight rows stay 0 after the switch flips, so
 they keep the unenforced table above. When enforcement is on but this sase lacks
-`sase bead return` or `sase.agent.host_completion`, harvest writes nothing. A stale
-observation ages into Checking: a matched bare `unknown`, an unavailable lookup, or no
-session match with no current marker preserves the note without renewing
-`observed_at`. Session priority applies throughout: a current `gate_answered` session
+`sase bead return` or `sase.agent.host_completion`, harvest writes nothing. A missing
+session or bare `unknown` normally leaves the last observation alone, so a Running
+note ages into Checking. A current `gate_answered` session
 outranks an older named live record, and a recycled name with a different run or bead
 leaves the old observation untouched. A named marker without a session match never
 reuses a spent launch-gate ID; genuine launch-gate publishing stays on the unenforced
@@ -514,7 +513,22 @@ fresh timestamp.
 | `settled` | not closed, or no return | Failed · ended without a return |
 | `finalizer_failed` | any | Failed · finalizer failed |
 | `failed` | any | Failed · run failed (or the host reason) |
-| bare `unknown`, unavailable lookup, or no session match and no current marker | any | Preserve the note; do not renew `observed_at` |
+| bare `unknown` or no session match, with a confirmed stop and no child plan | matching sponsor closed `canceled` | Dropped · bead canceled |
+| unavailable named lookup or other gaps without a current marker | any | Preserve the note without renewing `observed_at` |
+
+**Canceled sponsors.** For a launched plan or enforced direct request, harvest checks
+that the closed `bob` bead matches both the bead ID and the request's external
+reference. Its resolution must be `canceled`. The named lookup must confirm no live
+worker (a definite miss counts), and the issue tree must rule out a child plan. A
+pending question, gate, wait, handoff, or definitive host verdict takes precedence.
+If the lookup or tree is unavailable, or the tree is malformed, harvest waits for
+better evidence. Neither the age of the observation nor closing the Bob task proves
+cancellation.
+
+The next successful tick marks the Agent Note and ledger Dropped with reason
+`bead canceled`, even for rows already showing Checking. It preserves the last
+sighting, task lane, links, and history. After sync, the row leaves the Running
+queue and the desktop count falls by one. No manual Drop or migration is needed.
 
 Harvest writes the return's outcome, summary, verify, and evidence through
 `update -O dispatch` (summary and verify go under "Agent says" on the card). The false
