@@ -53,6 +53,21 @@ def test_sase_command_adapter_contract() -> None:
     assert parser.prog == "sase bob"
     assert parser.parse_args(["doctor", "-f", "json"]).format == "json"
     assert parser.parse_args(["status"]).format == "text"
+    claim_defaults = parser.parse_args(["claim", "bob.md#^t1"])
+    assert claim_defaults.locator == "bob.md#^t1"
+    assert claim_defaults.mode == "auto"
+    assert claim_defaults.dry_run is False
+    assert claim_defaults.if_writer is False
+    assert claim_defaults.format == "text"
+    claim_opts = parser.parse_args(
+        ["claim", "bob.md#^t1", "-m", "plan", "--dry-run", "--if-writer", "-f", "json"]
+    )
+    assert claim_opts.mode == "plan"
+    assert claim_opts.dry_run is True
+    assert claim_opts.if_writer is True
+    assert claim_opts.format == "json"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["claim", "bob.md#^t1", "-m", "invalid"])
     assert parser.parse_args(["dispatch"]).dispatch_command is None
     assert parser.parse_args(["dispatch", "pause"]).dispatch_command == "pause"
     assert parser.parse_args(["dispatch", "resume", "-r", "ok"]).reason == "ok"

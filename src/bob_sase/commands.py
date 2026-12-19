@@ -34,8 +34,9 @@ from bob_sase.bridge import (
     bind_agent,
     refresh,
 )
+from bob_sase.claim import ClaimResult, ClaimSource, claim_for_running_agent
 from bob_sase.config import BobSaseConfig
-from bob_sase.errors import BobCommandError, BobSaseError
+from bob_sase.errors import BobAgentsUnavailableError, BobCommandError, BobSaseError
 from bob_sase.harvest import DispatchStatus, pause_dispatch, resume_dispatch
 from bob_sase.models import AgentRequest
 from bob_sase.sase_api import Admission
@@ -151,6 +152,116 @@ def _print_bind(report: BindReport, out: TextIO) -> None:
             f"  state  running ({agent.status}) · run `sase bob refresh` after it "
             "finishes to record its end\n"
         )
+
+
+# --------------------------------------------------------------------------- #
+# claim
+# --------------------------------------------------------------------------- #
+
+
+def claim_exit_code(result: ClaimResult, *, if_writer: bool = False) -> int:
+    """Exit code for ``sase bob claim``."""
+    if result.status in ("attached", "already_attached", "dry_run"):
+        return 0
+    if result.status == "skipped":
+        return 0 if if_writer else 2
+    if result.reason == "digest_mismatch":
+        return 3
+    return 2
+
+
+def run_claim(
+    locator: str,
+    *,
+    mode: str = "auto",
+    dry_run: bool = False,
+    if_writer: bool = False,
+    source: ClaimSource = "cli",
+    fmt: str,
+    config: BobSaseConfig,
+    out: TextIO,
+    err: TextIO,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    try:
+        result = claim_for_running_agent(
+            locator,
+            source=source,
+            mode=mode,
+            dry_run=dry_run,
+            env=env,
+            config=config,
+        )
+    except BobSaseError as exc:
+        if isinstance(exc, BobCommandError) and not isinstance(
+            exc, BobAgentsUnavailableError
+        ):
+            safe = BobCommandError(
+                f"bob command failed (exit {exc.returncode})"
+                + (f" [{exc.error_code}]" if exc.error_code else ""),
+                argv=exc.argv,
+                returncode=exc.returncode,
+                hint=exc.hint,
+            )
+            return _fail("claim", safe, fmt, out, err)
+        return _fail("claim", exc, fmt, out, err)
+
+    code = claim_exit_code(result, if_writer=if_writer)
+    if fmt == "json":
+        _dump(
+            {
+                "schema_version": COMMANDS_SCHEMA_VERSION,
+                "command": "claim",
+                "ok": code == 0,
+                **result.to_json(),
+            },
+            out,
+        )
+    else:
+        _print_claim(result, code=code, out=out, err=err)
+    return code
+
+
+def _print_claim(result: ClaimResult, *, code: int, out: TextIO, err: TextIO) -> None:
+    glyph = _VISIBILITY_GLYPHS.get(result.visibility or "", "")
+    dest = f" · {result.project} {glyph}".rstrip() if result.project else ""
+    if result.status == "attached":
+        out.write(
+            f"Attached {result.worker_agent} to {result.bead_id} "
+            f"(mode {result.mode}{dest})\n"
+        )
+        out.write(f"  note   agents/…/{result.note_stem}.md\n")
+        if result.delivery_instructions:
+            out.write(f"\n{result.delivery_instructions}\n")
+        return
+    if result.status == "already_attached":
+        out.write(
+            f"Already attached {result.worker_agent} to {result.bead_id} "
+            f"(mode {result.mode}{dest})\n"
+        )
+        if result.delivery_instructions:
+            out.write(f"\n{result.delivery_instructions}\n")
+        return
+    if result.status == "dry_run":
+        if result.bead_id:
+            out.write(
+                f"Dry run: already attached to {result.bead_id} "
+                f"(mode {result.mode}{dest})\n"
+            )
+        else:
+            out.write(
+                f"Dry run: would attach {result.worker_agent} "
+                f"(mode {result.mode}{dest})\n"
+            )
+        return
+    if result.status == "skipped":
+        target = out if code == 0 else err
+        label = "Skipped" if code == 0 else f"skipped ({result.reason})"
+        target.write(f"{label}: {result.message or result.reason}\n")
+        return
+    err.write(f"error ({result.reason}): {result.message or result.reason}\n")
+    if result.hint:
+        err.write(f"hint: {result.hint}\n")
 
 
 # --------------------------------------------------------------------------- #
@@ -1009,9 +1120,11 @@ def _truncate(text: str, limit: int) -> str:
 
 __all__ = [
     "COMMANDS_SCHEMA_VERSION",
+    "claim_exit_code",
     "display_width",
     "exit_code",
     "run_bind",
+    "run_claim",
     "run_dispatch_pause",
     "run_dispatch_resume",
     "run_dispatch_status",

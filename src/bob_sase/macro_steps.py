@@ -42,7 +42,7 @@ from bob_sase.errors import (
     BobSaseError,
 )
 from bob_sase.launch import LaunchFacts, resolve_launch
-from bob_sase.models import AgentRequest, BindResult
+from bob_sase.models import AgentRequest, BindResult, normalize_locator
 from bob_sase.paths import vault_dir
 from bob_sase.prompt import render_prompt_part
 from bob_sase.returns import read_return, settle
@@ -418,21 +418,6 @@ def _suspended(artifacts_dir: Path | None) -> bool:
 # --------------------------------------------------------------------------- #
 # Plumbing
 # --------------------------------------------------------------------------- #
-
-
-def normalize_locator(text: str) -> str:
-    """Trim a macro argument down to the locator bob reads.
-
-    bob accepts ``note:block-id``, ``[[note#^block-id]]`` (with or without an
-    alias), ``note#^block-id``, and stable keys; this only strips whitespace,
-    stray backticks, and an embed ``!`` so a pasted link works as-is.
-    """
-    value = text.strip().strip("`").strip()
-    if value.startswith("![["):
-        value = value[1:]
-    if "\n" in value or "\r" in value:
-        return ""
-    return value
 
 
 def _client(env: Mapping[str, str]) -> BobClient:

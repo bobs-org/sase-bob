@@ -296,6 +296,7 @@ def bead_draft(
     *,
     enforced: bool = False,
     research_linker: bool = False,
+    derives_from: str | None = None,
 ) -> BeadDraft:
     """The ``bob`` bead one request drafts, from its line's current snapshot."""
     snapshot = WorkerSnapshot.of(line.snapshot)
@@ -315,6 +316,7 @@ def bead_draft(
         ),
         size=mode_size(mode),
         creation_reason=_creation_reason(mode),
+        derives_from=derives_from,
     )
 
 

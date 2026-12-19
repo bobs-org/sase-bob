@@ -83,6 +83,39 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
     )
     _add_format(bind)
 
+    claim = commands.add_parser(
+        "claim",
+        help="Attach the running SASE agent to a Bob task through the guarded engine",
+        description=(
+            "Claim a Bob task for an already-running root SASE agent without "
+            "launching a second worker. Enforces routing, same-project, privacy, "
+            "writer-pin, and conflict checks before any mutation. Pass --dry-run "
+            "for a read-only preview."
+        ),
+    )
+    claim.add_argument(
+        "locator",
+        help="the Bob task: note:block-id, [[note#^block-id]], or a stable key",
+    )
+    claim.add_argument(
+        "-m",
+        "--mode",
+        choices=("auto", "direct", "plan", "research"),
+        default="auto",
+        help="claim mode (default: auto)",
+    )
+    claim.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="preview safety and conflict checks without mutating anything",
+    )
+    claim.add_argument(
+        "--if-writer",
+        action="store_true",
+        help="exit 0 instead of 2 when skipped because this host is not the writer",
+    )
+    _add_format(claim)
+
     refresh = commands.add_parser(
         "refresh",
         help="Reconcile agent notes that have not returned with this host's agents",
@@ -268,7 +301,7 @@ def main(argv: Sequence[str] | None = None, prog: str = "sase bob") -> int:
             else (_run_area_check(args, fmt, load_config()))
         )
 
-    if command in ("bind", "refresh", "scan"):
+    if command in ("bind", "claim", "refresh", "scan"):
         return _run_bridge(parser, args, command, fmt, load_config())
 
     from bob_sase.health import collect
@@ -323,6 +356,17 @@ def _run_bridge(
             args.locator,
             args.agent,
             run=args.run,
+            fmt=fmt,
+            config=config,
+            out=out,
+            err=err,
+        )
+    if command == "claim":
+        return commands.run_claim(
+            args.locator,
+            mode=args.mode,
+            dry_run=args.dry_run,
+            if_writer=args.if_writer,
             fmt=fmt,
             config=config,
             out=out,

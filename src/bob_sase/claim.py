@@ -1,0 +1,1524 @@
+"""Guarded host-side claim engine: attach a running SASE agent to a Bob task.
+
+One entry point, :func:`claim_for_running_agent`, shared by ``sase bob claim``,
+the ``/bob_claim`` skill, and the upgraded ``#bob(<locator>)`` macro:
+
+1. **Caller verification:** verify a live, root SASE agent on this host with
+   no existing launch-time or incompatible turn bead association. A non-lead
+   ``#research_swarm`` caller from ``skill`` skips cleanly without mutating
+   anything.
+2. **Task read & eligibility:** read the task via ``bob agents requests --task``
+   and refuse closed lanes, ``^prj``, Gmail, recurring, and ineligible/blocked
+   tasks (permitting ``[?]`` tasks blocked only by ``date`` or ``priority``).
+3. **Mode, routing & privacy:** resolve ``auto`` to ``research`` (in a
+   fan-out swarm) or ``direct``, validate ``plan``/``research`` against config,
+   verify the route matches ``LaunchFacts.project_key`` (never display label),
+   and enforce ``store_unknown``, ``private_source``, and ``public_store``
+   without requiring ``dispatch_ok`` or ``dispatch.enabled``.
+4. **Writer-pin & atomic attach:** under the ledger lock (or read-only on
+   ``--dry-run``), reject trips, foreign ``agent_links``, and active
+   generations; verify ``agents.writer`` via ``bob agents anchor`` before any
+   ledger or bead mutation; reserve without debiting ``daily_cap``, draft and
+   assign the ``bob`` bead ``in_progress``, run ``bob agents bind`` in claim
+   mode without digest-refresh retries, stamp ``agent_meta.json["bead_id"]``
+   for the owning worker, and flip the Agent Note to ``running``.
+
+Nothing here ever puts raw vault task text in ``ClaimResult`` or error text.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Final, Literal, Protocol
+
+from bob_sase import fanout
+from bob_sase.bob_client import BobClient
+from bob_sase.config import BobSaseConfig, load_config
+from bob_sase.draft import (
+    GONE_CODES,
+    _plan_delivery_instructions,
+    _research_delivery_instructions,
+    bead_draft,
+)
+from bob_sase.errors import BobCommandError, BobContractError
+from bob_sase.intake import Directory
+from bob_sase.launch import AGENT_META, LaunchFacts, host_slug, resolve_launch
+from bob_sase.launch_gate import CLOSED_LANES
+from bob_sase.ledger import (
+    Clock,
+    Ledger,
+    LedgerState,
+    Request,
+    ledger_path,
+    open_ledger,
+    schema_version,
+)
+from bob_sase.ledger.rows import iso
+from bob_sase.models import (
+    AgentRequest,
+    AnchorResult,
+    BindResult,
+    UpdateResult,
+    normalize_locator,
+)
+from bob_sase.prompt import return_instructions
+from bob_sase.sase_api import (
+    Agents,
+    Beads,
+    SaseAgents,
+    SaseApiError,
+    SaseBeads,
+    TurnBeadConflictError,
+    bind_turn_bead,
+)
+from bob_sase.scan import Refusal, Route, qualify_exposure, route_request
+from bob_sase.task_types import BOB_MODES, BOB_TASK_TYPE, mode_size
+from bob_sase.tick import default_directory
+from bob_sase.visibility import StoreVisibility, resolve_store_visibility
+
+S = LedgerState
+
+ClaimSource = Literal["macro", "skill", "cli"]
+CLAIM_SOURCES: Final[frozenset[str]] = frozenset({"macro", "skill", "cli"})
+CLAIM_MODES: Final[tuple[str, ...]] = ("auto", *BOB_MODES)
+
+ClaimStatus = Literal[
+    "attached",
+    "already_attached",
+    "dry_run",
+    "skipped",
+    "conflict",
+    "refused",
+]
+
+DEFAULT_LOCK_WAIT_SECONDS: Final = 15.0
+#: Under ``allow_scheduled_blocked = date_and_priority``, only these ``[?]``
+#: blocked reasons may be pulled forward manually.
+ALLOWED_BLOCKED_REASONS: Final[frozenset[str]] = frozenset({"date", "priority"})
+_NATIVE_HELPER_TRUTHY: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+_DISALLOWED_ENV_BEAD_KEYS: Final = (
+    "SASE_BEAD_ID",
+    "SASE_PHASE_BEAD_ID",
+    "SASE_EPIC_BEAD_ID",
+)
+_DISALLOWED_META_BEAD_KEYS: Final = ("phase_bead_id", "epic_bead_id")
+_TASK_REFUSAL_CODES: Final[frozenset[str]] = frozenset(
+    {
+        *GONE_CODES,
+        "ambiguous_locator",
+        "ambiguous_task",
+        "multiple_matches",
+        "digest_mismatch",
+        "not_writer",
+        "request_conflict",
+    }
+)
+_SAFE_BOB_MESSAGES: Final[Mapping[str, str]] = {
+    "task_not_found": "task was not found in the Bob vault",
+    "task_closed": "task is already closed in Bob",
+    "not_a_task": "locator does not refer to a Bob task line",
+    "invalid_locator": "task locator is invalid",
+    "ambiguous_locator": "task locator matched multiple Bob tasks",
+    "ambiguous_task": "task locator matched multiple Bob tasks",
+    "multiple_matches": "task locator matched multiple Bob tasks",
+    "digest_mismatch": "task changed concurrently while claiming",
+    "not_writer": "this host is not the Bob agents writer",
+    "request_conflict": "task or bead has a conflicting claim",
+}
+_PROJECT_KEY_RE: Final = re.compile(r"\bgh_[A-Za-z0-9_.-]+(?:__[A-Za-z0-9_.-]+)+\b")
+
+
+class ClaimBob(Protocol):
+    """The ``bob`` verbs :func:`claim_for_running_agent` calls."""
+
+    def request_for_task(self, locator: str) -> AgentRequest: ...
+
+    def anchor(
+        self,
+        *,
+        task: str,
+        intent_digest: str,
+        note_revision: str,
+        occurrence: int,
+    ) -> AnchorResult: ...
+
+    def claim(
+        self,
+        *,
+        task: str,
+        bead: str,
+        request: str,
+        expect: str | None = None,
+        project: str | None = None,
+        mode: str | None = None,
+        size: str | None = None,
+        visibility: str | None = None,
+        supersedes: str | None = None,
+    ) -> BindResult: ...
+
+    def dispatch_update(
+        self,
+        *,
+        agent: str,
+        request: str,
+        state: str,
+        reason: str | None = None,
+        observed_at: str | None = None,
+        host: str | None = None,
+        launched_at: str | None = None,
+        ended_at: str | None = None,
+        model: str | None = None,
+        host_outcome: str | None = None,
+        host_commits: str | None = None,
+        host_artifacts: str | None = None,
+        outcome: str | None = None,
+        summary: str | None = None,
+        verify: str | None = None,
+        evidence: object | None = None,
+        size: str | None = None,
+        visibility: str | None = None,
+        progress: str | None = None,
+        report_artifact: str | None = None,
+        gate_id: str | None = None,
+    ) -> UpdateResult: ...
+
+
+class TurnBeadBinder(Protocol):
+    """Callable matching :func:`bob_sase.sase_api.bind_turn_bead`."""
+
+    def __call__(
+        self,
+        artifacts_dir: Path,
+        bead_id: str,
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> bool: ...
+
+
+@dataclass(frozen=True)
+class ClaimResult:
+    """Structured result of :func:`claim_for_running_agent` (vault-text-free)."""
+
+    status: ClaimStatus
+    reason: str | None = None
+    message: str | None = None
+    hint: str | None = None
+    bead_id: str | None = None
+    request_id: str | None = None
+    mode: str | None = None
+    project: str | None = None
+    visibility: str | None = None
+    note_stem: str | None = None
+    worker_agent: str | None = None
+    lead_agent: str | None = None
+    delivery_instructions: str | None = None
+    locator: str | None = field(default=None, repr=False)
+
+    def to_json(self) -> dict[str, Any]:
+        """Serialize without echoing raw vault task text or project keys."""
+        return {
+            "status": self.status,
+            "reason": self.reason,
+            "message": self.message,
+            "hint": self.hint,
+            "bead_id": self.bead_id,
+            "request_id": self.request_id,
+            "mode": self.mode,
+            "project": self.project,
+            "visibility": self.visibility,
+            "note_stem": self.note_stem,
+            "worker_agent": self.worker_agent,
+            "lead_agent": self.lead_agent,
+            "delivery_instructions": self.delivery_instructions,
+        }
+
+
+@dataclass(frozen=True)
+class _CallerContext:
+    facts: LaunchFacts
+    is_fanout: bool
+    lead_agent: str | None
+    linker_agent: str | None
+
+
+@dataclass(frozen=True)
+class _ResolvedTarget:
+    mode: str
+    route: Route
+    store: StoreVisibility
+    worker_agent: str
+    assignee: str
+    caller_owns_bead: bool
+
+
+@dataclass(frozen=True)
+class _InspectedState:
+    current: Request | None
+    same_caller: bool
+    supersedes: str | None
+    supersedes_stem: str | None
+
+
+@dataclass(frozen=True)
+class _AnchorOutcome:
+    anchor: str
+    block_id: str
+    claim_line: AgentRequest
+    claim_digest: str
+
+
+def claim_for_running_agent(
+    locator: str,
+    *,
+    source: ClaimSource,
+    mode: str = "auto",
+    dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
+    config: BobSaseConfig | None = None,
+    bob: ClaimBob | None = None,
+    directory: Directory | None = None,
+    beads: Beads | None = None,
+    agents: Agents | None = None,
+    bind_bead: TurnBeadBinder | None = None,
+    clock: Clock | None = None,
+    new_request_id: Callable[[], str] | None = None,
+    wait_seconds: float = DEFAULT_LOCK_WAIT_SECONDS,
+) -> ClaimResult:
+    """Validate and attach an already-running root SASE worker to a Bob task."""
+    if source not in CLAIM_SOURCES:
+        raise ValueError(f"unknown claim source {source!r}")
+    if mode not in CLAIM_MODES:
+        return ClaimResult(
+            status="refused",
+            reason="invalid_mode",
+            message=f"claim mode must be one of {', '.join(CLAIM_MODES)}",
+        )
+
+    source_env = os.environ if env is None else env
+    cfg = load_config() if config is None else config
+    caller = _verify_caller(
+        source=source, env=source_env, agents=agents or SaseAgents()
+    )
+    if isinstance(caller, ClaimResult):
+        return caller
+
+    bob_client = bob or BobClient(cfg.bob_bin, env=source_env)
+    line = _read_and_check_task(locator, bob_client)
+    if isinstance(line, ClaimResult):
+        return line
+
+    dir_client = directory or default_directory(source_env)
+    target = _resolve_route_and_privacy(
+        line=line,
+        requested_mode=mode,
+        caller=caller,
+        config=cfg,
+        directory=dir_client,
+    )
+    if isinstance(target, ClaimResult):
+        return target
+
+    if dry_run:
+        return _run_dry_run(
+            env=source_env,
+            line=line,
+            requested_mode=mode,
+            target=target,
+            caller=caller,
+        )
+
+    pre_anchored: _AnchorOutcome | None = None
+    if not ledger_path(source_env).is_file():
+        precheck = _inspect_ledger_state(
+            ledger=None,
+            line=line,
+            requested_mode=mode,
+            target=target,
+            caller=caller,
+        )
+        if isinstance(precheck, ClaimResult):
+            return precheck
+        anchored_probe = _anchor_and_verify(
+            bob=bob_client,
+            ledger=None,
+            line=line,
+            current=None,
+            same_caller=False,
+            target=target,
+        )
+        if isinstance(anchored_probe, ClaimResult):
+            return anchored_probe
+        pre_anchored = anchored_probe
+
+    beads_client = beads or SaseBeads()
+    binder = bind_bead or bind_turn_bead
+    with open_ledger(
+        source_env,
+        clock=clock,
+        new_request_id=new_request_id,
+        wait_seconds=wait_seconds,
+    ) as ledger:
+        return _attach_with_lock(
+            ledger=ledger,
+            line=line,
+            requested_mode=mode,
+            source=source,
+            target=target,
+            caller=caller,
+            config=cfg,
+            env=source_env,
+            bob=bob_client,
+            beads=beads_client,
+            binder=binder,
+            pre_anchored=pre_anchored,
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Step 1: caller verification
+# --------------------------------------------------------------------------- #
+
+
+def _verify_caller(
+    *, source: ClaimSource, env: Mapping[str, str], agents: Agents
+) -> _CallerContext | ClaimResult:
+    native = (env.get("SASE_NATIVE_HELPER") or "").strip().lower()
+    if native in _NATIVE_HELPER_TRUTHY:
+        return ClaimResult(
+            status="refused",
+            reason="native_helper",
+            message=(
+                "native helper agents cannot claim Bob tasks; return to your "
+                "parent instead"
+            ),
+        )
+
+    facts = resolve_launch(env)
+    if facts.agent is None:
+        return ClaimResult(
+            status="refused",
+            reason="no_agent_name",
+            message="no running SASE agent name ($SASE_AGENT_NAME or agent_meta.json)",
+        )
+    if facts.artifacts_dir is None or facts.run is None:
+        return ClaimResult(
+            status="refused",
+            reason="missing_artifacts_dir",
+            message="no SASE artifacts directory ($SASE_ARTIFACTS_DIR) for this run",
+        )
+    if not (facts.artifacts_dir / AGENT_META).is_file():
+        return ClaimResult(
+            status="refused",
+            reason="missing_agent_meta",
+            message="agent_meta.json does not exist in the agent artifacts directory",
+        )
+
+    for key in _DISALLOWED_ENV_BEAD_KEYS:
+        if _clean_text(env.get(key)):
+            return ClaimResult(
+                status="refused",
+                reason="already_bound",
+                message=f"agent already has a launch-time {key} association",
+            )
+    for key in _DISALLOWED_META_BEAD_KEYS:
+        if _clean_text(facts.meta.get(key)):
+            return ClaimResult(
+                status="refused",
+                reason="already_bound",
+                message=f"agent_meta.json already has a {key} association",
+            )
+
+    is_fanout_clan = fanout.is_fanout(facts.clan, facts.clan_tribe)
+    lead_agent: str | None = None
+    linker_agent: str | None = None
+    if is_fanout_clan:
+        assert facts.clan is not None
+        lead_agent = fanout.lead_of(facts.clan)
+        linker_agent = f"{facts.clan}.linker"
+        if source == "skill" and facts.agent != lead_agent:
+            return ClaimResult(
+                status="skipped",
+                reason="research_swarm_non_lead",
+                message=(
+                    f"{facts.agent} is not the lead ({lead_agent}) of research "
+                    f"swarm {facts.clan}"
+                ),
+            )
+
+    lookup = agents.lookup(facts.agent)
+    if lookup.unavailable:
+        return ClaimResult(
+            status="refused",
+            reason="agent_lookup_unavailable",
+            message="local SASE agent lookup is unavailable",
+        )
+    record = lookup.agent
+    if record is None or record.is_done or not record.is_live or lookup.live_count != 1:
+        return ClaimResult(
+            status="refused",
+            reason="agent_not_live",
+            message=f"agent {facts.agent} is not a live local SASE agent",
+        )
+    if record.artifacts_dir is not None:
+        recorded_dir = record.artifacts_dir.expanduser().resolve(strict=False)
+        launch_dir = facts.artifacts_dir.expanduser().resolve(strict=False)
+        if recorded_dir != launch_dir:
+            return ClaimResult(
+                status="refused",
+                reason="agent_run_mismatch",
+                message=f"live record for {facts.agent} belongs to another run",
+            )
+
+    return _CallerContext(
+        facts=facts,
+        is_fanout=is_fanout_clan,
+        lead_agent=lead_agent,
+        linker_agent=linker_agent,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Step 2: task read & eligibility
+# --------------------------------------------------------------------------- #
+
+
+def _read_and_check_task(locator: str, bob: ClaimBob) -> AgentRequest | ClaimResult:
+    normalized = normalize_locator(locator)
+    if not normalized:
+        return ClaimResult(
+            status="refused",
+            reason="invalid_locator",
+            message="task locator is empty or invalid",
+        )
+    try:
+        line = bob.request_for_task(normalized)
+    except BobCommandError as exc:
+        refusal = _bob_refusal_result(exc)
+        if refusal is not None:
+            return refusal
+        raise
+
+    if not line.dispatch_ready:
+        raise BobContractError(
+            "`bob agents requests --task` lacks occurrence, note_revision, or "
+            "intent_digest, which claim needs",
+            hint="update bob-cli to a build with `bob agents anchor`",
+        )
+    if line.lane in CLOSED_LANES:
+        return ClaimResult(
+            status="refused",
+            reason="task_closed",
+            message=f"task is already in closed lane {line.lane}",
+        )
+    if line.flags.prj_line:
+        return ClaimResult(
+            status="refused",
+            reason="prj_line",
+            message="project (^prj) lines cannot be claimed",
+        )
+    if line.flags.gmail:
+        return ClaimResult(
+            status="refused",
+            reason="gmail",
+            message="Gmail-derived tasks cannot be claimed",
+        )
+    if line.flags.recurring:
+        return ClaimResult(
+            status="refused",
+            reason="recurring",
+            message="recurring tasks cannot be claimed",
+        )
+    if (line.lane == "blocked" or not line.eligible) and not (
+        line.lane == "blocked" and line.blocked_reason in ALLOWED_BLOCKED_REASONS
+    ):
+        why = line.blocked_reason or "unknown"
+        return ClaimResult(
+            status="refused",
+            reason="blocked",
+            message=f"task is blocked or ineligible ({why})",
+        )
+    return line
+
+
+# --------------------------------------------------------------------------- #
+# Step 3: mode resolution, routing & privacy
+# --------------------------------------------------------------------------- #
+
+
+def _resolve_route_and_privacy(
+    *,
+    line: AgentRequest,
+    requested_mode: str,
+    caller: _CallerContext,
+    config: BobSaseConfig,
+    directory: Directory,
+) -> _ResolvedTarget | ClaimResult:
+    resolved_mode = (
+        ("research" if caller.is_fanout else "direct")
+        if requested_mode == "auto"
+        else requested_mode
+    )
+    if resolved_mode == "plan":
+        if not config.modes.plan:
+            return ClaimResult(
+                status="refused",
+                reason="later_epic",
+                message="plan mode is disabled in bob_sase.modes.plan",
+                mode=resolved_mode,
+            )
+        if not config.enforcement.enabled:
+            return ClaimResult(
+                status="refused",
+                reason="plan_enforcement_required",
+                message="plan mode requires bob_sase.enforcement.enabled",
+                mode=resolved_mode,
+            )
+    elif resolved_mode == "research":
+        if not config.modes.research:
+            return ClaimResult(
+                status="refused",
+                reason="later_epic",
+                message="research mode is disabled in bob_sase.modes.research",
+                mode=resolved_mode,
+            )
+        if not config.enforcement.enabled:
+            return ClaimResult(
+                status="refused",
+                reason="enforcement_required",
+                message="research mode requires bob_sase.enforcement.enabled",
+                mode=resolved_mode,
+            )
+        if not caller.is_fanout or caller.lead_agent is None:
+            return ClaimResult(
+                status="refused",
+                reason="research_requires_swarm",
+                message="research mode requires a research fan-out swarm",
+                mode=resolved_mode,
+            )
+
+    routed = route_request(line, directory.projects(), config.routes)
+    if isinstance(routed, Refusal):
+        return ClaimResult(
+            status="refused",
+            reason=routed.code,
+            message=_sanitize_project_keys(routed.message),
+            mode=resolved_mode,
+        )
+
+    if caller.facts.project_key is None:
+        return ClaimResult(
+            status="refused",
+            reason="project_mismatch",
+            message=(
+                f"running agent has no SASE project context; task routes to "
+                f"{routed.project.name}"
+            ),
+            mode=resolved_mode,
+            project=routed.project.name,
+        )
+    if routed.project.key != caller.facts.project_key:
+        running = caller.facts.project or "unknown"
+        return ClaimResult(
+            status="refused",
+            reason="project_mismatch",
+            message=(
+                f"task routes to {routed.project.name}, which does not match "
+                f"running agent project {running}"
+            ),
+            mode=resolved_mode,
+            project=routed.project.name,
+        )
+
+    store = resolve_store_visibility(
+        directory.visibility, routed.project, resolved_mode
+    )
+    # require_dispatch_ok = route_and_privacy: enforce store_unknown,
+    # private_source, and public_store while bypassing dispatch_ok.
+    exposure = [
+        refusal
+        for refusal in qualify_exposure(line, routed, store, config, mode=resolved_mode)
+        if refusal.code != "not_dispatchable"
+    ]
+    if exposure:
+        first = exposure[0]
+        return ClaimResult(
+            status="refused",
+            reason=first.code,
+            message=_sanitize_project_keys(first.message),
+            mode=resolved_mode,
+            project=routed.project.name,
+            visibility=store.visibility,
+        )
+
+    assert caller.facts.agent is not None
+    if resolved_mode == "research":
+        assert caller.lead_agent is not None
+        worker_agent = caller.lead_agent
+        assignee = caller.lead_agent
+        caller_owns_bead = caller.facts.agent in (
+            caller.lead_agent,
+            caller.linker_agent,
+        )
+    else:
+        worker_agent = caller.facts.agent
+        assignee = caller.facts.agent
+        caller_owns_bead = True
+
+    return _ResolvedTarget(
+        mode=resolved_mode,
+        route=routed,
+        store=store,
+        worker_agent=worker_agent,
+        assignee=assignee,
+        caller_owns_bead=caller_owns_bead,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Step 4: dry-run & writer-locked attach
+# --------------------------------------------------------------------------- #
+
+
+@contextmanager
+def _readonly_ledger(path: Path) -> Iterator[Ledger | None]:
+    if not path.is_file():
+        yield None
+        return
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        if schema_version(conn) < 1:
+            yield None
+            return
+        yield Ledger(conn)
+    except sqlite3.Error:
+        yield None
+    finally:
+        conn.close()
+
+
+def _run_dry_run(
+    *,
+    env: Mapping[str, str],
+    line: AgentRequest,
+    requested_mode: str,
+    target: _ResolvedTarget,
+    caller: _CallerContext,
+) -> ClaimResult:
+    with _readonly_ledger(ledger_path(env)) as ledger:
+        inspected = _inspect_ledger_state(
+            ledger=ledger,
+            line=line,
+            requested_mode=requested_mode,
+            target=target,
+            caller=caller,
+        )
+    if isinstance(inspected, ClaimResult):
+        return inspected
+
+    existing = (
+        inspected.current
+        if (
+            inspected.current is not None
+            and not inspected.current.is_terminal
+            and inspected.same_caller
+        )
+        else None
+    )
+    already = existing is not None and existing.state is S.LAUNCHED
+    return ClaimResult(
+        status="dry_run",
+        reason="already_attached" if already else "would_attach",
+        message=(
+            f"would replay existing attachment on {existing.bead_id}"
+            if already and existing is not None
+            else f"would attach {target.worker_agent} in {target.mode} mode"
+        ),
+        bead_id=existing.bead_id if existing is not None else None,
+        request_id=existing.request_id if existing is not None else None,
+        mode=existing.mode if existing is not None else target.mode,
+        project=target.route.project.name,
+        visibility=target.store.visibility,
+        note_stem=existing.bead_id if existing is not None else None,
+        worker_agent=target.worker_agent,
+        lead_agent=caller.lead_agent,
+        locator=line.locator,
+    )
+
+
+def _inspect_ledger_state(
+    *,
+    ledger: Ledger | None,
+    line: AgentRequest,
+    requested_mode: str,
+    target: _ResolvedTarget,
+    caller: _CallerContext,
+    defer_identity_conflicts: bool = False,
+) -> _InspectedState | ClaimResult:
+    if ledger is not None:
+        trip = ledger.active_trip()
+        if trip is not None:
+            return ClaimResult(
+                status="refused",
+                reason="dispatch_tripped",
+                message=f"dispatch is tripped ({trip.reason})",
+                mode=target.mode,
+                project=target.route.project.name,
+                visibility=target.store.visibility,
+            )
+
+    current = (
+        ledger.current_request(line.locator)
+        if (ledger is not None and line.block_id)
+        else None
+    )
+    same_caller = False
+    if current is not None and not current.is_terminal:
+        if target.mode == "research":
+            same_caller = (
+                current.claim_source != "intake"
+                and current.mode == "research"
+                and current.lead_agent == caller.lead_agent
+            )
+        else:
+            same_caller = (
+                current.claim_source != "intake"
+                and current.worker_agent == target.worker_agent
+                and current.worker_run == caller.facts.run
+            )
+        if not same_caller:
+            return ClaimResult(
+                status="conflict",
+                reason="active_generation",
+                message="task already has an active generation in the dispatch ledger",
+                mode=target.mode,
+                project=target.route.project.name,
+                visibility=target.store.visibility,
+            )
+        if requested_mode != "auto" and current.mode != target.mode:
+            return ClaimResult(
+                status="conflict",
+                reason="mode_conflict",
+                message=(
+                    f"task is already attached in {current.mode} mode, "
+                    f"not {target.mode}"
+                ),
+                bead_id=current.bead_id,
+                request_id=current.request_id,
+                mode=current.mode,
+                project=target.route.project.name,
+                visibility=target.store.visibility,
+            )
+
+    active: Request | None = None
+    if ledger is not None:
+        active = (
+            ledger.active_request_for_lead(caller.lead_agent)
+            if (target.mode == "research" and caller.lead_agent is not None)
+            else ledger.active_request_for_worker(target.worker_agent)
+        )
+        current_id = current.request_id if current is not None else None
+        if (
+            not defer_identity_conflicts
+            and active is not None
+            and active.request_id != current_id
+            and (target.mode == "research" or active.worker_run == caller.facts.run)
+        ):
+            return ClaimResult(
+                status="conflict",
+                reason="worker_already_attached",
+                message=(
+                    f"{target.worker_agent} is already attached to another active task"
+                ),
+                mode=target.mode,
+                project=target.route.project.name,
+                visibility=target.store.visibility,
+                worker_agent=target.worker_agent,
+                lead_agent=caller.lead_agent,
+            )
+
+    # Defer disk_bead_id check alongside worker_already_attached only when
+    # the caller has an active ledger row whose unanchored locator has not been
+    # resolved to its canonical block_id yet.
+    disk_bead_id = _clean_text(caller.facts.meta.get("bead_id"))
+    if (
+        not (defer_identity_conflicts and active is not None)
+        and disk_bead_id is not None
+        and (
+            current is None
+            or current.is_terminal
+            or not same_caller
+            or current.bead_id != disk_bead_id
+        )
+    ):
+        return ClaimResult(
+            status="refused",
+            reason="already_bound",
+            message="agent_meta.json already has an unrelated bead_id binding",
+            mode=target.mode,
+            project=target.route.project.name,
+            visibility=target.store.visibility,
+        )
+
+    link_conflict = _check_foreign_links(
+        ledger=ledger,
+        link_stems=line.link_stems,
+        current=current,
+        same_caller=same_caller,
+        target=target,
+    )
+    if link_conflict is not None:
+        return link_conflict
+
+    supersedes: str | None = None
+    supersedes_stem: str | None = None
+    if current is not None and current.is_terminal:
+        supersedes = current.request_id
+        supersedes_stem = current.bead_id
+
+    return _InspectedState(
+        current=current,
+        same_caller=same_caller,
+        supersedes=supersedes,
+        supersedes_stem=supersedes_stem,
+    )
+
+
+def _check_foreign_links(
+    *,
+    ledger: Ledger | None,
+    link_stems: Sequence[str],
+    current: Request | None,
+    same_caller: bool,
+    target: _ResolvedTarget,
+) -> ClaimResult | None:
+    for stem in link_stems:
+        if (
+            current is not None
+            and not current.is_terminal
+            and same_caller
+            and stem == current.bead_id
+        ):
+            continue
+        if current is not None and current.is_terminal and stem == current.bead_id:
+            continue
+        if ledger is not None:
+            linked = ledger.request_for_bead(stem)
+            if linked is not None and linked.is_terminal:
+                continue
+        return ClaimResult(
+            status="conflict",
+            reason="foreign_agent_link",
+            message="task line already carries an active or foreign agent link",
+            mode=target.mode,
+            project=target.route.project.name,
+            visibility=target.store.visibility,
+        )
+    return None
+
+
+def _attach_with_lock(
+    *,
+    ledger: Ledger,
+    line: AgentRequest,
+    requested_mode: str,
+    source: ClaimSource,
+    target: _ResolvedTarget,
+    caller: _CallerContext,
+    config: BobSaseConfig,
+    env: Mapping[str, str],
+    bob: ClaimBob,
+    beads: Beads,
+    binder: TurnBeadBinder,
+    pre_anchored: _AnchorOutcome | None = None,
+) -> ClaimResult:
+    defer_pre_anchor = not line.block_id
+    inspected = _inspect_ledger_state(
+        ledger=ledger,
+        line=line,
+        requested_mode=requested_mode,
+        target=target,
+        caller=caller,
+        defer_identity_conflicts=defer_pre_anchor,
+    )
+    if isinstance(inspected, ClaimResult):
+        return inspected
+
+    if (
+        inspected.current is not None
+        and not inspected.current.is_terminal
+        and inspected.same_caller
+    ):
+        req = inspected.current
+        if req.state is S.LAUNCHED:
+            return _replay_launched(
+                req=req,
+                target=target,
+                caller=caller,
+                config=config,
+                env=env,
+                binder=binder,
+            )
+        anchored = pre_anchored or _anchor_and_verify(
+            bob=bob,
+            ledger=ledger,
+            line=line,
+            current=req,
+            same_caller=True,
+            target=target,
+        )
+        if isinstance(anchored, ClaimResult):
+            return anchored
+        supersedes_stem = _prior_bead_for_generation(ledger, req)
+        return _drive_attach_pipeline(
+            ledger=ledger,
+            req=req,
+            claim_line=anchored.claim_line,
+            claim_digest=anchored.claim_digest,
+            supersedes_stem=supersedes_stem,
+            target=target,
+            caller=caller,
+            config=config,
+            env=env,
+            bob=bob,
+            beads=beads,
+            binder=binder,
+        )
+
+    anchored = pre_anchored or _anchor_and_verify(
+        bob=bob,
+        ledger=ledger,
+        line=line,
+        current=inspected.current,
+        same_caller=False,
+        target=target,
+    )
+    if isinstance(anchored, ClaimResult):
+        return anchored
+
+    supersedes = inspected.supersedes
+    supersedes_stem = inspected.supersedes_stem
+    if defer_pre_anchor or anchored.anchor != line.locator:
+        reinspected = _inspect_ledger_state(
+            ledger=ledger,
+            line=replace(
+                anchored.claim_line,
+                locator=anchored.anchor,
+                block_id=anchored.block_id,
+            ),
+            requested_mode=requested_mode,
+            target=target,
+            caller=caller,
+        )
+        if isinstance(reinspected, ClaimResult):
+            return reinspected
+        if (
+            reinspected.current is not None
+            and not reinspected.current.is_terminal
+            and reinspected.same_caller
+        ):
+            req = reinspected.current
+            if req.state is S.LAUNCHED:
+                return _replay_launched(
+                    req=req,
+                    target=target,
+                    caller=caller,
+                    config=config,
+                    env=env,
+                    binder=binder,
+                )
+            return _drive_attach_pipeline(
+                ledger=ledger,
+                req=req,
+                claim_line=anchored.claim_line,
+                claim_digest=anchored.claim_digest,
+                supersedes_stem=_prior_bead_for_generation(ledger, req),
+                target=target,
+                caller=caller,
+                config=config,
+                env=env,
+                bob=bob,
+                beads=beads,
+                binder=binder,
+            )
+        supersedes = reinspected.supersedes
+        supersedes_stem = reinspected.supersedes_stem
+
+    assert caller.facts.run is not None
+    req = ledger.reserve_attached(
+        anchor=anchored.anchor,
+        block_id=anchored.block_id,
+        residence=anchored.claim_line.residence,
+        intent_digest=anchored.claim_line.intent_digest or "",
+        destination=target.route.destination,
+        visibility=target.store.visibility,
+        claim_source=source,
+        worker_agent=target.worker_agent,
+        worker_run=caller.facts.run,
+        lead_agent=caller.lead_agent,
+        mode=target.mode,
+        supersedes=supersedes,
+    ).request
+    return _drive_attach_pipeline(
+        ledger=ledger,
+        req=req,
+        claim_line=anchored.claim_line,
+        claim_digest=anchored.claim_digest,
+        supersedes_stem=supersedes_stem,
+        target=target,
+        caller=caller,
+        config=config,
+        env=env,
+        bob=bob,
+        beads=beads,
+        binder=binder,
+    )
+
+
+def _anchor_and_verify(
+    *,
+    bob: ClaimBob,
+    ledger: Ledger | None,
+    line: AgentRequest,
+    current: Request | None,
+    same_caller: bool,
+    target: _ResolvedTarget,
+) -> _AnchorOutcome | ClaimResult:
+    assert line.intent_digest is not None
+    assert line.note_revision is not None
+    assert line.occurrence is not None
+    try:
+        anchor_res = bob.anchor(
+            task=line.locator,
+            intent_digest=line.intent_digest,
+            note_revision=line.note_revision,
+            occurrence=line.occurrence,
+        )
+    except BobCommandError as exc:
+        refusal = _bob_refusal_result(exc, mode=target.mode, target=target)
+        if refusal is not None:
+            return refusal
+        raise
+
+    claim_line = line
+    claim_digest = anchor_res.digest or line.digest
+    if anchor_res.changed:
+        if (
+            anchor_res.intent_digest is not None
+            and anchor_res.intent_digest != line.intent_digest
+        ):
+            return ClaimResult(
+                status="conflict",
+                reason="digest_mismatch",
+                message="task intent changed concurrently while anchoring",
+                mode=target.mode,
+                project=target.route.project.name,
+                visibility=target.store.visibility,
+            )
+        if anchor_res.digest is None or anchor_res.intent_digest is None:
+            try:
+                fresh = bob.request_for_task(anchor_res.locator)
+            except BobCommandError as exc:
+                refusal = _bob_refusal_result(exc, mode=target.mode, target=target)
+                if refusal is not None:
+                    return refusal
+                raise
+            if fresh.intent_digest != line.intent_digest:
+                return ClaimResult(
+                    status="conflict",
+                    reason="digest_mismatch",
+                    message="task intent changed concurrently while anchoring",
+                    mode=target.mode,
+                    project=target.route.project.name,
+                    visibility=target.store.visibility,
+                )
+            link_conflict = _check_foreign_links(
+                ledger=ledger,
+                link_stems=fresh.link_stems,
+                current=current,
+                same_caller=same_caller,
+                target=target,
+            )
+            if link_conflict is not None:
+                return link_conflict
+            claim_line = fresh
+            claim_digest = fresh.digest
+
+    return _AnchorOutcome(
+        anchor=anchor_res.locator,
+        block_id=anchor_res.block_id,
+        claim_line=claim_line,
+        claim_digest=claim_digest,
+    )
+
+
+def _drive_attach_pipeline(
+    *,
+    ledger: Ledger,
+    req: Request,
+    claim_line: AgentRequest,
+    claim_digest: str,
+    supersedes_stem: str | None,
+    target: _ResolvedTarget,
+    caller: _CallerContext,
+    config: BobSaseConfig,
+    env: Mapping[str, str],
+    bob: ClaimBob,
+    beads: Beads,
+    binder: TurnBeadBinder,
+) -> ClaimResult:
+    enforced = config.enforcement.enabled
+    use_linker = req.mode == "research" and config.research.linker
+
+    if req.state is S.RESERVED:
+        draft = bead_draft(
+            req,
+            claim_line,
+            enforced=enforced,
+            research_linker=use_linker,
+            derives_from=supersedes_stem,
+        )
+        found = beads.draft(req.destination.key, req.external_ref, draft)
+        bead_id = _drafted_bead_id(req, found)
+        req = ledger.transition(
+            req.request_id,
+            expect=S.RESERVED,
+            to=S.DRAFTED,
+            bead_id=bead_id,
+            enforced=enforced,
+        )
+
+    if req.state is S.DRAFTED:
+        assert req.bead_id is not None
+        bead_id = req.bead_id
+        beads.assign_in_progress(req.destination.key, bead_id, assignee=target.assignee)
+        try:
+            bob.claim(
+                task=req.anchor,
+                bead=bead_id,
+                request=req.request_id,
+                expect=claim_digest,
+                project=req.destination.name,
+                mode=req.mode,
+                size=mode_size(req.mode),
+                visibility=req.visibility,
+                supersedes=supersedes_stem,
+            )
+        except BobCommandError as exc:
+            refusal = _bob_refusal_result(
+                exc,
+                mode=req.mode,
+                target=target,
+                bead_id=bead_id,
+                request_id=req.request_id,
+                worker_agent=target.worker_agent,
+                lead_agent=caller.lead_agent,
+            )
+            if refusal is not None:
+                return refusal
+            raise
+        req = ledger.transition(req.request_id, expect=S.DRAFTED, to=S.CLAIMED)
+
+    if req.state is S.CLAIMED:
+        assert req.bead_id is not None
+        bead_id = req.bead_id
+        bind_conflict = _bind_turn_or_conflict(
+            req=req,
+            target=target,
+            caller=caller,
+            env=env,
+            binder=binder,
+        )
+        if bind_conflict is not None:
+            return bind_conflict
+        stamp = iso(ledger.now())
+        try:
+            bob.dispatch_update(
+                agent=bead_id,
+                request=req.request_id,
+                state="running",
+                host=host_slug(env),
+                model=caller.facts.model,
+                launched_at=stamp,
+                observed_at=stamp,
+            )
+        except BobCommandError as exc:
+            refusal = _bob_refusal_result(
+                exc,
+                mode=req.mode,
+                target=target,
+                bead_id=bead_id,
+                request_id=req.request_id,
+                worker_agent=target.worker_agent,
+                lead_agent=caller.lead_agent,
+            )
+            if refusal is not None:
+                return refusal
+            raise
+        req = ledger.annotate(
+            req.request_id,
+            expect=S.CLAIMED,
+            note_state="running",
+            note_reason=None,
+        )
+        req = ledger.transition(req.request_id, expect=S.CLAIMED, to=S.LAUNCHED)
+
+    assert req.bead_id is not None
+    return ClaimResult(
+        status="attached",
+        reason="attached",
+        message=f"attached {target.worker_agent} to {req.bead_id}",
+        bead_id=req.bead_id,
+        request_id=req.request_id,
+        mode=req.mode,
+        project=target.route.project.name,
+        visibility=target.store.visibility,
+        note_stem=req.bead_id,
+        worker_agent=target.worker_agent,
+        lead_agent=caller.lead_agent,
+        delivery_instructions=_delivery_instructions(
+            req.bead_id,
+            mode=req.mode,
+            enforced=req.enforced,
+            research_linker=config.research.linker,
+            is_owner=target.caller_owns_bead,
+            is_linker=caller.facts.agent == caller.linker_agent,
+        ),
+        locator=req.anchor,
+    )
+
+
+def _bind_turn_or_conflict(
+    *,
+    req: Request,
+    target: _ResolvedTarget,
+    caller: _CallerContext,
+    env: Mapping[str, str],
+    binder: TurnBeadBinder,
+) -> ClaimResult | None:
+    if not target.caller_owns_bead:
+        return None
+    assert req.bead_id is not None
+    assert caller.facts.artifacts_dir is not None
+    try:
+        binder(caller.facts.artifacts_dir, req.bead_id, env=env)
+    except TurnBeadConflictError:
+        return ClaimResult(
+            status="conflict",
+            reason="turn_bead_conflict",
+            message="turn already has a conflicting bead association",
+            bead_id=req.bead_id,
+            request_id=req.request_id,
+            mode=req.mode,
+            project=target.route.project.name,
+            visibility=target.store.visibility,
+            note_stem=req.bead_id,
+            worker_agent=target.worker_agent,
+            lead_agent=caller.lead_agent,
+        )
+    return None
+
+
+def _replay_launched(
+    *,
+    req: Request,
+    target: _ResolvedTarget,
+    caller: _CallerContext,
+    config: BobSaseConfig,
+    env: Mapping[str, str],
+    binder: TurnBeadBinder,
+) -> ClaimResult:
+    assert req.bead_id is not None
+    bind_conflict = _bind_turn_or_conflict(
+        req=req,
+        target=target,
+        caller=caller,
+        env=env,
+        binder=binder,
+    )
+    if bind_conflict is not None:
+        return bind_conflict
+    return ClaimResult(
+        status="already_attached",
+        reason="already_attached",
+        message=f"already attached to {req.bead_id}",
+        bead_id=req.bead_id,
+        request_id=req.request_id,
+        mode=req.mode,
+        project=target.route.project.name,
+        visibility=target.store.visibility,
+        note_stem=req.bead_id,
+        worker_agent=target.worker_agent,
+        lead_agent=caller.lead_agent,
+        delivery_instructions=_delivery_instructions(
+            req.bead_id,
+            mode=req.mode,
+            enforced=req.enforced,
+            research_linker=config.research.linker,
+            is_owner=target.caller_owns_bead,
+            is_linker=caller.facts.agent == caller.linker_agent,
+        ),
+        locator=req.anchor,
+    )
+
+
+def _drafted_bead_id(req: Request, found: Any) -> str:
+    if found.created is not None:
+        return str(found.created.id)
+    if len(found.matches) == 1:
+        match = found.matches[0]
+        if (
+            match.task_type == BOB_TASK_TYPE
+            and match.fields.get("request_digest") == req.digest12
+        ):
+            return str(match.id)
+    raise SaseApiError("bead_draft", ValueError("ambiguous or mismatched draft"))
+
+
+def _prior_bead_for_generation(ledger: Ledger, req: Request) -> str | None:
+    if req.generation <= 1:
+        return None
+    for candidate in ledger.requests():
+        if (
+            candidate.anchor == req.anchor
+            and candidate.generation == req.generation - 1
+        ):
+            return candidate.bead_id
+    return None
+
+
+def _delivery_instructions(
+    bead_id: str,
+    *,
+    mode: str,
+    enforced: bool,
+    research_linker: bool,
+    is_owner: bool,
+    is_linker: bool,
+) -> str | None:
+    if not is_owner:
+        return None
+    if mode == "plan":
+        lines = [
+            f"Attached bead: {bead_id} (mode: plan).",
+            (
+                'Keep this bead open (`bead_action: "keep"` in /sase_final) '
+                "while proposing your plan."
+            ),
+            *_plan_delivery_instructions(),
+            *return_instructions(enforced=enforced, bead=bead_id),
+        ]
+        return "\n".join(lines)
+    if mode == "research":
+        lines = [f"Attached bead: {bead_id} (mode: research)."]
+        if research_linker and not is_linker:
+            lines.append(
+                "Write and register `<YYYYMM>/<name>/<name>__final.md` for .linker, "
+                f"record `sase bead return {bead_id}`, and keep {bead_id} open "
+                '(`bead_action: "keep"`).'
+            )
+        elif research_linker and is_linker:
+            lines.append(
+                "Publish canonical `<YYYYMM>/<name>/<name>.md`, register it with "
+                '`sase artifact create -p "<absolute-report-path>" '
+                '-l "research:<YYYYMM>/<name>/<name>.md"`, '
+                f"record `sase bead return {bead_id}` citing both "
+                "`file:explicit:<id>` and `research:<YYYYMM>/<name>/<name>.md`, "
+                f"and close {bead_id}."
+            )
+        else:
+            lines.extend(_research_delivery_instructions(research_linker=False))
+        lines.extend(return_instructions(enforced=enforced, bead=bead_id))
+        return "\n".join(lines)
+    lines = [
+        f"Attached bead: {bead_id} (mode: direct).",
+        *return_instructions(enforced=enforced, bead=bead_id),
+        "",
+        "If you made repo edits, finish via `/sase_final` with "
+        '`bead_action: "close"`. '
+        f"If no repo edits were made, close {bead_id} with "
+        f'`sase bead close {bead_id} --note "<summary>"`. '
+        f"If escalating to `/sase_plan`, keep {bead_id} open "
+        '(`bead_action: "keep"`).',
+    ]
+    return "\n".join(lines)
+
+
+def _bob_refusal_result(
+    exc: BobCommandError,
+    *,
+    mode: str | None = None,
+    target: _ResolvedTarget | None = None,
+    bead_id: str | None = None,
+    request_id: str | None = None,
+    worker_agent: str | None = None,
+    lead_agent: str | None = None,
+) -> ClaimResult | None:
+    code = exc.error_code
+    if code is None:
+        return None
+    if code == "not_writer":
+        return ClaimResult(
+            status="skipped",
+            reason="not_writer",
+            message=_SAFE_BOB_MESSAGES["not_writer"],
+            mode=mode,
+            project=target.route.project.name if target else None,
+            visibility=target.store.visibility if target else None,
+        )
+    if code in {"digest_mismatch", "request_conflict"}:
+        return ClaimResult(
+            status="conflict",
+            reason=code,
+            message=_SAFE_BOB_MESSAGES[code],
+            bead_id=bead_id,
+            request_id=request_id,
+            mode=mode,
+            project=target.route.project.name if target else None,
+            visibility=target.store.visibility if target else None,
+            note_stem=bead_id,
+            worker_agent=worker_agent,
+            lead_agent=lead_agent,
+        )
+    if exc.returncode in (2, 3) or code in _TASK_REFUSAL_CODES:
+        return ClaimResult(
+            status="refused",
+            reason=code,
+            message=_SAFE_BOB_MESSAGES.get(code, f"bob refused the claim ({code})"),
+            bead_id=bead_id,
+            request_id=request_id,
+            mode=mode,
+            project=target.route.project.name if target else None,
+            visibility=target.store.visibility if target else None,
+        )
+    return None
+
+
+def _sanitize_project_keys(message: str) -> str:
+    return _PROJECT_KEY_RE.sub("project", message)
+
+
+def _clean_text(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+__all__ = [
+    "ALLOWED_BLOCKED_REASONS",
+    "CLAIM_MODES",
+    "CLAIM_SOURCES",
+    "DEFAULT_LOCK_WAIT_SECONDS",
+    "ClaimBob",
+    "ClaimResult",
+    "ClaimSource",
+    "ClaimStatus",
+    "TurnBeadBinder",
+    "claim_for_running_agent",
+]

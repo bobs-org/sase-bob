@@ -681,6 +681,21 @@ class RefuseResult:
         )
 
 
+def normalize_locator(text: str) -> str:
+    """Trim a macro or CLI argument down to the locator bob reads.
+
+    bob accepts ``note:block-id``, ``[[note#^block-id]]`` (with or without an
+    alias), ``note#^block-id``, and stable keys; this only strips whitespace,
+    stray backticks, and an embed ``!`` so a pasted link works as-is.
+    """
+    value = text.strip().strip("`").strip()
+    if value.startswith("![["):
+        value = value[1:]
+    if "\n" in value or "\r" in value:
+        return ""
+    return value
+
+
 __all__ = [
     "ACTIVE_AGENT_STATES",
     "AGENT_STATES",
@@ -700,5 +715,6 @@ __all__ = [
     "TaskReq",
     "TaskSnapshot",
     "UpdateResult",
+    "normalize_locator",
     "require_mapping",
 ]

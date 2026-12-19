@@ -1,0 +1,1211 @@
+"""Unit tests for the guarded ``claim_for_running_agent`` engine."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bob_sase.claim import ClaimResult, claim_for_running_agent
+from bob_sase.config import BobSaseConfig, parse_config
+from bob_sase.errors import BobCommandError, BobContractError, BobNotFoundError
+from bob_sase.ledger import (
+    LedgerBusyError,
+    LedgerState,
+    ledger_path,
+    new_york_day,
+    open_ledger,
+)
+from bob_sase.models import AnchorResult
+from bob_sase.sase_api import SaseApiError, TurnBeadConflictError, bind_turn_bead
+from bob_sase.sase_client import SaseProject
+from bob_sase.scan import Destination
+from bob_sase.visibility import StoreVisibility
+from fakes.fake_agents import FakeAgents
+from fakes.fake_beads import FakeBeads, StoredBead
+from fakes.fake_vault import FakeVault, tagged
+from fakes.sase_data import PROJECTS
+
+S = LedgerState
+NOON = datetime(2026, 12, 18, 17, 0, tzinfo=UTC)
+PRIVATE = StoreVisibility("o/r", "private", "gh")
+PUBLIC = StoreVisibility("o/r", "public", "gh")
+UNKNOWN = StoreVisibility("o/r", "unknown", "gh", "gh failed")
+BOB_CLI = "gh_bobs-org__bob-cli"
+SASE = "gh_sase-org__sase"
+
+
+class Clock:
+    def __init__(self, now: datetime = NOON) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, **delta: float) -> None:
+        self.now += timedelta(**delta)
+
+
+class Directory:
+    def __init__(self) -> None:
+        self.projects_list = [
+            SaseProject.from_json(row, f"p[{i}]") for i, row in enumerate(PROJECTS)
+        ]
+        self.stores: dict[str, StoreVisibility] = {}
+
+    def projects(self) -> list[SaseProject]:
+        return self.projects_list
+
+    def visibility(self, project: SaseProject) -> StoreVisibility:
+        return self.stores.get(project.name, PRIVATE)
+
+
+class ClaimHarness:
+    def __init__(self, root: Path, clock: Clock) -> None:
+        self.root = root
+        self.clock = clock
+        self.vault = FakeVault(project="bob-cli")
+        self.beads = FakeBeads()
+        self.directory = Directory()
+        self.agents = FakeAgents()
+        self.sase_home = root / "sase-home"
+        self.artifacts_dir = root / "artifacts" / "20261218120000"
+        self.artifacts_dir.mkdir(parents=True)
+        self.meta_path = self.artifacts_dir / "agent_meta.json"
+        self.write_meta({"name": "worker-1", "model": "claude/opus"})
+        self.agents.seed(
+            "worker-1",
+            artifacts_dir=self.artifacts_dir,
+            is_live=True,
+        )
+        self.env: dict[str, str] = {
+            "SASE_HOME": str(self.sase_home),
+            "SASE_AGENT_NAME": "worker-1",
+            "SASE_ARTIFACTS_DIR": str(self.artifacts_dir),
+            "SASE_AGENT_PROJECT_FILE": f"/tmp/{BOB_CLI}.gp",
+            "HOSTNAME": "athena",
+        }
+        # Note: dispatch_ok is intentionally empty and dispatch.enabled is False!
+        self.block: dict[str, Any] = {
+            "enforcement": {"enabled": True},
+            "modes": {"plan": True, "research": True},
+            "research": {"linker": True},
+            "dispatch": {"enabled": False, "daily_cap": 0, "unreviewed_hold": 1},
+        }
+        self._id_seq = 0
+
+    def write_meta(self, meta: dict[str, Any]) -> None:
+        self.meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    def read_meta(self) -> dict[str, Any]:
+        return dict(json.loads(self.meta_path.read_text(encoding="utf-8")))
+
+    def next_request_id(self) -> str:
+        self._id_seq += 1
+        return f"00000000-0000-4000-8000-{self._id_seq:012d}"
+
+    @property
+    def config(self) -> BobSaseConfig:
+        return parse_config(self.block, source="test")
+
+    def bind(self, artifacts_dir: Path, bead_id: str, *, env: Any = None) -> bool:
+        meta = dict(json.loads((artifacts_dir / "agent_meta.json").read_text()))
+        existing = meta.get("bead_id")
+        if existing and existing != bead_id:
+            raise TurnBeadConflictError("bind_turn_bead", RuntimeError("conflict"))
+        if existing == bead_id:
+            return False
+        meta["bead_id"] = bead_id
+        (artifacts_dir / "agent_meta.json").write_text(json.dumps(meta))
+        return True
+
+    def claim(
+        self,
+        locator: str,
+        *,
+        source: Any = "cli",
+        mode: str = "auto",
+        dry_run: bool = False,
+        env: dict[str, str] | None = None,
+        bind_bead: Any = None,
+    ) -> ClaimResult:
+        return claim_for_running_agent(
+            locator,
+            source=source,
+            mode=mode,
+            dry_run=dry_run,
+            env=self.env if env is None else env,
+            config=self.config,
+            bob=self.vault,
+            directory=self.directory,
+            beads=self.beads,
+            agents=self.agents,
+            bind_bead=self.bind if bind_bead is None else bind_bead,
+            clock=self.clock,
+            new_request_id=self.next_request_id,
+            wait_seconds=0.0,
+        )
+
+    def setup_swarm(
+        self,
+        *,
+        clan: str = "research.s1",
+        agent: str = "research.s1.final",
+        tribe: str | None = "research",
+    ) -> Path:
+        art = self.root / "artifacts" / f"{agent}-20261218120100"
+        art.mkdir(parents=True, exist_ok=True)
+        meta: dict[str, Any] = {
+            "name": agent,
+            "model": "codex/gpt-5",
+            "agent_clan": clan,
+        }
+        if tribe is not None:
+            meta["clan_tribe"] = tribe
+        (art / "agent_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        self.agents.seed(agent, artifacts_dir=art, is_live=True)
+        self.env["SASE_AGENT_NAME"] = agent
+        self.env["SASE_ARTIFACTS_DIR"] = str(art)
+        return art
+
+    def assert_zero_mutations(self) -> None:
+        assert self.vault.writes() == []
+        assert self.beads.creates() == 0
+        assert not ledger_path(self.env).exists()
+
+
+@pytest.fixture
+def h(tmp_path: Path) -> Iterator[ClaimHarness]:
+    yield ClaimHarness(tmp_path, Clock())
+
+
+# --------------------------------------------------------------------------- #
+# Caller verification refusals (zero mutations)
+# --------------------------------------------------------------------------- #
+
+
+def test_invalid_source_and_mode(h: ClaimHarness) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    with pytest.raises(ValueError, match="unknown claim source"):
+        h.claim("bob.md#^t1", source="bogus")
+    res = h.claim("bob.md#^t1", mode="turbo")
+    assert res.status == "refused" and res.reason == "invalid_mode"
+    h.assert_zero_mutations()
+
+
+@pytest.mark.parametrize("marker", ["1", "true", "yes", "ON"])
+def test_refuses_native_helper_without_mutation(h: ClaimHarness, marker: str) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    res = h.claim("bob.md#^t1", env={**h.env, "SASE_NATIVE_HELPER": marker})
+    assert res.status == "refused" and res.reason == "native_helper"
+    h.assert_zero_mutations()
+
+
+def test_refuses_missing_identity_and_meta(h: ClaimHarness, tmp_path: Path) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+
+    h.write_meta({"model": "x"})
+    no_agent = h.claim("bob.md#^t1", env={**h.env, "SASE_AGENT_NAME": ""})
+    assert no_agent.status == "refused" and no_agent.reason == "no_agent_name"
+
+    h.write_meta({"name": "worker-1"})
+    no_dir = h.claim("bob.md#^t1", env={**h.env, "SASE_ARTIFACTS_DIR": ""})
+    assert no_dir.status == "refused" and no_dir.reason == "missing_artifacts_dir"
+
+    empty_dir = tmp_path / "empty-art"
+    empty_dir.mkdir()
+    no_meta = h.claim("bob.md#^t1", env={**h.env, "SASE_ARTIFACTS_DIR": str(empty_dir)})
+    assert no_meta.status == "refused" and no_meta.reason == "missing_agent_meta"
+    h.assert_zero_mutations()
+
+
+@pytest.mark.parametrize(
+    "env_key", ["SASE_BEAD_ID", "SASE_PHASE_BEAD_ID", "SASE_EPIC_BEAD_ID"]
+)
+def test_refuses_launch_time_bead_env_vars(h: ClaimHarness, env_key: str) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    res = h.claim("bob.md#^t1", env={**h.env, env_key: "sase-1"})
+    assert res.status == "refused" and res.reason == "already_bound"
+    h.assert_zero_mutations()
+
+
+@pytest.mark.parametrize("meta_key", ["phase_bead_id", "epic_bead_id", "bead_id"])
+def test_refuses_on_disk_bead_bindings(h: ClaimHarness, meta_key: str) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    h.write_meta({"name": "worker-1", meta_key: "sase-99"})
+    res = h.claim("bob.md#^t1")
+    assert res.status == "refused" and res.reason == "already_bound"
+    h.assert_zero_mutations()
+
+
+def test_refuses_agent_lookup_failures_and_run_mismatch(
+    h: ClaimHarness, tmp_path: Path
+) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+
+    h.agents.unavailable = True
+    unavail = h.claim("bob.md#^t1")
+    assert unavail.status == "refused" and unavail.reason == "agent_lookup_unavailable"
+
+    h.agents.unavailable = False
+    h.agents.by_name.clear()
+    missing = h.claim("bob.md#^t1")
+    assert missing.status == "refused" and missing.reason == "agent_not_live"
+
+    h.agents.seed(
+        "worker-1", artifacts_dir=h.artifacts_dir, is_done=True, is_live=False
+    )
+    done = h.claim("bob.md#^t1")
+    assert done.status == "refused" and done.reason == "agent_not_live"
+
+    other_dir = tmp_path / "other-run"
+    other_dir.mkdir()
+    h.agents.seed("worker-1", artifacts_dir=other_dir, is_live=True)
+    mismatch = h.claim("bob.md#^t1")
+    assert mismatch.status == "refused" and mismatch.reason == "agent_run_mismatch"
+    h.assert_zero_mutations()
+
+
+def test_skill_skips_non_lead_research_swarm_member(h: ClaimHarness) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    h.setup_swarm(clan="research.s1", agent="research.s1.cdx")
+    res = h.claim("bob.md#^t1", source="skill")
+    assert res.status == "skipped" and res.reason == "research_swarm_non_lead"
+    assert h.agents.finds == []
+    h.assert_zero_mutations()
+
+
+# --------------------------------------------------------------------------- #
+# Task read, eligibility, and allow_scheduled_blocked matrix
+# --------------------------------------------------------------------------- #
+
+
+def test_refuses_bad_locator_and_bob_task_errors_without_leaking_text(
+    h: ClaimHarness,
+) -> None:
+    bad = h.claim("  \n  ")
+    assert bad.status == "refused" and bad.reason == "invalid_locator"
+
+    not_found = h.claim("bob.md#^missing")
+    assert not_found.status == "refused" and not_found.reason == "task_not_found"
+
+    def raise_secret_error(locator: str) -> Any:
+        raise BobCommandError(
+            "task PRIVATE_VAULT_SECRET is closed",
+            argv=("agents", "requests", "--task", locator),
+            returncode=2,
+            stderr="PRIVATE_VAULT_SECRET",
+            payload={
+                "ok": False,
+                "error": {"code": "task_closed", "message": "PRIVATE_VAULT_SECRET"},
+            },
+        )
+
+    h.vault.request_for_task = raise_secret_error  # type: ignore[method-assign]
+    closed = h.claim("bob.md#^secret")
+    assert closed.status == "refused" and closed.reason == "task_closed"
+    assert "PRIVATE_VAULT_SECRET" not in json.dumps(closed.to_json())
+    h.assert_zero_mutations()
+
+
+def test_non_dispatch_ready_task_raises_contract_error(h: ClaimHarness) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    req = h.vault.request_for_task("bob.md#^t1")
+    from dataclasses import replace
+
+    incomplete = replace(req, occurrence=None)
+    h.vault.request_for_task = lambda _loc: incomplete  # type: ignore[method-assign]
+    with pytest.raises(BobContractError):
+        h.claim("bob.md#^t1")
+    h.assert_zero_mutations()
+
+
+def test_refuses_closed_and_disallowed_flags(h: ClaimHarness) -> None:
+    h.vault.add(
+        "bob.md",
+        tagged("Closed", block_id="c1", closed=True),
+        tagged("Prj", block_id="p1", flags={"prj_line": True}),
+        tagged("Gmail", block_id="g1", flags={"gmail": True}),
+        tagged("Recurring", block_id="r1", flags={"recurring": True}),
+    )
+    for loc, code in (
+        ("bob.md#^c1", "task_closed"),
+        ("bob.md#^p1", "prj_line"),
+        ("bob.md#^g1", "gmail"),
+        ("bob.md#^r1", "recurring"),
+    ):
+        res = h.claim(loc)
+        assert res.status == "refused" and res.reason == code
+    h.assert_zero_mutations()
+
+
+@pytest.mark.parametrize(
+    ("blocked_reason", "expected_status"),
+    [
+        ("date", "attached"),
+        ("priority", "attached"),
+        ("dep", "refused"),
+        ("unknown", "refused"),
+        ("prj", "refused"),
+        ("awaiting", "refused"),
+        ("stale", "refused"),
+        ("repeat", "refused"),
+        (None, "refused"),
+    ],
+)
+def test_allow_scheduled_blocked_matrix(
+    h: ClaimHarness, blocked_reason: str | None, expected_status: str
+) -> None:
+    h.vault.add(
+        "bob.md",
+        tagged(
+            "Blocked task",
+            block_id="b1",
+            lane="blocked",
+            blocked_reason=blocked_reason,
+        ),
+    )
+    res = h.claim("bob.md#^b1")
+    assert res.status == expected_status
+    if expected_status == "refused":
+        assert res.reason == "blocked"
+        h.assert_zero_mutations()
+    else:
+        assert res.bead_id == "bob-cli-1"
+
+
+def test_refuses_non_blocked_ineligible_lane(h: ClaimHarness) -> None:
+    h.vault.add("bob.md", tagged("Someday", block_id="s1", lane="someday"))
+    res = h.claim("bob.md#^s1")
+    assert res.status == "refused" and res.reason == "blocked"
+    h.assert_zero_mutations()
+
+
+# --------------------------------------------------------------------------- #
+# Mode validation, routing, same-project, and privacy/exposure
+# --------------------------------------------------------------------------- #
+
+
+def test_mode_gating_against_config_and_swarm(h: ClaimHarness) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+
+    h.block["modes"] = {"plan": False, "research": False}
+    assert h.claim("bob.md#^t1", mode="plan").reason == "later_epic"
+    assert h.claim("bob.md#^t1", mode="research").reason == "later_epic"
+
+    h.block["modes"] = {"plan": True, "research": True}
+    h.block["enforcement"] = {"enabled": False}
+    assert h.claim("bob.md#^t1", mode="plan").reason == "plan_enforcement_required"
+    assert h.claim("bob.md#^t1", mode="research").reason == "enforcement_required"
+
+    h.block["enforcement"] = {"enabled": True}
+    assert h.claim("bob.md#^t1", mode="research").reason == "research_requires_swarm"
+    h.assert_zero_mutations()
+
+
+def test_routing_and_same_project_key_check(h: ClaimHarness) -> None:
+    h.vault.add("unrouted.md", tagged("Unrouted", block_id="u1"), project="unrouted")
+    h.vault.chains["unrouted.md"][0]["sase_project"] = None
+    assert h.claim("unrouted.md#^u1").reason == "no_route"
+
+    # Cross-project mismatch: task routes to sase, worker runs in bob-cli.
+    h.vault.add("sase.md", tagged("Sase task", block_id="s1"), project="sase")
+    mismatch = h.claim("sase.md#^s1")
+    assert mismatch.status == "refused" and mismatch.reason == "project_mismatch"
+
+    # Missing project_key on running worker.
+    h.vault.add("bob.md", tagged("Bob task", block_id="b1"), project="bob-cli")
+    no_proj = h.claim("bob.md#^b1", env={**h.env, "SASE_AGENT_PROJECT_FILE": ""})
+    assert no_proj.status == "refused" and no_proj.reason == "project_mismatch"
+
+    # Display-label collision check: project_key is authoritative, not display name.
+    h.directory.projects_list.append(
+        SaseProject(key="gh_other__bob-cli", name="bob-cli", aliases=())
+    )
+    h.vault.chains["bob.md"][0]["sase_project"] = "gh_other__bob-cli"
+    label_collision = h.claim("bob.md#^b1")
+    assert (
+        label_collision.status == "refused"
+        and label_collision.reason == "project_mismatch"
+    )
+    h.assert_zero_mutations()
+
+
+def test_privacy_and_exposure_gates_bypass_dispatch_ok(h: ClaimHarness) -> None:
+    sentinel = "PRIVATE_VAULT_SENTINEL_LEAK_CHECK"
+    h.vault.add(
+        "health.md",
+        tagged(sentinel, block_id="h1", reqs=[{"text": sentinel}]),
+        project="bob-cli",
+    )
+    h.block["private_sources"] = ["health"]
+
+    # Unknown store refuses even when public_ok includes bob-cli.
+    h.block["public_ok"] = ["bob-cli"]
+    h.directory.stores["bob-cli"] = UNKNOWN
+    res_unknown = h.claim("health.md#^h1")
+    assert res_unknown.status == "refused" and res_unknown.reason == "store_unknown"
+    assert sentinel not in json.dumps(res_unknown.to_json())
+
+    # Private source targeting public store refuses even with public_ok.
+    h.directory.stores["bob-cli"] = PUBLIC
+    res_priv = h.claim("health.md#^h1")
+    assert res_priv.status == "refused" and res_priv.reason == "private_source"
+    assert sentinel not in json.dumps(res_priv.to_json())
+
+    # Public store without private_source still refuses unless in public_ok.
+    h.vault.add("bob.md", tagged(sentinel, block_id="b1"), project="bob-cli")
+    h.block["public_ok"] = []
+    res_pub = h.claim("bob.md#^b1")
+    assert res_pub.status == "refused" and res_pub.reason == "public_store"
+    assert sentinel not in json.dumps(res_pub.to_json())
+    h.assert_zero_mutations()
+
+    # Adding bob-cli to public_ok succeeds even though dispatch_ok is empty!
+    h.block["public_ok"] = ["bob-cli"]
+    ok = h.claim("bob.md#^b1")
+    assert ok.status == "attached" and ok.bead_id == "bob-cli-1"
+    assert sentinel not in json.dumps(ok.to_json())
+
+
+# --------------------------------------------------------------------------- #
+# Dry-run behavior
+# --------------------------------------------------------------------------- #
+
+
+def test_dry_run_inspects_without_creating_lock_or_mutating(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add("bob.md", tagged("Unanchored task"))
+    loc = h.vault.locator("bob.md", h.vault.task("bob.md"))
+    preview = h.claim(loc, dry_run=True)
+    assert preview.status == "dry_run"
+    assert preview.reason == "would_attach"
+    assert preview.mode == "direct"
+    assert preview.project == "bob-cli"
+    assert preview.visibility == "private"
+    assert not ledger_path(h.env).exists()
+    assert not (h.sase_home / "bob_sase" / "dispatch.lock").exists()
+    h.assert_zero_mutations()
+
+
+def test_dry_run_reports_trip_conflicts_and_replay(h: ClaimHarness) -> None:
+    h.vault.add(
+        "bob.md",
+        tagged("Task 1", block_id="t1"),
+        tagged("Task 2", block_id="t2", links=["agents/2026/manual-1"]),
+    )
+    assert h.claim("bob.md#^t2", dry_run=True).reason == "foreign_agent_link"
+
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        ledger.trip("paused")
+    tripped = h.claim("bob.md#^t1", dry_run=True)
+    assert tripped.status == "refused" and tripped.reason == "dispatch_tripped"
+
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        ledger.clear_trip()
+
+    # Attach t1, then dry_run replay.
+    attached = h.claim("bob.md#^t1")
+    assert attached.status == "attached"
+    writes_before = list(h.vault.writes())
+    replay_preview = h.claim("bob.md#^t1", dry_run=True)
+    assert replay_preview.status == "dry_run"
+    assert replay_preview.reason == "already_attached"
+    assert replay_preview.bead_id == attached.bead_id
+    assert h.vault.writes() == writes_before
+
+
+# --------------------------------------------------------------------------- #
+# Atomic attach, modes, replay, crash recovery, and superseding
+# --------------------------------------------------------------------------- #
+
+
+def test_direct_attach_full_lifecycle_and_idempotent_replay(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add(
+        "bob.md",
+        tagged(
+            "Fix [[Private Note]]",
+            reqs=[{"n": 1, "state": "pending", "text": "step 1 ![[img/a.png]]"}],
+            notes=[{"text": "SECRET_NOTE_TEXT"}],
+        ),
+    )
+    raw_loc = h.vault.locator("bob.md", h.vault.task("bob.md"))
+    res = h.claim(raw_loc, source="cli")
+    assert res.status == "attached"
+    assert res.bead_id == "bob-cli-1"
+    assert res.note_stem == "bob-cli-1"
+    assert res.mode == "direct"
+    assert res.worker_agent == "worker-1"
+    assert res.delivery_instructions is not None
+    assert "sase bead return bob-cli-1" in res.delivery_instructions
+    assert "SECRET_NOTE_TEXT" not in json.dumps(res.to_json())
+
+    # Ledger state: LAUNCHED, 0 daily_cap debit, note_state=running.
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        req = ledger.request_for_bead("bob-cli-1")
+        assert req is not None
+        assert req.state is S.LAUNCHED
+        assert req.claim_source == "cli"
+        assert req.worker_agent == "worker-1"
+        assert req.worker_run == "20261218120000"
+        assert req.note_state == "running"
+        assert req.enforced is True
+        assert ledger.budget_used(new_york_day(NOON)) == 0
+
+    # Bead state: sanitized, in_progress, assigned to worker-1.
+    bead = h.beads.get("bob-cli-1")
+    assert bead.status == "in_progress"
+    assert bead.assignee == "worker-1"
+    assert "SECRET_NOTE_TEXT" not in bead.description
+    assert "Private Note" not in bead.description
+    assert "step 1" in bead.description
+
+    # Vault state: anchored, linked, tag consumed, running chip with host/model/stamps.
+    assert h.vault.note("bob-cli-1") == ("running", "")
+    facts = h.vault.facts("bob-cli-1")
+    assert facts["host"] == "athena"
+    assert facts["model"] == "claude/opus"
+    assert facts["launched_at"] and facts["observed_at"]
+    assert h.read_meta()["bead_id"] == "bob-cli-1"
+
+    # Idempotent replay on anchored locator: zero vault writes, single generation.
+    writes_before = list(h.vault.writes())
+    creates_before = h.beads.creates()
+    anchored_loc = h.vault.locator("bob.md", h.vault.task("bob.md"))
+    replay = h.claim(anchored_loc, source="skill")
+    assert replay.status == "already_attached"
+    assert replay.bead_id == "bob-cli-1"
+    assert h.vault.writes() == writes_before
+    assert h.beads.creates() == creates_before
+
+
+def test_plan_mode_attach_uses_large_size_and_plan_instructions(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add("bob.md", tagged("Plan big feature", block_id="p1"))
+    res = h.claim("bob.md#^p1", mode="plan")
+    assert res.status == "attached"
+    assert res.mode == "plan"
+    assert res.delivery_instructions is not None
+    assert "/sase_plan" in res.delivery_instructions
+    assert h.beads.get("bob-cli-1").size == "large"
+    assert h.vault.claims["bob-cli-1"]["size"] == "large"
+    assert h.vault.claims["bob-cli-1"]["mode"] == "plan"
+
+
+def test_research_swarm_cdx_claims_then_final_and_linker_attach_turn(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add("bob.md", tagged("Compare editors", block_id="r1"))
+    cdx_art = h.setup_swarm(clan="research.s1", agent="research.s1.cdx")
+    cdx_res = h.claim("bob.md#^r1", source="macro")
+    assert cdx_res.status == "attached"
+    assert cdx_res.mode == "research"
+    assert cdx_res.lead_agent == "research.s1.final"
+    assert cdx_res.worker_agent == "research.s1.final"
+    assert cdx_res.delivery_instructions is None
+    # .cdx does NOT stamp agent_meta.json["bead_id"].
+    assert "bead_id" not in json.loads((cdx_art / "agent_meta.json").read_text())
+    assert h.beads.get("bob-cli-1").assignee == "research.s1.final"
+    assert h.beads.get("bob-cli-1").fields["research_linker"] == "true"
+
+    # .final replays: idempotent on vault, stamps bead_id, gets lead instructions.
+    writes_before = list(h.vault.writes())
+    final_art = h.setup_swarm(clan="research.s1", agent="research.s1.final")
+    final_res = h.claim("bob.md#^r1", source="skill")
+    assert final_res.status == "already_attached"
+    assert final_res.bead_id == "bob-cli-1"
+    assert h.vault.writes() == writes_before
+    assert json.loads((final_art / "agent_meta.json").read_text())["bead_id"] == (
+        "bob-cli-1"
+    )
+    assert final_res.delivery_instructions is not None
+    assert "__final.md" in final_res.delivery_instructions
+
+    # .linker replays: stamps bead_id, gets linker canonical instructions.
+    linker_art = h.setup_swarm(clan="research.s1", agent="research.s1.linker")
+    linker_res = h.claim("bob.md#^r1", source="macro")
+    assert linker_res.status == "already_attached"
+    assert json.loads((linker_art / "agent_meta.json").read_text())["bead_id"] == (
+        "bob-cli-1"
+    )
+    assert linker_res.delivery_instructions is not None
+    assert "sase artifact create" in linker_res.delivery_instructions
+
+
+def test_not_writer_from_anchor_mutates_nothing(h: ClaimHarness) -> None:
+    h.vault.add("bob.md", tagged("Unanchored task"))
+    loc = h.vault.locator("bob.md", h.vault.task("bob.md"))
+    h.vault.writer_ok = False
+    res = h.claim(loc)
+    assert res.status == "skipped" and res.reason == "not_writer"
+    assert [c for c in h.vault.writes() if c[0] != "anchor"] == []
+    assert h.vault.task("bob.md").block_id is None
+    assert h.beads.creates() == 0
+    assert not ledger_path(h.env).exists()
+    assert "bead_id" not in h.read_meta()
+
+
+def test_anchor_changed_and_intent_or_link_verification(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add("bob.md", tagged("Task"))
+    loc = h.vault.locator("bob.md", h.vault.task("bob.md"))
+
+    # Case 1: anchor_res.changed without digest/intent_digest re-reads task.
+    orig_anchor = h.vault.anchor
+
+    def anchor_without_digest(**kwargs: Any) -> AnchorResult:
+        res = orig_anchor(**kwargs)
+        return AnchorResult(
+            schema_version=1,
+            changed=True,
+            locator=res.locator,
+            block_id=res.block_id,
+            block_id_minted=True,
+            path=res.path,
+            digest=None,
+            intent_digest=None,
+            note_revision=res.note_revision,
+        )
+
+    h.vault.anchor = anchor_without_digest  # type: ignore[method-assign]
+    ok = h.claim(loc)
+    assert ok.status == "attached" and ok.bead_id == "bob-cli-1"
+
+
+def test_anchor_changed_refuses_intent_drift_or_foreign_link(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add("bob.md", tagged("Task A", block_id="t1"))
+
+    # Case 1: anchor reports a different intent_digest -> digest_mismatch.
+    h.vault.anchor = lambda **_kw: AnchorResult(  # type: ignore[method-assign]
+        schema_version=1,
+        changed=True,
+        locator="bob.md#^t1",
+        block_id="t1",
+        block_id_minted=False,
+        path="bob.md",
+        digest="deadbeef",
+        intent_digest="different",
+        note_revision="rev",
+    )
+    drift = h.claim("bob.md#^t1")
+    assert drift.status == "conflict" and drift.reason == "digest_mismatch"
+    assert h.beads.creates() == 0
+
+    # Case 2: anchor lacks digest -> re-read discovers foreign link.
+    h.vault.add("bob.md", tagged("Task B", block_id="t2"))
+    orig_req = h.vault.request_for_task
+
+    def anchor_no_digest(**_kw: Any) -> AnchorResult:
+        h.vault.task("bob.md", 1).links.append("agents/2026/other-9")
+        return AnchorResult(
+            schema_version=1,
+            changed=True,
+            locator="bob.md#^t2",
+            block_id="t2",
+            block_id_minted=False,
+            path="bob.md",
+            digest=None,
+            intent_digest=None,
+            note_revision="rev",
+        )
+
+    h.vault.anchor = anchor_no_digest  # type: ignore[method-assign]
+    h.vault.request_for_task = orig_req  # type: ignore[method-assign]
+    foreign = h.claim("bob.md#^t2")
+    assert foreign.status == "conflict" and foreign.reason == "foreign_agent_link"
+    assert h.beads.creates() == 0
+
+
+def test_claim_digest_mismatch_fails_closed_without_retry(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    h.vault.fail_next["claim"] = "digest_mismatch"
+    res = h.claim("bob.md#^t1")
+    assert res.status == "conflict" and res.reason == "digest_mismatch"
+    claim_calls = [c for c in h.vault.calls if c[0] == "claim"]
+    assert len(claim_calls) == 1
+    assert "bead_id" not in h.read_meta()
+
+
+def test_conflicts_active_generation_foreign_link_and_second_task(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add(
+        "bob.md",
+        tagged("Task 1", block_id="t1"),
+        tagged("Task 2", block_id="t2"),
+        tagged("Task 3", block_id="t3", links=["agents/2026/sase-x7"]),
+    )
+    assert h.claim("bob.md#^t3").reason == "foreign_agent_link"
+
+    # Worker 1 claims t1.
+    assert h.claim("bob.md#^t1").status == "attached"
+
+    # Worker 1 cannot also claim t2 in the same run.
+    second = h.claim("bob.md#^t2")
+    assert second.status == "conflict" and second.reason == "worker_already_attached"
+
+    # Explicit different mode on replay -> mode_conflict.
+    mode_err = h.claim("bob.md#^t1", mode="plan")
+    assert mode_err.status == "conflict" and mode_err.reason == "mode_conflict"
+
+    # Another worker cannot claim t1 while worker-1's generation is active.
+    art2 = h.root / "artifacts" / "worker2-run"
+    art2.mkdir(parents=True)
+    (art2 / "agent_meta.json").write_text('{"name": "worker-2"}')
+    h.agents.seed("worker-2", artifacts_dir=art2, is_live=True)
+    active_err = h.claim(
+        "bob.md#^t1",
+        env={
+            **h.env,
+            "SASE_AGENT_NAME": "worker-2",
+            "SASE_ARTIFACTS_DIR": str(art2),
+        },
+    )
+    assert active_err.status == "conflict" and active_err.reason == "active_generation"
+
+
+def test_crash_recovery_after_reserved_drafted_and_claimed(
+    h: ClaimHarness,
+) -> None:
+    # Crash after RESERVED
+    h.vault.add("bob.md", tagged("T1", block_id="t1"))
+    h.beads.fail_next = True
+    with pytest.raises(SaseApiError):
+        h.claim("bob.md#^t1")
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        assert ledger.current_request("bob.md#^t1").state is S.RESERVED  # type: ignore[union-attr]
+    res1 = h.claim("bob.md#^t1")
+    assert res1.status == "attached" and res1.bead_id == "bob-cli-1"
+
+    # Crash after DRAFTED
+    h.vault.add("bob.md", tagged("T2", block_id="t2"))
+    art2 = h.root / "artifacts" / "w2-run"
+    art2.mkdir(parents=True)
+    (art2 / "agent_meta.json").write_text('{"name": "worker-2"}')
+    h.agents.seed("worker-2", artifacts_dir=art2, is_live=True)
+    env2 = {**h.env, "SASE_AGENT_NAME": "worker-2", "SASE_ARTIFACTS_DIR": str(art2)}
+    h.vault.fail_next["claim"] = "lock_busy"
+    with pytest.raises(BobCommandError):
+        h.claim("bob.md#^t2", env=env2)
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        assert ledger.current_request("bob.md#^t2").state is S.DRAFTED  # type: ignore[union-attr]
+    res2 = h.claim("bob.md#^t2", env=env2)
+    assert res2.status == "attached" and res2.bead_id == "bob-cli-2"
+
+    # Crash after CLAIMED before LAUNCHED
+    h.vault.add("bob.md", tagged("T3", block_id="t3"))
+    art3 = h.root / "artifacts" / "w3-run"
+    art3.mkdir(parents=True)
+    (art3 / "agent_meta.json").write_text('{"name": "worker-3"}')
+    h.agents.seed("worker-3", artifacts_dir=art3, is_live=True)
+    env3 = {**h.env, "SASE_AGENT_NAME": "worker-3", "SASE_ARTIFACTS_DIR": str(art3)}
+    h.vault.fail_next["update"] = "lock_busy"
+    with pytest.raises(BobCommandError):
+        h.claim("bob.md#^t3", env=env3)
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        assert ledger.current_request("bob.md#^t3").state is S.CLAIMED  # type: ignore[union-attr]
+    res3 = h.claim("bob.md#^t3", env=env3)
+    assert res3.status == "attached" and res3.bead_id == "bob-cli-3"
+    assert h.vault.note("bob-cli-3") == ("running", "")
+
+
+def test_superseding_terminal_generation_sets_derives_from(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    first = h.claim("bob.md#^t1")
+    assert first.bead_id == "bob-cli-1"
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        assert first.request_id is not None
+        ledger.transition(first.request_id, expect=S.LAUNCHED, to=S.REVIEW)
+
+    # New worker run claims the same task after generation 1 reached REVIEW.
+    art2 = h.root / "artifacts" / "20261218130000"
+    art2.mkdir(parents=True)
+    (art2 / "agent_meta.json").write_text('{"name": "worker-2"}')
+    h.agents.seed("worker-2", artifacts_dir=art2, is_live=True)
+    second = h.claim(
+        "bob.md#^t1",
+        env={
+            **h.env,
+            "SASE_AGENT_NAME": "worker-2",
+            "SASE_ARTIFACTS_DIR": str(art2),
+        },
+    )
+    assert second.status == "attached" and second.bead_id == "bob-cli-2"
+    bead2 = h.beads.get("bob-cli-2")
+    assert bead2.derives_from == "bob-cli-1"
+    assert h.vault.claims["bob-cli-1"]["next"] == "bob-cli-2"
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        req2 = ledger.request_for_bead("bob-cli-2")
+        assert req2 is not None and req2.generation == 2
+
+
+def test_turn_bead_conflict_and_host_errors_propagate(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+
+    def failing_bind(_dir: Path, _bead: str, *, env: Any = None) -> bool:
+        raise TurnBeadConflictError("bind_turn_bead", RuntimeError("conflict"))
+
+    res = h.claim("bob.md#^t1", bind_bead=failing_bind)
+    assert res.status == "conflict" and res.reason == "turn_bead_conflict"
+
+    # Real bind_turn_bead works when SASE is available and agent_meta exists.
+    art2 = h.root / "artifacts" / "20261218140000"
+    art2.mkdir(parents=True)
+    (art2 / "agent_meta.json").write_text('{"name": "worker-2"}')
+    h.agents.seed("worker-2", artifacts_dir=art2, is_live=True)
+    h.vault.add("bob.md", tagged("Task 2", block_id="t2"))
+    # Test LedgerBusyError propagation when lock is held.
+    with open_ledger(h.env, clock=h.clock), pytest.raises(LedgerBusyError):
+        h.claim(
+            "bob.md#^t2",
+            env={
+                **h.env,
+                "SASE_AGENT_NAME": "worker-2",
+                "SASE_ARTIFACTS_DIR": str(art2),
+            },
+        )
+    # Test BobNotFoundError propagation when bob binary is missing.
+    h.block["bob_bin"] = "/nonexistent/bob"
+    with pytest.raises(BobNotFoundError):
+        claim_for_running_agent(
+            "bob.md#^t2",
+            source="cli",
+            env={
+                **h.env,
+                "SASE_AGENT_NAME": "worker-2",
+                "SASE_ARTIFACTS_DIR": str(art2),
+            },
+            config=h.config,
+            directory=h.directory,
+            beads=h.beads,
+            agents=h.agents,
+            bind_bead=bind_turn_bead,
+        )
+
+
+def test_unenforced_direct_and_linkerless_research_instructions(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add("bob.md", tagged("Direct unenforced", block_id="d1"))
+    h.block["enforcement"] = {"enabled": False}
+    direct_res = h.claim("bob.md#^d1")
+    assert direct_res.status == "attached"
+    assert direct_res.delivery_instructions is not None
+    assert "bob-return" in direct_res.delivery_instructions
+
+    h.vault.add("bob.md", tagged("Research no linker", block_id="r1"))
+    h.block["enforcement"] = {"enabled": True}
+    h.block["research"] = {"linker": False}
+    h.setup_swarm(clan="research.s2", agent="research.s2.final", tribe=None)
+    res = h.claim("bob.md#^r1", source="skill")
+    assert res.status == "attached"
+    assert res.delivery_instructions is not None
+    assert "sase artifact create" in res.delivery_instructions
+    assert "research_linker" not in h.beads.get("bob-cli-2").fields
+
+
+def test_claim_and_dispatch_update_error_paths_and_live_trip(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add(
+        "bob.md",
+        tagged("T1", block_id="t1"),
+        tagged("T2", block_id="t2"),
+        tagged("T3", block_id="t3"),
+    )
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        ledger.trip("tripped")
+    tripped = h.claim("bob.md#^t1")
+    assert tripped.status == "refused" and tripped.reason == "dispatch_tripped"
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        ledger.clear_trip()
+
+    h.vault.fail_next["claim"] = "request_conflict"
+    assert h.claim("bob.md#^t1").reason == "request_conflict"
+
+    # Reset request from DRAFTED on t1 isn't needed if we test on t2 with new worker:
+    art2 = h.root / "artifacts" / "w2"
+    art2.mkdir(parents=True)
+    (art2 / "agent_meta.json").write_text('{"name": "w2"}')
+    h.agents.seed("w2", artifacts_dir=art2, is_live=True)
+    env2 = {**h.env, "SASE_AGENT_NAME": "w2", "SASE_ARTIFACTS_DIR": str(art2)}
+    h.vault.fail_next["claim"] = "not_writer"
+    skipped_claim = h.claim("bob.md#^t2", env=env2)
+    assert skipped_claim.status == "skipped" and skipped_claim.reason == "not_writer"
+
+    art3 = h.root / "artifacts" / "w3"
+    art3.mkdir(parents=True)
+    (art3 / "agent_meta.json").write_text('{"name": "w3"}')
+    h.agents.seed("w3", artifacts_dir=art3, is_live=True)
+    env3 = {**h.env, "SASE_AGENT_NAME": "w3", "SASE_ARTIFACTS_DIR": str(art3)}
+    h.vault.fail_next["update"] = "not_writer"
+    skipped_update = h.claim("bob.md#^t3", env=env3)
+    assert skipped_update.status == "skipped" and skipped_update.reason == "not_writer"
+
+
+def test_unanchored_locator_resolving_to_existing_anchor_rechecks_ledger(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    first = h.claim("bob.md#^t1")
+    assert first.status == "attached" and first.bead_id == "bob-cli-1"
+
+    # Worker-2 passes an unanchored locator while anchor resolves to bob.md#^t1,
+    # catching worker-1's active generation before reserve_attached.
+    req = h.vault.request_for_task("bob.md#^t1")
+    from dataclasses import replace
+
+    stale_view = replace(req, locator="bob.md@oldkey", block_id=None, agent_links=())
+    orig_request_for_task = h.vault.request_for_task
+    orig_anchor = h.vault.anchor
+    h.vault.request_for_task = lambda _loc: stale_view  # type: ignore[method-assign]
+    h.vault.anchor = lambda **_kw: AnchorResult(  # type: ignore[method-assign]
+        schema_version=1,
+        changed=False,
+        locator="bob.md#^t1",
+        block_id="t1",
+        block_id_minted=False,
+        path="bob.md",
+        digest=req.digest,
+        intent_digest=req.intent_digest,
+        note_revision=req.note_revision,
+    )
+    art2 = h.root / "artifacts" / "w2-stale"
+    art2.mkdir(parents=True)
+    (art2 / "agent_meta.json").write_text('{"name": "worker-2"}')
+    h.agents.seed("worker-2", artifacts_dir=art2, is_live=True)
+    env2 = {**h.env, "SASE_AGENT_NAME": "worker-2", "SASE_ARTIFACTS_DIR": str(art2)}
+    conflict = h.claim("bob.md@oldkey", env=env2)
+    assert conflict.status == "conflict" and conflict.reason == "active_generation"
+
+    # Once generation 1 is terminal, the same post-anchor recheck picks up supersedes.
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        assert first.request_id is not None
+        ledger.transition(first.request_id, expect=S.LAUNCHED, to=S.REVIEW)
+    h.vault.request_for_task = orig_request_for_task  # type: ignore[method-assign]
+    # Still return stale_view for the @oldkey lookup only, normal otherwise.
+    h.vault.request_for_task = (  # type: ignore[method-assign]
+        lambda loc: stale_view if loc == "bob.md@oldkey" else orig_request_for_task(loc)
+    )
+    h.vault.anchor = orig_anchor  # type: ignore[method-assign]
+    h.vault.anchor = lambda **_kw: AnchorResult(  # type: ignore[method-assign]
+        schema_version=1,
+        changed=False,
+        locator="bob.md#^t1",
+        block_id="t1",
+        block_id_minted=False,
+        path="bob.md",
+        digest=req.digest,
+        intent_digest=req.intent_digest,
+        note_revision=req.note_revision,
+    )
+    superseded = h.claim("bob.md@oldkey", env=env2)
+    assert superseded.status == "attached" and superseded.bead_id == "bob-cli-2"
+    assert h.beads.get("bob-cli-2").derives_from == "bob-cli-1"
+
+
+def test_resuming_generation_two_at_reserved_keeps_derives_from(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    first = h.claim("bob.md#^t1")
+    assert first.request_id is not None and first.bead_id == "bob-cli-1"
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        ledger.transition(first.request_id, expect=S.LAUNCHED, to=S.REVIEW)
+
+    art2 = h.root / "artifacts" / "20261218150000"
+    art2.mkdir(parents=True)
+    (art2 / "agent_meta.json").write_text('{"name": "worker-2"}')
+    h.agents.seed("worker-2", artifacts_dir=art2, is_live=True)
+    env2 = {**h.env, "SASE_AGENT_NAME": "worker-2", "SASE_ARTIFACTS_DIR": str(art2)}
+
+    h.beads.fail_next = True
+    with pytest.raises(SaseApiError):
+        h.claim("bob.md#^t1", env=env2)
+
+    second = h.claim("bob.md#^t1", env=env2)
+    assert second.status == "attached" and second.bead_id == "bob-cli-2"
+    assert h.beads.get("bob-cli-2").derives_from == "bob-cli-1"
+
+
+def test_claim_edge_cases_readonly_corruption_and_post_anchor_resumes(
+    h: ClaimHarness, tmp_path: Path
+) -> None:
+    h.vault.add("bob.md", tagged("T1", block_id="t1"), tagged("T2", block_id="t2"))
+
+    # Empty / uninitialized dispatch.sqlite during --dry-run degrades cleanly.
+    db_file = ledger_path(h.env)
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    db_file.write_bytes(b"")
+    assert h.claim("bob.md#^t1", dry_run=True).status == "dry_run"
+
+    db_file.write_bytes(b"not a sqlite database")
+    assert h.claim("bob.md#^t1", dry_run=True).status == "dry_run"
+    db_file.unlink()
+
+    # Record without artifacts_dir passes caller verification.
+    h.agents.seed("worker-1", artifacts_dir=None, is_live=True)
+    res_no_art = h.claim("bob.md#^t1", dry_run=True)
+    assert res_no_art.status == "dry_run"
+
+    # Research swarm already attached to t1 conflicts on t2.
+    h.setup_swarm(clan="research.s9", agent="research.s9.final")
+    assert h.claim("bob.md#^t1", source="macro").status == "attached"
+    dup_swarm = h.claim("bob.md#^t2", source="macro")
+    assert dup_swarm.status == "conflict" and dup_swarm.reason == (
+        "worker_already_attached"
+    )
+
+    # Post-anchor recheck resuming LAUNCHED and DRAFTED via unanchored locator.
+    req = h.vault.request_for_task("bob.md#^t1")
+    from dataclasses import replace
+
+    stale_view = replace(req, locator="bob.md@oldkey", block_id=None, agent_links=())
+    orig_req = h.vault.request_for_task
+    h.vault.request_for_task = (  # type: ignore[method-assign]
+        lambda loc: stale_view if loc == "bob.md@oldkey" else orig_req(loc)
+    )
+    h.vault.anchor = lambda **_kw: AnchorResult(  # type: ignore[method-assign]
+        schema_version=1,
+        changed=False,
+        locator="bob.md#^t1",
+        block_id="t1",
+        block_id_minted=False,
+        path="bob.md",
+        digest=req.digest,
+        intent_digest=req.intent_digest,
+        note_revision=req.note_revision,
+    )
+    # Same swarm .linker passes @oldkey -> pre_anchored resolves to LAUNCHED.
+    h.setup_swarm(clan="research.s9", agent="research.s9.linker")
+    assert h.claim("bob.md@oldkey", source="macro").status == "already_attached"
+
+    # Different unanchored task still hits worker_already_attached on reinspect.
+    t2_req = orig_req("bob.md#^t2")
+    t2_stale = replace(t2_req, locator="bob.md@oldkey2", block_id=None, agent_links=())
+    h.vault.request_for_task = (  # type: ignore[method-assign]
+        lambda loc: t2_stale if loc == "bob.md@oldkey2" else orig_req(loc)
+    )
+    h.vault.anchor = lambda **_kw: AnchorResult(  # type: ignore[method-assign]
+        schema_version=1,
+        changed=False,
+        locator="bob.md#^t2",
+        block_id="t2",
+        block_id_minted=False,
+        path="bob.md",
+        digest=t2_req.digest,
+        intent_digest=t2_req.intent_digest,
+        note_revision=t2_req.note_revision,
+    )
+    dup_unanchored = h.claim("bob.md@oldkey2", source="macro")
+    assert dup_unanchored.status == "conflict" and (
+        dup_unanchored.reason == "worker_already_attached"
+    )
+
+    # Unanchored locator resolving to a crashed DRAFTED row resumes pipeline.
+    h.vault.add("bob.md", tagged("T4", block_id="t4"))
+    t4_req = orig_req("bob.md#^t4")
+    art_4 = tmp_path / "w-draft4"
+    art_4.mkdir()
+    (art_4 / "agent_meta.json").write_text('{"name": "w-draft4"}')
+    h.agents.seed("w-draft4", artifacts_dir=art_4, is_live=True)
+    env_4 = {**h.env, "SASE_AGENT_NAME": "w-draft4", "SASE_ARTIFACTS_DIR": str(art_4)}
+    with open_ledger(env_4, clock=h.clock) as ledger:
+        draft_req = ledger.reserve_attached(
+            anchor="bob.md#^t4",
+            block_id="t4",
+            residence="bob.md",
+            intent_digest=t4_req.intent_digest or "",
+            destination=Destination(BOB_CLI, "bob-cli"),
+            visibility="public",
+            claim_source="skill",
+            worker_agent="w-draft4",
+            worker_run=art_4.name,
+            lead_agent=None,
+            mode="direct",
+        ).request
+        ledger.transition(
+            draft_req.request_id, expect=S.RESERVED, to=S.DRAFTED, bead_id="bob-cli-99"
+        )
+    (art_4 / "agent_meta.json").write_text(
+        '{"name": "w-draft4", "bead_id": "bob-cli-99"}'
+    )
+    h.beads.seed(
+        BOB_CLI,
+        StoredBead(
+            id="bob-cli-99",
+            title="T4",
+            description="T4",
+            external_ref="bob.md#^t4",
+            fields={},
+            size="xs",
+        ),
+    )
+    t4_stale = replace(t4_req, locator="bob.md@oldkey4", block_id=None, agent_links=())
+    h.vault.request_for_task = (  # type: ignore[method-assign]
+        lambda loc: t4_stale if loc == "bob.md@oldkey4" else orig_req(loc)
+    )
+    h.vault.anchor = lambda **_kw: AnchorResult(  # type: ignore[method-assign]
+        schema_version=1,
+        changed=False,
+        locator="bob.md#^t4",
+        block_id="t4",
+        block_id_minted=False,
+        path="bob.md",
+        digest=t4_req.digest,
+        intent_digest=t4_req.intent_digest,
+        note_revision=t4_req.note_revision,
+    )
+    resumed_4 = h.claim("bob.md@oldkey4", env=env_4)
+    assert resumed_4.status == "attached" and resumed_4.bead_id == "bob-cli-99"
+
+    # anchor_res.changed without digest where re-read sees intent drift -> conflict.
+    h.vault.add("bob.md", tagged("T3", block_id="t3"))
+    art_d = tmp_path / "w-drift"
+    art_d.mkdir()
+    (art_d / "agent_meta.json").write_text('{"name": "w-drift"}')
+    h.agents.seed("w-drift", artifacts_dir=art_d, is_live=True)
+    env_d = {**h.env, "SASE_AGENT_NAME": "w-drift", "SASE_ARTIFACTS_DIR": str(art_d)}
+    t3_req = orig_req("bob.md#^t3")
+    drifted_req = replace(t3_req, intent_digest="changed-intent")
+    h.vault.request_for_task = (  # type: ignore[method-assign]
+        lambda loc: t3_req if loc == "bob.md#^t3" else drifted_req
+    )
+    h.vault.anchor = lambda **_kw: AnchorResult(  # type: ignore[method-assign]
+        schema_version=1,
+        changed=True,
+        locator="bob.md#^t3-re",
+        block_id="t3-re",
+        block_id_minted=True,
+        path="bob.md",
+        digest=None,
+        intent_digest=None,
+        note_revision="rev",
+    )
+    drift_res = h.claim("bob.md#^t3", env=env_d)
+    assert drift_res.status == "conflict" and drift_res.reason == "digest_mismatch"
+
+    # Host exit-1 BobCommandError without error_code propagates instead of refusing.
+    def boom(_loc: str) -> Any:
+        raise BobCommandError("boom", argv=("agents", "requests"), returncode=1)
+
+    h.vault.request_for_task = boom  # type: ignore[method-assign]
+    with pytest.raises(BobCommandError):
+        h.claim("bob.md#^t3", env=env_d)

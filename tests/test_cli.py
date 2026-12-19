@@ -632,3 +632,313 @@ def test_doctor_is_ok_when_gate_id_is_on_and_support_is_ready(
     check = next(item for item in report.checks if item.id == "gateway.gate_id")
     assert check.status == "ok"
     assert "pending_notification_id" in check.summary
+
+
+# --------------------------------------------------------------------------- #
+# claim
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "extra_args", "expected_code", "expected_ok"),
+    [
+        ("attached", "attached", (), 0, True),
+        ("already_attached", "already_attached", (), 0, True),
+        ("dry_run", "would_attach", ("--dry-run",), 0, True),
+        ("skipped", "not_writer", ("--if-writer",), 0, True),
+        ("skipped", "not_writer", (), 2, False),
+        ("conflict", "foreign_agent_link", (), 2, False),
+        ("conflict", "digest_mismatch", (), 3, False),
+        ("refused", "private_source", (), 2, False),
+    ],
+)
+def test_claim_cli_exit_codes_and_json(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: str,
+    reason: str,
+    extra_args: tuple[str, ...],
+    expected_code: int,
+    expected_ok: bool,
+) -> None:
+    import bob_sase.commands as commands
+    from bob_sase.claim import ClaimResult
+
+    captured_kwargs: dict[str, Any] = {}
+
+    def fake_claim(locator: str, **kwargs: Any) -> ClaimResult:
+        captured_kwargs["locator"] = locator
+        captured_kwargs.update(kwargs)
+        return ClaimResult(
+            status=status,  # type: ignore[arg-type]
+            reason=reason,
+            message=f"msg:{reason}",
+            hint="do x" if status == "refused" else None,
+            bead_id="bob-1" if status in ("attached", "already_attached") else None,
+            request_id="req-1" if status in ("attached", "already_attached") else None,
+            mode="direct",
+            project="bob-cli",
+            visibility="private",
+            note_stem="bob-1" if status in ("attached", "already_attached") else None,
+            worker_agent="worker-1",
+            delivery_instructions=(
+                "sase bead return bob-1"
+                if status in ("attached", "already_attached")
+                else None
+            ),
+        )
+
+    monkeypatch.setattr(commands, "claim_for_running_agent", fake_claim)
+    code, data = _json(capsys, "claim", "bob.md#^t1", *extra_args)
+    assert code == expected_code
+    assert data["schema_version"] == 1
+    assert data["command"] == "claim"
+    assert data["ok"] is expected_ok
+    assert data["status"] == status
+    assert data["reason"] == reason
+    assert captured_kwargs["locator"] == "bob.md#^t1"
+    assert captured_kwargs["source"] == "cli"
+
+
+def test_claim_cli_text_outputs_all_branches(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import bob_sase.commands as commands
+    from bob_sase.claim import ClaimResult
+
+    results = [
+        ClaimResult(
+            status="attached",
+            reason="attached",
+            bead_id="bob-1",
+            note_stem="bob-1",
+            mode="direct",
+            project="bob-cli",
+            visibility="private",
+            worker_agent="worker-1",
+            delivery_instructions="run return",
+        ),
+        ClaimResult(
+            status="already_attached",
+            reason="already_attached",
+            bead_id="bob-1",
+            note_stem="bob-1",
+            mode="direct",
+            project="bob-cli",
+            visibility="private",
+            worker_agent="worker-1",
+            delivery_instructions="run return",
+        ),
+        ClaimResult(
+            status="dry_run",
+            reason="would_attach",
+            mode="direct",
+            project="bob-cli",
+            visibility="private",
+            worker_agent="worker-1",
+        ),
+        ClaimResult(
+            status="dry_run",
+            reason="already_attached",
+            bead_id="bob-1",
+            mode="direct",
+            project="bob-cli",
+            visibility="private",
+            worker_agent="worker-1",
+        ),
+        ClaimResult(
+            status="skipped",
+            reason="not_writer",
+            message="not writer host",
+        ),
+        ClaimResult(
+            status="skipped",
+            reason="not_writer",
+            message="not writer host",
+        ),
+        ClaimResult(
+            status="refused",
+            reason="blocked",
+            message="blocked by dep",
+            hint="unblock it",
+        ),
+        ClaimResult(
+            status="attached",
+            reason="attached",
+            bead_id="bob-2",
+            note_stem="bob-2",
+            mode="research",
+            project="bob-cli",
+            visibility="private",
+            worker_agent="research.s1.final",
+            delivery_instructions=None,
+        ),
+        ClaimResult(
+            status="already_attached",
+            reason="already_attached",
+            bead_id="bob-2",
+            note_stem="bob-2",
+            mode="research",
+            project="bob-cli",
+            visibility="private",
+            worker_agent="research.s1.final",
+            delivery_instructions=None,
+        ),
+        ClaimResult(
+            status="conflict",
+            reason="active_generation",
+            message="active generation exists",
+            hint=None,
+        ),
+    ]
+    args_list = [
+        ("claim", "bob.md#^t1"),
+        ("claim", "bob.md#^t1"),
+        ("claim", "bob.md#^t1", "--dry-run"),
+        ("claim", "bob.md#^t1", "--dry-run"),
+        ("claim", "bob.md#^t1", "--if-writer"),
+        ("claim", "bob.md#^t1"),
+        ("claim", "bob.md#^t1"),
+        ("claim", "bob.md#^t1"),
+        ("claim", "bob.md#^t1"),
+        ("claim", "bob.md#^t1"),
+    ]
+    expected_codes = [0, 0, 0, 0, 0, 2, 2, 0, 0, 2]
+
+    for res, argv, exp_code in zip(results, args_list, expected_codes, strict=True):
+        monkeypatch.setattr(
+            commands, "claim_for_running_agent", lambda *_a, _r=res, **_kw: _r
+        )
+        code = main(list(argv), prog="sase bob")
+        captured = capsys.readouterr()
+        assert code == exp_code
+        if exp_code == 0:
+            assert captured.err == ""
+            assert captured.out
+        else:
+            assert captured.err
+
+
+def test_claim_cli_host_errors_sanitize_bob_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import bob_sase.commands as commands
+    from bob_sase.errors import (
+        BobAgentsUnavailableError,
+        BobCommandError,
+        BobNotFoundError,
+    )
+
+    def raise_cmd(*_a: Any, **_kw: Any) -> Any:
+        raise BobCommandError(
+            "SECRET_TASK_BODY",
+            argv=("agents", "requests"),
+            returncode=1,
+            stderr="SECRET_TASK_BODY",
+            payload={
+                "ok": False,
+                "error": {"code": "vault_locked", "message": "SECRET_TASK_BODY"},
+            },
+        )
+
+    monkeypatch.setattr(commands, "claim_for_running_agent", raise_cmd)
+    code, data = _json(capsys, "claim", "bob.md#^t1")
+    assert code == 1
+    assert data["ok"] is False
+    assert "SECRET_TASK_BODY" not in json.dumps(data)
+    assert "vault_locked" in data["error"]["message"]
+
+    monkeypatch.setattr(
+        commands,
+        "claim_for_running_agent",
+        lambda *_a, **_kw: (_ for _ in ()).throw(BobNotFoundError("bob missing")),
+    )
+    code, data = _json(capsys, "claim", "bob.md#^t1")
+    assert code == 1
+    assert data["ok"] is False
+
+    monkeypatch.setattr(
+        commands,
+        "claim_for_running_agent",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            BobAgentsUnavailableError("old bob", argv=("agents",), returncode=2)
+        ),
+    )
+    code, data = _json(capsys, "claim", "bob.md#^t1")
+    assert code == 1
+    assert data["ok"] is False
+
+
+def test_claim_cli_dry_run_end_to_end_with_fake_bob_and_sase(
+    fake_bob: FakeBob,
+    fake_sase: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fakes.sase_data import project_row, repo_row
+
+    fake_bob.modern()
+    key = "gh_bobs-org__bob-cli"
+    fake_sase.respond(
+        ["project", "list", "--json"],
+        json_data=[project_row(key, "bob-cli")],
+    )
+    fake_sase.respond(
+        ["repo", "list", "--all", "--json"],
+        json_data={
+            "repos": [
+                repo_row(
+                    "bob-cli",
+                    key,
+                    name="primary",
+                    kind="primary",
+                    visibility="private",
+                ),
+                repo_row("bob-cli", key, name="beads", visibility="private"),
+                repo_row("bob-cli", key, name="agents", visibility="private"),
+            ]
+        },
+    )
+
+    art = tmp_path / "20261218160000"
+    art.mkdir()
+    (art / "agent_meta.json").write_text('{"name": "worker-1"}')
+    for var in (
+        "SASE_BEAD_ID",
+        "SASE_PHASE_BEAD_ID",
+        "SASE_EPIC_BEAD_ID",
+        "SASE_NATIVE_HELPER",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("SASE_AGENT_NAME", "worker-1")
+    monkeypatch.setenv("SASE_ARTIFACTS_DIR", str(art))
+    monkeypatch.setenv("SASE_AGENT_PROJECT_FILE", f"/tmp/{key}.gp")
+
+    import bob_sase.claim as claim_mod
+    from bob_sase.sase_api import AgentLookup, NamedAgentRecord
+
+    class _LiveAgents:
+        def lookup(self, name: str) -> AgentLookup:
+            return AgentLookup(
+                agent=NamedAgentRecord(
+                    name=name,
+                    artifacts_dir=art,
+                    is_done=False,
+                    outcome=None,
+                    is_live=True,
+                ),
+                live_count=1,
+            )
+
+    monkeypatch.setattr(claim_mod, "SaseAgents", _LiveAgents)
+    code, data = _json(capsys, "claim", "bob.md#^gkeep-images", "--dry-run")
+    assert code == 0
+    assert data["ok"] is True
+    assert data["status"] == "dry_run"
+    assert data["reason"] == "would_attach"
+    assert data["project"] == "bob-cli"
+    assert data["visibility"] == "private"
+    assert "Fix images from Google Keep!" not in json.dumps(data)
