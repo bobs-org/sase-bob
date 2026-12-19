@@ -1049,6 +1049,95 @@ def test_open_plan_epic_phase_failure_is_reported(h: Harness) -> None:
     assert h.vault.note(request.bead_id) == ("failed", "phase failed")
 
 
+@pytest.mark.parametrize("land_state", ["missing", "unknown", "waiting"])
+def test_open_plan_phase_failure_beats_inactive_land_observations(
+    h: Harness, land_state: str
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    h.host_completion.seed(phase.id, "failed")
+    land_name = f"{epic.id}.land"
+    if land_state == "missing":
+        h.host_completion.miss(land_name)
+    elif land_state == "waiting":
+        h.host_completion.seed(land_name, "unknown", waiting=True)
+    h.harvest()
+    assert h.request(request.bead_id).state is S.FAILED
+    assert h.vault.note(request.bead_id) == ("failed", "phase failed")
+
+
+def test_open_plan_land_failure_beats_missing_phase_record(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    h.host_completion.miss(phase.id)
+    h.host_completion.seed(f"{epic.id}.land", "failed")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.FAILED
+    assert h.vault.note(request.bead_id) == ("failed", "land agent failed")
+
+
+def test_open_plan_finalizer_failure_beats_unknown_phase_record(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    h.host_completion.miss(phase.id)
+    h.host_completion.seed(f"{epic.id}.land", "finalizer_failed")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.FAILED
+    assert h.vault.note(request.bead_id) == ("failed", "finalizer failed")
+
+
+def test_open_plan_genuine_live_work_beats_a_known_failure(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    epic = _seed_plan_epic(h, request)
+    failed = _seed_plan_phase(h, request, epic)
+    running = _seed_plan_phase(h, request, epic, ident="2")
+    h.host_completion.seed(failed.id, "failed")
+    h.host_completion.seed(running.id, "running")
+    h.host_completion.seed(f"{epic.id}.land", "unknown", waiting=True)
+    h.harvest()
+    assert h.request(request.bead_id).state is S.LAUNCHED
+    assert h.vault.note(request.bead_id) == ("running", "")
+
+
+def test_open_plan_waiting_lander_stays_running_after_all_phases_finish(
+    h: Harness,
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic, status="closed", resolution="done")
+    h.host_completion.seed(phase.id, "settled")
+    h.host_completion.seed(f"{epic.id}.land", "unknown", waiting=True)
+    h.harvest()
+    assert h.request(request.bead_id).state is S.LAUNCHED
+    assert h.vault.note(request.bead_id) == ("running", "")
+    assert h.vault.claims[request.bead_id]["progress"] == "Epic · 1/1"
+
+
+def test_open_plan_land_waiting_on_live_phase_stays_running(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    h.host_completion.seed(phase.id, "running")
+    h.host_completion.seed(f"{epic.id}.land", "unknown", waiting=True)
+    h.harvest()
+    assert h.request(request.bead_id).state is S.LAUNCHED
+    assert h.vault.note(request.bead_id) == ("running", "")
+
+
+def test_open_plan_inactive_unknown_observations_stay_checking(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    h.host_completion.miss(phase.id)
+    h.host_completion.miss(f"{epic.id}.land")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.LAUNCHED
+    assert h.vault.facts(request.bead_id)["observed_at"]
+
+
 @pytest.mark.parametrize("resolution", ["canceled", "superseded"])
 def test_canceled_or_superseded_child_epic_is_failed(
     h: Harness, resolution: str

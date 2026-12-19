@@ -12,9 +12,12 @@ from bob_sase.enforcement import (
     REASON_RUN_FAILED,
     EnforcementSupport,
     Epic4Support,
+    ModeCapabilities,
+    PlanSupport,
     ResearchSupport,
     detect_enforcement_support,
     detect_epic4_support,
+    detect_mode_capabilities,
     detect_research_support,
     inert_reason,
     is_canonical_research_label,
@@ -305,10 +308,61 @@ def test_epic4_support_checks_all_opt_in_apis() -> None:
             {"enforcement": {"enabled": True}, "modes": {"plan": True}},
             source="test",
         ),
+        enforcement_support=EnforcementSupport(True, True),
         epic4_support=missing_macro,
     )
-    epic4 = next(check for check in checks if check.id == "modes.epic4")
-    assert epic4.status == "error" and "#research_swarm" in epic4.summary
+    plan = next(check for check in checks if check.id == "modes.plan")
+    assert plan.status == "ok"
+    research = next(check for check in checks if check.id == "modes.research")
+    assert research.status == "ok"
+    assert research.summary == "research mode is off"
+
+
+def test_mode_capability_probe_only_reads_enabled_mode_dependencies(
+    monkeypatch,
+) -> None:
+    import bob_sase.enforcement as enforcement
+
+    calls: list[str] = []
+
+    def enforcement_probe() -> EnforcementSupport:
+        calls.append("enforcement")
+        return EnforcementSupport(True, True)
+
+    def plan_probe() -> PlanSupport:
+        calls.append("plan")
+        return PlanSupport(False)
+
+    def unused_probe() -> object:
+        raise AssertionError("disabled mode dependency was probed")
+
+    monkeypatch.setattr(enforcement, "detect_enforcement_support", enforcement_probe)
+    monkeypatch.setattr(enforcement, "detect_plan_support", plan_probe)
+    monkeypatch.setattr(enforcement, "detect_research_support", unused_probe)
+    monkeypatch.setattr(enforcement, "detect_research_swarm_macro", unused_probe)
+
+    found = detect_mode_capabilities(plan_enabled=True, research_enabled=False)
+
+    assert calls == ["enforcement", "plan"]
+    assert found == ModeCapabilities(
+        enforcement=EnforcementSupport(True, True), plan=PlanSupport(False)
+    )
+
+
+def test_disabled_modes_checks_do_not_probe_installed_sase(monkeypatch) -> None:
+    import bob_sase.health as health
+
+    def unexpected_probe() -> object:
+        raise AssertionError("disabled mode dependency was probed")
+
+    monkeypatch.setattr(health, "detect_enforcement_support", unexpected_probe)
+    monkeypatch.setattr(health, "detect_plan_support", unexpected_probe)
+    monkeypatch.setattr(health, "detect_research_support", unexpected_probe)
+    monkeypatch.setattr(health, "detect_research_swarm_macro", unexpected_probe)
+
+    checks = _modes_checks(parse_config({}, source="test"))
+
+    assert [(check.id, check.status) for check in checks] == [("modes.research", "ok")]
 
 
 def test_map_research_note_active_waiting_and_needs_you() -> None:

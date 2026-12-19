@@ -918,29 +918,40 @@ class Harvest:
             )
             return
 
-        known_running = any(
-            item is not None and (item.verdict == "running" or item.waiting)
-            for item in checks
+        live = next(
+            (item for item in checks if item is not None and item.verdict == "running"),
+            None,
         )
-        if known_running:
+        if live is not None:
             self._write_plan_note(
                 request,
                 "running",
                 None,
                 bead,
-                next(
-                    item
-                    for item in checks
-                    if item is not None and (item.verdict == "running" or item.waiting)
-                ),
+                live,
                 lookup,
                 progress=progress,
             )
             return
 
-        if any(item is None or item.verdict in ("", "unknown") for item in checks):
-            self._write_checking(request)
+        all_phases_done = bool(phase_rows) and progress == (
+            f"Epic · {len(phase_rows)}/{len(phase_rows)}"
+        )
+        if all_phases_done and land is not None and land.waiting:
+            # A lander can briefly be awaiting phase settlement after every
+            # phase has closed. Keep the progress visible while that recorded
+            # wait is being finalized.
+            self._write_plan_note(
+                request,
+                "running",
+                None,
+                bead,
+                land,
+                lookup,
+                progress=progress,
+            )
             return
+
         failed = next(
             (
                 item
@@ -950,17 +961,25 @@ class Harvest:
             None,
         )
         if failed is not None:
+            reason = (
+                "finalizer failed"
+                if failed.verdict == "finalizer_failed"
+                else "land agent failed"
+                if failed is land
+                else "phase failed"
+            )
             self._write_plan_note(
                 request,
                 "failed",
-                "finalizer failed"
-                if failed.verdict == "finalizer_failed"
-                else "phase failed",
+                reason,
                 bead,
                 failed,
                 lookup,
                 progress=progress,
             )
+            return
+        if any(item is None or item.verdict in ("", "unknown") for item in checks):
+            self._write_checking(request)
             return
         self._write_checking(request)
 

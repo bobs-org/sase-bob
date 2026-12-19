@@ -14,6 +14,12 @@ import pytest
 from bob_sase.cli import main
 from bob_sase.commands import display_width
 from bob_sase.config import parse_config
+from bob_sase.enforcement import (
+    EnforcementSupport,
+    ModeCapabilities,
+    PlanSupport,
+    ResearchSupport,
+)
 from bob_sase.journal import state_dir
 from bob_sase.models import AgentRequest
 from bob_sase.sase_client import SaseProject, SaseRepo
@@ -25,6 +31,7 @@ from bob_sase.scan import (
     qualify_exposure,
     recheck_destination,
     route_request,
+    scan,
 )
 from bob_sase.visibility import (
     CACHE_FILE,
@@ -1040,6 +1047,11 @@ def test_research_mode_gating_off_without_enforcement_and_enabled() -> None:
         projects=[project],
         visibility=lambda _p: PRIVATE,
         config=on_cfg,
+        capabilities=ModeCapabilities(
+            enforcement=EnforcementSupport(True, True),
+            research=ResearchSupport(True, True),
+            research_swarm_macro=True,
+        ),
     )
     assert on_item.launchable is True
     assert on_item.refusals == ()
@@ -1082,6 +1094,174 @@ def test_plan_mode_is_default_off_requires_enforcement_and_uses_large_size() -> 
             },
             source="test",
         ),
+        capabilities=ModeCapabilities(
+            enforcement=EnforcementSupport(True, True), plan=PlanSupport(True)
+        ),
     )
     assert enabled.launchable and enabled.refusals == ()
     assert enabled.size == "large"
+
+
+def test_enabled_modes_fail_closed_on_injected_missing_sase_support() -> None:
+    project = _sidecar_project()
+    plan_req = _request(mode="agent_plan", chain=[("life", (), "life-area")])
+    plan_config = parse_config(
+        {
+            "dispatch_ok": ["life-area"],
+            "enforcement": {"enabled": True},
+            "modes": {"plan": True},
+        },
+        source="test",
+    )
+    plan_capabilities = ModeCapabilities(
+        enforcement=EnforcementSupport(True, True), plan=PlanSupport(False)
+    )
+    plan = classify(
+        plan_req,
+        projects=[project],
+        visibility=lambda _p, _mode: PRIVATE,
+        config=plan_config,
+        capabilities=plan_capabilities,
+    )
+    assert [item.code for item in plan.refusals] == ["delegated_close_unavailable"]
+    route = route_request(plan_req, [project], plan_config.routes)
+    assert isinstance(route, Route)
+    assert [
+        item.code
+        for item in recheck_destination(
+            plan_req,
+            route.destination,
+            projects=[project],
+            config=plan_config,
+            visibility=lambda _p, _mode: PRIVATE,
+            capabilities=plan_capabilities,
+        )
+    ] == ["delegated_close_unavailable"]
+
+    research_req = _request(mode="agent_research", chain=[("life", (), "life-area")])
+    research_config = parse_config(
+        {
+            "dispatch_ok": ["life-area"],
+            "enforcement": {"enabled": True},
+            "modes": {"research": True},
+        },
+        source="test",
+    )
+    research = classify(
+        research_req,
+        projects=[project],
+        visibility=lambda _p, _mode: PRIVATE,
+        config=research_config,
+        capabilities=ModeCapabilities(
+            enforcement=EnforcementSupport(False, True),
+            research=ResearchSupport(False, True),
+            research_swarm_macro=False,
+        ),
+    )
+    assert [item.code for item in research.refusals] == [
+        "enforcement_support_unavailable",
+        "research_lookup_unavailable",
+        "research_swarm_unavailable",
+    ]
+
+    for support in (
+        EnforcementSupport(False, True),
+        EnforcementSupport(True, False),
+    ):
+        item = classify(
+            research_req,
+            projects=[project],
+            visibility=lambda _p, _mode: PRIVATE,
+            config=research_config,
+            capabilities=ModeCapabilities(
+                enforcement=support,
+                research=ResearchSupport(True, True),
+                research_swarm_macro=True,
+            ),
+        )
+        assert [refusal.code for refusal in item.refusals] == [
+            "enforcement_support_unavailable"
+        ]
+
+    for support in (
+        ResearchSupport(False, True),
+        ResearchSupport(True, False),
+    ):
+        item = classify(
+            research_req,
+            projects=[project],
+            visibility=lambda _p, _mode: PRIVATE,
+            config=research_config,
+            capabilities=ModeCapabilities(
+                enforcement=EnforcementSupport(True, True),
+                research=support,
+                research_swarm_macro=True,
+            ),
+        )
+        assert [refusal.code for refusal in item.refusals] == [
+            "research_lookup_unavailable"
+        ]
+
+
+def test_scan_resolves_enabled_capabilities_once_and_skips_disabled_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import bob_sase.enforcement as enforcement
+
+    project = _sidecar_project()
+    real_detect_mode_capabilities = enforcement.detect_mode_capabilities
+    plan_req = _request(mode="agent_plan", chain=[("life", (), "life-area")])
+    enabled = parse_config(
+        {
+            "dispatch_ok": ["life-area"],
+            "enforcement": {"enabled": True},
+            "modes": {"plan": True},
+        },
+        source="test",
+    )
+    calls: list[tuple[bool, bool]] = []
+    capabilities = ModeCapabilities(
+        enforcement=EnforcementSupport(True, True), plan=PlanSupport(False)
+    )
+    monkeypatch.setattr(
+        enforcement,
+        "detect_mode_capabilities",
+        lambda **kwargs: (
+            calls.append((kwargs["plan_enabled"], kwargs["research_enabled"]))
+            or capabilities
+        ),
+    )
+    report = scan(
+        [plan_req, plan_req],
+        projects=[project],
+        config=enabled,
+        visibility=lambda _p, _mode: PRIVATE,
+    )
+    assert calls == [(True, False)]
+    assert [[refusal.code for refusal in item.refusals] for item in report.items] == [
+        ["delegated_close_unavailable"],
+        ["delegated_close_unavailable"],
+    ]
+
+    monkeypatch.setattr(
+        enforcement,
+        "detect_mode_capabilities",
+        real_detect_mode_capabilities,
+    )
+    monkeypatch.setattr(
+        enforcement,
+        "detect_enforcement_support",
+        lambda: (_ for _ in ()).throw(AssertionError("disabled mode was probed")),
+    )
+    disabled = parse_config(
+        {"dispatch_ok": ["life-area"], "modes": {"plan": True}}, source="test"
+    )
+    held = scan(
+        [plan_req],
+        projects=[project],
+        config=disabled,
+        visibility=lambda _p, _mode: PRIVATE,
+    )
+    assert [refusal.code for refusal in held.items[0].refusals] == [
+        "plan_enforcement_required"
+    ]

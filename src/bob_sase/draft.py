@@ -412,6 +412,14 @@ class Drafter:
 
     def draft_all(self) -> Counter[str]:
         """Draft (or adopt) one bead for every ``reserved`` request."""
+        from bob_sase.enforcement import detect_mode_capabilities
+
+        self._mode_capabilities = detect_mode_capabilities(
+            plan_enabled=self.config.enforcement.enabled and self.config.modes.plan,
+            research_enabled=(
+                self.config.enforcement.enabled and self.config.modes.research
+            ),
+        )
         for request in self.ledger.requests(S.RESERVED):
             self._guarded(self._draft, request)
         return self.counts
@@ -498,6 +506,14 @@ class Drafter:
 
     def claim_all(self) -> Counter[str]:
         """Claim every ``drafted`` request, then re-claim joined lines."""
+        from bob_sase.enforcement import detect_mode_capabilities
+
+        self._mode_capabilities = detect_mode_capabilities(
+            plan_enabled=self.config.enforcement.enabled and self.config.modes.plan,
+            research_enabled=(
+                self.config.enforcement.enabled and self.config.modes.research
+            ),
+        )
         claimed: set[str] = set()
         for request in self.ledger.requests(S.DRAFTED):
             if self._guarded(self._claim, request):
@@ -616,6 +632,7 @@ class Drafter:
             config=self.config,
             visibility=self.directory.visibility,
             mode=request.mode,
+            capabilities=getattr(self, "_mode_capabilities", None),
         )
         if refusals:
             return True

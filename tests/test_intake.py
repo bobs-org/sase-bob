@@ -10,6 +10,11 @@ from typing import Any
 import pytest
 
 from bob_sase.config import BobSaseConfig, parse_config
+from bob_sase.enforcement import (
+    EnforcementSupport,
+    ModeCapabilities,
+    PlanSupport,
+)
 from bob_sase.errors import BobContractError
 from bob_sase.intake import (
     CHANGED,
@@ -231,6 +236,32 @@ def test_an_old_bob_without_identity_fields_refuses_intake(h: Harness) -> None:
     h.vault.requests = old_requests  # type: ignore[method-assign]
     with pytest.raises(BobContractError, match="intent_digest"):
         h.tick()
+
+
+def test_missing_plan_capability_defers_without_anchor_or_debit(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bob_sase.enforcement as enforcement
+
+    h.block["enforcement"] = {"enabled": True}
+    h.block["modes"] = {"plan": True}
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Plan", mode="agent_plan"))
+    monkeypatch.setattr(
+        enforcement,
+        "detect_mode_capabilities",
+        lambda **_kwargs: ModeCapabilities(
+            enforcement=EnforcementSupport(True, True), plan=PlanSupport(False)
+        ),
+    )
+
+    report = h.settle()
+
+    assert report.as_counts()["deferred"] == 1
+    assert task.row is None
+    assert calls_of(h.vault, "anchor") == []
+    assert h.ledger.requests() == ()
+    assert h.ledger.budget_used(new_york_day(h.clock.now)) == 0
 
 
 # --------------------------------------------------------------------------- #

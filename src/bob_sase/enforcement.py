@@ -100,6 +100,29 @@ class Epic4Support:
 
 
 @dataclass(frozen=True)
+class ModeCapabilities:
+    """Installed SASE support resolved once for enabled request modes."""
+
+    enforcement: EnforcementSupport | None = None
+    plan: PlanSupport | None = None
+    research: ResearchSupport | None = None
+    research_swarm_macro: bool | None = None
+
+
+def detect_mode_capabilities(
+    *, plan_enabled: bool, research_enabled: bool
+) -> ModeCapabilities:
+    """Probe only prerequisites for modes enabled by the caller."""
+    if not plan_enabled and not research_enabled:
+        return ModeCapabilities()
+    enforcement = detect_enforcement_support()
+    plan = detect_plan_support() if plan_enabled else None
+    research = detect_research_support() if research_enabled else None
+    swarm = detect_research_swarm_macro() if research_enabled else None
+    return ModeCapabilities(enforcement, plan, research, swarm)
+
+
+@dataclass(frozen=True)
 class EnforcedMapping:
     """The agent-note write one host verdict and bead return map to."""
 
@@ -163,6 +186,11 @@ def detect_epic4_support(
         )(),
         research_swarm_macro=(has_research_swarm_macro or _has_research_swarm_macro)(),
     )
+
+
+def detect_research_swarm_macro() -> bool:
+    """Whether the installed macro catalog includes ``#research_swarm``."""
+    return _has_research_swarm_macro()
 
 
 def research_clan_slug(bead_id: str) -> str:
@@ -467,12 +495,15 @@ __all__ = [
     "EnforcedMapping",
     "EnforcementSupport",
     "Epic4Support",
+    "ModeCapabilities",
     "PlanSupport",
     "ResearchSupport",
     "detect_enforcement_support",
     "detect_epic4_support",
+    "detect_mode_capabilities",
     "detect_plan_support",
     "detect_research_support",
+    "detect_research_swarm_macro",
     "inert_reason",
     "is_canonical_research_label",
     "is_explicit_artifact_ref",

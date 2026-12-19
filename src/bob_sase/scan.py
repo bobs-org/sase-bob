@@ -267,6 +267,7 @@ def task_refusals(
     config: BobSaseConfig | None = None,
     *,
     mode: str | None = None,
+    capabilities: Any | None = None,
 ) -> list[Refusal]:
     """Refusals that come from the task itself, before any routing."""
     refusals: list[Refusal] = []
@@ -277,6 +278,7 @@ def task_refusals(
     canonical_mode = (
         dispatch_mode(effective_mode) if effective_mode is not None else None
     )
+    mode_enabled = False
     if canonical_mode == "plan":
         if config is None or not config.modes.plan:
             refusals.append(
@@ -292,6 +294,8 @@ def task_refusals(
                     "plan mode needs enforcement enabled",
                 )
             )
+        else:
+            mode_enabled = True
     elif canonical_mode == "research":
         if config is None or not config.modes.research:
             refusals.append(
@@ -307,6 +311,55 @@ def task_refusals(
                     "research mode needs enforcement enabled",
                 )
             )
+        else:
+            mode_enabled = True
+    if mode_enabled:
+        if capabilities is None:
+            # enforcement imports draft, and draft imports this module. Keep
+            # the feature probe lazy to avoid a module import cycle.
+            from bob_sase.enforcement import detect_mode_capabilities
+
+            capabilities = detect_mode_capabilities(
+                plan_enabled=canonical_mode == "plan",
+                research_enabled=canonical_mode == "research",
+            )
+        enforcement = getattr(capabilities, "enforcement", None)
+        if enforcement is None or not enforcement.ready:
+            refusals.append(
+                Refusal(
+                    "enforcement_support_unavailable",
+                    "installed sase lacks the return and host-completion support "
+                    "required for this mode",
+                )
+            )
+        if canonical_mode == "plan":
+            plan = getattr(capabilities, "plan", None)
+            if plan is None or not plan.ready:
+                refusals.append(
+                    Refusal(
+                        "delegated_close_unavailable",
+                        "installed sase lacks delegated parent close support required "
+                        "for plan mode",
+                    )
+                )
+        elif canonical_mode == "research":
+            research = getattr(capabilities, "research", None)
+            if research is None or not research.ready:
+                refusals.append(
+                    Refusal(
+                        "research_lookup_unavailable",
+                        "installed sase lacks research lookup support required for "
+                        "research mode",
+                    )
+                )
+            if getattr(capabilities, "research_swarm_macro", None) is not True:
+                refusals.append(
+                    Refusal(
+                        "research_swarm_unavailable",
+                        "installed sase lacks the #research_swarm macro required for "
+                        "research mode",
+                    )
+                )
     if request.flags.gmail:
         refusals.append(Refusal("gmail", "Gmail-derived task"))
     if request.flags.recurring:
@@ -404,9 +457,12 @@ def classify(
     config: BobSaseConfig,
     visibility: VisibilityLookup,
     mode: str | None = None,
+    capabilities: Any | None = None,
 ) -> ScanItem:
     effective_mode = request.mode if mode is None else mode
-    refusals = task_refusals(request, config, mode=effective_mode)
+    refusals = task_refusals(
+        request, config, mode=effective_mode, capabilities=capabilities
+    )
     routed = route_request(request, projects, config.routes)
     route: Route | None = None
     store: StoreVisibility | None = None
@@ -435,6 +491,7 @@ def recheck_destination(
     config: BobSaseConfig,
     visibility: VisibilityLookup,
     mode: str | None = None,
+    capabilities: Any | None = None,
 ) -> tuple[Refusal, ...]:
     """Re-route ``request`` and re-qualify it against a persisted destination.
 
@@ -449,6 +506,7 @@ def recheck_destination(
         config=config,
         visibility=visibility,
         mode=mode,
+        capabilities=capabilities,
     )
     if item.route is not None and item.route.project.key != destination.key:
         moved = Refusal(
@@ -469,8 +527,26 @@ def scan(
     warnings: Iterable[str] = (),
 ) -> ScanReport:
     """Classify every request; pure apart from ``visibility`` lookups."""
+    from bob_sase.enforcement import detect_mode_capabilities
+
+    requests = tuple(requests)
+    modes = {dispatch_mode(request.mode) for request in requests}
+    capabilities = detect_mode_capabilities(
+        plan_enabled=(
+            config.enforcement.enabled and config.modes.plan and "plan" in modes
+        ),
+        research_enabled=(
+            config.enforcement.enabled and config.modes.research and "research" in modes
+        ),
+    )
     items = tuple(
-        classify(request, projects=projects, config=config, visibility=visibility)
+        classify(
+            request,
+            projects=projects,
+            config=config,
+            visibility=visibility,
+            capabilities=capabilities,
+        )
         for request in requests
     )
     return ScanReport(items=items, warnings=tuple(warnings))

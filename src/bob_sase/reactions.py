@@ -129,6 +129,14 @@ class Reactor:
             self.counts = Counter()
 
     def run(self) -> Mapping[str, int]:
+        from bob_sase.enforcement import detect_mode_capabilities
+
+        self._mode_capabilities = detect_mode_capabilities(
+            plan_enabled=self.config.enforcement.enabled and self.config.modes.plan,
+            research_enabled=(
+                self.config.enforcement.enabled and self.config.modes.research
+            ),
+        )
         try:
             notes = self.bob.list_agents()
         except (BobCommandError, BobSaseError):
@@ -485,6 +493,7 @@ class Reactor:
                 config=self.config,
                 visibility=self.directory.visibility,
                 mode=request.mode,
+                capabilities=getattr(self, "_mode_capabilities", None),
             )
             project = next(
                 (item for item in projects if item.key == request.destination.key),

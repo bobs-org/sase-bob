@@ -34,7 +34,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Final, Literal, Protocol
+from typing import Any, Final, Literal, Protocol
 
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobCommandError, BobContractError, BobSaseError
@@ -100,6 +100,22 @@ _ROW_COPY: Final[Mapping[str, tuple[str, str]]] = {
         "plan mode needs enforcement enabled",
         "enable bob_sase.enforcement, or remove the tag",
     ),
+    "enforcement_support_unavailable": (
+        "installed sase lacks enforcement support",
+        "upgrade sase, or remove the tag",
+    ),
+    "delegated_close_unavailable": (
+        "installed sase lacks delegated close support",
+        "upgrade sase, or remove the tag",
+    ),
+    "research_lookup_unavailable": (
+        "installed sase lacks research lookup support",
+        "upgrade sase, or remove the tag",
+    ),
+    "research_swarm_unavailable": (
+        "installed sase lacks the research swarm macro",
+        "install sase-research-artifacts, or remove the tag",
+    ),
     "gmail": ("mail tasks never dispatch", "remove the tag"),
     "recurring": ("recurring tasks never dispatch", "remove the tag"),
     "prj_line": ("project lines never dispatch", "tag one of its tasks instead"),
@@ -112,6 +128,14 @@ _ROW_COPY: Final[Mapping[str, tuple[str, str]]] = {
         "fix sase_project in the note, or remove the tag",
     ),
 }
+_CAPABILITY_REFUSALS: Final = frozenset(
+    {
+        "enforcement_support_unavailable",
+        "delegated_close_unavailable",
+        "research_lookup_unavailable",
+        "research_swarm_unavailable",
+    }
+)
 
 
 class NotWriterError(BobSaseError):
@@ -265,6 +289,7 @@ class Intake:
         self._counts = self.report.counts
         self._unreviewed: int | None = None
         self._tick_locators: frozenset[str] = frozenset()
+        self._capabilities: Any | None = None
 
     # ------------------------------------------------------------------ #
     # The pass
@@ -281,6 +306,21 @@ class Intake:
             self._counts["baselined"] = len(observed)
             return self.report
         live = self._skip_baselined(lines)
+        from bob_sase.enforcement import detect_mode_capabilities
+
+        modes = {dispatch_mode(line.mode) for line in live}
+        self._capabilities = detect_mode_capabilities(
+            plan_enabled=(
+                self.config.enforcement.enabled
+                and self.config.modes.plan
+                and "plan" in modes
+            ),
+            research_enabled=(
+                self.config.enforcement.enabled
+                and self.config.modes.research
+                and "research" in modes
+            ),
+        )
         # Forget lines that went away first, so a line anchored this tick can
         # never collide with a stale observation of the same key.
         self._vanish({_key(line) for line in live})
@@ -351,6 +391,12 @@ class Intake:
         had_block = obs.block_id is not None
         decision = self._qualify(line, current)
         if isinstance(decision, Refusal):
+            if decision.code in _CAPABILITY_REFUSALS:
+                # An installed-SASE mismatch is a host readiness hold. Do not
+                # anchor or write a refusal row that could be mistaken for a
+                # task-level decision; leave the settled observation to retry.
+                self._counts["deferred"] += 1
+                return
             self._write_row(obs, line, decision)
             return
         if obs.state is S.SETTLED:
@@ -373,7 +419,7 @@ class Intake:
         Bryan's explicit re-tag (the line still links that generation's
         agent) supersedes it.
         """
-        refusals = task_refusals(line, self.config)
+        refusals = task_refusals(line, self.config, capabilities=self._capabilities)
         if refusals:
             return refusals[0]
         routed = route_request(line, self.directory.projects(), self.config.routes)

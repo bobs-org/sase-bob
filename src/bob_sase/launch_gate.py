@@ -361,6 +361,14 @@ class LaunchDesk:
 
     def run_stage(self) -> Counter[str]:
         """One tick's pass; raises :class:`NotWriterError` on bob's pin."""
+        from bob_sase.enforcement import detect_mode_capabilities
+
+        self._mode_capabilities = detect_mode_capabilities(
+            plan_enabled=self.config.enforcement.enabled and self.config.modes.plan,
+            research_enabled=(
+                self.config.enforcement.enabled and self.config.modes.research
+            ),
+        )
         self._load_note_states()
         if self._note_states is None:
             self.counts["deferred"] += 1
@@ -872,6 +880,7 @@ class LaunchDesk:
             config=self.config,
             visibility=self.directory.visibility,
             mode=request.mode,
+            capabilities=getattr(self, "_mode_capabilities", None),
         ):
             return True
         key = request.destination.key

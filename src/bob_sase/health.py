@@ -27,10 +27,12 @@ from bob_sase.config import BobSaseConfig
 from bob_sase.enforcement import (
     EnforcementSupport,
     Epic4Support,
+    PlanSupport,
     ResearchSupport,
     detect_enforcement_support,
-    detect_epic4_support,
+    detect_plan_support,
     detect_research_support,
+    detect_research_swarm_macro,
 )
 from bob_sase.errors import BobSaseError
 from bob_sase.models import AGENT_STATES, AgentList
@@ -152,6 +154,8 @@ def collect(
     support: EnforcementSupport | None = None,
     research_support: ResearchSupport | None = None,
     epic4_support: Epic4Support | None = None,
+    plan_support: PlanSupport | None = None,
+    research_swarm_macro: bool | None = None,
 ) -> HealthReport:
     """Run every check. ``deep`` adds the ``bob agents requests`` probe."""
     client = client or BobClient(config.bob_bin, env=env)
@@ -178,12 +182,18 @@ def collect(
     checks.append(_macro_check(macro_problems, journal_path))
     dispatch_snapshot, dispatch_checks = _dispatch_checks(config, env=env)
     checks.extend(dispatch_checks)
-    checks.append(_enforcement_check(config, support=support))
+    mode_support = support
+    if config.enforcement.enabled and mode_support is None:
+        mode_support = detect_enforcement_support()
+    checks.append(_enforcement_check(config, support=mode_support))
     checks.extend(
         _modes_checks(
             config,
             research_support=research_support,
             epic4_support=epic4_support,
+            enforcement_support=mode_support,
+            plan_support=plan_support,
+            research_swarm_macro=research_swarm_macro,
         )
     )
 
@@ -454,8 +464,11 @@ def _enforcement_check(
 def _modes_checks(
     config: BobSaseConfig,
     *,
+    enforcement_support: EnforcementSupport | None = None,
+    plan_support: PlanSupport | None = None,
     research_support: ResearchSupport | None = None,
     epic4_support: Epic4Support | None = None,
+    research_swarm_macro: bool | None = None,
 ) -> list[Check]:
     """Report mode prerequisites (Rule 10: plan/research require enforcement)."""
     checks: list[Check] = []
@@ -472,34 +485,68 @@ def _modes_checks(
             )
         )
     else:
-        research_found = (
-            research_support
-            if research_support is not None
-            else detect_research_support()
-        )
-        if research_found.ready:
-            checks.append(
-                Check(
-                    "modes.research",
-                    "ok",
-                    "research mode is on and sase research lookup helpers are "
-                    "available",
-                )
-            )
-        else:
-            missing: list[str] = []
-            if not research_found.lookup_clan:
-                missing.append("`lookup_research_clan`")
-            if not research_found.lookup_report:
-                missing.append("`lookup_research_report`")
+        if enforcement_support is None:
+            enforcement_support = detect_enforcement_support()
+        if not enforcement_support.ready:
             checks.append(
                 Check(
                     "modes.research",
                     "error",
-                    f"research mode is on but this sase lacks {' and '.join(missing)}",
+                    "research mode is on but enforcement support is unavailable",
                     hint="upgrade sase, or set bob_sase.modes.research false",
                 )
             )
+        else:
+            research_found = research_support or (
+                ResearchSupport(
+                    epic4_support.lookup_research_clan,
+                    epic4_support.lookup_research_report,
+                )
+                if epic4_support is not None
+                else detect_research_support()
+            )
+            if not research_found.ready:
+                missing: list[str] = []
+                if not research_found.lookup_clan:
+                    missing.append("`lookup_research_clan`")
+                if not research_found.lookup_report:
+                    missing.append("`lookup_research_report`")
+                checks.append(
+                    Check(
+                        "modes.research",
+                        "error",
+                        "research mode is on but this sase lacks "
+                        f"{' and '.join(missing)}",
+                        hint="upgrade sase, or set bob_sase.modes.research false",
+                    )
+                )
+            else:
+                swarm = research_swarm_macro
+                if swarm is None:
+                    swarm = (
+                        epic4_support.research_swarm_macro
+                        if epic4_support is not None
+                        else detect_research_swarm_macro()
+                    )
+                if swarm:
+                    checks.append(
+                        Check(
+                            "modes.research",
+                            "ok",
+                            "research mode and its lookup and swarm support "
+                            "are available",
+                        )
+                    )
+                else:
+                    checks.append(
+                        Check(
+                            "modes.research",
+                            "error",
+                            "research mode is on but #research_swarm is unavailable",
+                            hint="install sase-research-artifacts, or disable "
+                            "bob_sase.modes.research",
+                        )
+                    )
 
     if config.modes.plan and not config.enforcement.enabled:
         checks.append(
@@ -511,37 +558,41 @@ def _modes_checks(
                 "bob_sase.modes.plan",
             )
         )
-    if config.modes.plan or config.modes.research:
-        epic4_found = (
-            epic4_support if epic4_support is not None else detect_epic4_support()
-        )
-        if epic4_found.ready:
+    elif config.modes.plan:
+        if enforcement_support is None:
+            enforcement_support = detect_enforcement_support()
+        if not enforcement_support.ready:
             checks.append(
                 Check(
-                    "modes.epic4",
-                    "ok",
-                    "delegated close and research APIs are available",
+                    "modes.plan",
+                    "error",
+                    "plan mode is on but enforcement support is unavailable",
+                    hint="upgrade sase, or set bob_sase.modes.plan false",
                 )
             )
         else:
-            missing = []
-            if not epic4_found.delegated_parent_close:
-                missing.append("delegated parent close")
-            if not epic4_found.lookup_research_clan:
-                missing.append("lookup_research_clan")
-            if not epic4_found.lookup_research_report:
-                missing.append("lookup_research_report")
-            if not epic4_found.research_swarm_macro:
-                missing.append("#research_swarm")
-            checks.append(
-                Check(
-                    "modes.epic4",
-                    "error",
-                    "Epic 4 modes need " + ", ".join(missing),
-                    hint="upgrade sase and sase-research-artifacts, or disable "
-                    "bob_sase.modes.plan and bob_sase.modes.research",
-                )
+            plan_found = plan_support or (
+                PlanSupport(epic4_support.delegated_parent_close)
+                if epic4_support is not None
+                else detect_plan_support()
             )
+            if plan_found.ready:
+                checks.append(
+                    Check(
+                        "modes.plan",
+                        "ok",
+                        "plan mode and delegated parent close support are available",
+                    )
+                )
+            else:
+                checks.append(
+                    Check(
+                        "modes.plan",
+                        "error",
+                        "plan mode is on but delegated parent close is unavailable",
+                        hint="upgrade sase, or set bob_sase.modes.plan false",
+                    )
+                )
     return checks
 
 

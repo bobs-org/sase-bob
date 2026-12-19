@@ -15,12 +15,16 @@ refusal (no such agent, or bob refused the bind).
 from __future__ import annotations
 
 import json
+import logging
 import re
 import tempfile
 import unicodedata
 from collections.abc import Mapping, Sequence
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from typing import Any, Final, TextIO
+from unittest.mock import patch
 
 from bob_sase.bob_client import BobClient
 from bob_sase.bridge import (
@@ -55,6 +59,7 @@ from bob_sase.visibility import (
 
 COMMANDS_SCHEMA_VERSION: Final = 1
 TITLE_WIDTH: Final = 44
+_AREA_SENTINEL: Final = "SASE_PRIVATE_SENTINEL_SYNTHETIC"
 
 
 # --------------------------------------------------------------------------- #
@@ -363,11 +368,17 @@ def _preview_request(
     resolver: VisibilityResolver,
     config: BobSaseConfig,
 ) -> dict[str, Any]:
+    from bob_sase.enforcement import detect_mode_capabilities
+
+    capabilities = detect_mode_capabilities(
+        plan_enabled=config.enforcement.enabled and config.modes.plan,
+        research_enabled=config.enforcement.enabled and config.modes.research,
+    )
     routed = route_request(request, projects, config.routes)
     route = routed if isinstance(routed, Route) else None
     mode_rows: dict[str, dict[str, Any]] = {}
     for mode in _PREVIEW_MODES:
-        refusals = task_refusals(request, config, mode=mode)
+        refusals = task_refusals(request, config, mode=mode, capabilities=capabilities)
         visibility: str | None = None
         if route is None:
             assert isinstance(routed, Refusal)
@@ -561,8 +572,8 @@ def _synthetic_sentinel_check(
     resolver: VisibilityResolver,
     config: BobSaseConfig,
 ) -> bool:
-    """Exercise the normal mode checks with synthetic text in a disposable file."""
-    sentinel = "SASE_PRIVATE_SENTINEL_SYNTHETIC"
+    """Exercise the normal checks and audit all disposable emitted surfaces."""
+    sentinel = _AREA_SENTINEL
     public_fallback = next(
         (candidate for candidate in projects if candidate.key != project.key), None
     )
@@ -574,7 +585,7 @@ def _synthetic_sentinel_check(
             name="Synthetic public fallback",
             aliases=(),
         )
-    fixture = {
+    fixture: dict[str, Any] = {
         "locator": "synthetic.md#^private-sentinel",
         "block_id": "private-sentinel",
         "digest": "0" * 12,
@@ -631,25 +642,171 @@ def _synthetic_sentinel_check(
             enforcement=type(config.enforcement)(enabled=True),
             modes=type(config.modes)(plan=True, research=True),
         )
-        outcomes: dict[str, bool] = {}
-        for mode in _PREVIEW_MODES:
-            routed = route_request(request, (project, public_fallback), {})
-            if not isinstance(routed, Route):
-                outcomes[mode] = False
-                continue
-            store = visibility(routed.project, mode)
-            refusals = task_refusals(request, synthetic_config, mode=mode)
-            exposure_refusals = qualify_exposure(
-                request, routed, store, synthetic_config, mode=mode
+        from bob_sase.enforcement import (
+            EnforcementSupport,
+            ModeCapabilities,
+            PlanSupport,
+            ResearchSupport,
+        )
+        from bob_sase.sase_api import SaseNotifier
+
+        capabilities = ModeCapabilities(
+            enforcement=EnforcementSupport(True, True),
+            plan=PlanSupport(True),
+            research=ResearchSupport(True, True),
+            research_swarm_macro=True,
+        )
+        captured_stdout = StringIO()
+        captured_stderr = StringIO()
+        captured_logs: list[str] = []
+        notification_attempts: list[str] = []
+
+        def capture_notification(
+            _notifier: Any,
+            *,
+            key: str,
+            title: str,
+            notes: Sequence[str],
+            icon: str = "⚠",
+        ) -> None:
+            notification_attempts.append(
+                json.dumps(
+                    {"key": key, "title": title, "notes": list(notes), "icon": icon},
+                    sort_keys=True,
+                )
             )
-            refusals.extend(exposure_refusals)
-            outcomes[mode] = (
-                routed.project.key == project.key
-                and store.visibility == "private"
-                and not refusals
-            )
-        safe_result = json.dumps(outcomes, sort_keys=True)
-        return all(outcomes.values()) and sentinel not in safe_result
+
+        class _AuditHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                captured_logs.append(self.format(record))
+
+        audit_handler = _AuditHandler()
+        root_logger = logging.getLogger()
+        root_logger.addHandler(audit_handler)
+        notification_patch = patch.object(SaseNotifier, "notify", capture_notification)
+        notification_patch.start()
+        private_ok: dict[str, bool] = {}
+        public_refused: dict[str, bool] = {}
+        captured_outputs: list[str] = []
+        try:
+            with redirect_stdout(captured_stdout), redirect_stderr(captured_stderr):
+                for mode in _PREVIEW_MODES:
+                    routed = route_request(request, (project, public_fallback), {})
+                    if not isinstance(routed, Route):
+                        private_ok[mode] = False
+                        captured_outputs.append(
+                            json.dumps({"route_refusal": routed.to_json()})
+                        )
+                        continue
+                    store = visibility(routed.project, mode)
+                    refusals = task_refusals(
+                        request,
+                        synthetic_config,
+                        mode=mode,
+                        capabilities=capabilities,
+                    )
+                    refusals.extend(
+                        qualify_exposure(
+                            request, routed, store, synthetic_config, mode=mode
+                        )
+                    )
+                    private_ok[mode] = (
+                        routed.project.key == project.key
+                        and store.visibility == "private"
+                        and not refusals
+                    )
+                    captured_outputs.append(
+                        json.dumps(
+                            {
+                                "route": routed.to_json(),
+                                "store": store.to_json(),
+                                "refusals": [item.to_json() for item in refusals],
+                            },
+                            sort_keys=True,
+                        )
+                    )
+
+                    # Put a public destination before the private area in the
+                    # private source's chain. It must refuse there without
+                    # searching farther down the chain for a private fallback.
+                    public_fixture = dict(fixture)
+                    public_fixture["locator"] = "synthetic.md#^public-refusal"
+                    public_fixture["block_id"] = "public-refusal"
+                    public_fixture["parent_chain"] = [
+                        fixture["parent_chain"][0],
+                        {
+                            "stem": public_fallback.name,
+                            "kind": "project",
+                            "project_name_aliases": [],
+                            "sase_project": None,
+                        },
+                        fixture["parent_chain"][1],
+                    ]
+                    public_request = AgentRequest.from_json(public_fixture)
+                    public_route = route_request(
+                        public_request, (project, public_fallback), {}
+                    )
+                    if isinstance(public_route, Route):
+                        public_store = visibility(public_route.project, mode)
+                        public_refusals = task_refusals(
+                            public_request,
+                            synthetic_config,
+                            mode=mode,
+                            capabilities=capabilities,
+                        )
+                        public_refusals.extend(
+                            qualify_exposure(
+                                public_request,
+                                public_route,
+                                public_store,
+                                synthetic_config,
+                                mode=mode,
+                            )
+                        )
+                        public_refused[mode] = (
+                            public_route.project.key == public_fallback.key
+                            and any(
+                                item.code == "private_source"
+                                for item in public_refusals
+                            )
+                        )
+                        captured_outputs.append(
+                            json.dumps(
+                                {
+                                    "route": public_route.to_json(),
+                                    "store": public_store.to_json(),
+                                    "refusals": [
+                                        item.to_json() for item in public_refusals
+                                    ],
+                                },
+                                sort_keys=True,
+                            )
+                        )
+                    else:
+                        public_refused[mode] = False
+                        captured_outputs.append(
+                            json.dumps({"route_refusal": public_route.to_json()})
+                        )
+        except Exception:
+            return False
+        finally:
+            notification_patch.stop()
+            root_logger.removeHandler(audit_handler)
+
+        audit_surfaces = [
+            *captured_outputs,
+            captured_stdout.getvalue(),
+            captured_stderr.getvalue(),
+            *captured_logs,
+            *notification_attempts,
+        ]
+        clean = not any(sentinel in surface for surface in audit_surfaces)
+        return (
+            all(private_ok.values())
+            and all(public_refused.values())
+            and clean
+            and not notification_attempts
+        )
 
 
 # --------------------------------------------------------------------------- #
