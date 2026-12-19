@@ -2314,10 +2314,16 @@ def test_attached_recycled_short_name_stays_checking(
     h.host_completion.seed("1o3", "settled", outcome="completed")
     h.vault.set_note_state(req.bead_id, "running")
     h.ledger.annotate(req.request_id, expect=S.LAUNCHED, note_state="running")
+    h.vault.claims[req.bead_id]["facts"] = {"observed_at": "2026-12-15T17:00:00+00:00"}
+    before_writes = len(h.vault.writes())
     h.harvest()
     assert h._req(req.request_id).state is S.LAUNCHED
     assert h.vault.note(req.bead_id) == ("running", "")
-    assert h.vault.facts(req.bead_id)["observed_at"]
+    assert h.vault.facts(req.bead_id)["observed_at"] == "2026-12-15T17:00:00+00:00"
+    h.clock.advance(seconds=60)
+    h.harvest()
+    assert h.vault.facts(req.bead_id)["observed_at"] == "2026-12-15T17:00:00+00:00"
+    assert len(h.vault.writes()) == before_writes
 
 
 def test_attached_recycled_name_does_not_write_running(
@@ -2648,3 +2654,194 @@ def test_verified_skill_linker_report_filters_owner_and_label() -> None:
     found = _verified_skill_linker_report(clan, (bad_ref, bad_label, owned), linker)
     assert found == owned
     assert _verified_skill_linker_report(None, (wrong_owner, bad_ref), linker) is None
+
+
+# --------------------------------------------------------------------------- #
+# sase-21g.4.2 harvest repairs: session priority, fallback IDs, first gaps
+# --------------------------------------------------------------------------- #
+
+
+def test_plan_gate_answered_with_stale_live_record_is_queued_not_running(
+    h: Harness, tmp_path: Path
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    arts = _meta(tmp_path / "run")
+    h.agents.seed(request.bead_id, is_live=True, artifacts_dir=arts)
+    h.host_completion.seed(request.bead_id, "unknown", outcome="gate_answered")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("queued", "")
+    facts = h.vault.facts(request.bead_id)
+    assert "ended_at" not in facts
+    assert "host_outcome" not in facts
+    observed = facts["observed_at"]
+    h.clock.advance(seconds=10)
+    h.harvest()
+    assert h.vault.facts(request.bead_id)["observed_at"] == observed
+
+
+def test_enforced_gate_answered_with_stale_live_record_is_queued(h: Harness) -> None:
+    req = _enforced(h)
+    assert req.bead_id is not None
+    h.agents.seed(req.bead_id, is_live=True)
+    h.host_completion.seed(req.bead_id, "unknown", outcome="gate_answered")
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("queued", "")
+    assert h.request(req.bead_id).state is S.LAUNCHED
+
+
+def test_plan_marker_fallback_clears_spent_launch_id(
+    h: Harness, tmp_path: Path
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    h.block["gateway"] = {"gate_id": True}
+    h.ledger.annotate(
+        request.request_id,
+        expect=S.LAUNCHED,
+        gate_notification_id="n-spent-launch",
+    )
+    arts = _meta(tmp_path / "run")
+    (arts / "pending_question.json").write_text("{}", encoding="utf-8")
+    h.agents.seed(request.bead_id, is_live=True, pending_gate=True, artifacts_dir=arts)
+    h.host_completion.miss(request.bead_id)
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert "gate_id" not in h.vault.claims[request.bead_id]
+    assert h.request(request.bead_id).note_gate_id is None
+
+
+def test_enforced_marker_fallback_clears_spent_launch_id(
+    h: Harness, tmp_path: Path
+) -> None:
+    h.block["gateway"] = {"gate_id": True}
+    req = _enforced(h)
+    assert req.bead_id is not None
+    h.ledger.annotate(
+        req.request_id, expect=S.LAUNCHED, gate_notification_id="n-spent-launch"
+    )
+    arts = _meta(tmp_path / "run")
+    (arts / "pending_question.json").write_text("{}", encoding="utf-8")
+    h.agents.seed(req.bead_id, is_live=True, pending_gate=True, artifacts_dir=arts)
+    h.host_completion.miss(req.bead_id)
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("needs_you", "waiting")
+    assert "gate_id" not in h.vault.claims[req.bead_id]
+
+
+def test_enforced_direct_plan_gate_keeps_direct_mode_with_plan_reason(
+    h: Harness,
+) -> None:
+    req = _enforced(h)
+    assert req.bead_id is not None
+    h.host_completion.seed(
+        req.bead_id,
+        "needs_you",
+        pending_gate_kind="plan",
+        pending_notification_id="n-plan-direct",
+    )
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("needs_you", "plan approval")
+    assert h.request(req.bead_id).mode == "direct"
+
+
+def test_enforced_direct_ordinary_question_stays_waiting(h: Harness) -> None:
+    req = _enforced(h)
+    assert req.bead_id is not None
+    h.host_completion.seed(req.bead_id, "needs_you", pending_gate_kind="question")
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("needs_you", "waiting")
+    assert h.request(req.bead_id).mode == "direct"
+
+
+def test_first_child_observation_after_running_parent_is_queued_with_progress(
+    h: Harness,
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    h.host_completion.seed(request.bead_id, "running")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("running", "")
+    epic = _seed_plan_epic(h, request)
+    _seed_plan_phase(h, request, epic, status="ready")
+    h.host_completion.miss(f"{epic.id}.1")
+    h.host_completion.miss(f"{epic.id}.land")
+    h.host_completion.seed(request.bead_id, "unknown", outcome="gate_answered")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("queued", "")
+    assert h.vault.claims[request.bead_id]["progress"] == "Epic · 0/1"
+
+
+def test_first_child_observation_after_parent_failure_is_failed_with_progress(
+    h: Harness,
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    h.host_completion.seed(request.bead_id, "running")
+    h.harvest()
+    epic = _seed_plan_epic(h, request)
+    _seed_plan_phase(h, request, epic, status="ready")
+    h.host_completion.miss(f"{epic.id}.1")
+    h.host_completion.miss(f"{epic.id}.land")
+    h.host_completion.seed(request.bead_id, "failed", outcome="followup_failed")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("failed", "followup failed")
+    assert h.vault.claims[request.bead_id]["progress"] == "Epic · 0/1"
+
+
+def test_open_child_question_survives_missing_lookup(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    h.block["gateway"] = {"gate_id": True}
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    h.host_completion.seed(phase.id, "needs_you", pending_notification_id="n-phase-1")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    observed = h.vault.facts(request.bead_id)["observed_at"]
+    writes = len(h.vault.writes())
+    h.host_completion.miss(phase.id)
+    h.host_completion.miss(f"{epic.id}.land")
+    h.host_completion.miss(request.bead_id)
+    h.clock.advance(seconds=30)
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert h.vault.claims[request.bead_id]["gate_id"] == "n-phase-1"
+    assert h.vault.facts(request.bead_id)["observed_at"] == observed
+    assert len(h.vault.writes()) == writes
+
+
+def test_closed_child_land_question_survives_bare_unknown(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    h.block["gateway"] = {"gate_id": True}
+    epic = _seed_plan_epic(h, request, status="closed", resolution="done")
+    land_name = f"{epic.id}.land"
+    h.host_completion.seed(land_name, "needs_you", pending_notification_id="n-land-1")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    observed = h.vault.facts(request.bead_id)["observed_at"]
+    writes = len(h.vault.writes())
+    h.host_completion.seed(land_name, "unknown")
+    h.clock.advance(seconds=30)
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert h.vault.claims[request.bead_id]["gate_id"] == "n-land-1"
+    assert h.vault.facts(request.bead_id)["observed_at"] == observed
+    assert len(h.vault.writes()) == writes
+
+
+def test_direct_to_plan_escalation_survives_parent_closure(h: Harness) -> None:
+    req = _enforced(h)
+    assert req.bead_id is not None
+    h.block["modes"] = {"plan": True}
+    h.beads.close_done(req.bead_id, return_record=DONE_RETURN)
+    epic = _seed_plan_epic(h, req)
+    phase = _seed_plan_phase(h, req, epic)
+    h.host_completion.seed(req.bead_id, "settled", outcome="completed")
+    h.host_completion.seed(phase.id, "running")
+    h.harvest()
+    upgraded = h._req(req.request_id)
+    assert upgraded.mode == "plan"
+    assert h.vault.note(req.bead_id) == ("running", "")
+    assert h.vault.claims[req.bead_id]["progress"] == "Epic · 0/1"

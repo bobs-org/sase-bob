@@ -295,7 +295,9 @@ class Harvest:
                 if self._privacy_leak(request, bead):
                     self._trip(TRIP_PRIVACY)
                     return
-                self._write_checking(request)
+                # A recycled name with a different run/bead is not this
+                # generation: leave the old observation untouched instead of
+                # renewing observed_at via Checking.
                 return
 
         if lookup.live_count > 1 or self._duplicate_beads(request):
@@ -871,6 +873,7 @@ class Harvest:
                         None,
                         lookup,
                         progress="",
+                        unique_ids=(),
                     )
                 elif agent.has_wait_marker:
                     self._write_plan_note(
@@ -898,21 +901,9 @@ class Harvest:
                 )
                 return
             if completion.verdict in ("", "unknown"):
-                if (
-                    completion.outcome == "gate_answered"
-                    and lookup.agent is not None
-                    and lookup.agent.is_live
-                ):
-                    self._write_plan_note(
-                        request,
-                        "running",
-                        None,
-                        bead,
-                        completion,
-                        lookup,
-                        progress="",
-                    )
-                    return
+                # Session priority: a gate_answered session outranks an older
+                # named live record. Queue the answer once without terminal
+                # facts; the live record is stale until new evidence arrives.
                 if completion.waiting or completion.outcome == "gate_answered":
                     self._write_plan_note(
                         request,
@@ -1015,6 +1006,15 @@ class Harvest:
         if epic_status == "closed" and epic_resolution == "done":
             land = self._host().lookup(f"{child_epic['id']}.land")
             if land is None or land.verdict in ("", "unknown"):
+                if (
+                    request.note_state == "needs_you"
+                    and request.note_gate_id
+                    and request.note_progress == progress
+                    and (land is None or (not land.waiting and land.outcome is None))
+                ):
+                    # Retain a closed child's land question through a missing
+                    # lookup or bare unknown without refreshing its timestamp.
+                    return
                 self._write_plan_note(
                     request,
                     QUEUED,
@@ -1232,13 +1232,16 @@ class Harvest:
         if (
             request.note_state == "running"
             and not child_execution
+            and request.note_progress is not None
             and all(
                 item is None or (item.verdict in {"", "unknown"} and not item.waiting)
                 for item in checks
             )
         ):
             # Preserve the last proven child activity through a temporary lookup
-            # gap without renewing its observation timestamp.
+            # gap without renewing its observation timestamp. A first graph
+            # observation (no Epic progress yet) is not a gap: fall through to
+            # Queued or a confirmed parent failure with fresh progress.
             return
         if (
             completion is not None
@@ -1254,6 +1257,30 @@ class Harvest:
                 lookup,
                 progress=progress,
             )
+            return
+
+        if (
+            request.note_state == "needs_you"
+            and request.note_gate_id
+            and request.note_progress == progress
+            and not child_execution
+            and not waiting
+            and live is None
+            and failed is None
+            and (
+                completion is None
+                or (
+                    completion.verdict in ("", "unknown")
+                    and not completion.waiting
+                    and completion.outcome is None
+                )
+            )
+        ):
+            # Retain a known child question through absence or inconclusive
+            # reads without refreshing its timestamp. A real answer, current
+            # replacement gate, recorded wait, or other superseding evidence
+            # still takes effect above; a first visible child superseding a
+            # parent approval has different progress and falls through.
             return
 
         # A visible child proves that its parent approval was answered. Until a
@@ -1465,6 +1492,7 @@ class Harvest:
                     None,
                     lookup,
                     progress="",
+                    unique_ids=(),
                 )
             elif agent.has_wait_marker:
                 self._write_plan_note(
@@ -1480,9 +1508,10 @@ class Harvest:
             return
 
         # A direct worker may have handed its turn to a plan or monitor. Check
-        # for the child before interpreting the parent's stale terminal state.
+        # for the child before interpreting the parent's stale terminal state,
+        # including after parent closure when a validated child exists.
         should_check_child = _reports_plan_handoff(completion) or (
-            completion.verdict == "settled" and bead is not None and not bead.is_closed
+            completion.verdict == "settled" and bead is not None
         )
         if request.mode == "direct" and should_check_child:
             read_tree = getattr(self.beads, "issue_tree", None)
@@ -1511,21 +1540,8 @@ class Harvest:
                         return
 
         if completion.verdict in ("", "unknown"):
-            if (
-                completion.outcome == "gate_answered"
-                and lookup.agent is not None
-                and lookup.agent.is_live
-            ):
-                self._write_plan_note(
-                    request,
-                    "running",
-                    None,
-                    bead,
-                    completion,
-                    lookup,
-                    progress="",
-                )
-                return
+            # Session priority: gate_answered outranks a stale named live
+            # record. Queue without terminal facts until new evidence arrives.
             if completion.waiting or completion.outcome == "gate_answered":
                 self._write_plan_note(
                     request,
@@ -1581,6 +1597,13 @@ class Harvest:
             self._trip(TRIP_FALSE_REVIEW)
             return
         reason = mapped.reason
+        if mapped.state == "needs_you":
+            # A plan gate on an enforced direct request keeps the plan
+            # approval reason while retaining direct mode until a validated
+            # child exists. Ordinary direct questions stay waiting.
+            kind = completion.pending_gate_kind
+            if kind is not None and _is_plan_approval_gate(kind):
+                reason = "plan approval"
         if mapped.state == "failed" and (
             completion.verdict == "finalizer_failed"
             or completion.outcome

@@ -473,8 +473,7 @@ runs). An unavailable lookup writes nothing, so a stale `observed_at` shows Chec
 | What harvest sees | Note | Ledger |
 | ----------------- | ---- | ------ |
 | live process | `running`, with host-attested facts | `launching` → `launched` if still unacked |
-| `waiting.json` | `queued` (note only; waiting for a worker) | unchanged |
-| `pending_question.json` or `.sase_gate_pending` | `needs_you` / `waiting` (note only) | unchanged |
+| `waiting.json`, `pending_question.json`, or `.sase_gate_pending` | `needs_you` / `waiting` (note only) | unchanged |
 | `done.json` with a return | `review` / `review_thin` / `declined` | same terminal state |
 | a finished run with no `done.json` | `failed` | `failed` |
 | `launching` with a submit and no ack, and neither a live process nor an `in_progress` bead | `held` / `launch unproven` | `launching` → `held`; nothing relaunches |
@@ -490,9 +489,17 @@ Host-attested facts come from `agent_meta.json` (`host`, `launched_at`, `model`)
 **Enforced generations** (`requests.enforced`, stamped at draft from
 `bob_sase.enforcement.enabled`) map from `sase.agent.host_completion.lookup` plus the
 bead's return instead of `done.json`. In-flight rows stay 0 after the switch flips, so
-they keep the table above. When enforcement is on but this sase lacks `sase bead return`
-or `sase.agent.host_completion`, harvest writes nothing. A stale observation ages into
-Checking.
+they keep the unenforced table above. When enforcement is on but this sase lacks
+`sase bead return` or `sase.agent.host_completion`, harvest writes nothing. A stale
+observation ages into Checking: a matched bare `unknown`, an unavailable lookup, or no
+session match with no current marker preserves the note without renewing
+`observed_at`. Session priority applies throughout: a current `gate_answered` session
+outranks an older named live record, and a recycled name with a different run or bead
+leaves the old observation untouched. A named marker without a session match never
+reuses a spent launch-gate ID; genuine launch-gate publishing stays on the unenforced
+path. The first visible child clears a parent approval with fresh `Epic · k/n`
+progress; a gap after verified child activity preserves the last observation without a
+fresh timestamp.
 
 | Host verdict | Bead | Note |
 | ------------ | ---- | ---- |
@@ -559,12 +566,17 @@ valid return moves to Failed.
 
 When the planner creates a child epic, harvest reports direct phase progress as
 `Epic · k/n`. The first visible child clears the parent approval, including when its
-workers have not appeared yet. Phase and land-agent questions map to `Needs you`; an
-answered gate, a waiting marker, or an open child with no verified worker maps to
-`Queued`. Verified live work maps to `Running`. When every phase is done and the land
-agent is waiting to settle them, the note stays `Running`. A later harvest records the
-next observation: harvest never answers a gate, launches a successor, or treats a wait
-as proof of execution.
+workers have not appeared yet and including a child first seen closed. Phase and
+land-agent questions map to `Needs you`; an answered gate, a waiting marker, or an open
+child with no verified worker maps to `Queued`. Verified live work maps to `Running`.
+When every phase is done and the land agent is waiting to settle them, the note stays
+`Running`. A later harvest records the next observation: harvest never answers a gate,
+launches a successor, or treats a wait as proof of execution. A known child question
+survives a missing lookup or bare `unknown` without a fresh timestamp; a real answer,
+replacement gate, recorded wait, or other superseding evidence still takes effect. A
+validated matching child upgrades an enforced direct request to plan mode, including
+after parent closure; ordinary direct delivery, disabled plan support, invalid trees,
+and older hosts keep their existing mapping.
 
 A canceled or superseded epic, failed phase or land agent, or a failed parent launch
 before any child execution takes over maps to Failed. A prior parent failure does not
