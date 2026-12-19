@@ -28,6 +28,7 @@ notification beyond a bead ID.
 from __future__ import annotations
 
 import json
+import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -305,10 +306,12 @@ class Harvest:
             return
 
         if request.grant_state in GRANT_JOURNAL:
-            proven = self._reconcile_grant(request, lookup, bead)
-            if proven is None:
+            reconciled = self._reconcile_grant(request, lookup, bead)
+            if reconciled is None:
                 return
-            request = proven
+            request, lookup, bead = reconciled
+            if lookup.unavailable:
+                return
 
         if _is_unproven(request):
             self._resolve_unproven(request, lookup, bead)
@@ -431,19 +434,27 @@ class Harvest:
         return keyed
 
     def _reconcile_grant(
-        self, request: Request, lookup: AgentLookup, bead: object
-    ) -> Request | None:
+        self, request: Request, lookup: AgentLookup, bead: BeadRecord | None
+    ) -> tuple[Request, AgentLookup, BeadRecord | None] | None:
         """Reconcile one grant-backed generation. ``None`` means this tick is done."""
-        if self.admission is None or request.bead_id is None:
+        already_proven = request.acknowledged or request.state is S.LAUNCHED
+        if request.bead_id is None:
             self.counts["deferred"] += 1
             return None
-        try:
-            reservation = self.admission.reservation(
-                request.destination.key, request.request_id
-            )
-        except SaseApiError:
-            self.counts["deferred"] += 1
-            return None
+        reservation: Mapping[str, object] | None = None
+        if self.admission is None:
+            if not already_proven:
+                self.counts["deferred"] += 1
+                return None
+        else:
+            try:
+                reservation = self.admission.reservation(
+                    request.destination.key, request.request_id
+                )
+            except SaseApiError:
+                if not already_proven:
+                    self.counts["deferred"] += 1
+                    return None
         if reservation is not None and reservation.get("bead_id") not in (
             None,
             request.bead_id,
@@ -460,24 +471,17 @@ class Harvest:
             return None
         # Proof wins over proc state, and clears any launch hold in the same pass.
         if res_state == "launched" or proof:
-            return self._prove_grant_launch(request, reservation)
+            return self._prove_grant_launch(request, reservation), lookup, bead
         # A previously proven launch keeps progressing even if the journal later
-        # shows a legacy release. Repair its stale hold through normal mapping
-        # instead of deferring or re-holding as unproven.
-        if request.acknowledged or request.state is S.LAUNCHED:
-            if reservation is None or res_state in ("released", "", "retired"):
-                return self._repair_proven_hold(request)
-            if res_state in ("reserved", "submitted"):
-                repaired = self._repair_proven_hold(request)
-                # When the proc is still in flight, stay Queued; otherwise let
-                # normal mapping progress the proven row (Running/Needs you/etc).
-                if repaired is None:
-                    return None
-                return repaired
-            return self._repair_proven_hold(request)
+        # shows a legacy release. Normal mapping updates Running/Needs you or
+        # clears an obsolete held/unproven note to Queued when status is pending.
+        if already_proven:
+            if request.state in (S.CLAIMED, S.HELD, S.LAUNCHING):
+                request = self._prove_grant_launch(request, reservation)
+            return request, lookup, bead
         if res_state in ("reserved", "submitted"):
             assert reservation is not None
-            return self._reconcile_in_flight(request, lookup, bead, reservation)
+            return self._reconcile_in_flight(request, reservation)
         if res_state == "released":
             self.counts["deferred"] += 1
             return None
@@ -488,8 +492,9 @@ class Harvest:
             self.counts["deferred"] += 1
             return None
         drifted = self._recheck_waiting_grant(request)
-        if drifted is not request:
-            return drifted
+        if drifted is None:
+            return None
+        request = drifted
         if self._grant_decisions is None:
             self.counts["deferred"] += 1
             return None
@@ -517,103 +522,95 @@ class Harvest:
     def _reconcile_in_flight(
         self,
         request: Request,
-        lookup: AgentLookup,
-        bead: object,
         reservation: Mapping[str, object],
-    ) -> Request | None:
+    ) -> tuple[Request, AgentLookup, BeadRecord | None] | None:
         """Keep a submitted launch Queued while its proc is in flight.
 
-        ``None`` means this tick is done. A returned request continues to
-        normal host-fact mapping in the same pass.
+        ``None`` means this tick is done. A returned tuple continues to
+        normal host-fact mapping in the same pass with fresh host facts.
         """
         assert request.bead_id is not None
         project = request.destination.key
         bead_id = request.bead_id
         proc_raw = reservation.get("proc_id")
-        proc_id = str(proc_raw).strip() if isinstance(proc_raw, str) else ""
-        try:
-            now_unix = int(self.ledger.now().timestamp())
-        except (OverflowError, OSError, ValueError):
-            now_unix = 0
+        proc_id = proc_raw.strip() if isinstance(proc_raw, str) else ""
+        now_unix = int(self.ledger.now().timestamp())
         age = _reservation_age_seconds(reservation, now_unix)
-        # No proc evidence yet: allow one normal poll for reserve-to-ack.
+        in_grace = age is not None and 0 <= age <= RESERVE_TO_ACK_GRACE_SECONDS
+        within_stale_bound = age is not None and 0 <= age <= STALE_ACTIVE_PROC_SECONDS
+        keep_queued = False
         if not proc_id:
-            if age is not None and age <= RESERVE_TO_ACK_GRACE_SECONDS:
-                request = self._clear_grant_hold(request)
-                self._write_note(request, QUEUED, None)
-                return None
-            if self._rechecked_proof(request):
-                return self._prove_grant_launch(request, reservation)
-            self._hold_unproven_grant(request)
-            return None
-        proc_status = _admission_proc_status(self.admission, project, bead_id, proc_id)
-        if proc_status == "active":
-            # Bounded fallback: a stale active proc cannot hide a real failure.
-            if age is not None and age > STALE_ACTIVE_PROC_SECONDS:
-                if self._rechecked_proof(request):
-                    return self._prove_grant_launch(request, reservation)
-                self._hold_unproven_grant(request)
-                return None
+            # No proc evidence yet: allow one normal poll from the durable
+            # reservation time for the reserve-to-ack gap.
+            keep_queued = in_grace
+        else:
+            proc_status = _admission_proc_status(
+                self.admission, project, bead_id, proc_id
+            )
+            if proc_status == "active":
+                # Bounded fallback: invalid timestamps or a stale active proc
+                # cannot hide a real failure indefinitely.
+                keep_queued = within_stale_bound
+            elif proc_status == "missing":
+                # Proc evidence not yet visible: grace covers one normal poll.
+                keep_queued = in_grace
+        if keep_queued:
             request = self._clear_grant_hold(request)
             self._write_note(request, QUEUED, None)
             return None
-        if proc_status in ("missing", "unavailable"):
-            # Proc evidence not yet visible: grace covers one normal poll.
-            if age is not None and age <= RESERVE_TO_ACK_GRACE_SECONDS:
-                request = self._clear_grant_hold(request)
-                self._write_note(request, QUEUED, None)
-                return None
-            if self._rechecked_proof(request):
-                return self._prove_grant_launch(request, reservation)
-            self._hold_unproven_grant(request)
-            return None
-        # Finished without proof: never count exit zero alone as proof.
-        if self._rechecked_proof(request):
-            return self._prove_grant_launch(request, reservation)
+        # Finished without proof (exit zero alone never proves), missing past
+        # the grace gap, stale active proc, invalid timestamp, or unavailable
+        # status: recheck proof before alerting, then hold safely.
+        rechecked = self._rechecked_proof(request, reservation)
+        if rechecked is not None:
+            return rechecked
         self._hold_unproven_grant(request)
         return None
 
-    def _rechecked_proof(self, request: Request) -> bool:
-        """Re-read worker proof before alerting when a proc may have ended."""
+    def _rechecked_proof(
+        self, request: Request, reservation: Mapping[str, object]
+    ) -> tuple[Request, AgentLookup, BeadRecord | None] | None:
+        """Re-read proof before alerting when a proc may have ended between reads."""
+        assert request.bead_id is not None
+        project = request.destination.key
+        bead_id = request.bead_id
+        fresh_res: Mapping[str, object] | None = reservation
+        res_launched = False
+        if self.admission is not None:
+            try:
+                latest_res = self.admission.reservation(project, request.request_id)
+            except Exception:
+                latest_res = None
+            if latest_res is not None and latest_res.get("bead_id") in (
+                None,
+                bead_id,
+            ):
+                fresh_res = latest_res
+                res_launched = str(latest_res.get("state") or "") == "launched"
         try:
-            name = _worker_agent_for(request)
-            fresh_lookup = self.agents.lookup(name)
-        except (BobSaseError, SaseApiError, LookupError):
-            return False
+            fresh_bead: BeadRecord | None = self.beads.bead(project, bead_id)
         except Exception:
-            return False
-        if getattr(fresh_lookup, "unavailable", False):
-            return False
+            fresh_bead = None
+        lookup_name = (
+            _research_lead_for(request, fresh_bead)
+            if request.mode == "research"
+            else _worker_agent_for(request)
+        )
         try:
-            bead_id = request.bead_id
-            bead = None
-            if bead_id is not None:
-                bead = self.beads.bead(request.destination.key, bead_id)
-        except (BobSaseError, SaseApiError):
-            bead = None
+            fresh_lookup = self.agents.lookup(lookup_name)
         except Exception:
-            bead = None
-        try:
-            return bool(_grant_proof(fresh_lookup, bead))
-        except Exception:
-            return False
-
-    def _repair_proven_hold(self, request: Request) -> Request | None:
-        """Repair a stale held/unproven note on a previously proven launch.
-
-        Returns the request to continue mapping, or ``None`` when this tick
-        already wrote the repaired Queued note. Running uses a verified live
-        verdict and Needs you uses a real pending gate; a first reliable
-        pending status clears to Queued without claiming liveness.
-        """
-        if request.note_state != "held" or request.note_reason != UNPROVEN:
-            return request
-        # When the worker is already verifiably live or gated, normal mapping
-        # writes Running/Needs you; only clear the obsolete hold to Queued
-        # when the first reliable status is still pending.
-        request = self._clear_grant_hold(request)
-        self._write_note(request, QUEUED, None)
-        return self._fresh(request)
+            fresh_lookup = AgentLookup(unavailable=True)
+        usable = not fresh_lookup.unavailable and (
+            request.mode == "research"
+            or _agent_matches_generation(request, fresh_lookup.agent)
+        )
+        if res_launched or (usable and _grant_proof(fresh_lookup, fresh_bead)):
+            return (
+                self._prove_grant_launch(request, fresh_res),
+                fresh_lookup,
+                fresh_bead,
+            )
+        return None
 
     def _recheck_waiting_grant(self, request: Request) -> Request | None:
         """Withdraw on drift or closure. ``None`` means this tick is done."""
@@ -799,6 +796,8 @@ class Harvest:
                 self._fail(request, FAILED_EVENT)
             return
         # Miss: a launched worker that dropped out of the index stays Checking.
+        # Clear an obsolete launch hold to Queued without claiming liveness.
+        self._clear_obsolete_launch_hold(request)
         return
 
     def _map_plan(
@@ -1530,21 +1529,35 @@ class Harvest:
             self.research_clan = SaseResearchClan()
         return self.research_clan
 
+    def _clear_obsolete_launch_hold(self, request: Request) -> bool:
+        """Clear a stale ``held / launch unproven`` note on a proven launch."""
+        if (
+            request.grant_state in GRANT_JOURNAL
+            and (request.state is S.LAUNCHED or request.acknowledged)
+            and request.note_state == "held"
+            and request.note_reason == UNPROVEN
+        ):
+            self._write_note(request, QUEUED, None)
+            return True
+        return False
+
     def _write_checking(self, request: Request) -> None:
         state = request.note_state
         if state is None:
             return
         # Never renew an obsolete hold or a false heartbeat on grant-backed
-        # rows. A grant-backed held/unproven note is repaired through
-        # Queued/Running mapping, not by reissuing it here. A previous Running
-        # observation on a grant-backed row ages into Checking by writing
-        # nothing when facts go missing; Bob's unknown state stays terminal
-        # and is never written for a temporary gap. Direct/gate rows keep the
+        # rows. A proven launch whose note is still held/unproven clears to
+        # Queued without claiming liveness when worker status is still pending.
+        # A previous Running observation ages into Checking by writing nothing
+        # when facts go missing; Bob's unknown state stays terminal and is
+        # never written for a temporary gap. Direct/gate rows keep the
         # existing Checking renewal.
         if request.grant_state in GRANT_JOURNAL:
-            if state == "running":
+            if self._clear_obsolete_launch_hold(request):
                 return
-            if state == "held" and request.note_reason == UNPROVEN:
+            if state in ("running", QUEUED) or (
+                state == "held" and request.note_reason == UNPROVEN
+            ):
                 return
         self._write_note(
             request,
@@ -1928,30 +1941,20 @@ def _grant_proof(lookup: AgentLookup, bead: object) -> bool:
 
 
 def _parse_reserved_at(value: object) -> int | None:
-    """Return a durable reservation time as unix seconds, or None when invalid."""
-    if value is None:
-        return None
-    if isinstance(value, bool):
+    """Return a durable reservation time as positive unix seconds, or None."""
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return int(value)
-    if isinstance(value, float):
+        return value if value > 0 else None
+    if isinstance(value, float | str):
         try:
-            return int(value)
-        except (OverflowError, ValueError):
-            return None
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return None
-        try:
-            if text.startswith("+") or text.startswith("-"):
-                return int(text)
-            if "." in text:
-                return int(float(text))
-            return int(text)
+            num = float(value)
         except ValueError:
             return None
+        if not math.isfinite(num):
+            return None
+        parsed = int(num)
+        return parsed if parsed > 0 else None
     return None
 
 
@@ -1960,12 +1963,9 @@ def _reservation_age_seconds(
 ) -> int | None:
     """Return seconds since the durable reservation time, or None when invalid."""
     reserved_at = _parse_reserved_at(reservation.get("reserved_at"))
-    if reserved_at is None:
+    if now_unix <= 0 or reserved_at is None:
         return None
-    try:
-        return int(now_unix) - int(reserved_at)
-    except (TypeError, ValueError, OverflowError):
-        return None
+    return now_unix - reserved_at
 
 
 def _admission_proc_status(

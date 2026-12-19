@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from bob_sase.config import BobSaseConfig, parse_config
 from bob_sase.draft import run_claim, run_draft
+from bob_sase.enforcement import EnforcementSupport, PlanSupport
+from bob_sase.gateway import GatewaySupport
 from bob_sase.harvest import UNPROVEN, run_harvest
 from bob_sase.intake import CHANGED, run_intake
 from bob_sase.launch_gate import (
@@ -27,7 +32,13 @@ from bob_sase.launch_gate import (
     run_gates,
 )
 from bob_sase.ledger import Ledger, LedgerState, Request, ledger_path
-from bob_sase.sase_api import ADMISSION_VIA, FakeAdmission, SaseAdmission, SaseApiError
+from bob_sase.sase_api import (
+    ADMISSION_VIA,
+    FakeAdmission,
+    SaseAdmission,
+    SaseApiError,
+    SaseHostCompletion,
+)
 from bob_sase.sase_client import SaseProject
 from bob_sase.tick import run_tick
 from bob_sase.visibility import StoreVisibility
@@ -72,6 +83,7 @@ class Directory:
 
 class Harness:
     def __init__(self, path: Path, clock: Clock) -> None:
+        self.ledger_path = path
         self.clock = clock
         self.vault = FakeVault()
         self.beads = FakeBeads()
@@ -79,14 +91,24 @@ class Harness:
         self.launcher = FakeLauncher()
         self.agents = FakeAgents()
         self.notifier = FakeNotifier()
-        self.host_completion = FakeHostCompletion()
-        self.admission = FakeAdmission()
+        self.host_completion: Any = FakeHostCompletion()
+        self.admission: Any = FakeAdmission()
+        self.support = EnforcementSupport(bead_return=True, host_completion=True)
+        self.plan_support = PlanSupport(delegated_parent_close=True)
+        self.gateway_support = GatewaySupport(bob_gate_id=True, pending_gate=True)
         self.directory = Directory()
         self.block: dict[str, Any] = {
             "dispatch_ok": ["bob-cli", "sase"],
             "dispatch": {"enabled": True, "settle_seconds": 60},
         }
         self.ledger = Ledger.connect(path, clock=clock, synchronous="OFF")
+
+    def reopen(self) -> None:
+        """Close and reopen the disposable ledger to replay process restarts."""
+        self.ledger.close()
+        self.ledger = Ledger.connect(
+            self.ledger_path, clock=self.clock, synchronous="OFF"
+        )
 
     @property
     def config(self) -> BobSaseConfig:
@@ -137,6 +159,18 @@ class Harness:
         assert len(claimed) == len(titles)
         return list(claimed)
 
+    def claim_plan(self, title: str = "Plan the work") -> Request:
+        self.block.update({"enforcement": {"enabled": True}, "modes": {"plan": True}})
+        self.intake(advance=0)
+        self.vault.add("bob.md", tagged(title, mode="agent_plan"))
+        self.intake()
+        self.intake()
+        self.draft_and_claim()
+        (request,) = self.ledger.requests(S.CLAIMED)
+        assert request.mode == "plan" and request.enforced
+        assert request.bead_id is not None
+        return request
+
     def gates_stage(
         self, *, advance: float = 60, skip_grants: bool = False
     ) -> Counter[str]:
@@ -166,6 +200,9 @@ class Harness:
                 agents=self.agents,
                 notifier=self.notifier,
                 host_completion=self.host_completion,
+                support=self.support,
+                plan_support=self.plan_support,
+                gateway_support=self.gateway_support,
                 admission=self.admission,
                 directory=self.directory,
                 launcher=self.launcher,
@@ -1068,6 +1105,733 @@ def test_a_launched_row_repairs_its_stale_held_note(h: Harness, tmp_path: Path) 
     # Exactly one acknowledgement, no unproven alert for the proven launch.
     assert all("launch_unproven" not in post["key"] for post in h.notifier.posts)
     assert h.launcher.submits == []
+
+
+def _real_admission(journal_path: Path, clock: Clock) -> SaseAdmission:
+    """Build a SaseAdmission over a disposable journal and controlled clock."""
+    from sase.bead.approved_launch import build_evaluation_input
+    from sase.core.rust import require_rust_binding
+
+    path_str = str(journal_path)
+    grant_fn = require_rust_binding("approved_launch_grant")
+    report_fn = require_rust_binding("approved_launch_report_source")
+    status_fn = require_rust_binding("approved_launch_status")
+    revoke_fn = require_rust_binding("approved_launch_revoke")
+    eval_fn = require_rust_binding("approved_launch_evaluate_admission")
+
+    def _now() -> int:
+        return int(clock.now.timestamp())
+
+    def _report(
+        via: str,
+        *,
+        intake: str,
+        unreviewed: int,
+        journal_path: Any = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = report_fn(
+            path_str,
+            {
+                "via": via,
+                "intake": intake,
+                "unreviewed": int(unreviewed),
+                "observed_at": _now(),
+            },
+        )
+        return payload
+
+    def _grant(
+        project: str,
+        bead_id: str,
+        *,
+        request_id: str,
+        generation: int,
+        via: str,
+        by: str,
+        journal_path: Any = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = grant_fn(
+            path_str,
+            {
+                "project": project,
+                "bead_id": bead_id,
+                "request_id": request_id,
+                "generation": int(generation),
+                "via": via,
+                "by": by,
+                "granted_at": _now(),
+                "state": "granted",
+            },
+        )
+        return payload
+
+    def _status(*, journal_path: Any = None) -> dict[str, Any]:
+        payload: dict[str, Any] = status_fn(path_str)
+        return payload
+
+    def _reservation(
+        project: str, request_id: str, *, journal_path: Any = None
+    ) -> dict[str, Any] | None:
+        snap = _status()
+        for row in snap.get("reservations", []):
+            if (
+                isinstance(row, dict)
+                and row.get("project") == project
+                and row.get("request_id") == request_id
+            ):
+                return dict(row)
+        return None
+
+    def _revoke(
+        project: str, request_id: str, *, journal_path: Any = None
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = revoke_fn(path_str, project, request_id)
+        return payload
+
+    def _evaluate(
+        *,
+        project_beads: list[dict[str, Any]],
+        launch_proofs: list[dict[str, Any]] | None = None,
+        tick_admitted: int = 0,
+        snapshot: dict[str, Any] | None = None,
+        journal_path: Any = None,
+    ) -> list[dict[str, Any]]:
+        now_unix = _now()
+        live = snapshot if snapshot is not None else _status()
+        evaluation_input = build_evaluation_input(
+            project_beads=project_beads,
+            launch_proofs=launch_proofs,
+            tick_admitted=tick_admitted,
+            snapshot=live,
+            journal_path=path_str,
+            now_unix=now_unix,
+        )
+        decisions: list[dict[str, Any]] = eval_fn(evaluation_input, now_unix)
+        return decisions
+
+    return SaseAdmission(
+        journal_path=journal_path,
+        _is_enabled=lambda: True,
+        _report_source=_report,
+        _grant=_grant,
+        _status=_status,
+        _reservation=_reservation,
+        _revoke=_revoke,
+        _evaluate=_evaluate,
+    )
+
+
+def _append_real_launch_proc(
+    proc_id: str, *, project: str, bead_id: str, status: str = "running"
+) -> None:
+    from sase.procs import append_proc
+    from sase.procs.models import Proc
+
+    append_proc(
+        Proc(
+            proc_id=proc_id,
+            label=f"Task launch · {bead_id}",
+            kind="command",
+            status=status,
+            command=["sase", "bead", "work", bead_id, "--yes-to-all"],
+            cwd="/tmp/leased",
+            origin="api",
+            created_at="2026-12-19T13:24:41Z",
+            log_path=f"/tmp/procs/{proc_id}.log",
+            project=project,
+            tags=["task", "launch"],
+        )
+    )
+
+
+def _write_project_turn(
+    projects_dir: Path,
+    *,
+    timestamp: str,
+    name: str,
+    pid: int | None,
+    workspace_num: int = 7,
+    agent_session: str | None = None,
+    stopped_at: str | None = None,
+    done: dict[str, object] | None = None,
+    agent_session_turn: dict[str, object] | None = None,
+) -> Path:
+    artifact_dir = projects_dir / "demo" / "artifacts" / "ace-run" / timestamp
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    meta: dict[str, object] = {
+        "name": name,
+        "workspace_num": workspace_num,
+        "hostname": "athena",
+        "model": "opus",
+    }
+    if pid is not None:
+        meta["pid"] = pid
+        meta["process_identity"] = f"boot:{pid}"
+    if agent_session is not None:
+        meta["agent_session"] = agent_session
+    if stopped_at is not None:
+        meta["stopped_at"] = stopped_at
+    if agent_session_turn is not None:
+        meta["agent_session_turn"] = agent_session_turn
+    (artifact_dir / "agent_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    if done is not None:
+        (artifact_dir / "done.json").write_text(json.dumps(done), encoding="utf-8")
+    return artifact_dir
+
+
+def _write_project_claims(
+    projects_dir: Path, claims: list[tuple[int, int, str]]
+) -> None:
+    project_file = projects_dir / "demo" / "demo.sase"
+    project_file.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["RUNNING:"]
+    for workspace_num, pid, timestamp in claims:
+        lines.append(f"  #{workspace_num} | {pid} | run | demo | {timestamp}")
+    project_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_real_bindings_approved_plan_incident_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replay the 95s approved-plan startup through actual host bindings."""
+    import sase.agent.host_completion as host_completion
+    from sase.core.rust import require_rust_binding
+    from sase.procs import update_proc
+
+    journal = tmp_path / "approved_launch.sqlite"
+    clock = Clock()
+    h = Harness(tmp_path / "dispatch.sqlite", clock)
+    h.admission = _real_admission(journal, clock)
+    h.host_completion = SaseHostCompletion()
+    h.block["gateway"] = {"gate_id": True}
+
+    projects_dir = tmp_path / "projects"
+    named_agents: dict[str, Any] = {}
+    monkeypatch.setattr(host_completion, "projects_root", lambda: projects_dir)
+    monkeypatch.setattr(
+        host_completion,
+        "default_agent_artifact_index_path",
+        lambda *_a, **_k: tmp_path / "agent_artifact_index.sqlite",
+    )
+    monkeypatch.setattr(
+        host_completion,
+        "find_named_agent",
+        lambda name, **_k: named_agents.get(name),
+    )
+
+    reserve_fn = require_rust_binding("approved_launch_reserve")
+    submit_fn = require_rust_binding("approved_launch_mark_submitted")
+    launched_fn = require_rust_binding("approved_launch_mark_launched")
+    retire_fn = require_rust_binding("approved_launch_retire")
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        req = h.claim_plan("Mirror task images cleanly")
+        assert req.bead_id == "bob-cli-1"
+        h.approve()
+        h.gates_stage()
+        h.admission.report(intake="on", unreviewed=0)
+
+        # Core evaluator admits the open plan bead; TaskTriage reserves & submits.
+        decisions = h.admission.evaluate(
+            project_beads=[
+                {"project": BOB_CLI, "issues": list(h.beads.issues(BOB_CLI))}
+            ]
+        )
+        assert [d["verdict"] for d in decisions] == ["admit"]
+        submitted_launches = 0
+        reserved_at = _unix(h)
+        reserve_fn(str(journal), BOB_CLI, req.request_id, req.bead_id, reserved_at)
+        _append_real_launch_proc(
+            "proc-plan-1", project=BOB_CLI, bead_id=req.bead_id, status="running"
+        )
+        submit_fn(str(journal), BOB_CLI, req.request_id, "proc-plan-1", reserved_at)
+        submitted_launches += 1
+
+        # 95-second startup: interrupt & reopen between submission and proof.
+        for idx, step in enumerate((0, 30, 35, 30)):
+            h.clock.advance(seconds=step)
+            if idx == 2:
+                h.reopen()
+            counts = h.harvest()
+            current = h.request(req.bead_id)
+            assert current.state is S.CLAIMED
+            assert current.note_state == "queued"
+            assert counts.get("unproven", 0) == 0
+            assert counts.get("acked", 0) == 0
+            assert h.vault.note(req.bead_id) == ("queued", "")
+        assert submitted_launches == 1
+        assert h.notifier.posts == []
+        assert h.launcher.submits == []
+
+        # Worker starts without running.json, bead moves in_progress, proc exits 0.
+        h.clock.advance(seconds=15)
+        h.beads.set_status(req.bead_id, "in_progress")
+        root_dir = _write_project_turn(
+            projects_dir,
+            timestamp="20261219082555",
+            name=req.bead_id,
+            pid=proc.pid,
+        )
+        assert not (root_dir / "running.json").exists()
+        _write_project_claims(projects_dir, [(7, proc.pid, "20261219082555")])
+        named_agents[req.bead_id] = SimpleNamespace(
+            name=req.bead_id, artifacts_dir=str(root_dir)
+        )
+        h.agents.seed(req.bead_id, is_live=True, artifacts_dir=root_dir)
+        update_proc("proc-plan-1", status="success", exit_code=0)
+
+        # Core settlement classifies the in-progress reservation as launch_proven.
+        h.admission.report(intake="on", unreviewed=0)
+        settle = h.admission.evaluate(
+            project_beads=[
+                {"project": BOB_CLI, "issues": list(h.beads.issues(BOB_CLI))}
+            ],
+            launch_proofs=[
+                {
+                    "project": BOB_CLI,
+                    "bead_id": req.bead_id,
+                    "live_agent_named_bead": True,
+                    "done_marker_exists": False,
+                }
+            ],
+        )
+        assert settle[0]["verdict"] == "retire"
+        assert settle[0]["reason_code"] == "launch_proven"
+        launched_fn(str(journal), BOB_CLI, req.request_id, None, None)
+        retire_fn(str(journal), BOB_CLI, req.request_id)
+
+        # Interrupt & reopen between proof and note write: first update fails,
+        # ledger persists LAUNCHED, next harvest retries note write without relaunching.
+        h.vault.fail_next["update"] = "transient"
+        h.harvest()
+        proved = h.request(req.bead_id)
+        assert proved.state is S.LAUNCHED
+        assert proved.acknowledged
+        assert proved.launch_proc_id == "proc-plan-1"
+        assert h.vault.note(req.bead_id) == ("queued", "")
+        h.reopen()
+        h.harvest()
+        assert h.vault.note(req.bead_id) == ("running", "")
+        assert h.notifier.posts == []
+        assert h.launcher.submits == []
+
+        # Pending plan gate -> Needs you (plan approval) with gate_id, then
+        # running coder successor without running.json -> Running.
+        _write_project_turn(
+            projects_dir,
+            timestamp="20261219082555",
+            name=req.bead_id,
+            pid=proc.pid,
+            done={"outcome": "completed", "model": "opus"},
+        )
+        _write_project_turn(
+            projects_dir,
+            timestamp="20261219083000",
+            name=f"{req.bead_id}--plan",
+            pid=None,
+            agent_session=req.bead_id,
+            agent_session_turn={
+                "kind": "gate",
+                "id": "g-plan-1",
+                "state": "pending",
+                "gate": {
+                    "kind": "plan_approval",
+                    "notification_id": "n-plan-1",
+                },
+            },
+        )
+        h.harvest()
+        assert h.vault.note(req.bead_id) == ("needs_you", "plan approval")
+        assert h.vault.claims[req.bead_id]["gate_id"] == "n-plan-1"
+
+        coder_dir = _write_project_turn(
+            projects_dir,
+            timestamp="20261219083200",
+            name=f"{req.bead_id}--1",
+            pid=proc.pid,
+            agent_session=req.bead_id,
+        )
+        assert not (coder_dir / "running.json").exists()
+        _write_project_claims(projects_dir, [(7, proc.pid, "20261219083200")])
+        h.harvest()
+        assert h.vault.note(req.bead_id) == ("running", "")
+
+        # Approved child epic with a live phase (also without running.json).
+        epic_id = "bob-cli-epic"
+        phase_id = "bob-cli-epic.1"
+        h.beads.seed(
+            BOB_CLI,
+            StoredBead(
+                id=epic_id,
+                title="Child epic",
+                description="",
+                external_ref="",
+                fields={},
+                size="large",
+                issue_type="plan",
+                parent_id=req.bead_id,
+                status="in_progress",
+            ),
+        )
+        h.beads.seed(
+            BOB_CLI,
+            StoredBead(
+                id=phase_id,
+                title="Phase 1",
+                description="",
+                external_ref="",
+                fields={},
+                size="medium",
+                issue_type="phase",
+                parent_id=epic_id,
+                status="in_progress",
+            ),
+        )
+        phase_dir = _write_project_turn(
+            projects_dir,
+            timestamp="20261219083500",
+            name=phase_id,
+            pid=proc.pid,
+            workspace_num=8,
+        )
+        assert not (phase_dir / "running.json").exists()
+        _write_project_claims(
+            projects_dir,
+            [(7, proc.pid, "20261219083200"), (8, proc.pid, "20261219083500")],
+        )
+        named_agents[phase_id] = SimpleNamespace(
+            name=phase_id, artifacts_dir=str(phase_dir)
+        )
+        h.harvest()
+        assert h.vault.note(req.bead_id) == ("running", "")
+        assert h.vault.claims[req.bead_id]["progress"] == "Epic · 0/1"
+
+        # Temporary lookup gap after Running: writes nothing (no false heartbeat,
+        # no terminal unknown, no false Review).
+        before_facts = dict(h.vault.facts(req.bead_id))
+        before_updates = [call for call in h.vault.calls if call[0] == "update"]
+        named_agents.pop(phase_id, None)
+        h.clock.advance(seconds=120)
+        h.harvest()
+        assert h.vault.note(req.bead_id) == ("running", "")
+        assert h.vault.facts(req.bead_id) == before_facts
+        assert [call for call in h.vault.calls if call[0] == "update"] == before_updates
+        assert all(
+            call[3] != "unknown" for call in h.vault.calls if call[0] == "update"
+        )
+        assert h.request(req.bead_id).state is S.LAUNCHED
+        assert h.notifier.posts == []
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+        h.ledger.close()
+
+
+def test_real_bindings_lost_ack_reopen_single_alert_and_late_proof(
+    tmp_path: Path,
+) -> None:
+    """Lost ack: 60s durable grace across reopen, one alert, then late proof."""
+    from sase.core.rust import require_rust_binding
+
+    journal = tmp_path / "approved_launch.sqlite"
+    clock = Clock()
+    h = Harness(tmp_path / "dispatch.sqlite", clock)
+    h.admission = _real_admission(journal, clock)
+    reserve_fn = require_rust_binding("approved_launch_reserve")
+    try:
+        req = h.claim_plan("Lost ack plan")
+        assert req.bead_id is not None
+        h.approve()
+        h.gates_stage()
+        reserve_fn(str(journal), BOB_CLI, req.request_id, req.bead_id, _unix(h))
+
+        # 30s and 50s across a ledger reopen: grace never restarts.
+        h.clock.advance(seconds=30)
+        h.harvest()
+        assert h.request(req.bead_id).state is S.CLAIMED
+        assert h.vault.note(req.bead_id) == ("queued", "")
+        assert h.notifier.posts == []
+
+        h.reopen()
+        h.clock.advance(seconds=20)
+        h.harvest()
+        assert h.request(req.bead_id).state is S.CLAIMED
+        assert h.notifier.posts == []
+
+        # Past 60s: safe hold, one deduplicated alert across repeated polls.
+        h.clock.advance(seconds=15)
+        h.harvest()
+        held = h.request(req.bead_id)
+        assert held.state is S.HELD
+        assert held.reason == UNPROVEN
+        assert h.vault.note(req.bead_id) == ("held", UNPROVEN)
+        assert [post["key"] for post in h.notifier.posts] == [
+            f"launch_unproven:{req.request_id}"
+        ]
+        for _ in range(2):
+            h.clock.advance(seconds=60)
+            h.harvest()
+        assert len(h.notifier.posts) == 1
+        assert h.admission.reservation(BOB_CLI, req.request_id)["state"] == "reserved"
+        assert h.launcher.submits == []
+
+        # Late proof clears hold and maps Running in the same pass.
+        h.beads.set_status(req.bead_id, "in_progress")
+        h.host_completion.seed(req.bead_id, "running")
+        h.harvest()
+        launched = h.request(req.bead_id)
+        assert launched.state is S.LAUNCHED
+        assert launched.acknowledged
+        assert h.vault.note(req.bead_id) == ("running", "")
+        assert len(h.notifier.posts) == 1
+    finally:
+        h.ledger.close()
+
+
+def test_finished_proc_exit_zero_holds_and_recheck_proof_between_reads_wins(
+    tmp_path: Path,
+) -> None:
+    """Exit zero alone never proves; rechecking fresh proof prevents false alerts."""
+    from sase.core.rust import require_rust_binding
+    from sase.procs import update_proc
+
+    journal = tmp_path / "approved_launch.sqlite"
+    clock = Clock()
+    h = Harness(tmp_path / "dispatch.sqlite", clock)
+    h.admission = _real_admission(journal, clock)
+    reserve_fn = require_rust_binding("approved_launch_reserve")
+    submit_fn = require_rust_binding("approved_launch_mark_submitted")
+    try:
+        req = h.claim_plan("Exit zero without proof")
+        assert req.bead_id is not None
+        h.approve()
+        h.gates_stage()
+        now = _unix(h)
+        reserve_fn(str(journal), BOB_CLI, req.request_id, req.bead_id, now)
+        _append_real_launch_proc(
+            "proc-exit0", project=BOB_CLI, bead_id=req.bead_id, status="running"
+        )
+        submit_fn(str(journal), BOB_CLI, req.request_id, "proc-exit0", now)
+        update_proc("proc-exit0", status="success", exit_code=0)
+
+        h.harvest()
+        held = h.request(req.bead_id)
+        assert held.state is S.HELD
+        assert held.reason == UNPROVEN
+        assert h.vault.note(req.bead_id) == ("held", UNPROVEN)
+        assert len(h.notifier.posts) == 1
+    finally:
+        h.ledger.close()
+
+    # Proc finishes between initial read and launch_proc_status; recheck catches proof
+    # and maps fresh host facts in the same pass with zero alerts.
+    h2 = Harness(tmp_path / "dispatch2.sqlite", Clock())
+    try:
+        req2 = h2.claim("Race proof")[0]
+        assert req2.bead_id is not None
+        h2.approve()
+        h2.gates_stage()
+        h2.admission.seed_reservation(
+            project=BOB_CLI,
+            request_id=req2.request_id,
+            bead_id=req2.bead_id,
+            state="submitted",
+            proc_id="proc-race",
+            reserved_at=_unix(h2),
+        )
+        arts = _meta(tmp_path / "race-run")
+        real_status = h2.admission.launch_proc_status
+
+        def _finish_and_start_worker(project: str, bead_id: str, proc_id: str) -> str:
+            h2.agents.seed(bead_id, is_live=True, artifacts_dir=arts)
+            h2.admission.seed_proc_status(proc_id, "finished")
+            return str(real_status(project, bead_id, proc_id))
+
+        h2.admission.launch_proc_status = _finish_and_start_worker
+        h2.harvest()
+        launched = h2.request(req2.bead_id)
+        assert launched.state is S.LAUNCHED
+        assert launched.acknowledged
+        assert h2.vault.note(req2.bead_id) == ("running", "")
+        assert h2.notifier.posts == []
+    finally:
+        h2.ledger.close()
+
+
+def test_unavailable_proc_status_and_invalid_timestamps_hold_immediately(
+    h: Harness,
+) -> None:
+    """Unavailable status and invalid timestamps reach the safe path immediately."""
+    req = h.claim_plan("Unavailable host")
+    assert req.bead_id is not None
+    h.approve()
+    h.gates_stage()
+    now = _unix(h)
+
+    # Unavailable status (missing API / unreadable store) holds even within 60s.
+    h.admission.seed_reservation(
+        project=BOB_CLI,
+        request_id=req.request_id,
+        bead_id=req.bead_id,
+        state="submitted",
+        proc_id="proc-unavail",
+        reserved_at=now - 10,
+    )
+    h.admission.seed_proc_status("proc-unavail", "unavailable")
+    h.harvest()
+    assert h.request(req.bead_id).state is S.HELD
+    assert h.request(req.bead_id).reason == UNPROVEN
+    assert h.vault.note(req.bead_id) == ("held", UNPROVEN)
+
+    # Active proc with invalid/corrupt/future reserved_at cannot hide failure forever.
+    for bad_ts in ("bad", 0, -5, now + 600):
+        h.ledger.transition(req.request_id, expect=S.HELD, to=S.CLAIMED)
+        h.admission.reservations[(BOB_CLI, req.request_id)]["reserved_at"] = bad_ts
+        h.admission.seed_proc_status("proc-unavail", "active")
+        h.harvest()
+        assert h.request(req.bead_id).state is S.HELD
+        assert h.request(req.bead_id).reason == UNPROVEN
+
+    # Deduplicated single alert across all uncertainty retries; never writes unknown.
+    assert len(h.notifier.posts) == 1
+    assert all(call[3] != "unknown" for call in h.vault.calls if call[0] == "update")
+    assert h.launcher.submits == []
+
+
+def test_stale_launched_plan_note_repairs_to_running_needs_you_and_queued(
+    tmp_path: Path,
+) -> None:
+    """A launched plan with a stale held/unproven note repairs accurately."""
+    # 1. Verified live verdict -> repairs directly to Running (no spurious Queued).
+    h_run = Harness(tmp_path / "run.sqlite", Clock())
+    try:
+        req = h_run.claim_plan("Stale note live")
+        assert req.bead_id is not None
+        h_run.approve()
+        h_run.gates_stage()
+        h_run.ledger.annotate(
+            req.request_id,
+            expect=S.CLAIMED,
+            launch_submitted_at=h_run.clock.now,
+            launch_acked_at=h_run.clock.now,
+            launch_proc_id="proc-1",
+            note_state="held",
+            note_reason=UNPROVEN,
+        )
+        h_run.ledger.transition(req.request_id, expect=S.CLAIMED, to=S.LAUNCHED)
+        h_run.vault.set_note_state(req.bead_id, "held", UNPROVEN)
+        h_run.admission.seed_reservation(
+            project=BOB_CLI,
+            request_id=req.request_id,
+            bead_id=req.bead_id,
+            state="released",
+        )
+        h_run.host_completion.seed(req.bead_id, "running")
+        before = len(h_run.vault.calls)
+        h_run.harvest()
+        updates = [call for call in h_run.vault.calls[before:] if call[0] == "update"]
+        assert h_run.vault.note(req.bead_id) == ("running", "")
+        assert [call[3] for call in updates] == ["running"]
+        # Subsequent poll still progresses even if admission.reservation fails.
+        h_run.admission.fail_next["reservation"] = True
+        h_run.harvest()
+        assert h_run.vault.note(req.bead_id) == ("running", "")
+    finally:
+        h_run.ledger.close()
+
+    # 2. Real pending gate -> repairs directly to Needs you with gate_id intact.
+    h_gate = Harness(tmp_path / "gate.sqlite", Clock())
+    try:
+        h_gate.block["gateway"] = {"gate_id": True}
+        req = h_gate.claim_plan("Stale note gated")
+        assert req.bead_id is not None
+        h_gate.approve()
+        h_gate.gates_stage()
+        h_gate.ledger.annotate(
+            req.request_id,
+            expect=S.CLAIMED,
+            launch_submitted_at=h_gate.clock.now,
+            launch_acked_at=h_gate.clock.now,
+            launch_proc_id="proc-2",
+            note_state="held",
+            note_reason=UNPROVEN,
+        )
+        h_gate.ledger.transition(req.request_id, expect=S.CLAIMED, to=S.LAUNCHED)
+        h_gate.vault.set_note_state(req.bead_id, "held", UNPROVEN)
+        h_gate.admission.seed_reservation(
+            project=BOB_CLI,
+            request_id=req.request_id,
+            bead_id=req.bead_id,
+            state="released",
+        )
+        h_gate.host_completion.seed(
+            req.bead_id, "needs_you", pending_notification_id="n-plan-42"
+        )
+        before = len(h_gate.vault.calls)
+        h_gate.harvest()
+        updates = [call for call in h_gate.vault.calls[before:] if call[0] == "update"]
+        assert h_gate.vault.note(req.bead_id) == ("needs_you", "plan approval")
+        assert h_gate.vault.claims[req.bead_id]["gate_id"] == "n-plan-42"
+        assert [call[3] for call in updates] == ["needs_you"]
+    finally:
+        h_gate.ledger.close()
+
+    # 3. First reliable worker status still pending -> clears obsolete hold to Queued
+    #    without claiming liveness (both with legacy release and with bead proof).
+    for with_bead_proof, db_name in (
+        (False, "pending_rel.sqlite"),
+        (True, "pending_proof.sqlite"),
+    ):
+        h_pend = Harness(tmp_path / db_name, Clock())
+        try:
+            req = h_pend.claim_plan("Stale note pending")
+            assert req.bead_id is not None
+            h_pend.approve()
+            h_pend.gates_stage()
+            h_pend.ledger.annotate(
+                req.request_id,
+                expect=S.CLAIMED,
+                launch_submitted_at=h_pend.clock.now,
+                launch_acked_at=h_pend.clock.now,
+                launch_proc_id="proc-3",
+                note_state="held",
+                note_reason=UNPROVEN,
+            )
+            h_pend.ledger.transition(req.request_id, expect=S.CLAIMED, to=S.LAUNCHED)
+            h_pend.vault.set_note_state(req.bead_id, "held", UNPROVEN)
+            if with_bead_proof:
+                h_pend.beads.set_status(req.bead_id, "in_progress")
+            else:
+                h_pend.admission.seed_reservation(
+                    project=BOB_CLI,
+                    request_id=req.request_id,
+                    bead_id=req.bead_id,
+                    state="released",
+                )
+            h_pend.host_completion.miss(req.bead_id)
+            h_pend.harvest()
+            assert h_pend.vault.note(req.bead_id) == ("queued", "")
+            assert h_pend.request(req.bead_id).note_state == "queued"
+            # Subsequent poll while still pending writes nothing (no false heartbeat,
+            # never Bob's terminal unknown).
+            before_next = len(h_pend.vault.calls)
+            h_pend.clock.advance(seconds=60)
+            h_pend.harvest()
+            assert [
+                call for call in h_pend.vault.calls[before_next:] if call[0] == "update"
+            ] == []
+            assert all(
+                call[3] != "unknown"
+                for call in h_pend.vault.calls
+                if call[0] == "update"
+            )
+        finally:
+            h_pend.ledger.close()
 
 
 def test_run_tick_in_approved_mode_grants_instead_of_gating() -> None:

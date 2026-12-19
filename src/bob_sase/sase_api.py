@@ -1549,6 +1549,19 @@ BRIDGE_BY: Final = "bridge:bob_sase"
 ADMISSION_INTAKES: Final = frozenset({"on", "off", "tripped"})
 
 
+def _normalize_proc_status(
+    value: object,
+) -> Literal["active", "finished", "missing", "unavailable"]:
+    """Coerce host proc-status values to the four safe literal states."""
+    if value == "active":
+        return "active"
+    if value == "finished":
+        return "finished"
+    if value == "missing":
+        return "missing"
+    return "unavailable"
+
+
 class Admission(Protocol):
     """The approved-launch calls the tick makes (:class:`SaseAdmission`)."""
 
@@ -1756,7 +1769,7 @@ class SaseAdmission:
         """
         try:
             if self._launch_proc_status is not None:
-                result = self._launch_proc_status(project, bead_id, proc_id)
+                result: object = self._launch_proc_status(project, bead_id, proc_id)
             else:
                 from sase.bead.approved_launch import (
                     launch_proc_status as _status_call,
@@ -1769,9 +1782,7 @@ class SaseAdmission:
             return "unavailable"
         except Exception:
             return "unavailable"
-        if result in ("active", "finished", "missing", "unavailable"):
-            return result  # type: ignore[return-value]
-        return "unavailable"
+        return _normalize_proc_status(result)
 
     def revoke(self, project: str, request_id: str) -> dict[str, Any]:
         try:
@@ -1967,17 +1978,11 @@ class FakeAdmission:
         self.calls.append(("launch_proc_status", project, bead_id, proc_id))
         if self.fail_next.pop("launch_proc_status", False):
             raise SaseApiError("admission_launch_proc_status", RuntimeError("injected"))
-        status = self.proc_statuses.get(proc_id, "missing")
-        if status in ("active", "finished", "missing", "unavailable"):
-            return status  # type: ignore[return-value]
-        return "unavailable"
+        return _normalize_proc_status(self.proc_statuses.get(proc_id, "missing"))
 
     def seed_proc_status(self, proc_id: str, status: str) -> None:
         """Preset a reconciled proc status for ``launch_proc_status``."""
-        if status in ("active", "finished", "missing", "unavailable"):
-            self.proc_statuses[proc_id] = status
-        else:
-            self.proc_statuses[proc_id] = "unavailable"
+        self.proc_statuses[proc_id] = _normalize_proc_status(status)
 
     def revoke(self, project: str, request_id: str) -> dict[str, Any]:
         self.calls.append(("revoke", project, request_id))

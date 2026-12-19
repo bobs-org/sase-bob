@@ -2165,15 +2165,31 @@ def test_grant_backed_running_ages_instead_of_a_false_heartbeat(h: Harness) -> N
     assert _parse_reserved_at(None) is None
     assert _parse_reserved_at("bad") is None
     assert _parse_reserved_at(True) is None
+    assert _parse_reserved_at(0) is None
+    assert _parse_reserved_at(-5) is None
+    assert _parse_reserved_at(float("nan")) is None
+    assert _parse_reserved_at(object()) is None
     assert _parse_reserved_at(1700000000) == 1700000000
+    assert _parse_reserved_at(1700000000.5) == 1700000000
     assert _parse_reserved_at("1700000000") == 1700000000
     assert _admission_proc_status(None, "p", "b", "proc") == "unavailable"
 
     class _Old:
         pass
 
+    class _Broken:
+        def launch_proc_status(self, p: str, b: str, proc: str) -> str:
+            raise RuntimeError("offline")
+
+    class _Weird:
+        def launch_proc_status(self, p: str, b: str, proc: str) -> str:
+            return "bogus"
+
     assert _admission_proc_status(_Old(), "p", "b", "proc") == "unavailable"
+    assert _admission_proc_status(_Broken(), "p", "b", "proc") == "unavailable"
+    assert _admission_proc_status(_Weird(), "p", "b", "proc") == "unavailable"
     assert _reservation_age_seconds({"reserved_at": "bad"}, 1700000060) is None
+    assert _reservation_age_seconds({"reserved_at": 1700000000}, 0) is None
 
     req = _enforced(h)
     h.ledger.annotate(req.request_id, expect=S.LAUNCHED, grant_state="granted")

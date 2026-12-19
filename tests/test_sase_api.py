@@ -543,6 +543,59 @@ def test_launch_proc_status_adapter_stays_on_the_safe_path() -> None:
         fake.launch_proc_status("p", "b", "proc-1")
 
 
+@pytest.mark.contract
+def test_launch_proc_status_reads_real_proc_store_and_handles_older_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real adapter sees active/finished/missing procs and degrades on older sase."""
+    from sase.procs import append_proc, update_proc
+    from sase.procs.models import Proc
+
+    from bob_sase.sase_api import SaseAdmission
+
+    append_proc(
+        Proc(
+            proc_id="proc-real-1",
+            label="Task launch · bob-cli-1",
+            kind="command",
+            status="running",
+            command=["sase", "bead", "work", "bob-cli-1", "--yes-to-all"],
+            cwd="/tmp/leased",
+            origin="api",
+            created_at="2026-12-19T13:24:41Z",
+            log_path="/tmp/procs/proc-real-1.log",
+            project="gh_bobs-org__bob-cli",
+            tags=["task", "launch"],
+        )
+    )
+    real = SaseAdmission()
+    assert (
+        real.launch_proc_status("gh_bobs-org__bob-cli", "bob-cli-1", "proc-real-1")
+        == "active"
+    )
+    assert (
+        real.launch_proc_status("gh_other__repo", "bob-cli-1", "proc-real-1")
+        == "missing"
+    )
+    assert (
+        real.launch_proc_status("gh_bobs-org__bob-cli", "bob-cli-2", "proc-real-1")
+        == "missing"
+    )
+
+    update_proc("proc-real-1", status="success", exit_code=0)
+    assert (
+        real.launch_proc_status("gh_bobs-org__bob-cli", "bob-cli-1", "proc-real-1")
+        == "finished"
+    )
+
+    # Older host without sase.bead.approved_launch.launch_proc_status -> unavailable.
+    monkeypatch.setitem(sys.modules, "sase.bead.approved_launch", None)
+    assert (
+        real.launch_proc_status("gh_bobs-org__bob-cli", "bob-cli-1", "proc-real-1")
+        == "unavailable"
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Bead follow-through (Drop and revoke) against the installed sase
 # --------------------------------------------------------------------------- #
