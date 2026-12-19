@@ -48,6 +48,11 @@ def test_gateway_round_trip_plan_custom_and_question(gateway_case: Scenario) -> 
     assert gateway_case("custom")["cleared"] == "dropped"
     result = gateway_case("turns")
     assert result["cleared"] == ["plan_approval", "user_question"]
+    assert [note["state"] for note in result["queued_after_answer"]] == [
+        "queued",
+        "queued",
+    ]
+    assert result["notification_ids"][0] != result["notification_ids"][1]
     assert result["doctor"] == "ok"
 
 

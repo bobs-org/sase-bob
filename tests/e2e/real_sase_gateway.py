@@ -735,6 +735,8 @@ def _turns(world: RealSaseWorld, *, inert: bool) -> Json:
             return report
 
         cleared = []
+        queued_after_answer = []
+        notification_ids = []
 
         def exercise(
             kind: str, bundle: Path, option: str, parent: Json, member: Path
@@ -746,6 +748,7 @@ def _turns(world: RealSaseWorld, *, inert: bool) -> Json:
             note = _note(mixed, stem)
             assert note["gate_id"] == completion.pending_notification_id
             assert note["state"] == "needs_you"
+            notification_ids.append(completion.pending_notification_id)
             # The real settler checks its creator's terminal marker before
             # forking. Only the LLM process is replaced by fixture turns.
             (Path(parent["artifacts_dir"]) / "done.json").write_text(
@@ -761,6 +764,13 @@ def _turns(world: RealSaseWorld, *, inert: bool) -> Json:
             assert name and name.startswith(stem + "--"), meta.get(
                 "gate_followup_error"
             )
+            # Poll immediately after answering, before making a successor
+            # visible. A handoff stays queued until its worker is verified.
+            assert not mixed.tick().errors
+            queued = _note(mixed, stem)
+            assert queued["state"] == "queued", queued
+            assert not queued.get("reason") and not queued.get("gate_id")
+            queued_after_answer.append(queued)
             # Place this turn between two real wall-clock gate publications.
             stamp = datetime.strptime(member.name, "%Y%m%d%H%M%S")
             successor = stamp + timedelta(seconds=1)
@@ -831,11 +841,16 @@ def _turns(world: RealSaseWorld, *, inert: bool) -> Json:
             )
             _credentials(gw)
 
+        assert len(notification_ids) == 2
+        assert notification_ids[0] != notification_ids[1]
+
         doctor = mixed.cli("bob", "doctor", "-f", "json")
         checks = json.loads(doctor.stdout)["checks"]
         check = next(c for c in checks if c["id"] == "gateway.gate_id")
         return {
             "cleared": cleared,
+            "queued_after_answer": queued_after_answer,
+            "notification_ids": notification_ids,
             "doctor": check["status"],
         }
     finally:

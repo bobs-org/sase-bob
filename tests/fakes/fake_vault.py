@@ -515,7 +515,9 @@ class FakeVault:
         )
         if not older:
             note["state"], note["reason"] = state, reason or ""
-            note["facts"] = {key: value for key, value in facts.items() if value}
+            saved_facts = dict(note.get("facts") or {})
+            saved_facts.update({key: value for key, value in facts.items() if value})
+            note["facts"] = saved_facts
             note["return"] = recorded
             for key, value in sparse.items():
                 if value is None:

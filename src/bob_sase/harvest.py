@@ -805,6 +805,9 @@ class Harvest:
         request: Request,
         lookup: AgentLookup,
         bead: BeadRecord | None,
+        *,
+        issue_rows: Sequence[Mapping[str, Any]] | None = None,
+        parent_completion: HostCompletionRecord | None = None,
     ) -> None:
         """Map a planner, tale return, or child epic without guessing delivery."""
         if (
@@ -816,20 +819,17 @@ class Harvest:
             or bead is None
             or request.bead_id is None
         ):
-            self._write_checking(request)
             return
 
-        read_tree = getattr(self.beads, "issue_tree", None)
-        if not callable(read_tree):
-            self._write_checking(request)
-            return
-        try:
-            issue_rows = read_tree(request.destination.key)
-        except SaseApiError:
-            self._write_checking(request)
-            return
+        if issue_rows is None:
+            read_tree = getattr(self.beads, "issue_tree", None)
+            if not callable(read_tree):
+                return
+            try:
+                issue_rows = read_tree(request.destination.key)
+            except SaseApiError:
+                return
         if not _valid_issue_tree(issue_rows):
-            self._write_checking(request)
             return
 
         children = [
@@ -846,46 +846,106 @@ class Harvest:
         if request.worker_run is not None and not _agent_matches_generation(
             request, lookup.agent
         ):
-            self._write_checking(request)
             return
-        completion = self._host().lookup(_worker_agent_for(request))
+        completion = parent_completion or self._host().lookup(
+            _worker_agent_for(request)
+        )
 
         if child_epic is None:
-            if lookup.pending_gate:
+            if completion is None:
+                # Only a missing session match permits the current named marker
+                # fallback. A matched but unknown host observation is opaque.
+                agent = lookup.agent
+                if agent is None or agent.is_done:
+                    self._clear_obsolete_launch_hold(request)
+                    return
+                if lookup.pending_gate:
+                    reason = (
+                        "waiting" if agent.has_pending_question else "plan approval"
+                    )
+                    self._write_plan_note(
+                        request,
+                        "needs_you",
+                        reason,
+                        bead,
+                        None,
+                        lookup,
+                        progress="",
+                    )
+                elif agent.has_wait_marker:
+                    self._write_plan_note(
+                        request,
+                        QUEUED,
+                        None,
+                        bead,
+                        None,
+                        lookup,
+                        progress="",
+                        refresh_observation=request.note_state != QUEUED,
+                    )
+                return
+            if completion.verdict == "needs_you":
+                kind = completion.pending_gate_kind
                 self._write_plan_note(
                     request,
                     "needs_you",
-                    "plan approval",
+                    "waiting" if not _is_plan_approval_gate(kind) else "plan approval",
                     bead,
                     completion,
                     lookup,
                     progress="",
+                    unique_ids=(completion.pending_notification_id or "",),
                 )
                 return
-            if completion is None or completion.verdict in ("", "unknown"):
-                if lookup.waiting:
+            if completion.verdict in ("", "unknown"):
+                if (
+                    completion.outcome == "gate_answered"
+                    and lookup.agent is not None
+                    and lookup.agent.is_live
+                ):
                     self._write_plan_note(
                         request,
-                        "needs_you",
-                        "waiting",
+                        "running",
+                        None,
                         bead,
                         completion,
                         lookup,
                         progress="",
                     )
-                else:
-                    self._write_checking(request)
-                return
-            if completion.verdict == "needs_you":
-                self._write_plan_note(
-                    request,
-                    "needs_you",
-                    "plan approval",
-                    bead,
-                    completion,
-                    lookup,
-                    progress="",
-                )
+                    return
+                if completion.waiting or completion.outcome == "gate_answered":
+                    self._write_plan_note(
+                        request,
+                        QUEUED,
+                        None,
+                        bead,
+                        completion,
+                        lookup,
+                        progress="",
+                        refresh_observation=request.note_state != QUEUED,
+                    )
+                elif completion.outcome == "plan_committed":
+                    if bead.closed_done and bead.return_record is not None:
+                        self._write_plan_note(
+                            request,
+                            QUEUED,
+                            None,
+                            bead,
+                            completion,
+                            lookup,
+                            progress="",
+                            refresh_observation=request.note_state != QUEUED,
+                        )
+                    else:
+                        self._write_plan_note(
+                            request,
+                            "declined",
+                            "plan committed without coder",
+                            bead,
+                            completion,
+                            lookup,
+                            progress="",
+                        )
                 return
             if completion.verdict == "running":
                 self._write_plan_note(
@@ -899,17 +959,10 @@ class Harvest:
                 )
                 return
             if completion.verdict in ("failed", "finalizer_failed"):
-                reason = (
-                    "plan rejected"
-                    if completion.outcome in ("plan_rejected", "rejected")
-                    else "finalizer failed"
-                    if completion.verdict == "finalizer_failed"
-                    else "run failed"
-                )
                 self._write_plan_note(
                     request,
                     "failed",
-                    reason,
+                    _plan_failure_reason(completion),
                     bead,
                     completion,
                     lookup,
@@ -930,7 +983,6 @@ class Harvest:
                     return
                 mapped = map_enforced_note(completion, bead)
                 if mapped.checking or mapped.state is None:
-                    self._write_checking(request)
                     return
                 self._write_plan_note(
                     request,
@@ -943,7 +995,6 @@ class Harvest:
                     progress="",
                 )
                 return
-            self._write_checking(request)
             return
 
         progress, phase_rows = _epic_progress(child_epic, issue_rows)
@@ -964,7 +1015,19 @@ class Harvest:
         if epic_status == "closed" and epic_resolution == "done":
             land = self._host().lookup(f"{child_epic['id']}.land")
             if land is None or land.verdict in ("", "unknown"):
-                self._write_checking(request)
+                self._write_plan_note(
+                    request,
+                    QUEUED,
+                    None,
+                    bead,
+                    land,
+                    lookup,
+                    progress=progress,
+                    refresh_observation=(
+                        request.note_state != QUEUED
+                        or request.note_progress != progress
+                    ),
+                )
                 return
             if land.verdict == "needs_you":
                 self._write_plan_note(
@@ -975,6 +1038,7 @@ class Harvest:
                     land,
                     lookup,
                     progress=progress,
+                    unique_ids=(land.pending_notification_id or "",),
                 )
                 return
             if land.verdict == "running":
@@ -1011,7 +1075,19 @@ class Harvest:
                 )
                 return
             if land.verdict != "settled":
-                self._write_checking(request)
+                self._write_plan_note(
+                    request,
+                    QUEUED,
+                    None,
+                    bead,
+                    land,
+                    lookup,
+                    progress=progress,
+                    refresh_observation=(
+                        request.note_state != QUEUED
+                        or request.note_progress != progress
+                    ),
+                )
                 return
             if not bead.closed_done or bead.return_record is None:
                 self._write_plan_note(
@@ -1026,7 +1102,6 @@ class Harvest:
                 return
             mapped = map_enforced_note(land, bead)
             if mapped.checking or mapped.state is None:
-                self._write_checking(request)
                 return
             self._write_plan_note(
                 request,
@@ -1041,7 +1116,18 @@ class Harvest:
             return
 
         if epic_status == "closed":
-            self._write_checking(request)
+            self._write_plan_note(
+                request,
+                QUEUED,
+                None,
+                bead,
+                completion,
+                lookup,
+                progress=progress,
+                refresh_observation=(
+                    request.note_state != QUEUED or request.note_progress != progress
+                ),
+            )
             return
 
         active_phases = [
@@ -1133,51 +1219,97 @@ class Harvest:
                 progress=progress,
             )
             return
-        if any(item is None or item.verdict in ("", "unknown") for item in checks):
-            self._write_checking(request)
+
+        child_execution = any(
+            item is not None
+            and (
+                item.verdict
+                in {"needs_you", "running", "settled", "failed", "finalizer_failed"}
+                or item.waiting
+            )
+            for item in checks
+        )
+        if (
+            request.note_state == "running"
+            and not child_execution
+            and all(
+                item is None or (item.verdict in {"", "unknown"} and not item.waiting)
+                for item in checks
+            )
+        ):
+            # Preserve the last proven child activity through a temporary lookup
+            # gap without renewing its observation timestamp.
             return
-        self._write_checking(request)
+        if (
+            completion is not None
+            and completion.verdict in {"failed", "finalizer_failed"}
+            and not child_execution
+        ):
+            self._write_plan_note(
+                request,
+                "failed",
+                _plan_failure_reason(completion),
+                bead,
+                completion,
+                lookup,
+                progress=progress,
+            )
+            return
+
+        # A visible child proves that its parent approval was answered. Until a
+        # phase or lander has a current verdict, show its queued state and keep
+        # the sparse phase count without renewing an unchanged graph heartbeat.
+        self._write_plan_note(
+            request,
+            QUEUED,
+            None,
+            bead,
+            completion,
+            lookup,
+            progress=progress,
+            refresh_observation=(
+                request.note_state != QUEUED or request.note_progress != progress
+            ),
+        )
 
     def _write_plan_note(
         self,
         request: Request,
         state: str,
         reason: str | None,
-        bead: BeadRecord,
+        bead: BeadRecord | None,
         completion: HostCompletionRecord | None,
         lookup: AgentLookup,
         *,
         write_return: bool = False,
         progress: str,
         unique_ids: Sequence[str] | None = None,
+        refresh_observation: bool = True,
     ) -> None:
         if state in REVIEW_NOTES and (
             completion is None
             or completion.verdict != "settled"
+            or bead is None
             or not bead.closed_done
             or bead.return_record is None
         ):
             self._trip(TRIP_FALSE_REVIEW)
             return
         request = self._ensure_launched(request)
-        target = _ledger_state(state)
-        if request.state in (S.LAUNCHED, S.REVOKED, S.LAUNCHING) and target is not None:
-            self.ledger.transition(
-                request.request_id,
-                expect=request.state,
-                to=target,
-                reason=reason if target in (S.FAILED, S.HELD) else None,
+        facts = (
+            _completion_facts(
+                completion,
+                lookup.agent,
+                host=host_slug(),
+                now=iso(self.ledger.now()),
+                include_terminal=state not in {QUEUED, "running", "needs_you"},
             )
-            request = self._fresh(request)
-        facts = _completion_facts(
-            completion,
-            lookup.agent,
-            host=host_slug(),
-            now=iso(self.ledger.now()),
+            if refresh_observation
+            else {}
         )
-        recorded = bead.return_record
+        recorded = None if bead is None else bead.return_record
         returning = _return_write(recorded, write=write_return)
-        self._write_note(
+        written = self._write_note(
             request,
             state,
             reason,
@@ -1190,6 +1322,20 @@ class Harvest:
             completion=completion,
             unique_ids=unique_ids,
         )
+        if not written:
+            return
+        target = _ledger_state(state)
+        if (
+            request.state in (S.LAUNCHED, S.REVOKED, S.LAUNCHING)
+            and target in TERMINAL_FROM
+        ):
+            self.ledger.transition(
+                request.request_id,
+                expect=request.state,
+                to=target,
+                reason=reason if target in (S.FAILED, S.HELD) else None,
+            )
+            request = self._fresh(request)
         self.counts["harvested"] += 1
         if state == "failed":
             self._notify(
@@ -1209,6 +1355,9 @@ class Harvest:
         request: Request,
         lookup: AgentLookup,
         bead: BeadRecord,
+        *,
+        issue_rows: Sequence[Mapping[str, Any]],
+        completion: HostCompletionRecord,
     ) -> bool:
         """Upgrade a mid-turn ``/sase_plan`` child epic from direct to plan."""
         if (
@@ -1218,13 +1367,6 @@ class Harvest:
             or not self._plan_ready()
             or request.bead_id is None
         ):
-            return False
-        read_tree = getattr(self.beads, "issue_tree", None)
-        if not callable(read_tree):
-            return False
-        try:
-            issue_rows = read_tree(request.destination.key)
-        except SaseApiError:
             return False
         if not _valid_issue_tree(issue_rows):
             return False
@@ -1240,7 +1382,13 @@ class Harvest:
             )
         except (IllegalTransitionError, StaleStateError, LedgerError):
             return False
-        self._map_plan(upgraded, lookup, bead)
+        self._map_plan(
+            upgraded,
+            lookup,
+            bead,
+            issue_rows=issue_rows,
+            parent_completion=completion,
+        )
         return True
 
     def _skill_claimed_research_mapping(
@@ -1296,25 +1444,132 @@ class Harvest:
         bead: BeadRecord | None,
     ) -> None:
         if not self._enforcement_ready():
-            self._write_checking(request)
             return
         if request.worker_run is not None and not _agent_matches_generation(
             request, lookup.agent
         ):
-            self._write_checking(request)
             return
         completion = self._host().lookup(_worker_agent_for(request))
-        mapped = map_enforced_note(completion, bead)
-        if (
-            mapped.state == "failed"
-            and mapped.reason == REASON_NO_RETURN
-            and bead is not None
-            and not bead.is_closed
-            and self._escalate_direct_to_plan(request, lookup, bead)
-        ):
+
+        if completion is None:
+            agent = lookup.agent
+            if agent is None or agent.is_done:
+                self._clear_obsolete_launch_hold(request)
+                return
+            if lookup.pending_gate:
+                self._write_plan_note(
+                    request,
+                    "needs_you",
+                    "waiting",
+                    bead,
+                    None,
+                    lookup,
+                    progress="",
+                )
+            elif agent.has_wait_marker:
+                self._write_plan_note(
+                    request,
+                    QUEUED,
+                    None,
+                    bead,
+                    None,
+                    lookup,
+                    progress="",
+                    refresh_observation=request.note_state != QUEUED,
+                )
             return
+
+        # A direct worker may have handed its turn to a plan or monitor. Check
+        # for the child before interpreting the parent's stale terminal state.
+        should_check_child = _reports_plan_handoff(completion) or (
+            completion.verdict == "settled" and bead is not None and not bead.is_closed
+        )
+        if request.mode == "direct" and should_check_child:
+            read_tree = getattr(self.beads, "issue_tree", None)
+            if callable(read_tree):
+                try:
+                    issue_rows = read_tree(request.destination.key)
+                except SaseApiError:
+                    issue_rows = None
+                if _valid_issue_tree(issue_rows) and request.bead_id is not None:
+                    has_child = any(
+                        row["parent_id"] == request.bead_id
+                        and _canonical_issue_type(row["issue_type"]) == "plan"
+                        for row in issue_rows
+                    )
+                    if (
+                        has_child
+                        and bead is not None
+                        and self._escalate_direct_to_plan(
+                            request,
+                            lookup,
+                            bead,
+                            issue_rows=issue_rows,
+                            completion=completion,
+                        )
+                    ):
+                        return
+
+        if completion.verdict in ("", "unknown"):
+            if (
+                completion.outcome == "gate_answered"
+                and lookup.agent is not None
+                and lookup.agent.is_live
+            ):
+                self._write_plan_note(
+                    request,
+                    "running",
+                    None,
+                    bead,
+                    completion,
+                    lookup,
+                    progress="",
+                )
+                return
+            if completion.waiting or completion.outcome == "gate_answered":
+                self._write_plan_note(
+                    request,
+                    QUEUED,
+                    None,
+                    bead,
+                    completion,
+                    lookup,
+                    progress="",
+                    refresh_observation=request.note_state != QUEUED,
+                )
+                return
+            if completion.outcome == "plan_committed":
+                if (
+                    bead is not None
+                    and bead.closed_done
+                    and bead.return_record is not None
+                ):
+                    self._write_plan_note(
+                        request,
+                        QUEUED,
+                        None,
+                        bead,
+                        completion,
+                        lookup,
+                        progress="",
+                        refresh_observation=request.note_state != QUEUED,
+                    )
+                else:
+                    self._write_plan_note(
+                        request,
+                        "declined",
+                        "plan committed without coder",
+                        bead,
+                        completion,
+                        lookup,
+                        progress="",
+                    )
+                return
+            # A matched bare unknown is not a reason to refresh a stale note.
+            return
+
+        mapped = map_enforced_note(completion, bead)
         if mapped.checking:
-            self._write_checking(request)
             return
         assert mapped.state is not None
         if mapped.state in REVIEW_NOTES and (
@@ -1325,40 +1580,37 @@ class Harvest:
         ):
             self._trip(TRIP_FALSE_REVIEW)
             return
-        request = self._ensure_launched(request)
-        target = _ledger_state(mapped.state)
-        if request.state in (S.LAUNCHED, S.REVOKED, S.LAUNCHING) and target is not None:
-            self.ledger.transition(
-                request.request_id,
-                expect=request.state,
-                to=target,
-                reason=mapped.reason if target in (S.FAILED, S.HELD) else None,
-            )
-            request = self._fresh(request)
-        facts = _completion_facts(
-            completion, lookup.agent, host=host_slug(), now=iso(self.ledger.now())
+        reason = mapped.reason
+        if mapped.state == "failed" and (
+            completion.verdict == "finalizer_failed"
+            or completion.outcome
+            in {
+                "plan_rejected",
+                "rejected",
+                "cancelled",
+                "canceled",
+                "stopped",
+                "timeout",
+                "followup_failed",
+            }
+        ):
+            reason = _plan_failure_reason(completion)
+        unique_ids = (
+            (completion.pending_notification_id or "",)
+            if mapped.state == "needs_you"
+            else None
         )
-        recorded = None if bead is None else bead.return_record
-        returning = _return_write(recorded, write=mapped.write_return)
-        self._write_note(
+        self._write_plan_note(
             request,
             mapped.state,
-            mapped.reason,
-            facts=facts,
-            outcome=returning.outcome,
-            summary=returning.summary,
-            verify=returning.verify,
-            evidence=returning.evidence,
+            reason,
+            bead,
             completion=completion,
+            lookup=lookup,
+            write_return=mapped.write_return,
+            progress="",
+            unique_ids=unique_ids,
         )
-        self.counts["harvested"] += 1
-        if mapped.state == "failed":
-            self._notify(
-                f"launch_failed:{request.request_id}",
-                f"Launch of {request.bead_id} failed",
-                mapped.reason or REASON_NO_RETURN,
-                request_id=request.request_id,
-            )
 
     def _map_research(
         self,
@@ -1704,9 +1956,9 @@ class Harvest:
         completion: HostCompletionRecord | None = None,
         unique_ids: Sequence[str] | None = None,
         publish_gate: bool = True,
-    ) -> None:
+    ) -> bool:
         if request.bead_id is None or not request.has_note:
-            return
+            return True
         payload = {
             key: value for key, value in (facts or {}).items() if value is not None
         }
@@ -1737,25 +1989,22 @@ class Harvest:
             and not returning
             and not extra_changed
         ):
-            return
+            return True
         kwargs: dict[str, object] = {
             "agent": request.bead_id,
             "request": request.request_id,
             "state": state,
             "reason": reason,
-            "observed_at": payload.get("observed_at"),
-            "host": payload.get("host"),
-            "launched_at": payload.get("launched_at"),
-            "ended_at": payload.get("ended_at"),
-            "model": payload.get("model"),
-            "host_outcome": payload.get("host_outcome"),
-            "host_commits": payload.get("host_commits"),
-            "host_artifacts": payload.get("host_artifacts"),
-            "outcome": outcome,
-            "summary": summary,
-            "verify": verify,
-            "evidence": evidence,
         }
+        kwargs.update(payload)
+        kwargs.update(
+            {
+                "outcome": outcome,
+                "summary": summary,
+                "verify": verify,
+                "evidence": evidence,
+            }
+        )
         if progress is not None:
             kwargs["progress"] = progress
         if report_artifact is not None:
@@ -1781,12 +2030,15 @@ class Harvest:
                     note_state=None,
                     note_reason=None,
                 )
-                return
+                return True
             self.counts["deferred"] += 1
-            return
+            return False
+        if result.raw.get("stale_run") is True:
+            self.counts["deferred"] += 1
+            return False
         if not dropping and _reports_closed_lane(result):
             self._trip(TRIP_SETTLEMENT)
-            return
+            return False
         annotations: dict[str, object] = {
             "note_state": state,
             "note_reason": reason,
@@ -1797,12 +2049,15 @@ class Harvest:
             annotations["report_artifact"] = report_artifact or None
         if gate_id is not None:
             annotations["note_gate_id"] = gate_id or None
+        elif state != "needs_you":
+            annotations["note_gate_id"] = None
         self.ledger.annotate(
             request.request_id,
             expect=request.state,
             **annotations,
         )
         self.counts["notes"] += 1
+        return True
 
     def _refresh_binds(self) -> None:
         try:
@@ -2041,6 +2296,45 @@ def _worker_agent_for(request: Request) -> str:
     return request.worker_agent or request.bead_id or ""
 
 
+def _reports_plan_handoff(completion: HostCompletionRecord) -> bool:
+    """Whether the current direct observation can have published a child plan."""
+    if (
+        completion.verdict in {"needs_you", "failed", "finalizer_failed"}
+        or completion.waiting
+        or completion.outcome
+        in {"gate_answered", "plan_committed", "monitored", "followup_failed"}
+    ):
+        return True
+    latest = (completion.latest_turn or "").casefold()
+    return latest.endswith(("--monitor", "--mon", ".monitor", ".mon"))
+
+
+def _is_plan_approval_gate(kind: str | None) -> bool:
+    """Recognize host gate kinds that represent a plan approval prompt."""
+    return kind is None or kind.strip().casefold() in {
+        "plan",
+        "epic_plan",
+        "plan_approval",
+        "epic_approval",
+    }
+
+
+def _plan_failure_reason(completion: HostCompletionRecord) -> str:
+    """Translate a settled gate/monitor failure to its stable Agent Note reason."""
+    if completion.verdict == "finalizer_failed":
+        return "finalizer failed"
+    outcome = (completion.outcome or "").casefold()
+    if outcome in {"plan_rejected", "rejected"}:
+        return "plan rejected"
+    if outcome in {"cancelled", "canceled", "stopped"}:
+        return "plan cancelled"
+    if outcome in {"timeout", "timed_out"}:
+        return "plan timed out"
+    if outcome == "followup_failed":
+        return "followup failed"
+    return "run failed"
+
+
 def _agent_matches_generation(request: Request, agent: NamedAgentRecord | None) -> bool:
     """True when ``agent`` is this generation, not a later reuse of its name."""
     if request.worker_run is None:
@@ -2149,6 +2443,7 @@ def _completion_facts(
     *,
     host: str,
     now: str,
+    include_terminal: bool = True,
 ) -> dict[str, str | None]:
     meta = (
         read_agent_meta(agent.artifacts_dir)
@@ -2158,20 +2453,26 @@ def _completion_facts(
     facts = _live_facts(meta, host=host, now=now)
     if completion is None:
         return facts
-    commits = completion.commits
-    ended: str | None = None
-    if completion.ended_at is not None:
-        ended = datetime.fromtimestamp(float(completion.ended_at), UTC).isoformat()
     facts.update(
         host=completion.host or facts.get("host"),
         launched_at=_rfc3339(completion.launched_at)
         or _rfc3339(facts.get("launched_at")),
         model=completion.model or facts.get("model"),
-        ended_at=ended,
-        host_outcome=_normalized_host_outcome(completion),
-        host_commits=str(len(commits)) if commits else None,
-        host_artifacts=str(len(completion.artifacts)) if completion.artifacts else None,
     )
+    if include_terminal:
+        ended = (
+            datetime.fromtimestamp(float(completion.ended_at), UTC).isoformat()
+            if completion.ended_at is not None
+            else None
+        )
+        facts.update(
+            ended_at=ended,
+            host_outcome=_normalized_host_outcome(completion),
+            host_commits=(str(len(completion.commits)) if completion.commits else None),
+            host_artifacts=(
+                str(len(completion.artifacts)) if completion.artifacts else None
+            ),
+        )
     return facts
 
 

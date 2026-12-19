@@ -907,6 +907,7 @@ def test_copy_host_completion_reads_pending_gate_fields() -> None:
         waiting = True
         pending_gate_id = "g-1"
         pending_notification_id = "n-bob-1"
+        pending_gate_kind = "question"
 
     found = _copy_host_completion(New(), New)
     assert found == HostCompletionRecord(
@@ -914,6 +915,7 @@ def test_copy_host_completion_reads_pending_gate_fields() -> None:
         waiting=True,
         pending_gate_id="g-1",
         pending_notification_id="n-bob-1",
+        pending_gate_kind="question",
     )
 
 
@@ -928,10 +930,16 @@ def test_copy_host_completion_tolerates_older_sase_without_pending_fields() -> N
     assert found == HostCompletionRecord(verdict="settled")
     assert found.pending_gate_id is None
     assert found.pending_notification_id is None
+    assert found.pending_gate_kind is None
 
 
 def test_named_agent_waiting_sees_pending_question_json(tmp_path: Path) -> None:
-    from bob_sase.sase_api import PENDING_QUESTION_FILE, NamedAgentRecord
+    from bob_sase.sase_api import (
+        PENDING_GATE_FILE,
+        PENDING_QUESTION_FILE,
+        WAITING_FILE,
+        NamedAgentRecord,
+    )
 
     record = NamedAgentRecord(
         name="x",
@@ -941,8 +949,56 @@ def test_named_agent_waiting_sees_pending_question_json(tmp_path: Path) -> None:
         is_live=True,
     )
     assert record.waiting is False
-    (tmp_path / PENDING_QUESTION_FILE).write_text("{}", encoding="utf-8")
+    (tmp_path / WAITING_FILE).write_text("{}", encoding="utf-8")
     assert record.waiting is True
+    assert record.has_wait_marker is True
+    assert record.has_pending_gate is False
+    (tmp_path / WAITING_FILE).unlink()
+    (tmp_path / PENDING_QUESTION_FILE).write_text("{}", encoding="utf-8")
+    assert record.has_pending_question is True
+    assert record.has_pending_gate is True
+    (tmp_path / PENDING_QUESTION_FILE).unlink()
+    (tmp_path / PENDING_GATE_FILE).write_text("", encoding="utf-8")
+    assert record.has_pending_gate is True
+    assert record.has_wait_marker is False
+
+
+@pytest.mark.parametrize(
+    ("marker", "pending_gate"),
+    [
+        ("waiting.json", False),
+        ("pending_question.json", True),
+        (".sase_gate_pending", True),
+    ],
+)
+def test_sase_agents_lookup_separates_wait_and_human_markers(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    marker: str,
+    pending_gate: bool,
+) -> None:
+    import sase.agent.names._lookup_named as named
+
+    artifacts = tmp_path / marker.replace(".", "_")
+    artifacts.mkdir()
+    (artifacts / marker).write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        named,
+        "find_named_agent",
+        lambda name, **kwargs: SimpleNamespace(
+            name=name,
+            artifacts_dir=str(artifacts),
+            is_done=False,
+            outcome=None,
+        ),
+    )
+    monkeypatch.setattr("bob_sase.sase_api._process_alive", lambda artifacts: True)
+
+    lookup = SaseAgents().lookup("worker")
+    assert lookup.pending_gate is pending_gate
+    assert lookup.waiting is True
+    assert lookup.agent is not None
+    assert lookup.agent.has_wait_marker is (marker == "waiting.json")
 
 
 def test_sase_agents_lookup_includes_dead(

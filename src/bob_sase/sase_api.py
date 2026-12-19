@@ -1139,6 +1139,7 @@ class SaseLauncher:
 
 WAITING_FILE: Final = "waiting.json"
 PENDING_QUESTION_FILE: Final = "pending_question.json"
+PENDING_GATE_FILE: Final = ".sase_gate_pending"
 NOTIFY_SENDER: Final = "bob-dispatch"
 
 
@@ -1153,12 +1154,30 @@ class NamedAgentRecord:
     is_live: bool
 
     @property
-    def waiting(self) -> bool:
+    def has_wait_marker(self) -> bool:
         if self.artifacts_dir is None:
             return False
-        return (self.artifacts_dir / WAITING_FILE).is_file() or (
-            self.artifacts_dir / PENDING_QUESTION_FILE
-        ).is_file()
+        return (self.artifacts_dir / WAITING_FILE).is_file()
+
+    @property
+    def has_pending_question(self) -> bool:
+        if self.artifacts_dir is None:
+            return False
+        return (self.artifacts_dir / PENDING_QUESTION_FILE).is_file()
+
+    @property
+    def has_pending_gate(self) -> bool:
+        if self.artifacts_dir is None:
+            return False
+        return (
+            self.has_pending_question
+            or (self.artifacts_dir / PENDING_GATE_FILE).is_file()
+        )
+
+    @property
+    def waiting(self) -> bool:
+        """Legacy combined marker view used by unenforced dispatch callers."""
+        return self.has_wait_marker or self.has_pending_gate
 
 
 @dataclass(frozen=True)
@@ -1200,6 +1219,7 @@ class HostCompletionRecord:
     waiting: bool = False
     pending_gate_id: str | None = None
     pending_notification_id: str | None = None
+    pending_gate_kind: str | None = None
 
 
 class HostCompletionLookup(Protocol):
@@ -1234,6 +1254,7 @@ def _copy_host_completion(
         pending_notification_id=_optional_text(
             getattr(found, "pending_notification_id", None)
         ),
+        pending_gate_kind=_optional_text(getattr(found, "pending_gate_kind", None)),
     )
 
 
@@ -1498,7 +1519,7 @@ class SaseAgents:
         return AgentLookup(
             agent=record,
             live_count=1 if live else 0,
-            pending_gate=record.waiting,
+            pending_gate=record.has_pending_gate,
         )
 
 

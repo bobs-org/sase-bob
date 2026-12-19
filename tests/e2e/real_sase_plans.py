@@ -654,6 +654,7 @@ def _settle_plan_gate(
     gate_info: dict[str, Any],
     choice: str = "approve",
     input_data: dict[str, Any] | None = None,
+    creator_live: bool = True,
 ) -> dict[str, Any]:
     """Answer and settle a real PlanApproval / EpicApproval gate."""
     from sase.gate_turn.settlement import settle_gate_turn
@@ -661,7 +662,9 @@ def _settle_plan_gate(
 
     assert mixed.sase_root is not None
     bundle_path = Path(gate_info["bundle_path"])
-    with _in_cwd(mixed.sase_root):
+    spawned: list[dict[str, Any]] = []
+
+    def settle() -> tuple[Any, Any]:
         execution = execute_gate_selection(
             bundle_path,
             [choice],
@@ -672,11 +675,33 @@ def _settle_plan_gate(
             gate_info["record"],
             gate_state="answered",
             reason=f"e2e-{choice}",
-            creator_live=True,
+            creator_live=creator_live,
         )
+        return execution, settled
+
+    with _in_cwd(mixed.sase_root):
+        if creator_live:
+            execution, settled = settle()
+        else:
+            from unittest.mock import patch
+
+            import sase.agent.launcher as launcher
+            from sase.gate_turn import followup
+
+            from e2e.real_sase_research import _intercepted_spawn
+
+            with _intercepted_spawn(
+                projects_root_dir=mixed.sase_home / "projects"
+            ) as captured:
+                with patch.object(
+                    followup, "spawn_agent_subprocess", launcher.spawn_agent_subprocess
+                ):
+                    execution, settled = settle()
+                spawned.extend(captured)
     return {
         "response": dict(execution.response),
         "gate_state": settled.gate_state,
+        "spawned": spawned,
     }
 
 
@@ -865,8 +890,23 @@ def run_tale_delivery_scenario(
         raise AssertionError(f"expected Needs you (plan approval), got {gate_note!r}")
 
     # 2. Approve tale gate -> spawn successor `<bead_id>--code` running, no child epic.
-    settle_result = _settle_plan_gate(mixed, gate_info=gate_info, choice="approve")
+    settle_result = _settle_plan_gate(
+        mixed, gate_info=gate_info, choice="approve", creator_live=False
+    )
+    mixed.tick()
+    queued_after_answer = _note_snapshot(mixed, bead_id)
+    if queued_after_answer["state"] != "queued" or queued_after_answer["reason"]:
+        raise AssertionError(
+            "expected Queued after gate answer and before a successor appears, "
+            f"got {queued_after_answer!r}"
+        )
     coder_name = f"{bead_id}--code"
+    if settle_result["spawned"]:
+        spawned_name = settle_result["spawned"][0]["agent_name"]
+        if spawned_name != coder_name:
+            raise AssertionError(
+                f"expected intercepted coder {coder_name!r}, got {spawned_name!r}"
+            )
     coder_running = _materialize_turn(
         project_key=SASE_KEY,
         project_file=_sase_project_file(mixed),
@@ -982,6 +1022,7 @@ def run_tale_delivery_scenario(
             "gate_kind": gate_info["gate_kind"],
             "gate_note": gate_note,
             "settle_selected": settle_result["response"].get("selected_option_ids"),
+            "queued_after_answer": queued_after_answer,
             "running_note": running_note,
             "after_return_note": after_return_note,
             "unsealed_note": unsealed_note,
@@ -1028,25 +1069,17 @@ def run_plan_rejected_scenario(
         )
 
     _settle_plan_gate(mixed, gate_info=gate_info, choice="reject")
-    rejected_turn = _materialize_turn(
-        project_key=SASE_KEY,
-        project_file=_sase_project_file(mixed),
-        workspace_dir=mixed.sase_root,
-        agent_name=f"{bead_id}--plan",
-        workflow_name=bead_id,
-        agent_session=bead_id,
-        turn_kind="plan",
-        role_suffix="--plan",
-        agent_session_role="root",
-        timestamp=clock.next_ts(),
-        state="plan_rejected",
-    )
+    from sase.agent.host_completion import lookup as host_lookup
+
+    rejected_completion = host_lookup(bead_id)
     if (
-        rejected_turn["verdict"] != "failed"
-        or rejected_turn["outcome"] != "plan_rejected"
+        rejected_completion is None
+        or rejected_completion.verdict != "failed"
+        or rejected_completion.outcome != "plan_rejected"
     ):
         raise AssertionError(
-            f"expected host failed/plan_rejected, got {rejected_turn!r}"
+            "expected the settled gate itself to prove failed/plan_rejected, "
+            f"got {rejected_completion!r}"
         )
 
     mixed.tick()
@@ -1120,6 +1153,12 @@ def run_epic_delivery_scenario(
         choice="approve",
         input_data={"epic_launch_mode": "skip"},
     )
+    mixed.tick()
+    epic_answer_note = _note_snapshot(mixed, bead_id)
+    if epic_answer_note["state"] != "queued" or epic_answer_note["reason"]:
+        raise AssertionError(
+            f"expected Queued immediately after EpicApproval, got {epic_answer_note!r}"
+        )
     created = _create_child_epic_via_source(
         mixed,
         parent_bead=bead_id,
@@ -1131,6 +1170,49 @@ def run_epic_delivery_scenario(
     land_name = created["land_agent_name"]
     if land_name != f"{epic_id}.land":
         raise AssertionError(f"expected {epic_id}.land, got {land_name!r}")
+
+    # The child graph can arrive before any phase workspace or worker record.
+    mixed.tick()
+    child_sync_note = _note_snapshot(mixed, bead_id)
+    if (
+        child_sync_note["state"] != "queued"
+        or child_sync_note["progress"] != "Epic · 0/2"
+        or child_sync_note["reason"]
+    ):
+        raise AssertionError(
+            f"expected queued child progress before workers, got {child_sync_note!r}"
+        )
+
+    # Include an indexed monitor while child execution is still pending. This
+    # exercises the real host lookup monitor shape instead of relying only on
+    # epic_launch_mode=skip to represent post-approval startup.
+    monitor_name = f"{bead_id}--monitor"
+    monitor_turn = _materialize_turn(
+        project_key=SASE_KEY,
+        project_file=_sase_project_file(mixed),
+        workspace_dir=mixed.sase_root,
+        agent_name=monitor_name,
+        workflow_name=bead_id,
+        agent_session=bead_id,
+        turn_kind="monitor",
+        role_suffix="--monitor",
+        agent_session_role="monitor",
+        timestamp=clock.next_ts(),
+        state="waiting",
+        waiting_for=tuple(created["phase_ids"]),
+    )
+    if monitor_turn["latest_turn"] != monitor_name:
+        raise AssertionError(f"expected indexed monitor turn, got {monitor_turn!r}")
+    mixed.tick()
+    monitor_wait_note = _note_snapshot(mixed, bead_id)
+    if (
+        monitor_wait_note["state"] != "queued"
+        or monitor_wait_note["progress"] != "Epic · 0/2"
+    ):
+        raise AssertionError(
+            "expected monitor wait to preserve queued child progress, got "
+            f"{monitor_wait_note!r}"
+        )
 
     # 3. 0/2 with phase 1 running and land waiting -> Running (`Epic · 0/2`).
     p1_ts = clock.next_ts()
@@ -1347,6 +1429,10 @@ def run_epic_delivery_scenario(
             "phase_ids": [phase_1_id, phase_2_id],
             "land_name": land_name,
             "epic_gate_note": epic_gate_note,
+            "epic_answer_note": epic_answer_note,
+            "child_sync_note": child_sync_note,
+            "monitor_wait_note": monitor_wait_note,
+            "monitor_turn": monitor_turn,
             "progress_0": progress_0,
             "phase_gate_note": phase_gate_note,
             "progress_1": progress_1,

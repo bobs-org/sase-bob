@@ -450,7 +450,8 @@ runs). An unavailable lookup writes nothing, so a stale `observed_at` shows Chec
 | What harvest sees | Note | Ledger |
 | ----------------- | ---- | ------ |
 | live process | `running`, with host-attested facts | `launching` → `launched` if still unacked |
-| `waiting.json` or a pending worker gate | `needs_you` / `waiting` (note only) | unchanged |
+| `waiting.json` | `queued` (note only; waiting for a worker) | unchanged |
+| `pending_question.json` or `.sase_gate_pending` | `needs_you` / `waiting` (note only) | unchanged |
 | `done.json` with a return | `review` / `review_thin` / `declined` | same terminal state |
 | a finished run with no `done.json` | `failed` | `failed` |
 | `launching` with a submit and no ack, and neither a live process nor an `in_progress` bead | `held` / `launch unproven` | `launching` → `held`; nothing relaunches |
@@ -467,19 +468,23 @@ Host-attested facts come from `agent_meta.json` (`host`, `launched_at`, `model`)
 `bob_sase.enforcement.enabled`) map from `sase.agent.host_completion.lookup` plus the
 bead's return instead of `done.json`. In-flight rows stay 0 after the switch flips, so
 they keep the table above. When enforcement is on but this sase lacks `sase bead return`
-or `sase.agent.host_completion`, harvest writes nothing but `observed_at` (Checking).
+or `sase.agent.host_completion`, harvest writes nothing. A stale observation ages into
+Checking.
 
 | Host verdict | Bead | Note |
 | ------------ | ---- | ---- |
 | `running` | any | Running (with run facts) |
-| `needs_you` | any | Needs you |
+| `needs_you` | any | Needs you; plan gates say `plan approval`, questions and other gates say `waiting` |
+| `unknown` + `waiting=true` or `gate_answered` | any | Queued while the next worker or child becomes visible |
+| `unknown` + `plan_committed` | no closed-done bead and return | Declined · plan committed without coder |
+| `unknown` + `plan_committed` | closed-done bead and return | Queued until settled proof arrives |
 | `settled` | closed `done`, return with evidence | Review |
 | `settled` | closed `done`, return `no_evidence` | Review · thin (reason from `no_evidence`, inert, ≤ 60 characters) |
 | `settled` | return outcome `declined` | Declined · reason |
 | `settled` | not closed, or no return | Failed · ended without a return |
 | `finalizer_failed` | any | Failed · finalizer failed |
 | `failed` | any | Failed · run failed (or the host reason) |
-| `unknown`, or no lookup | any | Checking (write nothing but `observed_at`) |
+| bare `unknown`, unavailable lookup, or no session match and no current marker | any | Preserve the note; do not renew `observed_at` |
 
 Harvest writes the return's outcome, summary, verify, and evidence through
 `update -O dispatch` (summary and verify go under "Agent says" on the card). The false
@@ -530,12 +535,23 @@ closed `done` and a return moves to Review; rejection or a settled planner witho
 valid return moves to Failed.
 
 When the planner creates a child epic, harvest reports direct phase progress as
-`Epic · k/n`. A phase or land-agent gate maps to `Needs you`; active phase or land work
-maps to Running. A canceled or superseded epic, failed phase or land agent, or a
-completed epic whose land agent did not close the sponsoring `bob` bead with a return
-maps to Failed. Review requires a settled land-agent completion and the sponsoring
-bead closed `done` with its return recorded. Missing or unavailable host or bead facts
-remain Checking.
+`Epic · k/n`. The first visible child clears the parent approval, including when its
+workers have not appeared yet. Phase and land-agent questions map to `Needs you`; an
+answered gate, a waiting marker, or an open child with no verified worker maps to
+`Queued`. Verified live work maps to `Running`. When every phase is done and the land
+agent is waiting to settle them, the note stays `Running`. A later harvest records the
+next observation: harvest never answers a gate, launches a successor, or treats a wait
+as proof of execution.
+
+A canceled or superseded epic, failed phase or land agent, or a failed parent launch
+before any child execution takes over maps to Failed. A prior parent failure does not
+override a live or completed child. A completed child still needs its land agent to
+settle, and Review requires the sponsoring `bob` bead closed `done` with its return
+recorded. Missing host observations do not dismiss a current phase question. If the
+approval commits the plan without starting a coder, the selected behavior is
+`Declined · plan committed without coder`, with no failure alert and no change to the
+bead. A closed-done bead with a return instead waits in Queued until settled proof is
+available.
 
 ## Approved launch
 

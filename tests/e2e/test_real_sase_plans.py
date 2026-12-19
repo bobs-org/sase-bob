@@ -46,6 +46,8 @@ def test_real_plan_tale_delivery_requires_return_close_and_settled(
     assert report["gate_note"]["state"] == "needs_you"
     assert report["gate_note"]["reason"] == "plan approval"
     assert report["settle_selected"] == ["approve"]
+    assert report["queued_after_answer"]["state"] == "queued"
+    assert not report["queued_after_answer"]["reason"]
     assert report["running_note"]["state"] == "running"
     assert report["after_return_note"]["state"] == "running"
     assert report["unsealed_note"]["state"] != "review"
@@ -91,6 +93,12 @@ def test_real_plan_epic_progress_gates_and_opt_in_parent_closure(
     assert len(report["phase_ids"]) == 2
     assert report["epic_gate_note"]["state"] == "needs_you"
     assert report["epic_gate_note"]["reason"] == "plan approval"
+    assert report["epic_answer_note"]["state"] == "queued"
+    assert report["child_sync_note"]["state"] == "queued"
+    assert report["child_sync_note"]["progress"] == "Epic · 0/2"
+    assert report["monitor_turn"]["latest_turn"].endswith("--monitor")
+    assert report["monitor_wait_note"]["state"] == "queued"
+    assert report["monitor_wait_note"]["progress"] == "Epic · 0/2"
     assert report["progress_0"]["state"] == "running"
     assert report["progress_0"]["progress"] == "Epic · 0/2"
     assert report["phase_gate_note"]["state"] == "needs_you"
