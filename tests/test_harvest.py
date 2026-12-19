@@ -3127,3 +3127,73 @@ def test_direct_to_plan_escalation_survives_parent_closure(h: Harness) -> None:
     assert upgraded.mode == "plan"
     assert h.vault.note(req.bead_id) == ("running", "")
     assert h.vault.claims[req.bead_id]["progress"] == "Epic · 0/1"
+
+
+def test_cli_claimed_linker_completes_verified_report(h: Harness) -> None:
+    req, clan, lead = _launch_research(h, linker=True)
+    assert req.bead_id is not None
+    req = _stamp_attached(h, req, agent=lead, run="20261215170000", source="cli")
+    linker = f"{clan}.linker"
+    report = ResearchReportFacts(
+        artifact_id="cli001",
+        ref="file:explicit:cli001",
+        label="research:202612/cli-topic/cli-topic.md",
+        agent_name=linker,
+    )
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=HostCompletionRecord(verdict="settled", outcome="completed"),
+        linker_name=linker,
+        linker=HostCompletionRecord(verdict="settled", outcome="completed"),
+        canonical_report=report,
+    )
+    h.research_clan.seed_report(linker, report)
+    h.beads.get(req.bead_id).return_record = BeadReturnFacts(
+        outcome="done",
+        summary="Lead finished via CLI claim",
+        verify="Check canonical report",
+        evidence=("file:explicit:lead01",),
+    )
+    h.harvest()
+    assert h.beads.get(req.bead_id).status == "closed"
+    assert h.request(req.bead_id).state is S.REVIEW
+    assert h.request(req.bead_id).report_artifact == "file:explicit:cli001"
+
+
+def test_upgraded_plan_tracks_child_epic_after_worker_name_reused(
+    h: Harness, tmp_path: Path
+) -> None:
+    req = _enforced(h)
+    assert req.bead_id is not None
+    h.block["modes"] = {"plan": True}
+    orig_dir = tmp_path / "20261215170000"
+    orig_dir.mkdir()
+    (orig_dir / "agent_meta.json").write_text(json.dumps({"bead_id": req.bead_id}))
+    req = _stamp_attached(h, req, agent="1o3", run=orig_dir.name, source="macro")
+    h.agents.seed("1o3", artifacts_dir=orig_dir, is_done=True)
+    epic = _seed_plan_epic(h, req)
+    phase = _seed_plan_phase(h, req, epic)
+    h.host_completion.seed("1o3", "settled", outcome="completed")
+    h.host_completion.seed(phase.id, "running")
+    h.harvest()
+    assert h._req(req.request_id).mode == "plan"
+    assert h.vault.claims[req.bead_id]["progress"] == "Epic · 0/1"
+
+    # A later unrelated agent reuses short name "1o3" while the child epic finishes.
+    reused_dir = tmp_path / "20261215200000"
+    reused_dir.mkdir()
+    (reused_dir / "agent_meta.json").write_text(json.dumps({"name": "1o3"}))
+    h.agents.seed("1o3", artifacts_dir=reused_dir, is_live=True)
+    h.host_completion.seed("1o3", "failed", outcome="failed")
+
+    h.beads.get(phase.id).status = "closed"
+    h.beads.get(phase.id).resolution = "done"
+    h.beads.get(epic.id).status = "closed"
+    h.beads.get(epic.id).resolution = "done"
+    h.host_completion.seed(f"{epic.id}.land", "settled", outcome="completed")
+    h.beads.close_done(req.bead_id, return_record=DONE_RETURN)
+    h.harvest()
+    assert h._req(req.request_id).state is S.REVIEW
+    assert h.vault.note(req.bead_id) == ("review", "")
+    assert h.vault.claims[req.bead_id]["progress"] == "Epic · 1/1"

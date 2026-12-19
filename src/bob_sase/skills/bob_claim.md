@@ -46,7 +46,7 @@ claim resolves for the swarm).
 ## Claim, then follow the returned contract
 
 ```sh
-sase bob claim "<locator>" --mode auto --if-writer -f json
+sase bob claim "<locator>" --source skill --mode auto --if-writer -f json
 ```
 
 Read the structured result (`status`, `reason`, `bead_id`, `mode`,

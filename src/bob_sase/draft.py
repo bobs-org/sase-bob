@@ -572,10 +572,10 @@ def load_task_images(bob: ImageBob, request: AgentRequest) -> tuple[RequestImage
     return tuple(exported)
 
 
-def prepare_dispatch_mirror(
+def prepare_task_mirror(
     *,
     bob: ImageBob,
-    request: Request,
+    destination_key: str,
     line: AgentRequest,
     directory: Directory,
     config: BobSaseConfig,
@@ -594,11 +594,7 @@ def prepare_dispatch_mirror(
     projection = prepare_bead_projection(line.snapshot, images)
     if images:
         project = next(
-            (
-                item
-                for item in directory.projects()
-                if item.key == request.destination.key
-            ),
+            (item for item in directory.projects() if item.key == destination_key),
             None,
         )
         if project is None:
@@ -613,6 +609,26 @@ def prepare_dispatch_mirror(
         projection, visibility=visibility, uploader=uploader
     )
     return projection, prepared, uploader
+
+
+def prepare_dispatch_mirror(
+    *,
+    bob: ImageBob,
+    request: Request,
+    line: AgentRequest,
+    directory: Directory,
+    config: BobSaseConfig,
+    image_uploader: Any = None,
+) -> tuple[TaskProjection, PreparedMirror, Uploader]:
+    """Export and validate a ledger request's snapshot without uploading bytes."""
+    return prepare_task_mirror(
+        bob=bob,
+        destination_key=request.destination.key,
+        line=line,
+        directory=directory,
+        config=config,
+        image_uploader=image_uploader,
+    )
 
 
 def _research_delivery_instructions(*, research_linker: bool = False) -> list[str]:
@@ -1292,6 +1308,7 @@ __all__ = [
     "load_task_images",
     "prepare_bead_projection",
     "prepare_dispatch_mirror",
+    "prepare_task_mirror",
     "run_claim",
     "run_draft",
 ]

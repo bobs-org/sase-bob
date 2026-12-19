@@ -35,7 +35,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from bob_sase import fanout
 from bob_sase.bob_client import BobClient
@@ -45,9 +45,14 @@ from bob_sase.draft import (
     _plan_delivery_instructions,
     _research_delivery_instructions,
     bead_draft,
+    prepare_task_mirror,
 )
-from bob_sase.errors import BobCommandError, BobContractError
-from bob_sase.intake import Directory
+from bob_sase.errors import (
+    BobCommandError,
+    BobContractError,
+    BobImageUnavailableError,
+)
+from bob_sase.intake import DIRECT_MODE, Directory
 from bob_sase.launch import AGENT_META, LaunchFacts, host_slug, resolve_launch
 from bob_sase.launch_gate import CLOSED_LANES
 from bob_sase.ledger import (
@@ -64,12 +69,15 @@ from bob_sase.models import (
     AgentRequest,
     AnchorResult,
     BindResult,
+    RequestImage,
     UpdateResult,
     normalize_locator,
 )
 from bob_sase.prompt import return_instructions
 from bob_sase.sase_api import (
     Agents,
+    BeadDraft,
+    BeadRecord,
     Beads,
     SaseAgents,
     SaseApiError,
@@ -81,6 +89,10 @@ from bob_sase.scan import Refusal, Route, qualify_exposure, route_request
 from bob_sase.task_types import BOB_MODES, BOB_TASK_TYPE, mode_size
 from bob_sase.tick import default_directory
 from bob_sase.visibility import StoreVisibility, resolve_store_visibility
+
+if TYPE_CHECKING:
+    from bob_sase.draft import TaskProjection
+    from bob_sase.store import PreparedMirror, Uploader
 
 S = LedgerState
 
@@ -136,6 +148,12 @@ _PROJECT_KEY_RE: Final = re.compile(r"\bgh_[A-Za-z0-9_.-]+(?:__[A-Za-z0-9_.-]+)+
 
 class ClaimBob(Protocol):
     """The ``bob`` verbs :func:`claim_for_running_agent` calls."""
+
+    def image_export_available(self) -> bool: ...
+
+    def request_image(
+        self, locator: str, *, expect: str, index: int
+    ) -> RequestImage: ...
 
     def request_for_task(self, locator: str) -> AgentRequest: ...
 
@@ -286,6 +304,7 @@ def claim_for_running_agent(
     beads: Beads | None = None,
     agents: Agents | None = None,
     bind_bead: TurnBeadBinder | None = None,
+    image_uploader: object | None = None,
     clock: Clock | None = None,
     new_request_id: Callable[[], str] | None = None,
     wait_seconds: float = DEFAULT_LOCK_WAIT_SECONDS,
@@ -334,6 +353,7 @@ def claim_for_running_agent(
         )
 
     pre_anchored: _AnchorOutcome | None = None
+    pre_mirror: tuple[TaskProjection, PreparedMirror, Uploader] | None = None
     if not ledger_path(source_env).is_file():
         precheck = _inspect_ledger_state(
             ledger=None,
@@ -354,7 +374,25 @@ def claim_for_running_agent(
         )
         if isinstance(anchored_probe, ClaimResult):
             return anchored_probe
+        mirror_probe = _prepare_claim_mirror(
+            bob=bob_client,
+            line=replace(
+                anchored_probe.claim_line,
+                locator=anchored_probe.anchor,
+                block_id=anchored_probe.block_id,
+                digest=anchored_probe.claim_digest,
+            ),
+            target=target,
+            directory=dir_client,
+            config=cfg,
+            image_uploader=image_uploader,
+            worker_agent=target.worker_agent,
+            lead_agent=caller.lead_agent,
+        )
+        if isinstance(mirror_probe, ClaimResult):
+            return mirror_probe
         pre_anchored = anchored_probe
+        pre_mirror = mirror_probe
 
     beads_client = beads or SaseBeads()
     binder = bind_bead or bind_turn_bead
@@ -374,9 +412,12 @@ def claim_for_running_agent(
             config=cfg,
             env=source_env,
             bob=bob_client,
+            directory=dir_client,
             beads=beads_client,
             binder=binder,
+            image_uploader=image_uploader,
             pre_anchored=pre_anchored,
+            pre_mirror=pre_mirror,
         )
 
 
@@ -934,9 +975,12 @@ def _attach_with_lock(
     config: BobSaseConfig,
     env: Mapping[str, str],
     bob: ClaimBob,
+    directory: Directory,
     beads: Beads,
     binder: TurnBeadBinder,
+    image_uploader: object | None = None,
     pre_anchored: _AnchorOutcome | None = None,
+    pre_mirror: tuple[TaskProjection, PreparedMirror, Uploader] | None = None,
 ) -> ClaimResult:
     defer_pre_anchor = not line.block_id
     inspected = _inspect_ledger_state(
@@ -987,8 +1031,11 @@ def _attach_with_lock(
             config=config,
             env=env,
             bob=bob,
+            directory=directory,
             beads=beads,
             binder=binder,
+            image_uploader=image_uploader,
+            prepared_mirror=pre_mirror if anchored is pre_anchored else None,
         )
 
     anchored = pre_anchored or _anchor_and_verify(
@@ -1044,11 +1091,35 @@ def _attach_with_lock(
                 config=config,
                 env=env,
                 bob=bob,
+                directory=directory,
                 beads=beads,
                 binder=binder,
+                image_uploader=image_uploader,
+                prepared_mirror=pre_mirror if anchored is pre_anchored else None,
             )
         supersedes = reinspected.supersedes
         supersedes_stem = reinspected.supersedes_stem
+
+    mirror = pre_mirror if anchored is pre_anchored else None
+    if mirror is None:
+        checked_mirror = _prepare_claim_mirror(
+            bob=bob,
+            line=replace(
+                anchored.claim_line,
+                locator=anchored.anchor,
+                block_id=anchored.block_id,
+                digest=anchored.claim_digest,
+            ),
+            target=target,
+            directory=directory,
+            config=config,
+            image_uploader=image_uploader,
+            worker_agent=target.worker_agent,
+            lead_agent=caller.lead_agent,
+        )
+        if isinstance(checked_mirror, ClaimResult):
+            return checked_mirror
+        mirror = checked_mirror
 
     assert caller.facts.run is not None
     req = ledger.reserve_attached(
@@ -1076,8 +1147,11 @@ def _attach_with_lock(
         config=config,
         env=env,
         bob=bob,
+        directory=directory,
         beads=beads,
         binder=binder,
+        image_uploader=image_uploader,
+        prepared_mirror=mirror,
     )
 
 
@@ -1158,6 +1232,183 @@ def _anchor_and_verify(
     )
 
 
+def _prepare_claim_mirror(
+    *,
+    bob: ClaimBob,
+    line: AgentRequest,
+    target: _ResolvedTarget,
+    directory: Directory,
+    config: BobSaseConfig,
+    image_uploader: object | None = None,
+    bead_id: str | None = None,
+    request_id: str | None = None,
+    worker_agent: str | None = None,
+    lead_agent: str | None = None,
+) -> tuple[TaskProjection, PreparedMirror, Uploader] | ClaimResult:
+    from bob_sase.store import PERMANENT_REASONS, TRANSIENT_REASONS, StoreError
+
+    try:
+        return prepare_task_mirror(
+            bob=bob,
+            destination_key=target.route.destination.key,
+            line=line,
+            directory=directory,
+            config=config,
+            image_uploader=image_uploader,
+        )
+    except BobImageUnavailableError:
+        return ClaimResult(
+            status="refused",
+            reason="image_capability",
+            message="this bob cannot export task images",
+            hint="update bob-cli so `bob agents requests --help` lists --image-index",
+            bead_id=bead_id,
+            request_id=request_id,
+            mode=target.mode,
+            project=target.route.project.name,
+            visibility=target.store.visibility,
+            worker_agent=worker_agent,
+            lead_agent=lead_agent,
+        )
+    except BobCommandError as exc:
+        refusal = _bob_refusal_result(
+            exc,
+            mode=target.mode,
+            target=target,
+            bead_id=bead_id,
+            request_id=request_id,
+            worker_agent=worker_agent,
+            lead_agent=lead_agent,
+        )
+        if refusal is not None:
+            return refusal
+        raise
+    except StoreError as exc:
+        allowed = PERMANENT_REASONS | TRANSIENT_REASONS
+        reason = exc.reason if exc.reason in allowed else "image_refused"
+        return ClaimResult(
+            status="refused",
+            reason=reason,
+            message=str(exc),
+            bead_id=bead_id,
+            request_id=request_id,
+            mode=target.mode,
+            project=target.route.project.name,
+            visibility=target.store.visibility,
+            worker_agent=worker_agent,
+            lead_agent=lead_agent,
+        )
+
+
+def _draft_or_recover_claim_bead(
+    *,
+    ledger: Ledger,
+    req: Request,
+    draft: BeadDraft,
+    prepared: PreparedMirror,
+    uploader: Uploader,
+    directory: Directory,
+    target: _ResolvedTarget,
+    caller: _CallerContext,
+    beads: Beads,
+) -> str | ClaimResult:
+    from bob_sase.store import (
+        PERMANENT_REASONS,
+        TRANSIENT_REASONS,
+        StoreError,
+        beads_store_fresh,
+        preflight_lookup,
+        recovered_draft_matches,
+        upload_all,
+        verify_recovered,
+    )
+
+    def _refuse(reason: str, message: str) -> ClaimResult:
+        return ClaimResult(
+            status="refused",
+            reason=reason,
+            message=message,
+            request_id=req.request_id,
+            mode=req.mode,
+            project=target.route.project.name,
+            visibility=target.store.visibility,
+            worker_agent=target.worker_agent,
+            lead_agent=caller.lead_agent,
+        )
+
+    def _matches_generation(record: BeadRecord) -> bool:
+        if (
+            record.task_type != BOB_TASK_TYPE
+            or record.fields.get("request_digest") != req.digest12
+            or record.fields.get("mode", DIRECT_MODE) != req.mode
+            or record.fields.get("generation") != str(req.generation)
+        ):
+            return False
+        owner = ledger.request_for_bead(record.id)
+        return owner is None or owner.request_id == req.request_id
+
+    try:
+        matches = preflight_lookup(beads, req.destination.key, req.external_ref)
+        if matches:
+            if len(matches) != 1 or not _matches_generation(matches[0]):
+                return ClaimResult(
+                    status="conflict",
+                    reason="request_conflict",
+                    message="existing bead collides with this claim generation",
+                    request_id=req.request_id,
+                    mode=req.mode,
+                    project=target.route.project.name,
+                    visibility=target.store.visibility,
+                    worker_agent=target.worker_agent,
+                    lead_agent=caller.lead_agent,
+                )
+            adopted = matches[0]
+            if not recovered_draft_matches(draft, adopted):
+                return _refuse(
+                    "manifest_mismatch",
+                    "existing bead attachment manifest does not match this task",
+                )
+            if not verify_recovered(adopted, uploader=uploader):
+                return _refuse(
+                    "unpublished_bytes",
+                    "existing bead attachment bytes are missing from destination store",
+                )
+            return str(adopted.id)
+
+        if prepared.wires:
+            actual = beads_store_fresh(directory, target.route.project)
+            actual_vis = getattr(actual, "visibility", "unknown")
+            if actual_vis not in ("public", "private"):
+                raise StoreError("store_unknown", "destination visibility is unknown")
+            if actual_vis != prepared.visibility:
+                raise StoreError(
+                    "destination_changed",
+                    "destination visibility changed",
+                    transient=True,
+                )
+            upload_all(prepared, uploader=uploader)
+
+        found = beads.draft(req.destination.key, req.external_ref, draft)
+        bead_id = _drafted_bead_id(req, found)
+        if found.matches:
+            match = next((item for item in found.matches if item.id == bead_id), None)
+            if match is None or not recovered_draft_matches(draft, match):
+                return _refuse(
+                    "manifest_mismatch",
+                    "recovered bead attachment manifest does not match this task",
+                )
+            if not verify_recovered(match, uploader=uploader):
+                return _refuse(
+                    "unpublished_bytes",
+                    "recovered bead attachment bytes are missing from the store",
+                )
+        return bead_id
+    except StoreError as exc:
+        allowed = PERMANENT_REASONS | TRANSIENT_REASONS
+        reason = exc.reason if exc.reason in allowed else "image_refused"
+        return _refuse(reason, str(exc))
+
+
 def _drive_attach_pipeline(
     *,
     ledger: Ledger,
@@ -1170,22 +1421,60 @@ def _drive_attach_pipeline(
     config: BobSaseConfig,
     env: Mapping[str, str],
     bob: ClaimBob,
+    directory: Directory,
     beads: Beads,
     binder: TurnBeadBinder,
+    image_uploader: object | None = None,
+    prepared_mirror: tuple[TaskProjection, PreparedMirror, Uploader] | None = None,
 ) -> ClaimResult:
     enforced = config.enforcement.enabled
     use_linker = req.mode == "research" and config.research.linker
 
     if req.state is S.RESERVED:
-        draft = bead_draft(
+        mirror = prepared_mirror
+        if mirror is None:
+            checked_mirror = _prepare_claim_mirror(
+                bob=bob,
+                line=replace(claim_line, locator=req.anchor, digest=claim_digest),
+                target=target,
+                directory=directory,
+                config=config,
+                image_uploader=image_uploader,
+                request_id=req.request_id,
+                worker_agent=target.worker_agent,
+                lead_agent=caller.lead_agent,
+            )
+            if isinstance(checked_mirror, ClaimResult):
+                return checked_mirror
+            mirror = checked_mirror
+        projection, prepared, uploader = mirror
+        base_draft = bead_draft(
             req,
             claim_line,
             enforced=enforced,
             research_linker=use_linker,
             derives_from=supersedes_stem,
+            projection=projection,
         )
-        found = beads.draft(req.destination.key, req.external_ref, draft)
-        bead_id = _drafted_bead_id(req, found)
+        draft = replace(
+            base_draft,
+            initial_note=prepared.draft.initial_note,
+            attachments=prepared.draft.attachments,
+        )
+        drafted = _draft_or_recover_claim_bead(
+            ledger=ledger,
+            req=req,
+            draft=draft,
+            prepared=prepared,
+            uploader=uploader,
+            directory=directory,
+            target=target,
+            caller=caller,
+            beads=beads,
+        )
+        if isinstance(drafted, ClaimResult):
+            return drafted
+        bead_id = drafted
         req = ledger.transition(
             req.request_id,
             expect=S.RESERVED,

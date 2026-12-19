@@ -90,6 +90,7 @@ def bind_step(
     beads: Any | None = None,
     agents: Any | None = None,
     bind_bead: Any | None = None,
+    image_uploader: Any | None = None,
 ) -> dict[str, Any]:
     """Bind the launching agent to ``locator`` and build the prompt part.
 
@@ -111,6 +112,7 @@ def bind_step(
             beads=beads,
             agents=agents,
             bind_bead=bind_bead,
+            image_uploader=image_uploader,
         ),
         lambda exc: _bind_crash(locator, source, exc),
         minimal={
@@ -141,6 +143,7 @@ def _bind(
     beads: Any | None = None,
     agents: Any | None = None,
     bind_bead: Any | None = None,
+    image_uploader: Any | None = None,
 ) -> dict[str, Any]:
     facts = resolve_launch(env)
     vault = vault_dir(env)
@@ -167,6 +170,7 @@ def _bind(
             beads=beads,
             agents=agents,
             bind_bead=bind_bead,
+            image_uploader=image_uploader,
         )
 
     client = client or _client(env)
@@ -255,6 +259,7 @@ def _bind_via_claim(
     beads: Any | None = None,
     agents: Any | None = None,
     bind_bead: Any | None = None,
+    image_uploader: Any | None = None,
 ) -> dict[str, Any]:
     """Route a ``#bob`` bind through ``claim_for_running_agent``.
 
@@ -287,6 +292,7 @@ def _bind_via_claim(
             beads=beads,
             agents=agents,
             bind_bead=bind_bead,
+            image_uploader=image_uploader,
         )
     except Exception as exc:
         crashed = _Problem("internal_error", f"sase-bob error: {exc}")

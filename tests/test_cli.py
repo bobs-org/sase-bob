@@ -942,3 +942,35 @@ def test_claim_cli_dry_run_end_to_end_with_fake_bob_and_sase(
     assert data["project"] == "bob-cli"
     assert data["visibility"] == "private"
     assert "Fix images from Google Keep!" not in json.dumps(data)
+
+
+def test_claim_cli_source_flag_and_skill_document(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import bob_sase.commands as commands
+    from bob_sase.claim import ClaimResult
+
+    seen: list[str] = []
+
+    def fake_claim(locator: str, **kwargs: Any) -> ClaimResult:
+        seen.append(str(kwargs["source"]))
+        return ClaimResult(status="dry_run", reason="would_attach")
+
+    monkeypatch.setattr(commands, "claim_for_running_agent", fake_claim)
+    code_default, _ = _json(capsys, "claim", "bob.md#^t1", "--dry-run")
+    code_skill, _ = _json(
+        capsys, "claim", "bob.md#^t1", "--source", "skill", "--dry-run"
+    )
+    assert code_default == 0 and code_skill == 0
+    assert seen == ["cli", "skill"]
+
+    skill_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "bob_sase"
+        / "skills"
+        / "bob_claim.md"
+    )
+    skill_text = skill_path.read_text(encoding="utf-8")
+    assert "--source skill" in skill_text

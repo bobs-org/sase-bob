@@ -299,10 +299,17 @@ class Harvest:
                 if self._privacy_leak(request, bead):
                     self._trip(TRIP_PRIVACY)
                     return
-                # A recycled name with a different run/bead is not this
-                # generation: leave the old observation untouched instead of
-                # renewing observed_at via Checking.
-                return
+                if request.mode != "plan":
+                    # A recycled name with a different run/bead is not this
+                    # generation: leave the old observation untouched instead of
+                    # renewing observed_at via Checking.
+                    return
+                # An upgraded plan generation may already own a child epic
+                # whose phases and land agent are independent of the original
+                # short worker name. Drop the mismatched worker lookup so
+                # _map_plan only tracks the child epic and never trusts the
+                # unrelated worker.
+                lookup = AgentLookup()
 
         if lookup.live_count > 1 or self._duplicate_beads(request):
             self._trip(TRIP_DUPLICATE)
@@ -838,19 +845,26 @@ class Harvest:
         ):
             return
 
-        if request.worker_run is not None and not _agent_matches_generation(
+        worker_matched = request.worker_run is None or _agent_matches_generation(
             request, lookup.agent
-        ):
-            return
+        )
+        from_direct_upgrade = issue_rows is not None
         if issue_rows is None:
             issue_rows = self._issue_tree(request)
             if issue_rows is None:
                 return
-            completion = self._host().lookup(_worker_agent_for(request))
-        else:
-            # A direct upgrade already read both, including a possible miss.
-            completion = parent_completion
         child_epic = _child_plan(issue_rows, request.bead_id)
+        if not worker_matched and child_epic is None:
+            return
+        if from_direct_upgrade:
+            # A direct upgrade already read both, including a possible miss.
+            completion = parent_completion if worker_matched else None
+        else:
+            completion = (
+                self._host().lookup(_worker_agent_for(request))
+                if worker_matched
+                else None
+            )
 
         if child_epic is None:
             if _stopped_cancellation(request, lookup, bead, completion):
@@ -1429,7 +1443,7 @@ class Harvest:
         ``None`` means this tick already wrote Checking and should return.
         """
         if (
-            request.claim_source == "skill"
+            request.claim_source in {"skill", "cli"}
             and use_linker
             and request.bead_id is not None
             and publisher is not None

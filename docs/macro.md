@@ -1,12 +1,18 @@
 # The `#bob(<locator>)` macro
 
 Put `#bob(...)` in any SASE prompt (a TUI launch, `sase run`, or a research swarm) to
-hand that agent a Bob task. The macro names the agent on the task's own line, quotes the
-task into the prompt, and records the agent's return on its agent note.
+hand that agent a Bob task. On the writer host (with `bob_sase.enforcement.enabled`),
+the macro attaches the running worker through the guarded `sase bob claim` engine
+(`origin: dispatch`), creating a `bob` bead, an interactive Agent Card, and enforced
+`sase bead return` delivery; off-writer it degrades fail-open to an Epic 1
+`origin: bind` note and records the agent's `bob-return` block in post-steps. When a
+user explicitly assigns one anchored Bob task in prose without `#bob(...)`, root agents
+can fall back to the bundled `/bob_claim` skill (`src/bob_sase/skills/bob_claim.md`).
 
 ```text
 #bob(bob:gkeep-images) Fix this, and keep the old path working.
 #bob:`[[bob#^gkeep-images]]` Fix this.
+#bob(bob:gkeep-images, mode=plan) Plan this carefully.
 ```
 
 The workflow ships as `src/bob_sase/macros/bob.yml` through the `sase_macros` entry
@@ -32,25 +38,41 @@ checks these forms against the installed sase's own parser.
 
 ## What happens
 
-1. **`bind` (pre-step, hidden).** sase-bob reads the task with
-   `bob agents requests --task <locator>`, then runs
-   `bob agents bind --task <locator> --agent <name> --expect <digest> --run <key>
-   [--model M] [--project P]`. If bob answers `digest_mismatch` (the task line just
-   changed), it re-reads the task and retries once.
+1. **`bind` (pre-step, hidden).** When `bob_sase.enforcement.enabled` is true,
+   `bind_step` routes through `claim_for_running_agent(..., source="macro", mode=mode)`:
+   - On the writer host, the engine verifies caller identity, same-project routing, and
+     privacy, mirrors task notes and validated images onto one `bob` bead assigned
+     `in_progress`, writes an `origin: dispatch` Agent Note in state `running`, stamps
+     `agent_meta.json["bead_id"]` for the owning worker, and returns
+     `origin: "dispatch"` plus enforced delivery instructions. In a `#research_swarm`,
+     the first researcher (e.g. `.cdx`) attaches the task early on behalf of `.final`
+     so the Obsidian chip flips to `● Running` immediately, while `.final` and
+     `.linker` receive their turn-bead bindings and mode-specific delivery instructions
+     on replay.
+   - Off-writer (`not_writer`), `bind_step` journals a warning and degrades fail-open
+     to the Epic 1 `origin: bind` path (`bob agents bind --task <locator> --agent <name>
+     --expect <digest> --run <key> [--model M] [--project P]`, retrying once on
+     `digest_mismatch`).
+   - Any other claim refusal or conflict logs to the macro journal and falls back to an
+     unbound quoted-task prompt without blocking launch or overwriting foreign links.
 2. **`task` (prompt part).** The macro reference becomes a `### Bob task` section: the
    vault rules, then the task snapshot (title, numbered requirements, stamped notes,
-   absolute image paths) quoted inside one fenced `text` block, then the return-block
-   instructions.
+   absolute image paths) quoted inside one fenced `text` block, followed by either the
+   enforced `<bead_id>` delivery instructions (`origin: dispatch`) or the `bob-return`
+   instructions (`origin: bind`).
 3. **The agent runs.** sase-bob never reruns the model to get a result.
-4. **`record` (post-step, hidden; only when bound).** sase-bob reads the last
-   `bob-return` block from the response and runs
-   `bob agents update --agent <stem> --run <key> --state … [--outcome …] [--summary …]
-   [--verify …] [--evidence-json @file] [--event …]`.
-5. **`failure` (finally step, hidden; only when bound).** When the run ends without a
-   response (agent failure, rejected review), sase-bob marks the note `failed` with the
-   event `run ended without a return`. After a normal return it does nothing. A run
-   suspended on a staged review (`workflow_state.json` status `waiting_hitl`) has not
-   failed, so it is left alone.
+4. **`record` (post-step, hidden; only when `bound` and `origin != 'dispatch'`).**
+   For `origin: bind` runs, sase-bob reads the last `bob-return` block from the response
+   and runs `bob agents update --agent <stem> --run <key> --state … [--outcome …]
+   [--summary …] [--verify …] [--evidence-json @file] [--event …]`. For
+   `origin: dispatch` runs, `bob_dispatch` harvest owns the Agent Note and the post-step
+   is skipped (and is a defensive no-op if called directly).
+5. **`failure` (finally step, hidden; only when `bound` and `origin != 'dispatch'`).**
+   For `origin: bind` runs that end without a response (agent failure, rejected review),
+   sase-bob marks the note `failed` with the event `run ended without a return`. After a
+   normal return or on `origin: dispatch` runs it does nothing. A run suspended on a
+   staged review (`workflow_state.json` status `waiting_hitl`) has not failed, so it is
+   left alone.
 
    The event carries no error summary, because SASE gives a `finally` step none. The
    step sees the macro's own context (its input and the `bind` output) and sase's

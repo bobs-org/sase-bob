@@ -132,6 +132,7 @@ class ClaimHarness:
         dry_run: bool = False,
         env: dict[str, str] | None = None,
         bind_bead: Any = None,
+        image_uploader: Any = None,
     ) -> ClaimResult:
         return claim_for_running_agent(
             locator,
@@ -145,6 +146,7 @@ class ClaimHarness:
             beads=self.beads,
             agents=self.agents,
             bind_bead=self.bind if bind_bead is None else bind_bead,
+            image_uploader=image_uploader,
             clock=self.clock,
             new_request_id=self.next_request_id,
             wait_seconds=0.0,
@@ -559,12 +561,13 @@ def test_direct_attach_full_lifecycle_and_idempotent_replay(
         assert req.enforced is True
         assert ledger.budget_used(new_york_day(NOON)) == 0
 
-    # Bead state: sanitized, in_progress, assigned to worker-1.
+    # Bead state: sanitized (links stripped, cleaned notes preserved), in_progress.
     bead = h.beads.get("bob-cli-1")
     assert bead.status == "in_progress"
     assert bead.assignee == "worker-1"
-    assert "SECRET_NOTE_TEXT" not in bead.description
+    assert "Notes:\n- SECRET_NOTE_TEXT" in bead.description
     assert "Private Note" not in bead.description
+    assert "img/a.png" not in bead.description
     assert "step 1" in bead.description
 
     # Vault state: anchored, linked, tag consumed, running chip with host/model/stamps.
@@ -1209,3 +1212,94 @@ def test_claim_edge_cases_readonly_corruption_and_post_anchor_resumes(
     h.vault.request_for_task = boom  # type: ignore[method-assign]
     with pytest.raises(BobCommandError):
         h.claim("bob.md#^t3", env=env_d)
+
+
+def test_claim_mirrors_task_notes_and_images_and_recovers_safely(
+    h: ClaimHarness,
+) -> None:
+    from bob_sase.store import MemoryUploader
+
+    uploader = MemoryUploader()
+    task = tagged("Mirror notes and screenshot", block_id="img1")
+    task.notes = [
+        {"depth": 1, "text": "See ![[img/secret-path.png]] and [[private-note]]"},
+        {"depth": 2, "text": "Keep nested detail", "stamp": "2026-12-19"},
+    ]
+    task.images = ["img/secret-path.png"]
+    h.vault.add("bob.md", task)
+
+    # Simulate crash right after bead create so retry exercises preflight recovery.
+    h.beads.crash_after_create = True
+    with pytest.raises(SaseApiError):
+        h.claim("bob.md#^img1", image_uploader=uploader)
+    assert uploader.uploads == 1
+
+    res = h.claim("bob.md#^img1", image_uploader=uploader)
+    assert res.status == "attached" and res.bead_id == "bob-cli-1"
+    # Content-addressed recovery did not upload a second time or create a second bead.
+    assert uploader.uploads == 1
+    assert len(h.beads.all()) == 1
+    bead = h.beads.get("bob-cli-1")
+    assert "Notes:" in bead.description
+    assert "image-1.png" in bead.description
+    assert "Keep nested detail" in bead.description
+    assert "secret-path.png" not in bead.description
+    assert "private-note" not in bead.description
+    assert "@attachment:image-1.png" in bead.initial_note
+    assert len(bead.attachments) == 1
+    assert bead.attachments[0]["name"] == "image-1.png"
+    assert bead.attachments[0]["visibility"] == "private"
+
+
+def test_claim_image_refusals_leave_zero_mutations(h: ClaimHarness) -> None:
+    from bob_sase.store import MemoryUploader
+
+    # 1. Older bob without --image-index refuses before creating ledger/bead.
+    t1 = tagged("Needs image export", block_id="ic1")
+    t1.images = ["img/one.png"]
+    h.vault.add("bob.md", t1)
+    h.vault.image_export = False
+    cap_res = h.claim("bob.md#^ic1", image_uploader=MemoryUploader())
+    assert cap_res.status == "refused" and cap_res.reason == "image_capability"
+    assert h.beads.creates() == 0
+    assert not ledger_path(h.env).exists()
+
+    # 2. Digest mismatch during image export refuses as conflict with zero ledger rows.
+    h.vault.image_export = True
+    h.vault.fail_next["requests_image"] = "digest_mismatch"
+    orig_req_img = h.vault.request_image
+
+    def _stale_image(locator: str, *, expect: str, index: int) -> Any:
+        raise h.vault._error("requests", "digest_mismatch", "stale")
+
+    h.vault.request_image = _stale_image  # type: ignore[method-assign]
+    stale_res = h.claim("bob.md#^ic1", image_uploader=MemoryUploader())
+    assert stale_res.status == "conflict" and stale_res.reason == "digest_mismatch"
+    assert h.beads.creates() == 0
+    assert not ledger_path(h.env).exists()
+    h.vault.request_image = orig_req_img  # type: ignore[method-assign]
+
+    # 3. Upload verification failure refuses as unpublished_bytes before claiming vault.
+    bad_uploader = MemoryUploader(fail_verify=True)
+    unpub_res = h.claim("bob.md#^ic1", image_uploader=bad_uploader)
+    assert unpub_res.status == "refused" and unpub_res.reason == "unpublished_bytes"
+    assert h.beads.creates() == 0
+    assert h.vault.claims == {}
+
+    # 4. Recovery with mismatched existing manifest refuses as manifest_mismatch.
+    t2 = tagged("Mismatched recovery", block_id="ic2")
+    t2.images = ["img/two.png"]
+    h.vault.add("bob.md", t2)
+    art2 = h.root / "artifacts" / "w-mm"
+    art2.mkdir(parents=True)
+    (art2 / "agent_meta.json").write_text('{"name": "w-mm"}')
+    h.agents.seed("w-mm", artifacts_dir=art2, is_live=True)
+    env2 = {**h.env, "SASE_AGENT_NAME": "w-mm", "SASE_ARTIFACTS_DIR": str(art2)}
+    uploader2 = MemoryUploader()
+    h.beads.crash_after_create = True
+    with pytest.raises(SaseApiError):
+        h.claim("bob.md#^ic2", env=env2, image_uploader=uploader2)
+    h.beads.get("bob-cli-1").attachments[0]["sha256"] = "0" * 64
+    mm_res = h.claim("bob.md#^ic2", env=env2, image_uploader=uploader2)
+    assert mm_res.status == "refused" and mm_res.reason == "manifest_mismatch"
+    assert "bob-cli-1" not in h.vault.claims

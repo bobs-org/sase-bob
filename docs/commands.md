@@ -1,4 +1,4 @@
-# `sase bob bind`, `refresh`, `preview`, `area-check`, `scan`, and `dispatch`
+# `sase bob bind`, `claim`, `refresh`, `preview`, `area-check`, `scan`, and `dispatch`
 
 Commands that work alongside the [`#bob` macro](macro.md) and the
 [`#agent` dispatch loop](dispatch.md):
@@ -6,6 +6,7 @@ Commands that work alongside the [`#bob` macro](macro.md) and the
 | Command                        | What it does                                                         | Writes (through bob)        |
 | ------------------------------ | -------------------------------------------------------------------- | --------------------------- |
 | `sase bob bind <loc> <agent>`  | Binds an agent that already launched to a Bob task                   | the task line + agent note  |
+| `sase bob claim <loc>`         | Attaches the running root agent through the guarded dispatch engine  | task line + `bob` bead + note |
 | `sase bob refresh [<agent>…]`  | Records the end of agents that never reported back                   | agent notes only            |
 | `sase bob preview --task …`    | Previews one task's route, privacy, and mode eligibility             | visibility cache only       |
 | `sase bob area-check <area>…`  | Verifies life-area stores and synthetic private routing              | visibility cache only       |
@@ -88,6 +89,43 @@ update.
 `started_at`), `bind` (`changed`, `task`, `stem`, `path`, `link`, `replaced`,
 `lane_before`, `lane`, `lane_raised`, `block_id`, `block_id_minted`, `work_log`), and
 `record` (`state`, `state_before`, `event`, `changed`, or `null` while running).
+
+## `sase bob claim <locator> [--mode auto|direct|plan|research] [--source cli|skill] [--dry-run] [--if-writer] [-f json]`
+
+Attach an already-running root SASE worker to a Bob task through the same guarded
+dispatch engine used by `#bob(<locator>)` on the writer host — drafting one `bob` bead
+assigned `in_progress` to the live worker, binding an `origin: dispatch` Agent Note,
+stamping `agent_meta.json["bead_id"]`, and flipping the note to `running` without
+scheduling a second worker or debiting `daily_cap`.
+
+```bash
+sase bob claim bob:gkeep-images --mode auto --if-writer -f json
+sase bob claim '[[bob#^gkeep-images]]' --dry-run
+```
+
+1. **Caller checks:** requires a live local root SASE agent (`SASE_AGENT_NAME` +
+   `SASE_ARTIFACTS_DIR/agent_meta.json`), refuses native subagent helpers
+   (`SASE_NATIVE_HELPER`) and conflicting bead bindings, and skips non-lead
+   `#research_swarm` members cleanly when `--source skill` is set (used by the
+   `/bob_claim` fallback skill).
+2. **Task, route & privacy checks:** refuses closed lanes, `^prj`, Gmail, recurring,
+   and blocked tasks (permitting `[?]` tasks blocked only by `date` or `priority`),
+   verifies `route.project.key == LaunchFacts.project_key` (never comparing display
+   names), and enforces `store_unknown`, `private_source`, and `public_store` while
+   bypassing `dispatch_ok`, `dispatch.enabled`, `daily_cap`, and `unreviewed_hold`.
+3. **Writer-pin, notes/image mirroring & atomic attach:** verifies `agents.writer` via
+   `bob agents anchor` before mutating the ledger or bead store (`not_writer` returns
+   `status: "skipped"`, exit 0 with `--if-writer` and exit 2 otherwise), mirrors
+   cleaned task notes and validated task images onto the drafted `bob` bead, binds
+   without blind digest-refresh retries (exit 3 on `digest_mismatch`), and replays
+   idempotently (`status: "already_attached"`) from the same live worker.
+4. **`--dry-run`:** read-only preview that never calls `bob agents anchor`, acquires no
+   ledger writer lock, and writes nothing.
+
+**Exit codes:** `0` on `attached`, `already_attached`, `dry_run`, or `skipped` with
+`--if-writer`; `3` on `digest_mismatch`; `2` on `skipped` (without `--if-writer`),
+`conflict`, or `refused`; `1` on host errors. JSON output never includes raw vault
+task text or canonical project keys.
 
 ## `sase bob refresh [<agent>…] [-f json]`
 

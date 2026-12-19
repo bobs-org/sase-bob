@@ -105,6 +105,12 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
         help="claim mode (default: auto)",
     )
     claim.add_argument(
+        "--source",
+        choices=("cli", "skill"),
+        default="cli",
+        help="claim caller surface (default: cli; /bob_claim passes skill)",
+    )
+    claim.add_argument(
         "--dry-run",
         action="store_true",
         help="preview safety and conflict checks without mutating anything",
@@ -367,6 +373,7 @@ def _run_bridge(
             mode=args.mode,
             dry_run=args.dry_run,
             if_writer=args.if_writer,
+            source=args.source,
             fmt=fmt,
             config=config,
             out=out,
