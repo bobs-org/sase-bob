@@ -445,3 +445,72 @@ def test_installed_axe_accepts_the_routine(tmp_path: Path) -> None:
         "interval": 60,
         "jobs": [["dispatch_tick", "bob-sase-dispatch-tick", False]],
     }
+
+
+@pytest.mark.parametrize("authority", ["gate", "approved"])
+def test_full_tick_ignores_interrupted_attaches(authority: str) -> None:
+    from bob_sase.launch_gate import LaunchDesk
+    from bob_sase.ledger import LedgerState as S
+    from bob_sase.sase_api import FakeAdmission
+    from bob_sase.scan import Destination
+
+    vault, beads = FakeVault(), FakeBeads()
+    gates, launcher = FakeGates(), FakeLauncher()
+    admission = FakeAdmission(enabled=authority == "approved")
+    _tick(vault, _config())  # Empty first-enable baseline.
+    with _ledger() as ledger:
+        ledger.set_meta("launch_authority", authority)
+        for state in (S.RESERVED, S.DRAFTED, S.CLAIMED, S.HELD, S.LAUNCHING):
+            task = tagged(f"Edited {state}", block_id=state.value)
+            vault.add("bob.md", task)
+            req = ledger.reserve_attached(
+                anchor=vault.locator("bob.md", task),
+                block_id=state.value,
+                residence="bob.md",
+                intent_digest="old-intent",
+                destination=Destination("gh_bobs-org__bob-cli", "bob-cli"),
+                visibility="private",
+                worker_agent=f"agent-{state}",
+                worker_run="20261215170000",
+                claim_source="skill",
+            ).request
+            if state is S.RESERVED:
+                continue
+            ledger.transition(
+                req.request_id,
+                expect=S.RESERVED,
+                to=S.DRAFTED,
+                bead_id=f"bob-{state}",
+                enforced=True,
+            )
+            if state is S.DRAFTED:
+                continue
+            claimed = ledger.transition(req.request_id, expect=S.DRAFTED, to=S.CLAIMED)
+            assert not LaunchDesk._grant_eligible(claimed)
+            # Even a stale hold or launch approval cannot authorize a second worker.
+            if state is S.HELD:
+                ledger.transition(
+                    req.request_id, expect=S.CLAIMED, to=S.HELD, reason="paused"
+                )
+            if state is S.LAUNCHING:
+                ledger.transition(
+                    req.request_id,
+                    expect=S.CLAIMED,
+                    to=S.GATED,
+                    gate_request_id="stale",
+                )
+                ledger.transition(req.request_id, expect=S.GATED, to=S.LAUNCHING)
+        initial = ledger.requests()
+    vault.calls.clear()
+    for expected in ("no_op", "ok"):  # Settle each line on its second sighting.
+        result = _tick(
+            vault, _config(), beads, admission, gates=gates, launcher=launcher
+        )
+        assert result.outcome == expected
+        assert result.counts.get("deferred", 0) == 0
+    with _ledger() as ledger:
+        assert ledger.requests() == initial
+        assert ledger.budget_used(NOON.date()) == 0
+    assert not beads.calls and not beads.ops
+    assert not gates.creates and not launcher.submits and not admission.grants
+    assert vault.writes() == []

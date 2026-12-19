@@ -372,6 +372,14 @@ class LaunchDesk:
     # The tick stage
     # ------------------------------------------------------------------ #
 
+    def _intake_requests(self, *states: LedgerState) -> Iterable[Request]:
+        """Attached workers own their notes and beads, even across a crash."""
+        return (
+            request
+            for request in self.ledger.requests(*states)
+            if request.claim_source == "intake"
+        )
+
     def run_stage(self) -> Counter[str]:
         """One tick's pass; raises :class:`NotWriterError` on bob's pin."""
         from bob_sase.enforcement import detect_mode_capabilities
@@ -406,15 +414,15 @@ class LaunchDesk:
                 self._stage_new()
                 self._repair_gated()
         self._cleanup_gates()
-        self._follow_through(self.ledger.requests(S.DROPPED, S.REVOKED))
-        self._sync_notes(self.ledger.requests())
+        self._follow_through(self._intake_requests(S.DROPPED, S.REVOKED))
+        self._sync_notes(self._intake_requests())
         return self.counts
 
     def _revoke_due(self) -> None:
         dispatch = self.config.dispatch
         overdue = timedelta(hours=dispatch.held_revoke_hours)
         now = self.ledger.now()
-        for request in self.ledger.requests(S.GATED, S.HELD):
+        for request in self._intake_requests(S.GATED, S.HELD):
             held_long = (
                 request.state is S.HELD
                 and request.held_since is not None
@@ -439,7 +447,7 @@ class LaunchDesk:
             return
         pending = [
             request
-            for request in self.ledger.requests()
+            for request in self._intake_requests()
             if request.grant_backed and not request.is_terminal
         ]
         if not pending:
@@ -511,14 +519,14 @@ class LaunchDesk:
     def _grant_claimed(self) -> None:
         """Grant eligible claimed generations; never create a gate or submit."""
         self._resume_grantable_holds()
-        for request in self.ledger.requests(S.CLAIMED):
+        for request in self._intake_requests(S.CLAIMED):
             if not self._note_dropped(request) and self._grant_eligible(request):
                 self._grant_one(request)
 
     def _resume_grantable_holds(self) -> None:
         """Retry a pause or backlog hold without requiring a new tag."""
         transient = {PAUSED, REVIEW_BACKLOG, DAILY_CAP, AUTHORITY, NOT_WRITER}
-        for request in self.ledger.requests(S.HELD):
+        for request in self._intake_requests(S.HELD):
             if request.held_from is not S.CLAIMED:
                 continue
             if request.grant_state in GRANT_STATES:
@@ -535,7 +543,11 @@ class LaunchDesk:
 
     @staticmethod
     def _grant_eligible(request: Request) -> bool:
-        if request.state is not S.CLAIMED or request.bead_id is None:
+        if (
+            request.claim_source != "intake"
+            or request.state is not S.CLAIMED
+            or request.bead_id is None
+        ):
             return False
         if request.launch_submitted_at is not None:
             return False
@@ -600,7 +612,7 @@ class LaunchDesk:
         """Start approved launches, at most ``tick_launch_cap`` this tick."""
         cap = self.config.dispatch.tick_launch_cap
         started = 0
-        for request in self.ledger.requests(S.LAUNCHING):
+        for request in self._intake_requests(S.LAUNCHING):
             if started >= cap:
                 break
             if self._note_dropped(request):
@@ -610,7 +622,7 @@ class LaunchDesk:
 
     def _stage_new(self) -> None:
         members: list[tuple[Request, GateMember]] = []
-        for request in self.ledger.requests(S.CLAIMED):
+        for request in self._intake_requests(S.CLAIMED):
             if request.grant_backed or self._note_dropped(request):
                 continue
             member = self._member(request)
@@ -674,7 +686,7 @@ class LaunchDesk:
     def _repair_gated(self) -> None:
         """Create missing gates; replace answered ones that took no effect."""
         groups: dict[str, list[Request]] = defaultdict(list)
-        for request in self.ledger.requests(S.GATED):
+        for request in self._intake_requests(S.GATED):
             if self._note_dropped(request):
                 continue
             groups[str(request.gate_request_id)].append(request)
@@ -714,7 +726,7 @@ class LaunchDesk:
     def _cleanup_gates(self) -> None:
         """Cancel the pending gate of every request that left ``gated``."""
         open_gates: dict[str, list[Request]] = defaultdict(list)
-        for request in self.ledger.requests():
+        for request in self._intake_requests():
             if request.gate_state == "pending" and request.state is not S.GATED:
                 open_gates[str(request.gate_request_id)].append(request)
         for gate_id, requests in open_gates.items():
@@ -1020,7 +1032,11 @@ class LaunchDesk:
                 "nothing changed: launch authority is invalid; nothing changed",
             )
         members = self.ledger.requests_for_gate(gate_id)
-        gated = [request for request in members if request.state is S.GATED]
+        gated = [
+            request
+            for request in members
+            if request.claim_source == "intake" and request.state is S.GATED
+        ]
         if not gated:
             return GateOutcome(
                 "refused", "nothing changed: this gate was already answered"

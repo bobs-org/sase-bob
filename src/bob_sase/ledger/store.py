@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Final, Literal
 
 from bob_sase.ledger.rows import (
+    CLAIM_SOURCES,
     BaselineEntry,
     Observation,
     ObservedLine,
@@ -29,6 +30,7 @@ from bob_sase.ledger.rows import (
     lock_path,
     new_york_day,
     request_digest,
+    request_fingerprint,
     state_of,
     utc_now,
     when,
@@ -45,6 +47,7 @@ from bob_sase.ledger.states import (
     check_transition,
 )
 from bob_sase.scan import Destination
+from bob_sase.task_types import BOB_MODES
 from bob_sase.visibility import Visibility
 
 BUSY_TIMEOUT_SECONDS: Final = 5.0
@@ -438,70 +441,104 @@ class Ledger:
             if current is not None and supersedes is None:
                 self._hand_off(conn, obs, current.request_id, at)
                 return Reservation(current, created=False)
-            generation = 1
-            if supersedes is not None:
-                if current is None or current.request_id != supersedes:
-                    raise StaleStateError(
-                        f"{supersedes} is not the current generation of {obs.locator}"
-                    )
-                if not current.is_terminal:
-                    raise IllegalTransitionError(
-                        f"generation {current.generation} of {obs.locator} is "
-                        f"still {current.state}; only a terminal one is superseded"
-                    )
-                generation = current.generation + 1
-            used = self._budget_used(day)
-            if used >= daily_cap:
-                raise BudgetExhaustedError(
-                    f"the daily cap of {daily_cap} is reached for {day}",
-                    hint="it resets after midnight New York time",
-                )
-            request_id = self._new_request_id()
-            digest12 = request_digest(request_id)
-            if self._one(
-                "SELECT 1 FROM requests WHERE request_id = ? OR digest12 = ?",
-                request_id,
-                digest12,
-            ):
-                raise DigestCollisionError(
-                    f"request digest {digest12} is already taken",
-                    hint="hold the request; never reuse another request's digest",
-                )
-            conn.execute(
-                "INSERT INTO requests (request_id, digest12, anchor, generation, "
-                "block_id, residence, intent_digest, project_key, project_name, "
-                "visibility, fingerprint, budget_day, state, created_at, "
-                "state_since, updated_at, mode) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    request_id,
-                    digest12,
-                    obs.locator,
-                    generation,
-                    obs.block_id,
-                    obs.residence,
-                    obs.intent_digest,
-                    destination.key,
-                    destination.name,
-                    visibility,
-                    fingerprint,
-                    day.isoformat(),
-                    S.RESERVED,
-                    at,
-                    at,
-                    at,
-                    mode,
+            made = self._insert_request(
+                conn,
+                anchor=obs.locator,
+                block_id=obs.block_id,
+                residence=obs.residence,
+                intent_digest=obs.intent_digest,
+                generation=self._generation(obs.locator, current, supersedes),
+                destination=destination,
+                visibility=visibility,
+                fingerprint=fingerprint,
+                at=at,
+                day=day,
+                daily_cap=daily_cap,
+                mode=mode,
+            )
+            self._hand_off(conn, obs, made.request.request_id, at)
+            return made
+
+    @staticmethod
+    def _generation(
+        anchor: str, current: Request | None, supersedes: str | None
+    ) -> int:
+        """A new generation must explicitly name its terminal predecessor."""
+        if current is None and supersedes is None:
+            return 1
+        if current is not None and supersedes is None and not current.is_terminal:
+            raise IllegalTransitionError("cannot attach over an active generation")
+        if current is None or current.request_id != supersedes:
+            raise StaleStateError(
+                f"{supersedes} is not the current generation of {anchor}"
+            )
+        if not current.is_terminal:
+            raise IllegalTransitionError(
+                f"generation {current.generation} of {anchor} is "
+                f"still {current.state}; only a terminal one is superseded"
+            )
+        return current.generation + 1
+
+    def reserve_attached(
+        self,
+        *,
+        anchor: str,
+        block_id: str,
+        residence: str,
+        intent_digest: str,
+        destination: Destination,
+        visibility: Visibility,
+        claim_source: str,
+        worker_agent: str,
+        worker_run: str,
+        lead_agent: str | None = None,
+        mode: str = "direct",
+        supersedes: str | None = None,
+        fingerprint: str | None = None,
+    ) -> Reservation:
+        """Reserve an anchored task for an existing worker, without a launch debit.
+
+        Callers resume interrupted claims via the active request. Never adopt
+        an existing generation here, even if the anchor or worker name matches.
+        """
+        if claim_source not in CLAIM_SOURCES or claim_source == "intake":
+            raise LedgerError("attached claims require a macro, skill or cli source")
+        if not all(
+            part.strip() for part in (anchor, block_id, worker_agent, worker_run)
+        ):
+            raise LedgerError(
+                "attached claims require an anchor, block, worker and run"
+            )
+        if mode not in BOB_MODES:
+            raise LedgerError("unknown attached claim mode")
+        now = self.now()
+        with self._write() as conn:
+            current = self.current_request(anchor)
+            return self._insert_request(
+                conn,
+                anchor=anchor,
+                block_id=block_id,
+                residence=residence,
+                intent_digest=intent_digest,
+                generation=self._generation(anchor, current, supersedes),
+                destination=destination,
+                visibility=visibility,
+                fingerprint=fingerprint
+                or request_fingerprint(
+                    intent_digest=intent_digest,
+                    destination=destination,
+                    visibility=visibility,
+                    mode=mode,
                 ),
+                at=iso(now),
+                day=new_york_day(now),
+                daily_cap=None,
+                mode=mode,
+                claim_source=claim_source,
+                worker_agent=worker_agent,
+                worker_run=worker_run,
+                lead_agent=lead_agent,
             )
-            conn.execute(
-                "INSERT INTO budget (ny_date, reservations) VALUES (?, 1) "
-                "ON CONFLICT (ny_date) DO UPDATE SET reservations = reservations + 1",
-                (day.isoformat(),),
-            )
-            self._hand_off(conn, obs, request_id, at)
-        made = self.request(request_id)
-        assert made is not None
-        return Reservation(made, created=True)
 
     def reserve_redo(
         self,
@@ -526,66 +563,102 @@ class Ledger:
         at, day = iso(now), new_york_day(now)
         with self._write() as conn:
             current = self.current_request(prior.anchor)
-            if current is None or current.request_id != prior.request_id:
-                raise StaleStateError(
-                    f"{prior.request_id} is not the current generation "
-                    f"of {prior.anchor}"
-                )
-            if not current.is_terminal:
-                raise IllegalTransitionError(
-                    f"generation {current.generation} of {prior.anchor} is "
-                    f"still {current.state}; only a terminal one is superseded"
-                )
+            generation = self._generation(prior.anchor, current, prior.request_id)
             existing = self._one(
                 "SELECT * FROM requests WHERE redo_change_id = ?", change_id
             )
             if existing is not None:
                 found = Request.from_row(existing)
                 return Reservation(found, created=False)
-            used = self._budget_used(day)
-            if used >= daily_cap:
-                raise BudgetExhaustedError(
-                    f"the daily cap of {daily_cap} is reached for {day}",
-                    hint="it resets after midnight New York time",
-                )
-            request_id = self._new_request_id()
-            digest12 = request_digest(request_id)
-            if self._one(
-                "SELECT 1 FROM requests WHERE request_id = ? OR digest12 = ?",
+            return self._insert_request(
+                conn,
+                anchor=prior.anchor,
+                block_id=prior.block_id,
+                residence=prior.residence,
+                intent_digest=prior.intent_digest,
+                generation=generation,
+                destination=destination,
+                visibility=visibility,
+                fingerprint=fingerprint,
+                at=at,
+                day=day,
+                daily_cap=daily_cap,
+                mode=prior.mode,
+                redo_change_id=change_id,
+            )
+
+    def _insert_request(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        anchor: str,
+        block_id: str,
+        residence: str,
+        intent_digest: str,
+        generation: int,
+        destination: Destination,
+        visibility: Visibility,
+        fingerprint: str,
+        at: str,
+        day: date,
+        daily_cap: int | None,
+        mode: str,
+        redo_change_id: str | None = None,
+        claim_source: str = "intake",
+        worker_agent: str | None = None,
+        worker_run: str | None = None,
+        lead_agent: str | None = None,
+    ) -> Reservation:
+        """Draw one identity inside the caller's transaction. Only launches pay."""
+        if daily_cap is not None and self._budget_used(day) >= daily_cap:
+            raise BudgetExhaustedError(
+                f"the daily cap of {daily_cap} is reached for {day}",
+                hint="it resets after midnight New York time",
+            )
+        request_id = self._new_request_id()
+        digest12 = request_digest(request_id)
+        if self._one(
+            "SELECT 1 FROM requests WHERE request_id = ? OR digest12 = ?",
+            request_id,
+            digest12,
+        ):
+            raise DigestCollisionError(
+                f"request digest {digest12} is already taken",
+                hint="hold the request; never reuse another request's digest",
+            )
+        conn.execute(
+            "INSERT INTO requests (request_id, digest12, anchor, generation, "
+            "block_id, residence, intent_digest, project_key, project_name, "
+            "visibility, fingerprint, budget_day, state, created_at, "
+            "state_since, updated_at, redo_change_id, mode, claim_source, "
+            "worker_agent, worker_run, lead_agent) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
                 request_id,
                 digest12,
-            ):
-                raise DigestCollisionError(
-                    f"request digest {digest12} is already taken",
-                    hint="hold the request; never reuse another request's digest",
-                )
-            conn.execute(
-                "INSERT INTO requests (request_id, digest12, anchor, generation, "
-                "block_id, residence, intent_digest, project_key, project_name, "
-                "visibility, fingerprint, budget_day, state, created_at, "
-                "state_since, updated_at, redo_change_id, mode) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    request_id,
-                    digest12,
-                    prior.anchor,
-                    prior.generation + 1,
-                    prior.block_id,
-                    prior.residence,
-                    prior.intent_digest,
-                    destination.key,
-                    destination.name,
-                    visibility,
-                    fingerprint,
-                    day.isoformat(),
-                    S.RESERVED,
-                    at,
-                    at,
-                    at,
-                    change_id,
-                    prior.mode,
-                ),
-            )
+                anchor,
+                generation,
+                block_id,
+                residence,
+                intent_digest,
+                destination.key,
+                destination.name,
+                visibility,
+                fingerprint,
+                day.isoformat(),
+                S.RESERVED,
+                at,
+                at,
+                at,
+                redo_change_id,
+                mode,
+                claim_source,
+                worker_agent,
+                worker_run,
+                lead_agent,
+            ),
+        )
+        if daily_cap is not None:
             conn.execute(
                 "INSERT INTO budget (ny_date, reservations) VALUES (?, 1) "
                 "ON CONFLICT (ny_date) DO UPDATE SET reservations = reservations + 1",
@@ -727,6 +800,28 @@ class Ledger:
         assert found is not None
         return found
 
+    def upgrade_mode(
+        self, request_id: str, *, expect: LedgerState, to_mode: str
+    ) -> Request:
+        """Escalate direct work to a plan without changing the reserved identity."""
+        with self._write() as conn:
+            current = self.request(request_id)
+            if current is None or current.state is not expect:
+                raise StaleStateError(f"request {request_id} is no longer {expect}")
+            if current.mode != "direct" or to_mode != "plan":
+                raise IllegalTransitionError("only direct -> plan is allowed")
+            self._update(
+                conn,
+                "requests",
+                "request_id",
+                request_id,
+                expect,
+                {"mode": to_mode, "updated_at": iso(self.now())},
+            )
+            updated = self.request(request_id)
+            assert updated is not None
+            return updated
+
     def annotate(
         self, request_id: str, *, expect: LedgerState, **values: object
     ) -> Request:
@@ -777,6 +872,22 @@ class Ledger:
             anchor,
         )
         return None if row is None else Request.from_row(row)
+
+    def active_request_for_worker(self, worker_agent: str) -> Request | None:
+        return self._active_for("worker_agent", worker_agent)
+
+    def active_request_for_lead(self, lead_agent: str) -> Request | None:
+        return self._active_for("lead_agent", lead_agent)
+
+    def _active_for(
+        self, column: Literal["worker_agent", "lead_agent"], name: str
+    ) -> Request | None:
+        rows = self._conn.execute(
+            f"SELECT * FROM requests WHERE {column} = ? ORDER BY created_at DESC",
+            (name,),
+        )
+        found = (Request.from_row(row) for row in rows)
+        return next((req for req in found if not req.is_terminal), None)
 
     def requests(self, *states: LedgerState) -> tuple[Request, ...]:
         rows = self._conn.execute(

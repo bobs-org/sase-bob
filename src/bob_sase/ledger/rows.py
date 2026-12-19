@@ -22,6 +22,7 @@ from bob_sase.ledger.states import TERMINAL_STATES, LedgerError, LedgerState
 from bob_sase.scan import Destination
 from bob_sase.visibility import Visibility
 
+CLAIM_SOURCES: Final = frozenset({"intake", "macro", "skill", "cli"})
 DB_FILE: Final = "dispatch.sqlite"
 LOCK_FILE: Final = "dispatch.lock"
 #: The day budgets roll over at midnight here, whatever the host's zone.
@@ -236,6 +237,10 @@ class Request:
     gate_notification_id: str | None = None
     #: Sparse ``gate_id`` last written on the agent note (schema v7).
     note_gate_id: str | None = None
+    #: The already-running worker and its claiming run. Intake launches have neither.
+    worker_agent: str | None = None
+    worker_run: str | None = None
+    claim_source: str = "intake"
 
     @property
     def is_terminal(self) -> bool:
@@ -315,6 +320,9 @@ class Request:
             report_artifact=_maybe_column(row, "report_artifact"),
             gate_notification_id=_maybe_column(row, "gate_notification_id"),
             note_gate_id=_maybe_column(row, "note_gate_id"),
+            worker_agent=_maybe_column(row, "worker_agent"),
+            worker_run=_maybe_column(row, "worker_run"),
+            claim_source=_maybe_column(row, "claim_source", "intake") or "intake",
         )
 
 
@@ -346,6 +354,7 @@ class Trip:
 
 
 __all__ = [
+    "CLAIM_SOURCES",
     "DB_FILE",
     "EXTERNAL_REF_PREFIX",
     "LOCK_FILE",

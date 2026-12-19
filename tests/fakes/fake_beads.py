@@ -19,7 +19,7 @@ every one of them while set.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from bob_sase.sase_api import (
@@ -171,6 +171,54 @@ class FakeBeads:
         if found.status != "closed":
             found.status, found.close_reason = "closed", reason
             found.resolution = "canceled"
+        return found.record()
+
+    def assign_in_progress(
+        self, project: str, bead_id: str, *, assignee: str
+    ) -> BeadRecord:
+        found = self._op("assign", project, bead_id)
+        if (
+            found is None
+            or found.task_type != "bob"
+            or not assignee.strip()
+            or found.assignee not in (None, assignee)
+            or not (
+                found.status == "open"
+                or (found.status == "in_progress" and found.assignee == assignee)
+            )
+        ):
+            raise SaseApiError("bead_assign")
+        found.assignee, found.status = assignee, "in_progress"
+        return found.record()
+
+    def complete_verified_research(
+        self, project: str, bead_id: str, *, canonical_ref: str, canonical_label: str
+    ) -> BeadRecord:
+        from bob_sase.enforcement import (
+            is_canonical_research_label,
+            is_explicit_artifact_ref,
+        )
+
+        found = self._op("complete_research", project, bead_id)
+        if (
+            found is None
+            or found.task_type != "bob"
+            or found.status != "in_progress"
+            or found.return_record is None
+            or found.return_record.outcome != "done"
+            or not is_explicit_artifact_ref(canonical_ref)
+            or not is_canonical_research_label(canonical_label)
+        ):
+            raise SaseApiError("bead_complete_research")
+        returned = found.return_record
+        evidence = list(returned.evidence)
+        for item in (canonical_ref, canonical_label):
+            if item not in evidence:
+                evidence.append(item)
+        found.return_record = replace(
+            returned, evidence=tuple(evidence), no_evidence=None
+        )
+        found.status, found.resolution = "closed", "done"
         return found.record()
 
     def hand_to_triage(self, project: str, bead_id: str) -> BeadRecord:

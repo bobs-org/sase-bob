@@ -48,6 +48,7 @@ class LaunchFacts:
     clan_tribe: str | None = None
     agent_source: str | None = None
     meta: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    project_key: str | None = None
 
 
 def resolve_launch(env: Mapping[str, str] | None = None) -> LaunchFacts:
@@ -68,13 +69,14 @@ def resolve_launch(env: Mapping[str, str] | None = None) -> LaunchFacts:
     project_file = _text(source.get("SASE_AGENT_PROJECT_FILE")) or _text(
         meta.get("project_file")
     )
-    project = project_label(Path(project_file).stem) if project_file else None
+    project_key = Path(project_file).stem if project_file else None
 
     return LaunchFacts(
         agent=agent,
         run=run,
         model=_text(meta.get("model")),
-        project=project,
+        project=project_label(project_key) if project_key else None,
+        project_key=project_key,
         clan=_text(meta.get("agent_clan")),
         artifacts_dir=artifacts_dir,
         clan_tribe=_text(meta.get("clan_tribe")),

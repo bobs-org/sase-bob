@@ -63,6 +63,33 @@ class SaseApiError(BobSaseError):
         self.code = f"{operation}:{kind}"
 
 
+class TurnBeadConflictError(SaseApiError):
+    """The turn cannot accept this bead because of a conflicting binding."""
+
+
+def bind_turn_bead(
+    artifacts_dir: Path, bead_id: str, *, env: Mapping[str, str] | None = None
+) -> bool:
+    """Bind once via SASE. Return False on an identical replay."""
+    try:
+        from sase.agent.bead_binding import (
+            BeadBindingConflictError,
+            BeadBindingError,
+            BindTurnBeadResult,
+        )
+        from sase.agent.bead_binding import bind_turn_bead as bind
+    except ImportError as exc:
+        raise SaseApiError("bind_turn_bead", exc) from exc
+
+    try:
+        result: BindTurnBeadResult = bind(artifacts_dir, bead_id, env=env)
+    except BeadBindingConflictError as exc:
+        raise TurnBeadConflictError("bind_turn_bead", exc) from exc
+    except BeadBindingError as exc:
+        raise SaseApiError("bind_turn_bead", exc) from exc
+    return result.changed
+
+
 class FieldProblemError(SaseApiError):
     """sase's task-type validator refused the ``bob`` fields the bridge built."""
 
@@ -239,6 +266,14 @@ class Beads(Protocol):
     def issue_tree(self, project: str) -> list[dict[str, Any]]: ...
 
     def close(self, project: str, bead_id: str, *, reason: str) -> BeadRecord: ...
+
+    def assign_in_progress(
+        self, project: str, bead_id: str, *, assignee: str
+    ) -> BeadRecord: ...
+
+    def complete_verified_research(
+        self, project: str, bead_id: str, *, canonical_ref: str, canonical_label: str
+    ) -> BeadRecord: ...
 
     def hand_to_triage(self, project: str, bead_id: str) -> BeadRecord: ...
 
@@ -593,6 +628,82 @@ def close_in_store(checkout: Path, bead_id: str, *, reason: str) -> BeadRecord:
     return record
 
 
+def assign_in_progress_in_store(
+    checkout: Path, bead_id: str, *, assignee: str
+) -> BeadRecord:
+    """Assign a fresh Bob draft to the running worker without launching it."""
+    from sase.bead.cli_common import bead_store_mutation
+
+    with bead_store_mutation(
+        cwd=checkout, no_push=True, mutation_origin="machine"
+    ) as mutation:
+        project = mutation.project
+        record = BeadRecord.of(project.show(bead_id))
+        if record.task_type != BOB_TASK_TYPE or not assignee.strip():
+            raise SaseApiError("bead_assign")
+        if record.in_progress and record.assignee == assignee:
+            return record
+        if record.status != "open" or record.assignee not in (None, assignee):
+            raise SaseApiError("bead_assign")
+        record = BeadRecord.of(
+            project.update(bead_id, status="in_progress", assignee=assignee)
+        )
+        mutation.commit(f"chore(beads): assign bob bead {bead_id}")
+        beads_dir = Path(project.beads_dir)
+    _publish(beads_dir, bead_id)
+    return record
+
+
+def complete_verified_research_in_store(
+    checkout: Path, bead_id: str, *, canonical_ref: str, canonical_label: str
+) -> BeadRecord:
+    """Add the verified publisher's evidence to the lead's return and close."""
+    from sase.bead.cli_common import bead_store_mutation
+
+    from bob_sase.enforcement import (
+        is_canonical_research_label,
+        is_explicit_artifact_ref,
+    )
+
+    with bead_store_mutation(
+        cwd=checkout, no_push=True, mutation_origin="machine"
+    ) as mutation:
+        project = mutation.project
+        record = BeadRecord.of(project.show(bead_id))
+        returned = record.return_record
+        if (
+            record.task_type != BOB_TASK_TYPE
+            or not record.in_progress
+            or returned is None
+            or returned.outcome != "done"
+            or not is_explicit_artifact_ref(canonical_ref)
+            or not is_canonical_research_label(canonical_label)
+        ):
+            raise SaseApiError("bead_complete_research")
+        evidence = list(returned.evidence)
+        for item in (canonical_ref, canonical_label):
+            if item not in evidence:
+                evidence.append(item)
+        project.record_return(
+            bead_id,
+            outcome=returned.outcome,
+            summary=returned.summary,
+            verify=returned.verify,
+            evidence=evidence,
+        )
+        (closed,) = project.close(
+            [bead_id],
+            reason="Verified canonical research report",
+            resolution="done",
+            author=DRAFT_AUTHOR,
+        )
+        record = BeadRecord.of(closed)
+        mutation.commit(f"chore(beads): complete bob research {bead_id}")
+        beads_dir = Path(project.beads_dir)
+    _publish(beads_dir, bead_id)
+    return record
+
+
 def ready_in_store(checkout: Path, bead_id: str) -> BeadRecord:
     """Move an ``open`` bead to ``ready`` (TaskTriage); any other is left as is."""
     from sase.bead.cli_common import bead_store_mutation
@@ -699,6 +810,37 @@ class SaseBeads:
         )
         _schedule_convergence(project)
         return closed
+
+    def assign_in_progress(
+        self, project: str, bead_id: str, *, assignee: str
+    ) -> BeadRecord:
+        assigned: BeadRecord = _in_project_store(
+            "bead_assign",
+            project,
+            lambda checkout: assign_in_progress_in_store(
+                checkout, bead_id, assignee=assignee
+            ),
+            open_store=self._open_store,
+        )
+        _schedule_convergence(project)
+        return assigned
+
+    def complete_verified_research(
+        self, project: str, bead_id: str, *, canonical_ref: str, canonical_label: str
+    ) -> BeadRecord:
+        completed: BeadRecord = _in_project_store(
+            "bead_complete_research",
+            project,
+            lambda checkout: complete_verified_research_in_store(
+                checkout,
+                bead_id,
+                canonical_ref=canonical_ref,
+                canonical_label=canonical_label,
+            ),
+            open_store=self._open_store,
+        )
+        _schedule_convergence(project)
+        return completed
 
     def hand_to_triage(self, project: str, bead_id: str) -> BeadRecord:
         """Move the bead to ``ready``; the hint lets TaskTriage's checkout see it."""
@@ -1791,9 +1933,13 @@ __all__ = [
     "SaseNotifier",
     "SaseResearchClan",
     "StoreOpener",
+    "TurnBeadConflictError",
+    "assign_in_progress_in_store",
     "bead_in_store",
+    "bind_turn_bead",
     "bob_field_problems",
     "close_in_store",
+    "complete_verified_research_in_store",
     "draft_bead",
     "draft_in_store",
     "gate_state",

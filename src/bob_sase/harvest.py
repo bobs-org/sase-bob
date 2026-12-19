@@ -234,6 +234,9 @@ class Harvest:
         return dict(self.counts)
 
     def _harvest_one(self, request: Request) -> None:
+        # An interrupted attach belongs to the claiming worker until LAUNCHED.
+        if request.claim_source != "intake" and request.state is not S.LAUNCHED:
+            return
         # Drop is a card action. Reactions retries any required cancellation
         # or revocation and settles the ledger; harvest must leave the card's
         # state untouched while that cleanup is pending.

@@ -45,6 +45,7 @@ def test_facts_from_env_and_agent_meta(tmp_path: Path) -> None:
     assert facts.run == "20261214183300"
     assert facts.model == "opus"
     assert facts.project == "bob-cli"
+    assert facts.project_key == "gh_bobs-org__bob-cli"
     assert facts.clan == "research.6t"
     assert facts.clan_tribe == "research"
     assert facts.artifacts_dir == artifacts
@@ -61,12 +62,14 @@ def test_agent_name_falls_back_to_agent_meta(tmp_path: Path) -> None:
     assert facts.agent == "bob-cli-k3"
     assert facts.agent_source == "agent_meta.json"
     assert facts.project == "home"
+    assert facts.project_key == "home"
 
 
 @pytest.mark.parametrize("meta", [None, "not json", "[1, 2]", {"name": "  "}])
 def test_no_name_anywhere(tmp_path: Path, meta: object | None) -> None:
     artifacts = _artifacts(tmp_path, meta)
     facts = resolve_launch({"SASE_ARTIFACTS_DIR": str(artifacts)})
+    assert facts.project_key is None
     assert facts.agent is None
     assert facts.agent_source is None
     assert facts.clan is None and facts.model is None

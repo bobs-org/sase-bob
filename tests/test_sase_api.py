@@ -540,6 +540,19 @@ def test_a_bead_op_failure_is_wrapped_without_its_message() -> None:
         (lambda: beads.issues("p"), "bead_list:RuntimeError"),
         (lambda: beads.close("p", "b-1", reason="r"), "bead_close:RuntimeError"),
         (lambda: beads.hand_to_triage("p", "b-1"), "bead_ready:RuntimeError"),
+        (
+            lambda: beads.assign_in_progress("p", "b-1", assignee="worker"),
+            "bead_assign:RuntimeError",
+        ),
+        (
+            lambda: beads.complete_verified_research(
+                "p",
+                "b-1",
+                canonical_ref="file:explicit:ref",
+                canonical_label="research:202612/test/test.md",
+            ),
+            "bead_complete_research:RuntimeError",
+        ),
     ):
         with pytest.raises(SaseApiError) as excinfo:
             call()
@@ -1039,3 +1052,163 @@ def test_sase_research_clan_without_module_degrades_cleanly(
     adapter = SaseResearchClan()
     assert adapter.lookup_clan("research.x") is None
     assert adapter.lookup_report("research.x.final") == ()
+
+
+@pytest.mark.contract
+def test_bind_turn_bead_uses_sase_and_redacts_conflicts(tmp_path: Path) -> None:
+    meta = tmp_path / "agent_meta.json"
+    with pytest.raises(SaseApiError) as missing:
+        sase_api.bind_turn_bead(tmp_path, "bob-1", env={})
+    assert missing.value.code == "bind_turn_bead:BeadBindingError"
+
+    meta.write_text('{"name": "worker"}')
+    assert sase_api.bind_turn_bead(tmp_path, "bob-1", env={})
+    assert json.loads(meta.read_text()) == {"name": "worker", "bead_id": "bob-1"}
+    assert not sase_api.bind_turn_bead(tmp_path, "bob-1", env={})
+    with pytest.raises(sase_api.TurnBeadConflictError) as conflict:
+        sase_api.bind_turn_bead(tmp_path, "bob-2", env={})
+    assert "bob-1" not in str(conflict.value)
+    assert json.loads(meta.read_text())["bead_id"] == "bob-1"
+
+
+def test_missing_binding_api_is_wrapped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "sase.agent.bead_binding", None)
+    with pytest.raises(SaseApiError, match="bind_turn_bead"):
+        sase_api.bind_turn_bead(Path("."), "bob-1", env={})
+
+
+@pytest.mark.contract
+def test_attach_and_complete_verified_research(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sase.bead.cli_common import bead_store_mutation
+
+    draft = _draft(
+        fields=bob_task_fields(request_digest=DIGEST, generation=1, mode="research")
+    )
+    created = draft_in_store(store, REF, draft).created
+    assert created is not None
+    hinted: list[str] = []
+    published: list[str] = []
+    monkeypatch.setattr(sase_api, "_schedule_convergence", hinted.append)
+
+    def publish(directory: Path, bead_id: str) -> tuple[bool, str]:
+        assert directory == _beads_dir(store)
+        published.append(bead_id)
+        return True, bead_id
+
+    monkeypatch.setattr(sase_api, "_publish", publish)
+    project, worker = "gh_o__p", "research.test.final"
+    report = "file:explicit:111111111111111111111111"
+    label = "research:202612/test/test.md"
+    original = [
+        "file:explicit:222222222222222222222222",
+        "research:202612/test/test__final.md",
+    ]
+    with _opener_for(store) as (opener, _):
+        beads = SaseBeads(open_store=opener)
+
+        def complete(ref: str = report, name: str = label) -> BeadRecord:
+            return beads.complete_verified_research(
+                project, created.id, canonical_ref=ref, canonical_label=name
+            )
+
+        with pytest.raises(SaseApiError):
+            complete()
+        with pytest.raises(SaseApiError):
+            beads.assign_in_progress(project, created.id, assignee=" ")
+        assigned = beads.assign_in_progress(project, created.id, assignee=worker)
+        assert assigned.in_progress and assigned.assignee == worker
+        assert (
+            beads.assign_in_progress(project, created.id, assignee=worker) == assigned
+        )
+        with pytest.raises(SaseApiError):
+            beads.assign_in_progress(project, created.id, assignee="other")
+        with pytest.raises(SaseApiError):
+            complete()  # No lead return yet.
+        assert published == [created.id]
+        with bead_store_mutation(cwd=store, no_push=True) as mutation:
+            mutation.project.record_return(
+                created.id,
+                outcome="done",
+                summary="Lead summary",
+                verify="Lead checks",
+                evidence=original,
+            )
+            mutation.commit("chore(beads): record lead return")
+        with pytest.raises(SaseApiError):
+            complete(ref="not-an-artifact")
+        with pytest.raises(SaseApiError):
+            complete(name=original[1])
+        closed = complete()
+        assert closed.closed_done and closed.resolution == "done"
+        assert closed.return_record == sase_api.BeadReturnFacts(
+            outcome="done",
+            summary="Lead summary",
+            verify="Lead checks",
+            evidence=(*original, report, label),
+        )
+        assert beads.bead(project, created.id) == closed
+        with pytest.raises(SaseApiError):
+            complete()
+        with pytest.raises(SaseApiError):
+            beads.assign_in_progress(project, created.id, assignee=worker)
+        assert published == [created.id, created.id]
+        assert hinted == [project] * 3
+
+
+@pytest.mark.contract
+def test_assignment_refuses_conflicting_open_owner_and_declined_return(
+    store: Path,
+) -> None:
+    from sase.bead.cli_common import bead_store_mutation
+
+    created = draft_in_store(store, REF, _draft()).created
+    assert created is not None
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        mutation.project.update(created.id, assignee="owner")
+        mutation.commit("chore(beads): reserve for owner")
+    with pytest.raises(SaseApiError):
+        sase_api.assign_in_progress_in_store(store, created.id, assignee="other")
+    sase_api.assign_in_progress_in_store(store, created.id, assignee="owner")
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        mutation.project.record_return(
+            created.id,
+            outcome="declined",
+            summary="Declined",
+            verify="No work",
+            no_evidence="declined",
+        )
+        mutation.commit("chore(beads): decline")
+    with pytest.raises(SaseApiError):
+        sase_api.complete_verified_research_in_store(
+            store,
+            created.id,
+            canonical_ref="file:explicit:ref",
+            canonical_label="research:202612/test/test.md",
+        )
+    assert bead_in_store(store, created.id).in_progress
+
+
+def test_fake_beads_replays_assignment_and_preserves_partial_linker_evidence() -> None:
+    from fakes.fake_beads import FakeBeads
+
+    beads = FakeBeads()
+    draft = beads.draft("p", REF, _draft()).created
+    assert draft is not None
+    assigned = beads.assign_in_progress("p", draft.id, assignee="lead")
+    assert beads.assign_in_progress("p", draft.id, assignee="lead") == assigned
+    with pytest.raises(SaseApiError):
+        beads.assign_in_progress("p", draft.id, assignee="other")
+    report = "file:explicit:111111111111111111111111"
+    label = "research:202612/test/test.md"
+    beads.get(draft.id).return_record = sase_api.BeadReturnFacts(
+        "done", "summary", "checks", ("abc1234", report)
+    )
+    closed = beads.complete_verified_research(
+        "p", draft.id, canonical_ref=report, canonical_label=label
+    )
+    assert closed.closed_done
+    assert closed.return_record == sase_api.BeadReturnFacts(
+        "done", "summary", "checks", ("abc1234", report, label)
+    )

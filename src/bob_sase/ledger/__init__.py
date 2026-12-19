@@ -36,6 +36,7 @@ the project identity a request routes to.
 from __future__ import annotations
 
 from bob_sase.ledger.rows import (
+    CLAIM_SOURCES,
     DB_FILE,
     EXTERNAL_REF_PREFIX,
     LOCK_FILE,
@@ -89,6 +90,7 @@ from bob_sase.ledger.store import (
 __all__ = [
     "ANNOTATIONS",
     "CLAIMED_NOTE",
+    "CLAIM_SOURCES",
     "DB_FILE",
     "EXTERNAL_REF_PREFIX",
     "LAUNCH_AUTHORITIES",

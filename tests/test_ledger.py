@@ -150,7 +150,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 7
+    assert ledger.schema_version == SCHEMA_VERSION == 8
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -265,7 +265,7 @@ def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> Non
     assert "grant_state" not in names and "granted_at" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 7
+    assert ledger.schema_version == SCHEMA_VERSION == 8
     assert ledger.launch_authority() == "gate"
     assert ledger.launch_decisions_enabled()
     conn = _raw(ledger)
@@ -285,7 +285,7 @@ def test_v5_adds_redo_change_id_defaulting_to_null(tmp_path: Path) -> None:
     assert "redo_change_id" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 7
+    assert ledger.schema_version == SCHEMA_VERSION == 8
     conn = _raw(ledger)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
     assert "redo_change_id" in columns
@@ -332,7 +332,7 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 7
+    assert ledger.schema_version == SCHEMA_VERSION == 8
     migrated = ledger.request("req-v5")
     assert migrated is not None
     assert migrated.mode == "direct"
@@ -341,6 +341,8 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     assert migrated.report_artifact is None
     assert migrated.gate_notification_id is None
     assert migrated.note_gate_id is None
+    assert migrated.claim_source == "intake"
+    assert migrated.worker_agent is migrated.worker_run is None
 
     # Reserve research mode, annotate v6 columns, and verify redo preserves mode.
     obs = ledger.observe(
@@ -394,13 +396,16 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     ledger.close()
 
 
-def test_v7_migrates_v6_rows_with_null_gate_id_columns(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", [6, 7])
+def test_migrates_intake_rows_preserving_gateway_ids(
+    tmp_path: Path, version: int
+) -> None:
     path = tmp_path / "dispatch.sqlite"
     conn = sqlite3.connect(path, isolation_level=None)
-    migrate(conn, MIGRATIONS[:6])
-    assert schema_version(conn) == 6
+    migrate(conn, MIGRATIONS[:version])
+    assert schema_version(conn) == version
     names = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
-    assert not {"gate_notification_id", "note_gate_id"} & names
+    assert not {"worker_agent", "worker_run", "claim_source"} & names
     at = "2026-12-15T17:00:00.000000+00:00"
     conn.execute(
         "INSERT INTO requests (request_id, digest12, anchor, generation, block_id, "
@@ -426,14 +431,20 @@ def test_v7_migrates_v6_rows_with_null_gate_id_columns(tmp_path: Path) -> None:
             at,
         ),
     )
+    if version == 7:
+        conn.execute(
+            "UPDATE requests SET gate_notification_id='pending', note_gate_id='last'"
+        )
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 7
+    assert ledger.schema_version == SCHEMA_VERSION == 8
     migrated = ledger.request("req-v6")
     assert migrated is not None
-    assert migrated.gate_notification_id is None
-    assert migrated.note_gate_id is None
+    assert migrated.gate_notification_id == ("pending" if version == 7 else None)
+    assert migrated.note_gate_id == ("last" if version == 7 else None)
+    assert migrated.claim_source == "intake"
+    assert migrated.worker_agent is migrated.worker_run is None
     annotated = ledger.annotate(
         migrated.request_id,
         expect=S.CLAIMED,
@@ -1413,3 +1424,111 @@ def test_a_waiting_writer_gets_the_lock_once_it_is_free() -> None:
     assert sleeps  # it polled before giving up
     with open_ledger(wait_seconds=5) as ledger:
         assert ledger.schema_version == SCHEMA_VERSION
+
+
+def _attach(ledger: Ledger, **changes: Any) -> Request:
+    options: dict[str, Any] = {
+        "anchor": "bob.md#^fix",
+        "block_id": "fix",
+        "residence": "bob.md",
+        "intent_digest": LINE.intent_digest,
+        "destination": DEST,
+        "visibility": "private",
+        "worker_agent": "worker",
+        "worker_run": "20261215170000",
+        "claim_source": "cli",
+    }
+    result = ledger.reserve_attached(**(options | changes))
+    assert result.created
+    return result.request
+
+
+def test_attach_uses_no_observation_or_budget_and_chains_terminal_generation(
+    ledger: Ledger,
+) -> None:
+    lead = "research.test.final"
+    first = _attach(
+        ledger,
+        mode="research",
+        worker_agent=lead,
+        lead_agent=lead,
+        claim_source="skill",
+    )
+    assert first.state is S.RESERVED and first.generation == 1
+    assert first.digest_ok and first.claim_source == "skill"
+    assert first.mode == "research" and first.worker_run == "20261215170000"
+    assert ledger.active_request_for_worker(lead) == first
+    assert ledger.active_request_for_lead(lead) == first
+    assert ledger.active_request_for_worker("unknown") is None
+    for prior in (None, first.request_id):
+        with pytest.raises(IllegalTransitionError):
+            _attach(ledger, supersedes=prior)
+    ledger.transition(first.request_id, expect=S.RESERVED, to=S.DROPPED)
+    assert ledger.active_request_for_worker(lead) is None
+    assert ledger.active_request_for_lead(lead) is None
+    for prior in (None, "wrong"):
+        with pytest.raises(StaleStateError):
+            _attach(ledger, supersedes=prior)
+    second = _attach(ledger, claim_source="macro", supersedes=first.request_id)
+    assert second.generation == 2 and second.claim_source == "macro"
+    assert second.request_id != first.request_id
+    assert ledger.current_request(first.anchor) == second
+    assert ledger.observations() == ()
+    assert ledger.budget_used(new_york_day(NOON)) == 0
+    assert _raw(ledger).execute("SELECT count(*) FROM budget").fetchone()[0] == 0
+    # An autonomous redo of attached work has to earn its own launch.
+    dropped = ledger.transition(second.request_id, expect=S.RESERVED, to=S.DROPPED)
+    redo = ledger.reserve_redo(
+        dropped,
+        change_id="redo",
+        destination=DEST,
+        visibility="private",
+        fingerprint="redo",
+        daily_cap=1,
+    ).request
+    assert redo.generation == 3 and redo.claim_source == "intake"
+    assert redo.worker_agent is redo.worker_run is redo.lead_agent is None
+    assert ledger.budget_used(new_york_day(NOON)) == 1
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"claim_source": "intake"},
+        {"claim_source": "other"},
+        {"worker_run": ""},
+        {"worker_agent": " "},
+        {"block_id": ""},
+        {"mode": "auto"},
+    ],
+)
+def test_invalid_attachment_leaves_no_generation(
+    ledger: Ledger, invalid: dict[str, str]
+) -> None:
+    with pytest.raises(LedgerError):
+        _attach(ledger, **invalid)
+    assert ledger.requests() == ()
+
+
+def test_mode_upgrade_is_compare_and_set_and_one_way(ledger: Ledger) -> None:
+    req = _attach(ledger)
+    key = req.request_id
+    with pytest.raises(StaleStateError):
+        ledger.upgrade_mode(key, expect=S.LAUNCHED, to_mode="plan")
+    with pytest.raises(IllegalTransitionError):
+        ledger.upgrade_mode(key, expect=S.RESERVED, to_mode="research")
+    with pytest.raises(LedgerError, match="annotate"):
+        ledger.annotate(key, expect=S.RESERVED, mode="plan")
+    assert ledger.request(key) == req
+    ledger.transition(
+        key, expect=S.RESERVED, to=S.DRAFTED, bead_id="bob-1", enforced=True
+    )
+    ledger.transition(key, expect=S.DRAFTED, to=S.CLAIMED)
+    ledger.transition(key, expect=S.CLAIMED, to=S.LAUNCHED)
+    upgraded = ledger.upgrade_mode(key, expect=S.LAUNCHED, to_mode="plan")
+    assert upgraded.mode == "plan" and upgraded.state is S.LAUNCHED
+    assert upgraded.fingerprint == req.fingerprint and upgraded.bead_id == "bob-1"
+    assert ledger.active_request_for_worker("worker") == upgraded
+    for target in ("direct", "plan", "research"):
+        with pytest.raises(IllegalTransitionError):
+            ledger.upgrade_mode(key, expect=S.LAUNCHED, to_mode=target)

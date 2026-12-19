@@ -185,6 +185,17 @@ _V7: Final = (
     "ALTER TABLE requests ADD COLUMN note_gate_id TEXT",
 )
 
+#: v8: an already running SASE worker can own a generation without a launch.
+#: v7 is already in use by the gateway notification fields.
+_V8: Final = (
+    "ALTER TABLE requests ADD COLUMN worker_agent TEXT",
+    "ALTER TABLE requests ADD COLUMN worker_run TEXT",
+    "ALTER TABLE requests ADD COLUMN claim_source TEXT NOT NULL DEFAULT 'intake' "
+    "CHECK (claim_source IN ('intake', 'macro', 'skill', 'cli'))",
+    "CREATE INDEX requests_by_worker ON requests (worker_agent)",
+    "CREATE INDEX requests_by_lead ON requests (lead_agent)",
+)
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     (1, _V1),
     (2, _V2),
@@ -193,6 +204,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (5, _V5),
     (6, _V6),
     (7, _V7),
+    (8, _V8),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 

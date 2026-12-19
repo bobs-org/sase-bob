@@ -386,7 +386,8 @@ class Intake:
         current = self.ledger.current_request(line.locator) if line.block_id else None
         if current is not None and not current.is_terminal:
             # The line belongs to its live generation: no routing, no new debit.
-            self._join(obs, line, current)
+            if current.claim_source == "intake":
+                self._join(obs, line, current)
             return
         had_block = obs.block_id is not None
         decision = self._qualify(line, current)
@@ -604,7 +605,7 @@ class Intake:
 
     def _hold(self, request: Request) -> None:
         """Hold a live request as ``changed`` (only from a holdable state)."""
-        if request.state not in HOLDABLE:
+        if request.claim_source != "intake" or request.state not in HOLDABLE:
             return
         self.ledger.transition(
             request.request_id, expect=request.state, to=S.HELD, reason=CHANGED

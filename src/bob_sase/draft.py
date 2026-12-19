@@ -425,10 +425,9 @@ class Drafter:
         return self.counts
 
     def _draft(self, request: Request) -> bool:
-        if request.redo_change_id is not None:
-            # Redo generations own their lineage repair in reactions
-            # (reserve, draft with derives-from, claim with supersedes).
-            # The normal draft path must not adopt their orphan bead first.
+        if request.claim_source != "intake" or request.redo_change_id is not None:
+            # Claims and redos resume their own interrupted drafts. Intake
+            # must never adopt their orphan beads or hold them for drift.
             return False
         if not request.digest_ok:
             return self._hold(request, ID_COLLISION)
@@ -522,9 +521,8 @@ class Drafter:
         return self.counts
 
     def _claim(self, request: Request) -> bool:
-        if request.redo_change_id is not None:
-            # Redo claims bind with supersedes in reactions; the normal
-            # claim path must not bind them first.
+        if request.claim_source != "intake" or request.redo_change_id is not None:
+            # Attachments bind in the claiming run, redos in reactions.
             return False
         assert request.bead_id is not None
         if request.reason == UNPUBLISHED and not self._published(request):
@@ -586,7 +584,11 @@ class Drafter:
             if obs.request_id is None or obs.request_id in skip:
                 continue
             request = self.ledger.request(obs.request_id)
-            if request is None or request.state not in CLAIMED_LIVE:
+            if (
+                request is None
+                or request.claim_source != "intake"
+                or request.state not in CLAIMED_LIVE
+            ):
                 continue
             skip.add(request.request_id)
             self._guarded(self._reclaim, request)

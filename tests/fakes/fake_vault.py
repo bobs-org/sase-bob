@@ -319,6 +319,7 @@ class FakeVault:
             "locator": self.locator(path, found),
             "block_id": found.block_id,
             "block_id_minted": minted,
+            "digest": self.record(path, found)["digest"],
             "path": path,
             "intent_digest": intent_digest,
             "note_revision": self.revision(path),
