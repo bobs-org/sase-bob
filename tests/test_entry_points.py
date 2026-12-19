@@ -78,6 +78,18 @@ def test_sase_command_adapter_contract() -> None:
         parser.parse_args(["dispatch", "handoff", "-a", "-r"])
 
 
+def test_skill_file_ships_as_package_data() -> None:
+    import importlib.resources
+
+    import bob_sase
+
+    assert (importlib.resources.files(bob_sase) / "skills" / "bob_claim.md").is_file()
+    groups = _pyproject()["project"]["entry-points"]
+    assert groups["sase_macros"] == {"bob_sase": "bob_sase"}
+    wheel = _pyproject()["tool"]["hatch"]["build"]["targets"]["wheel"]
+    assert wheel["packages"] == ["src/bob_sase"]
+
+
 def test_command_module_import_stays_cheap() -> None:
     code = (
         "import json, sys, bob_sase.cli, bob_sase; "
@@ -102,6 +114,44 @@ def test_python_dash_m_runs_the_same_tree() -> None:
         env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
     )
     assert "usage: python -m bob_sase" in proc.stdout
+
+
+@pytest.mark.contract
+def test_plugin_ships_the_bob_claim_skill() -> None:
+    from sase.macro.loader_skills import load_skills_from_plugins
+
+    skills = load_skills_from_plugins()
+    skill = skills.get("skill/bob_claim")
+    assert skill is not None, sorted(skills)
+    assert skill.skill_name == "bob_claim"
+    assert skill.skill
+    assert skill.source_path == "plugin:bob_sase/bob_claim.md"
+    assert "sase bob claim" in (skill.description or "")
+
+
+@pytest.mark.contract
+def test_skill_init_dry_run_plans_bob_claim_without_writing(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "-m", "sase", "skill", "init", "--dry-run"],
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "SASE_HOME": str(tmp_path / "sase-home"),
+        },
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "bob_claim/SKILL.md" in proc.stdout
+    assert "no files written" in proc.stdout
+    assert list(home.rglob("SKILL.md")) == []
 
 
 @pytest.mark.contract

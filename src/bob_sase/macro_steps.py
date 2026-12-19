@@ -2,12 +2,14 @@
 
 ``bob_sase/macros/bob.yml`` calls these from ``python:`` workflow steps:
 
-- :func:`bind_step` (pre-step) reads the task, binds the launching agent with
-  ``bob agents bind``, and renders the prompt part;
+- :func:`bind_step` (pre-step) reads the task, attaches the launching agent
+  through the guarded claim engine (``origin: dispatch``) on the writer host
+  and degrades fail-open to ``bob agents bind`` (``origin: bind``) off-writer,
+  then renders the prompt part;
 - :func:`record_step` (post-step) reads the agent's ``bob-return`` block and
-  records it with ``bob agents update``;
+  records it with ``bob agents update`` (a no-op on ``origin: dispatch``);
 - :func:`failure_step` (``finally`` post-step) marks the agent note ``failed``
-  when the run ends without a return.
+  when the run ends without a return (a no-op on ``origin: dispatch``).
 
 **Never block, never fail.** Each step prints exactly one JSON object (its
 step output) and returns normally, whatever happens. If bob is missing, the
@@ -79,21 +81,47 @@ class _Problem:
 def bind_step(
     locator: str,
     *,
+    mode: str = "auto",
     env: Mapping[str, str] | None = None,
     client: BobClient | None = None,
     out: TextIO | None = None,
+    config: Any | None = None,
+    directory: Any | None = None,
+    beads: Any | None = None,
+    agents: Any | None = None,
+    bind_bead: Any | None = None,
 ) -> dict[str, Any]:
-    """Bind the launching agent to ``locator`` and build the prompt part."""
+    """Bind the launching agent to ``locator`` and build the prompt part.
+
+    With ``bob_sase.enforcement.enabled``, the step routes through the guarded
+    ``sase bob claim`` engine (``origin: dispatch``) and degrades fail-open to
+    the Epic 1 ``bob agents bind`` note (``origin: bind``) off-writer. The
+    extra keyword arguments inject claim-engine collaborators for tests; the
+    macro only passes ``locator`` and ``mode``.
+    """
     source = dict(os.environ if env is None else env)
     payload = _guarded(
-        lambda: _bind(locator, source, client),
+        lambda: _bind(
+            locator,
+            mode,
+            source,
+            client,
+            config=config,
+            directory=directory,
+            beads=beads,
+            agents=agents,
+            bind_bead=bind_bead,
+        ),
         lambda exc: _bind_crash(locator, source, exc),
         minimal={
             "bound": False,
+            "origin": "bind",
             "agent": "",
             "stem": "",
             "run": "",
             "locator": locator,
+            "bead_id": "",
+            "mode": mode,
             "reason": "sase-bob error",
             "prompt": "",
         },
@@ -103,7 +131,16 @@ def bind_step(
 
 
 def _bind(
-    raw_locator: str, env: dict[str, str], client: BobClient | None
+    raw_locator: str,
+    mode: str,
+    env: dict[str, str],
+    client: BobClient | None,
+    *,
+    config: Any | None = None,
+    directory: Any | None = None,
+    beads: Any | None = None,
+    agents: Any | None = None,
+    bind_bead: Any | None = None,
 ) -> dict[str, Any]:
     facts = resolve_launch(env)
     vault = vault_dir(env)
@@ -116,6 +153,21 @@ def _bind(
         )
         _journal("bind", "error", problem, facts, raw_locator, env=env)
         return _bind_payload(facts, raw_locator, None, problem, vault)
+
+    if _enforcement_enabled(config):
+        return _bind_via_claim(
+            locator,
+            mode,
+            facts,
+            vault,
+            env,
+            client,
+            config=config,
+            directory=directory,
+            beads=beads,
+            agents=agents,
+            bind_bead=bind_bead,
+        )
 
     client = client or _client(env)
     request = _read_request(client, locator)
@@ -160,10 +212,235 @@ def _bind(
     )
     return {
         "bound": True,
+        "origin": "bind",
         "agent": facts.agent,
         "stem": note.stem,
         "run": note.run or facts.run or facts.agent,
         "locator": result.task,
+        "bead_id": "",
+        "mode": mode,
+        "reason": message,
+        "prompt": render_prompt_part(
+            locator=result.task,
+            request=request,
+            vault=vault,
+            bound_as=note.agent or facts.agent,
+            ask_return=True,
+        ),
+    }
+
+
+def _enforcement_enabled(config: Any | None = None) -> bool:
+    """Whether the writer-host claim engine owns ``#bob`` binds."""
+    if config is not None:
+        return bool(config.enforcement.enabled)
+    from bob_sase.config import load_config
+
+    try:
+        return bool(load_config().enforcement.enabled)
+    except Exception:
+        return False
+
+
+def _bind_via_claim(
+    locator: str,
+    mode: str,
+    facts: LaunchFacts,
+    vault: Path,
+    env: dict[str, str],
+    client: BobClient | None,
+    *,
+    config: Any | None = None,
+    directory: Any | None = None,
+    beads: Any | None = None,
+    agents: Any | None = None,
+    bind_bead: Any | None = None,
+) -> dict[str, Any]:
+    """Route a ``#bob`` bind through ``claim_for_running_agent``.
+
+    The first swarm segment claims idempotently for the lead so the Obsidian
+    chip flips to running while researchers run. ``not_writer`` degrades
+    fail-open to the Epic 1 bind; every other refusal or conflict logs to the
+    journal and falls back to an unbound quoted-task prompt without blocking
+    the launch or overwriting foreign links.
+    """
+    from bob_sase.claim import ClaimResult, claim_for_running_agent
+
+    if facts.agent is None:
+        nameless = _Problem(
+            "no_agent_name",
+            "no agent name: $SASE_AGENT_NAME is unset and agent_meta.json has none",
+            "launch through SASE so the agent is named",
+        )
+        _journal("bind", "error", nameless, facts, locator, env=env)
+        return _bind_payload(facts, locator, None, nameless, vault)
+
+    try:
+        result = claim_for_running_agent(
+            locator,
+            source="macro",
+            mode=mode,
+            env=env,
+            config=config,
+            bob=client,
+            directory=directory,
+            beads=beads,
+            agents=agents,
+            bind_bead=bind_bead,
+        )
+    except Exception as exc:
+        crashed = _Problem("internal_error", f"sase-bob error: {exc}")
+        _journal("bind", "error", crashed, facts, locator, env=env)
+        return _bind_payload(facts, locator, None, crashed, vault, unread=crashed)
+    if not isinstance(result, ClaimResult):
+        unexpected = _Problem("internal_error", "claim engine returned no result")
+        _journal("bind", "error", unexpected, facts, locator, env=env)
+        return _bind_payload(facts, locator, None, unexpected, vault)
+
+    if result.status in ("attached", "already_attached"):
+        return _dispatch_payload(result, facts, vault, env, client)
+    if result.status == "skipped" and result.reason == "not_writer":
+        degraded = _Problem(
+            "not_writer",
+            "this host is not the Bob agents writer; bound Epic 1 style instead",
+        )
+        _journal("bind", "warn", degraded, facts, locator, env=env)
+        return _bind_epic1(locator, facts, vault, env, client, mode=mode)
+    refused = _Problem(
+        result.reason or result.status,
+        result.message or f"the claim engine {result.status} this task",
+    )
+    _journal(
+        "bind",
+        "info" if result.status == "skipped" else "error",
+        refused,
+        facts,
+        locator,
+        env=env,
+    )
+    return _dispatch_unbound_payload(result, locator, facts, vault, env, client)
+
+
+def _dispatch_payload(
+    result: Any,
+    facts: LaunchFacts,
+    vault: Path,
+    env: dict[str, str],
+    client: BobClient | None,
+) -> dict[str, Any]:
+    """Prompt part for a successful writer-host claim (``origin: dispatch``)."""
+    bead_id = result.bead_id or ""
+    reader = client or _client(env)
+    request = _read_request(reader, result.locator or "")
+    snapshot = request if not isinstance(request, _Problem) else None
+    if isinstance(request, _Problem):
+        _journal("bind", "error", request, facts, result.locator or "", env=env)
+    verb = "attached" if result.status == "attached" else "already attached (replay)"
+    _journal(
+        "bind",
+        "ok",
+        _Problem("attached", f"{verb} to {bead_id}"),
+        facts,
+        result.locator or "",
+        env=env,
+    )
+    return {
+        "bound": True,
+        "origin": "dispatch",
+        "agent": facts.agent or "",
+        "stem": result.note_stem or bead_id,
+        "run": facts.run or "",
+        "locator": result.locator or "",
+        "bead_id": bead_id,
+        "mode": result.mode or "auto",
+        "reason": verb,
+        "prompt": render_prompt_part(
+            locator=result.locator or "",
+            request=snapshot,
+            vault=vault,
+            bound_as=None,
+            ask_return=False,
+            unread_reason=request.message if isinstance(request, _Problem) else None,
+            delivery_instructions=result.delivery_instructions,
+        ),
+    }
+
+
+def _dispatch_unbound_payload(
+    result: Any,
+    locator: str,
+    facts: LaunchFacts,
+    vault: Path,
+    env: dict[str, str],
+    client: BobClient | None,
+) -> dict[str, Any]:
+    """Quoted-task prompt when the claim engine refuses without Epic 1 bind."""
+    reader = client or _client(env)
+    request = _read_request(reader, result.locator or locator)
+    snapshot = request if not isinstance(request, _Problem) else None
+    shown = result.locator or (snapshot.locator if snapshot is not None else locator)
+    return _bind_payload(
+        facts,
+        shown,
+        snapshot,
+        _Problem(result.reason or "refused", result.message or "claim refused"),
+        vault,
+        unread=request if isinstance(request, _Problem) else None,
+    )
+
+
+def _bind_epic1(
+    locator: str,
+    facts: LaunchFacts,
+    vault: Path,
+    env: dict[str, str],
+    client: BobClient | None,
+    *,
+    mode: str = "auto",
+) -> dict[str, Any]:
+    """Epic 1 ``bob agents bind`` flow, used off-writer and unenforced."""
+    reader = client or _client(env)
+    request = _read_request(reader, locator)
+    if isinstance(request, _Problem):
+        _journal("bind", "error", request, facts, locator, env=env)
+        return _bind_payload(facts, locator, None, request, vault, unread=request)
+
+    assert facts.agent is not None
+    decision = fanout.decide(facts.agent, facts.clan, facts.clan_tribe)
+    if not decision.binds:
+        skipped = _Problem("fanout_member", decision.reason)
+        _journal("bind", "info", skipped, facts, request.locator, env=env)
+        return _bind_payload(facts, request.locator, request, skipped, vault)
+
+    result = _bind_with_retry(reader, request, facts, locator)
+    if isinstance(result, _Problem):
+        _journal("bind", "error", result, facts, request.locator, env=env)
+        return _bind_payload(facts, request.locator, request, result, vault)
+
+    note = result.agent
+    detail = f"lane {result.lane_before} -> {result.lane}" if result.lane else ""
+    message = "bound" if result.changed else "already bound (replay)"
+    if result.replaced:
+        message += f", replacing {result.replaced}"
+    _journal(
+        "bind",
+        "ok",
+        _Problem(
+            "bound", f"{message} as {note.stem}{' · ' + detail if detail else ''}"
+        ),
+        facts,
+        result.task,
+        env=env,
+    )
+    return {
+        "bound": True,
+        "origin": "bind",
+        "agent": facts.agent,
+        "stem": note.stem,
+        "run": note.run or facts.run or facts.agent,
+        "locator": result.task,
+        "bead_id": "",
+        "mode": mode,
         "reason": message,
         "prompt": render_prompt_part(
             locator=result.task,
@@ -220,10 +497,13 @@ def _bind_payload(
 ) -> dict[str, Any]:
     return {
         "bound": False,
+        "origin": "bind",
         "agent": facts.agent or "",
         "stem": "",
         "run": "",
         "locator": request.locator if request is not None else locator,
+        "bead_id": "",
+        "mode": "auto",
         "reason": problem.message,
         "prompt": render_prompt_part(
             locator=locator,
@@ -256,12 +536,25 @@ def record_step(
     run: str,
     locator: str = "",
     response: str = "",
+    origin: str = "bind",
     env: Mapping[str, str] | None = None,
     client: BobClient | None = None,
     out: TextIO | None = None,
 ) -> dict[str, Any]:
-    """Record the agent's ``bob-return`` block on its agent note."""
+    """Record the agent's ``bob-return`` block on its agent note.
+
+    A ``origin == "dispatch"`` note is owned by harvest, so this step is a
+    defensive no-op there (``bob.yml`` already gates it off).
+    """
     source = dict(os.environ if env is None else env)
+    if origin == "dispatch":
+        payload = {
+            "recorded": False,
+            "state": "",
+            "reason": "harvest owns origin: dispatch notes",
+        }
+        _emit(payload, out)
+        return payload
     payload = _guarded(
         lambda: _record(stem, run, locator, response, source, client),
         lambda exc: _update_crash("record", stem, run, locator, source, exc),
@@ -325,6 +618,7 @@ def failure_step(
     run: str,
     locator: str = "",
     returned: bool = False,
+    origin: str = "bind",
     env: Mapping[str, str] | None = None,
     client: BobClient | None = None,
     out: TextIO | None = None,
@@ -334,12 +628,21 @@ def failure_step(
     This is the workflow's ``finally`` step, so it also runs after a normal
     return (``returned``), where it does nothing: :func:`record_step` already
     recorded the return. A run suspended for a staged review has not failed
-    either, so it is left alone.
+    either, so it is left alone. A ``origin == "dispatch"`` note is owned by
+    harvest, so this step is a defensive no-op there.
 
     The event is always :data:`FAILED_EVENT`: SASE gives a ``finally`` step no
     error summary (see docs/macro.md).
     """
     source = dict(os.environ if env is None else env)
+    if origin == "dispatch":
+        payload = {
+            "recorded": False,
+            "state": "",
+            "reason": "harvest owns origin: dispatch notes",
+        }
+        _emit(payload, out)
+        return payload
     payload = _guarded(
         lambda: _fail(stem, run, locator, returned, source, client),
         lambda exc: _update_crash("failure", stem, run, locator, source, exc),

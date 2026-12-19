@@ -91,7 +91,14 @@ def test_installed_sase_discovers_the_bob_workflow() -> None:
     assert steps["record"].finally_ is False
     assert all(steps[name].hidden for name in ("bind", "record", "failure"))
     explicit = [arg for arg in workflow.inputs if not arg.is_step_input]
-    assert [arg.name for arg in explicit] == ["locator"]
+    assert [arg.name for arg in explicit] == ["locator", "mode"]
+    assert next(arg for arg in explicit if arg.name == "mode").default == "auto"
+    bind_outputs = (steps["bind"].output.schema or {}).get("properties", {})
+    assert {"bound", "origin", "bead_id", "mode", "prompt"} <= set(bind_outputs)
+    assert steps["record"].condition == "{{ bind.bound and bind.origin != 'dispatch' }}"
+    assert steps["failure"].condition == (
+        "{{ bind.bound and bind.origin != 'dispatch' }}"
+    )
 
 
 @pytest.mark.parametrize(
@@ -177,6 +184,22 @@ def test_finally_marks_a_failed_run(executor: Any, fake_bob: FakeBob) -> None:
     assert update[update.index("--state") + 1] == "failed"
     # sase hands a finally step no error summary, so the event is fixed.
     assert update[update.index("--event") + 1] == FAILED_EVENT
+
+
+def test_a_dispatch_bind_skips_the_post_steps(executor: Any, fake_bob: FakeBob) -> None:
+    _expanded, infos = _expand(executor, "#bob(bob:gkeep-images) Fix this")
+    (info,) = infos
+    assert info.context["bind"]["origin"] == "bind"
+    info.context["bind"] = {
+        **info.context["bind"],
+        "origin": "dispatch",
+        "bead_id": "bob-cli-1",
+    }
+    info.context["_response"] = RETURN
+    assert _post(executor, info, info.post_steps, info.context)
+    assert info.context["record"] == {}
+    assert info.context["failure"] == {}
+    assert not any(a[:2] == ["agents", "update"] for a in fake_bob.argvs())
 
 
 def test_an_unbound_run_skips_the_post_steps(executor: Any, fake_bob: FakeBob) -> None:

@@ -12,6 +12,8 @@ from typing import Any
 import pytest
 
 from bob_sase import journal, macro_steps
+from bob_sase.config import parse_config
+from bob_sase.ledger import ledger_path
 from bob_sase.macro_steps import (
     FAILED_EVENT,
     bind_step,
@@ -19,7 +21,13 @@ from bob_sase.macro_steps import (
     normalize_locator,
     record_step,
 )
+from bob_sase.sase_client import SaseProject
+from bob_sase.visibility import StoreVisibility
+from fakes.fake_agents import FakeAgents
+from fakes.fake_beads import FakeBeads
 from fakes.fake_bob import FakeBob
+from fakes.fake_vault import FakeVault, calls_of, tagged
+from fakes.sase_data import PROJECTS
 
 RUN = "20261214183300"
 DONE = (
@@ -543,3 +551,261 @@ def test_failure_without_artifacts_dir(
     fake_bob.modern()
     monkeypatch.delenv("SASE_ARTIFACTS_DIR", raising=False)
     assert _run(failure_step, stem="s", run=RUN, env=dict(os.environ))["recorded"]
+
+
+# --------------------------------------------------------------------------- #
+# bind_step through the claim engine (enforcement on -> origin: dispatch)
+# --------------------------------------------------------------------------- #
+
+
+class _ClaimDirectory:
+    """Project routing for claim-engine macro tests (mirrors test_claim)."""
+
+    def __init__(self) -> None:
+        self.projects_list = [
+            SaseProject.from_json(row, f"p[{i}]") for i, row in enumerate(PROJECTS)
+        ]
+        self.stores: dict[str, StoreVisibility] = {}
+
+    def projects(self) -> list[SaseProject]:
+        return self.projects_list
+
+    def visibility(self, project: SaseProject) -> StoreVisibility:
+        return self.stores.get(project.name, StoreVisibility("o/r", "private", "gh"))
+
+
+class _MacroClaimHarness:
+    """Drive ``bind_step`` through ``claim_for_running_agent`` against fakes."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.vault = FakeVault(project="bob-cli")
+        self.beads = FakeBeads()
+        self.directory = _ClaimDirectory()
+        self.agents = FakeAgents()
+        self.root = tmp_path
+        self.monkeypatch = monkeypatch
+        self.block: dict[str, Any] = {
+            "enforcement": {"enabled": True},
+            "modes": {"plan": True, "research": True},
+            "research": {"linker": True},
+            "dispatch": {"enabled": False, "daily_cap": 0, "unreviewed_hold": 1},
+        }
+        self.run_as("bob-cli-k3")
+
+    def run_as(
+        self,
+        agent: str,
+        *,
+        clan: str | None = None,
+        tribe: str | None = None,
+        run: str = RUN,
+    ) -> Path:
+        artifacts = self.root / "artifacts" / f"{agent}-{run}"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        meta: dict[str, Any] = {"name": agent, "model": "opus"}
+        if clan is not None:
+            meta["agent_clan"] = clan
+        if tribe is not None:
+            meta["clan_tribe"] = tribe
+        (artifacts / "agent_meta.json").write_text(json.dumps(meta))
+        self.agents.seed(agent, artifacts_dir=artifacts, is_live=True)
+        self.monkeypatch.setenv("SASE_ARTIFACTS_DIR", str(artifacts))
+        self.monkeypatch.setenv("SASE_AGENT_NAME", agent)
+        self.monkeypatch.setenv(
+            "SASE_AGENT_PROJECT_FILE",
+            "/p/gh_bobs-org__bob-cli/gh_bobs-org__bob-cli.sase",
+        )
+        self.monkeypatch.setenv("HOSTNAME", "athena")
+        for key in (
+            "SASE_BEAD_ID",
+            "SASE_PHASE_BEAD_ID",
+            "SASE_EPIC_BEAD_ID",
+            "SASE_NATIVE_HELPER",
+        ):
+            self.monkeypatch.delenv(key, raising=False)
+        return artifacts
+
+    @property
+    def config(self):  # type: ignore[no-untyped-def]
+        return parse_config(self.block, source="test")
+
+    def bind(self, artifacts_dir: Path, bead_id: str, *, env: Any = None) -> bool:
+        from bob_sase.sase_api import TurnBeadConflictError
+
+        meta = dict(json.loads((artifacts_dir / "agent_meta.json").read_text()))
+        existing = meta.get("bead_id")
+        if existing and existing != bead_id:
+            raise TurnBeadConflictError("bind_turn_bead", RuntimeError("conflict"))
+        if existing == bead_id:
+            return False
+        meta["bead_id"] = bead_id
+        (artifacts_dir / "agent_meta.json").write_text(json.dumps(meta))
+        return True
+
+    def bind_step(self, locator: str, **kwargs: Any) -> Any:
+        return _run(
+            bind_step,
+            locator,
+            client=self.vault,
+            config=self.config,
+            directory=self.directory,
+            beads=self.beads,
+            agents=self.agents,
+            bind_bead=self.bind,
+            **kwargs,
+        )
+
+    def read_meta(self, agent: str, run: str = RUN) -> dict[str, Any]:
+        path = self.root / "artifacts" / f"{agent}-{run}" / "agent_meta.json"
+        return dict(json.loads(path.read_text(encoding="utf-8")))
+
+
+@pytest.fixture
+def claim_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> _MacroClaimHarness:
+    return _MacroClaimHarness(tmp_path, monkeypatch)
+
+
+def test_bind_claims_through_the_engine_on_the_writer_host(
+    claim_harness: _MacroClaimHarness,
+) -> None:
+    claim_harness.vault.add("bob.md", tagged("Pictures copy", block_id="t1"))
+
+    payload = claim_harness.bind_step("bob.md#^t1")
+
+    assert payload["bound"] is True
+    assert payload["origin"] == "dispatch"
+    assert payload["bead_id"] == "bob-cli-1"
+    assert payload["mode"] == "direct"
+    assert payload["run"] == f"bob-cli-k3-{RUN}"
+    assert "Pictures copy" in payload["prompt"]
+    assert "Attached bead: bob-cli-1" in payload["prompt"]
+    assert "sase bead return bob-cli-1" in payload["prompt"]
+    assert "```bob-return" not in payload["prompt"]
+    assert claim_harness.read_meta("bob-cli-k3")["bead_id"] == "bob-cli-1"
+    assert calls_of(claim_harness.vault, "bind") == []
+    assert _entries()[-1].code == "attached"
+
+
+def test_bind_replay_is_already_attached(
+    claim_harness: _MacroClaimHarness,
+) -> None:
+    claim_harness.vault.add("bob.md", tagged("Pictures copy", block_id="t1"))
+
+    first = claim_harness.bind_step("bob.md#^t1")
+    second = claim_harness.bind_step("bob.md#^t1")
+
+    assert second["bound"] is True
+    assert second["origin"] == "dispatch"
+    assert second["bead_id"] == first["bead_id"] == "bob-cli-1"
+    assert second["reason"] == "already attached (replay)"
+    assert claim_harness.beads.creates() == 1
+
+
+def test_off_writer_degrades_fail_open_to_epic1_bind(
+    claim_harness: _MacroClaimHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    claim_harness.vault.add("bob.md", tagged("Pictures copy", block_id="t1"))
+    claim_harness.vault.writer_ok = False
+    seen: dict[str, Any] = {}
+
+    def spy(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        seen["args"] = args
+        return {
+            "bound": True,
+            "origin": "bind",
+            "agent": "bob-cli-k3",
+            "stem": "bob-cli-k3",
+            "run": RUN,
+            "locator": "bob.md#^t1",
+            "bead_id": "",
+            "mode": "auto",
+            "reason": "bound",
+            "prompt": "fallback",
+        }
+
+    monkeypatch.setattr(macro_steps, "_bind_epic1", spy)
+    payload = claim_harness.bind_step("bob.md#^t1")
+
+    assert payload["origin"] == "bind"
+    assert seen["args"][0] == "bob.md#^t1"
+    assert _entries()[-1].code == "not_writer"
+    assert [call[0] for call in claim_harness.vault.calls] == [
+        "requests",
+        "anchor",
+    ]
+    assert calls_of(claim_harness.vault, "claim") == []
+    assert claim_harness.beads.creates() == 0
+    assert not ledger_path(dict(os.environ)).exists()
+
+
+def test_claim_refusal_falls_back_to_an_unbound_prompt(
+    claim_harness: _MacroClaimHarness,
+) -> None:
+    claim_harness.vault.add(
+        "sase.md", tagged("Other project", block_id="s1"), project="sase"
+    )
+
+    payload = claim_harness.bind_step("sase.md#^s1")
+
+    assert payload["bound"] is False
+    assert payload["origin"] == "bind"
+    assert "Other project" in payload["prompt"]
+    assert "```bob-return" not in payload["prompt"]
+    assert calls_of(claim_harness.vault, "bind") == []
+    assert calls_of(claim_harness.vault, "claim") == []
+    assert claim_harness.beads.creates() == 0
+    assert "bead_id" not in claim_harness.read_meta("bob-cli-k3")
+    assert _entries()[-1].code == "project_mismatch"
+
+
+def test_research_swarm_claims_once_for_the_lead(
+    claim_harness: _MacroClaimHarness,
+) -> None:
+    claim_harness.vault.add("bob.md", tagged("Swarm report", block_id="t1"))
+    clan = "research.s1"
+    cdx = claim_harness.run_as(f"{clan}.cdx", clan=clan, tribe="research")
+    final = claim_harness.run_as(f"{clan}.final", clan=clan, tribe="research")
+    linker = claim_harness.run_as(f"{clan}.linker", clan=clan, tribe="research")
+
+    claim_harness.run_as(f"{clan}.cdx", clan=clan, tribe="research")
+    early = claim_harness.bind_step("bob.md#^t1", env=dict(os.environ))
+    assert early["bound"] is True
+    assert early["origin"] == "dispatch"
+    assert early["mode"] == "research"
+    assert "Swarm report" in early["prompt"]
+    assert "Attached bead" not in early["prompt"]
+
+    claim_harness.monkeypatch.setenv("SASE_ARTIFACTS_DIR", str(final))
+    claim_harness.monkeypatch.setenv("SASE_AGENT_NAME", f"{clan}.final")
+    final_payload = claim_harness.bind_step("bob.md#^t1", env=dict(os.environ))
+    assert final_payload["reason"] == "already attached (replay)"
+    assert "__final.md" in final_payload["prompt"]
+
+    claim_harness.monkeypatch.setenv("SASE_ARTIFACTS_DIR", str(linker))
+    claim_harness.monkeypatch.setenv("SASE_AGENT_NAME", f"{clan}.linker")
+    linker_payload = claim_harness.bind_step("bob.md#^t1", env=dict(os.environ))
+    assert "Publish canonical" in linker_payload["prompt"]
+    assert json.loads((cdx / "agent_meta.json").read_text()).get("bead_id") is None
+
+
+def test_record_and_failure_steps_noop_on_dispatch(
+    fake_bob: FakeBob, launch: Launch
+) -> None:
+    fake_bob.modern()
+    launch()
+
+    recorded = _run(record_step, stem="bob-cli-1", run=RUN, origin="dispatch")
+    assert recorded == {
+        "recorded": False,
+        "state": "",
+        "reason": "harvest owns origin: dispatch notes",
+    }
+    failed = _run(failure_step, stem="bob-cli-1", run=RUN, origin="dispatch")
+    assert failed == {
+        "recorded": False,
+        "state": "",
+        "reason": "harvest owns origin: dispatch notes",
+    }
+    assert fake_bob.argvs() == []

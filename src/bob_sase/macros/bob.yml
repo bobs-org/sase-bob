@@ -3,11 +3,15 @@
 #   #bob(bob:gkeep-images) Fix this …
 #   #bob:`[[bob#^gkeep-images]]` Fix this …
 #
-# Pre-step `bind` binds the agent with `bob agents bind` (never blocking the
-# launch), prompt part `task` quotes the task as data, post-step `record`
-# records the agent's bob-return block with `bob agents update`, and finally
-# step `failure` marks the agent note failed when the run ends without one.
-# Every step is a thin call into bob_sase.macro_steps; see docs/macro.md.
+# Pre-step `bind` attaches the agent through the guarded `sase bob claim`
+# engine on the writer host (`origin: dispatch`, never blocking the launch)
+# and degrades fail-open to `bob agents bind` (`origin: bind`) off-writer,
+# prompt part `task` quotes the task as data, post-step `record` records the
+# agent's bob-return block with `bob agents update`, and finally step
+# `failure` marks the agent note failed when the run ends without one. The
+# post-steps never race harvest: they run only when the bind step bound an
+# `origin: bind` note. Every step is a thin call into bob_sase.macro_steps;
+# see docs/macro.md.
 #
 # Values reach the python steps only through `| tojson`, which renders a valid
 # Python literal on every supported sase. `record` reads the response's last
@@ -20,6 +24,11 @@ input:
     description: >-
       The Bob task: note:block-id, as in #bob(bob:gkeep-images), or a pasted
       block link in backticks, as in #bob:`[[bob#^gkeep-images]]`.
+  mode:
+    type: line
+    default: "auto"
+    description: >-
+      Claim mode for the writer-host engine: auto, direct, plan, or research.
 steps:
   - name: bind
     hidden: true
@@ -27,17 +36,21 @@ steps:
       import json
       try:
           from bob_sase.macro_steps import bind_step
-          bind_step({{ locator | tojson }})
+          bind_step({{ locator | tojson }}, mode={{ mode | tojson }})
       except Exception as exc:
-          print(json.dumps({"bound": False, "agent": "", "stem": "", "run": "",
-                            "locator": "", "prompt": "",
+          print(json.dumps({"bound": False, "origin": "bind", "agent": "",
+                            "stem": "", "run": "", "locator": "", "bead_id": "",
+                            "mode": "auto", "prompt": "",
                             "reason": "sase-bob failed to start: %s" % exc}))
     output:
       bound: bool
+      origin: { type: line, default: "bind" }
       agent: { type: line, default: "" }
       stem: { type: line, default: "" }
       run: { type: line, default: "" }
       locator: { type: line, default: "" }
+      bead_id: { type: line, default: "" }
+      mode: { type: line, default: "auto" }
       reason: { type: line, default: "" }
       prompt: { type: text, default: "" }
 
@@ -47,7 +60,7 @@ steps:
 
   - name: record
     hidden: true
-    if: "{{ bind.bound }}"
+    if: "{{ bind.bound and bind.origin != 'dispatch' }}"
     python: |
       import json
       try:
@@ -57,6 +70,7 @@ steps:
               run={{ bind.run | tojson }},
               locator={{ bind.locator | tojson }},
               response={{ _response[-8000:] | tojson }},
+              origin={{ bind.origin | tojson }},
           )
       except Exception as exc:
           print(json.dumps({"recorded": False, "state": "",
@@ -69,7 +83,7 @@ steps:
   - name: failure
     hidden: true
     finally: true
-    if: "{{ bind.bound }}"
+    if: "{{ bind.bound and bind.origin != 'dispatch' }}"
     python: |
       import json
       try:
@@ -79,6 +93,7 @@ steps:
               run={{ bind.run | tojson }},
               locator={{ bind.locator | tojson }},
               returned={{ (_response is defined) | tojson }},
+              origin={{ bind.origin | tojson }},
           )
       except Exception as exc:
           print(json.dumps({"recorded": False, "state": "",

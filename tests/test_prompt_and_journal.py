@@ -69,6 +69,38 @@ def test_unbound_prompt_has_no_return_instructions() -> None:
     assert "Fix images from Google Keep!" in text
 
 
+def test_dispatch_prompt_appends_delivery_instructions_outside_the_fence() -> None:
+    delivery = "Attached bead: bob-cli-1 (mode: direct).\nsase bead return bob-cli-1"
+    text = render_prompt_part(
+        locator="bob:gkeep-images",
+        request=_request(),
+        vault=Path("/vault"),
+        bound_as=None,
+        ask_return=False,
+        delivery_instructions=delivery,
+    )
+    assert "bob-return" not in text
+    assert "Attached bead: bob-cli-1" in text
+    assert "sase bead return bob-cli-1" in text
+    fence_start = text.index("```text")
+    fence_end = text.index("```", fence_start + len("```text"))
+    assert "Fix images from Google Keep!" in text[fence_start:fence_end]
+    assert "Attached bead" in text[fence_end:]
+
+
+def test_dispatch_prompt_without_delivery_stays_a_quoted_snapshot() -> None:
+    text = render_prompt_part(
+        locator="bob:gkeep-images",
+        request=_request(),
+        vault=Path("/vault"),
+        bound_as=None,
+        ask_return=False,
+    )
+    assert "Fix images from Google Keep!" in text
+    assert "Attached bead" not in text
+    assert "sase bead return" not in text
+
+
 def test_unreadable_task_names_the_locator_and_the_reason_inside_the_fence() -> None:
     text = render_prompt_part(
         locator="bob:#nope",

@@ -7,7 +7,15 @@ from pathlib import Path
 
 import pytest
 
-from bob_sase.fanout import LEAD_SUFFIX, decide, is_fanout, lead_of
+from bob_sase.fanout import (
+    LEAD_SUFFIX,
+    LINKER_SUFFIX,
+    decide,
+    is_fanout,
+    lead_of,
+    linker_of,
+    role_of,
+)
 from bob_sase.launch import project_label, resolve_launch, run_key_for
 
 PROJECT_FILE = "/p/gh_bobs-org__bob-cli/gh_bobs-org__bob-cli.sase"
@@ -156,3 +164,29 @@ def test_which_clans_are_swarms() -> None:
 
 def test_a_swarm_without_a_final_never_binds_automatically() -> None:
     assert not decide("research.6t.cdx", "research.6t", "research").binds
+
+
+def test_linker_suffix_names_the_canonical_report_publisher() -> None:
+    assert LINKER_SUFFIX == "linker"
+    assert linker_of("research.6t") == "research.6t.linker"
+    assert lead_of("research.6t") == "research.6t.final"
+
+
+@pytest.mark.parametrize(
+    ("agent", "clan", "tribe", "role"),
+    [
+        ("bob-cli-k3", None, None, "single"),
+        ("beads-2.land", "beads-2", "epic", "single"),
+        ("research.6t.final", "research.6t", "research", "lead"),
+        ("research.6t.final", "research.6t", None, "lead"),
+        ("research.6t.linker", "research.6t", "research", "linker"),
+        ("research.6t.linker", "research.6t", None, "linker"),
+        ("research.6t.cdx", "research.6t", "research", "member"),
+        ("research.6t.plan", "research.6t", "research", "member"),
+        ("research.6t.cdx", "research.6t", "epic", "single"),
+    ],
+)
+def test_role_classifier(
+    agent: str, clan: str | None, tribe: str | None, role: str
+) -> None:
+    assert role_of(agent, clan, tribe) == role

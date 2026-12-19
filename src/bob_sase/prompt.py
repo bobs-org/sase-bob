@@ -32,11 +32,16 @@ def render_prompt_part(
     ask_return: bool,
     unread_reason: str | None = None,
     enforced: bool = False,
+    delivery_instructions: str | None = None,
 ) -> str:
     """Build the prompt part for one ``#bob(<locator>)`` expansion.
 
     Every string that comes from the vault or the macro argument stays inside
-    the quoted fence; only sase-bob's own words are outside it.
+    the quoted fence; only sase-bob's own words are outside it. ``ask_return``
+    appends the generic ``bob-return`` contract for ``origin: bind`` notes,
+    while ``delivery_instructions`` appends claim-engine text (which already
+    carries the enforced bead contract) for ``origin: dispatch`` claims; pass
+    only one of them.
     """
     intro = "This task lives in Bryan's Bob vault."
     if bound_as:
@@ -58,6 +63,8 @@ def render_prompt_part(
     lines += [*quote(quoted), ""]
     if ask_return:
         lines += return_instructions(enforced=enforced, bead=bound_as)
+    if delivery_instructions:
+        lines += [delivery_instructions.strip(), ""]
     return "\n".join(lines).rstrip("\n") + "\n\n"
 
 

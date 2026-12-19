@@ -30,12 +30,18 @@ automatically; bind its lead by hand afterwards with ``sase bob bind``.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
 #: The swarm member that binds for its whole fan-out group.
 LEAD_SUFFIX: Final = "final"
+#: The swarm member that publishes the canonical report for ``.final``.
+LINKER_SUFFIX: Final = "linker"
 #: Clan tribes whose members share one prompt, so only the lead binds.
 FANOUT_TRIBES: Final[frozenset[str]] = frozenset({"research"})
+
+#: Where a swarm member sits: the lead synthesizes, the linker publishes the
+#: canonical report, other members research, and non-swarm launches bind alone.
+Role = Literal["lead", "linker", "member", "single"]
 
 
 @dataclass(frozen=True)
@@ -53,6 +59,22 @@ class FanoutDecision:
 
 def lead_of(clan: str) -> str:
     return f"{clan}.{LEAD_SUFFIX}"
+
+
+def linker_of(clan: str) -> str:
+    return f"{clan}.{LINKER_SUFFIX}"
+
+
+def role_of(agent: str, clan: str | None, tribe: str | None = None) -> Role:
+    """Classify one launch inside its clan for the claim prompt contract."""
+    if not is_fanout(clan, tribe):
+        return "single"
+    assert clan is not None
+    if agent == lead_of(clan):
+        return "lead"
+    if agent == linker_of(clan):
+        return "linker"
+    return "member"
 
 
 def is_fanout(clan: str | None, tribe: str | None = None) -> bool:
@@ -92,8 +114,12 @@ def decide(agent: str, clan: str | None, tribe: str | None = None) -> FanoutDeci
 __all__ = [
     "FANOUT_TRIBES",
     "LEAD_SUFFIX",
+    "LINKER_SUFFIX",
     "FanoutDecision",
+    "Role",
     "decide",
     "is_fanout",
     "lead_of",
+    "linker_of",
+    "role_of",
 ]
