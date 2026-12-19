@@ -39,10 +39,10 @@ PRIVATE_REQUIREMENT_MARKERS: Final = {
     "plan": "ZX9Q_PRIVATE_OPEN_REQ_PLAN",
     "research": "ZX9Q_PRIVATE_OPEN_REQ_RESEARCH",
 }
-PRIVATE_EXCLUDED_MARKERS: Final = {
-    "direct": "ZX9Q_PRIVATE_EXCLUDED_DIRECT",
-    "plan": "ZX9Q_PRIVATE_EXCLUDED_PLAN",
-    "research": "ZX9Q_PRIVATE_EXCLUDED_RESEARCH",
+PRIVATE_NOTE_MARKERS: Final = {
+    "direct": "ZX9Q_PRIVATE_NOTE_DIRECT",
+    "plan": "ZX9Q_PRIVATE_NOTE_PLAN",
+    "research": "ZX9Q_PRIVATE_NOTE_RESEARCH",
 }
 PRIVATE_IMAGE_MARKERS: Final = {
     "direct": "zx9q-private-direct.png",
@@ -88,7 +88,7 @@ class BobRequestExpectation:
     mode: str
     title: str | None = None
     requirement: str | None = None
-    excluded_note: str | None = None
+    note: str | None = None
     image: str | None = None
 
 
@@ -206,14 +206,14 @@ def collect_bob_request_blobs(
                                 str(req["text"]),
                             )
                         )
-        if expectation.excluded_note is not None:
+        if expectation.note is not None:
             notes = snapshot.get("notes")
             if isinstance(notes, list):
                 for index, note in enumerate(notes):
                     if isinstance(note, str):
                         candidates.append(
                             (
-                                "excluded_note",
+                                "note",
                                 f"{prefix}.snapshot.notes[{index}]",
                                 note,
                             )
@@ -223,7 +223,7 @@ def collect_bob_request_blobs(
                     ):
                         candidates.append(
                             (
-                                "excluded_note",
+                                "note",
                                 f"{prefix}.snapshot.notes[{index}].text",
                                 str(note["text"]),
                             )
@@ -312,7 +312,7 @@ def collect_bob_request_blobs(
             expected_markers = {
                 "title": expectation.title,
                 "requirement": expectation.requirement,
-                "excluded_note": expectation.excluded_note,
+                "note": expectation.note,
                 "image": expectation.image,
             }
             expected_marker_values = tuple(
@@ -346,7 +346,7 @@ def collect_bob_request_blobs(
         for field, marker in (
             ("title", expectation.title),
             ("requirement", expectation.requirement),
-            ("excluded_note", expectation.excluded_note),
+            ("note", expectation.note),
             ("image", expectation.image),
         )
         if marker is not None
@@ -369,7 +369,7 @@ def private_markers() -> tuple[str, ...]:
         *SENTINELS,
         *PRIVATE_TITLE_MARKERS.values(),
         *PRIVATE_REQUIREMENT_MARKERS.values(),
-        *PRIVATE_EXCLUDED_MARKERS.values(),
+        *PRIVATE_NOTE_MARKERS.values(),
         *PRIVATE_IMAGE_MARKERS.values(),
         PRIVATE_PLAN_MARKER,
         PRIVATE_REPORT_MARKER,
@@ -427,7 +427,27 @@ def scan_text(surface: str, text: str) -> list[MarkerHit]:
     """Scan one named blob with field/section rules."""
     if _is_description_surface(surface):
         head, tail = split_description(text)
-        hits = _scan_text(f"{surface}/snapshot", head, frozenset({SNAPSHOT_MARKER}))
+        allowed_snapshot = {SNAPSHOT_MARKER}
+        notes_start = head.find("Notes:")
+        note_section = ""
+        if notes_start >= 0:
+            note_section = head[notes_start + len("Notes:") :]
+            close = re.search(r"(?m)^`{3,}\s*$", note_section)
+            if close is not None:
+                note_section = note_section[: close.start()]
+        note_markers = {
+            "ZX9Q_NOTE_BULLET_PRIV",
+            *PRIVATE_NOTE_MARKERS.values(),
+        }
+        for marker in note_markers:
+            tied_title = marker == "ZX9Q_NOTE_BULLET_PRIV" or any(
+                marker == PRIVATE_NOTE_MARKERS[mode]
+                and PRIVATE_TITLE_MARKERS[mode] in head
+                for mode in PRIVATE_NOTE_MARKERS
+            )
+            if tied_title and marker in note_section:
+                allowed_snapshot.add(marker)
+        hits = _scan_text(f"{surface}/snapshot", head, frozenset(allowed_snapshot))
         if tail is not None:
             # Quoted Requested-changes block may carry feedback, but only
             # inside its fence: feedback after a closed fence is a leak.
@@ -638,8 +658,8 @@ def blob(value: object) -> str:
 __all__ = [
     "FEEDBACK_MARKER",
     "PRIVACY_FEEDBACK",
-    "PRIVATE_EXCLUDED_MARKERS",
     "PRIVATE_IMAGE_MARKERS",
+    "PRIVATE_NOTE_MARKERS",
     "PRIVATE_PLAN_MARKER",
     "PRIVATE_REPORT_MARKER",
     "PRIVATE_REQUIREMENT_MARKERS",

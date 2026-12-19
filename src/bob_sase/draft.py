@@ -49,8 +49,8 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Final, Protocol
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobCommandError, BobImageUnavailableError
@@ -86,6 +86,9 @@ from bob_sase.task_types import (
     request_tag_mode,
 )
 from bob_sase.visibility import resolve_store_visibility
+
+if TYPE_CHECKING:
+    from bob_sase.store import PreparedMirror, Uploader
 
 S = LedgerState
 
@@ -133,6 +136,12 @@ DRAFT_COUNT_KEYS: Final = (
 
 class DispatchBob(IntakeBob, Protocol):
     """The ``bob`` verbs the tick calls (:class:`~bob_sase.bob_client.BobClient`)."""
+
+    def image_export_available(self) -> bool: ...
+
+    def request_image(
+        self, locator: str, *, expect: str, index: int
+    ) -> RequestImage: ...
 
     def claim(
         self,
@@ -225,6 +234,7 @@ class ProjectedImage:
     mime_type: str
     data: bytes = field(repr=False)
     indexes: tuple[int, ...]
+    source_paths: tuple[str, ...] = field(default=(), repr=False)
 
     def __repr__(self) -> str:
         return (
@@ -429,6 +439,13 @@ def _name_images(
             mime_type=_image_mime(payloads[digest].data),
             data=payloads[digest].data,
             indexes=tuple(digest_indexes[digest]),
+            source_paths=tuple(
+                dict.fromkeys(
+                    snapshot.images[index - 1]
+                    for index in digest_indexes[digest]
+                    if 0 < index <= len(snapshot.images)
+                )
+            ),
         )
         for digest in order
     )
@@ -440,7 +457,9 @@ def _initial_bead_note(manifest: Sequence[ProjectedImage]) -> str | None:
         return None
     lines = ["Images mirrored from the Bob task.", ""]
     lines.extend(f"@attachment:{item.name}" for item in manifest)
-    return "\n".join(lines) + "\n"
+    # SASE stores note text trimmed at the boundary. Construct the same
+    # canonical text here so a create result can pass exact recovery checks.
+    return "\n".join(lines)
 
 
 def prepare_bead_projection(
@@ -496,6 +515,49 @@ def load_task_images(bob: ImageBob, request: AgentRequest) -> tuple[RequestImage
             bob.request_image(request.locator, expect=request.digest, index=index)
         )
     return tuple(exported)
+
+
+def prepare_dispatch_mirror(
+    *,
+    bob: ImageBob,
+    request: Request,
+    line: AgentRequest,
+    directory: Directory,
+    config: BobSaseConfig,
+    image_uploader: Any = None,
+) -> tuple[TaskProjection, PreparedMirror, Uploader]:
+    """Export and validate the current snapshot without uploading bytes."""
+    from bob_sase.store import (
+        MemoryUploader,
+        StoreError,
+        beads_store_fresh,
+        host_uploader_for,
+        manifest_from_projection,
+    )
+
+    images = load_task_images(bob, line)
+    projection = prepare_bead_projection(line.snapshot, images)
+    if images:
+        project = next(
+            (
+                item
+                for item in directory.projects()
+                if item.key == request.destination.key
+            ),
+            None,
+        )
+        if project is None:
+            raise StoreError("store_unknown", "destination project is unknown")
+        store = beads_store_fresh(directory, project)
+        visibility = getattr(store, "visibility", "unknown")
+        uploader = image_uploader or host_uploader_for(project, config, visibility)
+    else:
+        visibility = "private"
+        uploader = image_uploader or MemoryUploader()
+    prepared = manifest_from_projection(
+        projection, visibility=visibility, uploader=uploader
+    )
+    return projection, prepared, uploader
 
 
 def _research_delivery_instructions(*, research_linker: bool = False) -> list[str]:
@@ -601,8 +663,7 @@ def bead_draft(
     """The ``bob`` bead one request drafts, from its line's current snapshot.
 
     Pass ``projection`` from :func:`prepare_bead_projection` to quote notes
-    and image labels. The live draft path still uses :meth:`WorkerSnapshot.of`
-    until dispatch switches first-draft and redo together.
+    and image labels.
     """
     snapshot = (
         projection.worker
@@ -714,12 +775,14 @@ class Drafter:
         directory: Directory,
         config: BobSaseConfig,
         beads: Beads,
+        image_uploader: object | None = None,
     ) -> None:
         self.ledger = ledger
         self.bob = bob
         self.directory = directory
         self.config = config
         self.beads = beads
+        self.image_uploader = image_uploader
         self.counts: Counter[str] = Counter()
 
     # ------------------------------------------------------------------ #
@@ -749,18 +812,80 @@ class Drafter:
             return self._hold(request, ID_COLLISION)
         line, drifted = self._check(request)
         enforced = self.config.enforcement.enabled
-        draft = (
-            None
-            if drifted or line is None
-            else bead_draft(
-                request,
-                line,
-                enforced=enforced,
-                research_linker=self.config.research.linker,
-            )
+        from bob_sase.store import (
+            PERMANENT_REASONS,
+            StoreError,
+            preflight_lookup,
+            recovered_draft_matches,
+            verify_recovered,
         )
-        found = self.beads.draft(request.destination.key, request.external_ref, draft)
-        bead, reason = self._bead_of(request, found)
+
+        try:
+            matches = preflight_lookup(
+                self.beads, request.destination.key, request.external_ref
+            )
+            if matches:
+                adopted = self._adoptable(request, matches)
+                if adopted is None:
+                    return self._hold(request, ID_COLLISION)
+                bead = adopted.id
+                reason = None
+                self.counts["adopted"] += 1
+                if not drifted and line is not None:
+                    draft, prepared, uploader = self._prepare_dispatch_draft(
+                        request, line, enforced=enforced
+                    )
+                    if prepared.wires:
+                        current, changed = self._check(request)
+                        self._check_image_destination(
+                            request, current, prepared.visibility
+                        )
+                        if changed or current is None:
+                            return self._hold(request, CHANGED)
+                    if not recovered_draft_matches(draft, adopted):
+                        return self._hold(request, "manifest_mismatch")
+                    if not verify_recovered(adopted, uploader=uploader):
+                        return self._hold(request, "unpublished_bytes")
+            elif drifted or line is None:
+                bead, reason = None, CHANGED
+            else:
+                draft, prepared, uploader = self._prepare_dispatch_draft(
+                    request, line, enforced=enforced
+                )
+                # Prepare and validate the whole image set first. Re-read the
+                # anchored task and destination before publishing any bytes.
+                current, changed = self._check(request)
+                if prepared.wires:
+                    self._check_image_destination(request, current, prepared.visibility)
+                if changed or current is None:
+                    return self._hold(request, CHANGED)
+                from bob_sase.store import upload_all
+
+                upload_all(prepared, uploader=uploader)
+                found = self.beads.draft(
+                    request.destination.key, request.external_ref, draft
+                )
+                bead, reason = self._bead_of(request, found)
+                if bead is not None and found.matches:
+                    match = next(
+                        (item for item in found.matches if item.id == bead), None
+                    )
+                    if (
+                        match is None
+                        or not recovered_draft_matches(draft, match)
+                        or not verify_recovered(match, uploader=uploader)
+                    ):
+                        return self._hold(request, "manifest_mismatch")
+        except BobImageUnavailableError:
+            return self._hold(request, "image_capability")
+        except StoreError as exc:
+            if exc.transient:
+                self.counts["deferred"] += 1
+                return False
+            safe_reason = (
+                exc.reason if exc.reason in PERMANENT_REASONS else "image_refused"
+            )
+            return self._hold(request, safe_reason)
         if bead is None:
             # Drift with nothing to adopt, or a store that disagrees.
             return self._hold(request, reason or CHANGED)
@@ -776,6 +901,60 @@ class Drafter:
             # The bead is recorded first, so it is never drafted twice.
             self._hold(drafted, CHANGED)
         return True
+
+    def _prepare_dispatch_draft(
+        self, request: Request, line: AgentRequest, *, enforced: bool
+    ) -> tuple[BeadDraft, PreparedMirror, Uploader]:
+        """Build the notes projection and validated image manifest."""
+        projection, prepared, uploader = prepare_dispatch_mirror(
+            bob=self.bob,
+            request=request,
+            line=line,
+            directory=self.directory,
+            config=self.config,
+            image_uploader=self.image_uploader,
+        )
+        base = bead_draft(
+            request,
+            line,
+            enforced=enforced,
+            research_linker=self.config.research.linker,
+            projection=projection,
+        )
+        draft = replace(
+            base,
+            initial_note=prepared.draft.initial_note,
+            attachments=prepared.draft.attachments,
+        )
+        return draft, prepared, uploader
+
+    def _check_image_destination(
+        self, request: Request, line: AgentRequest | None, expected: str
+    ) -> None:
+        from bob_sase.store import StoreError, beads_store_fresh
+
+        if line is None:
+            raise StoreError(
+                "destination_changed", "task destination changed", transient=True
+            )
+        project = next(
+            (
+                item
+                for item in self.directory.projects()
+                if item.key == request.destination.key
+            ),
+            None,
+        )
+        if project is None:
+            raise StoreError("store_unknown", "destination project is unknown")
+        store = beads_store_fresh(self.directory, project)
+        visibility = getattr(store, "visibility", "unknown")
+        if visibility not in ("public", "private"):
+            raise StoreError("store_unknown", "destination visibility is unknown")
+        if visibility != expected:
+            raise StoreError(
+                "destination_changed", "destination visibility changed", transient=True
+            )
 
     def _bead_of(
         self, request: Request, found: DraftResult
@@ -993,10 +1172,16 @@ def run_draft(
     directory: Directory,
     config: BobSaseConfig,
     beads: Beads,
+    image_uploader: object | None = None,
 ) -> dict[str, int]:
     """One draft pass; counts only."""
     drafter = Drafter(
-        ledger=ledger, bob=bob, directory=directory, config=config, beads=beads
+        ledger=ledger,
+        bob=bob,
+        directory=directory,
+        config=config,
+        beads=beads,
+        image_uploader=image_uploader,
     )
     return dict(drafter.draft_all())
 
@@ -1008,10 +1193,16 @@ def run_claim(
     directory: Directory,
     config: BobSaseConfig,
     beads: Beads,
+    image_uploader: object | None = None,
 ) -> dict[str, int]:
     """One claim pass; raises :class:`NotWriterError` on bob's writer pin."""
     drafter = Drafter(
-        ledger=ledger, bob=bob, directory=directory, config=config, beads=beads
+        ledger=ledger,
+        bob=bob,
+        directory=directory,
+        config=config,
+        beads=beads,
+        image_uploader=image_uploader,
     )
     return dict(drafter.claim_all())
 
@@ -1045,6 +1236,7 @@ __all__ = [
     "leaks_links",
     "load_task_images",
     "prepare_bead_projection",
+    "prepare_dispatch_mirror",
     "run_claim",
     "run_draft",
 ]

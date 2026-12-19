@@ -27,6 +27,7 @@ from bob_sase.ledger.rows import EXTERNAL_REF_PREFIX, iso, request_digest
 from bob_sase.returns import FENCE_INFO
 from bob_sase.sase_api import BeadDraft, draft_in_store
 from bob_sase.sase_client import SaseProject
+from bob_sase.store import MemoryUploader
 from bob_sase.tick import TickResult, run_tick
 from bob_sase.visibility import StoreVisibility
 from e2e.privacy import (
@@ -178,6 +179,7 @@ class Suite:
         self.ticks: list[TickResult] = []
         self.gate_results: list[GateOutcome] = []
         self.beads = FakeBeads()
+        self.image_uploader = MemoryUploader()
         self.gates = FakeGates()
         self.launcher = FakeLauncher()
         self.agents = FakeAgents()
@@ -410,6 +412,7 @@ class Suite:
             launcher=self.launcher,
             agents=self.agents,
             notifier=self.notifier,
+            image_uploader=self.image_uploader,
         )
         self.ticks.append(result)
         return result
@@ -797,6 +800,18 @@ class Suite:
                 blobs.append(
                     (f"bead.payload[{i}].fields", getattr(draft, "fields", {}))
                 )
+                blobs.append(
+                    (
+                        f"bead.payload[{i}].initial_note",
+                        getattr(draft, "initial_note", ""),
+                    )
+                )
+                blobs.append(
+                    (
+                        f"bead.payload[{i}].attachments",
+                        getattr(draft, "attachments", ()),
+                    )
+                )
         if hasattr(self.beads, "all"):
             for bead in self.beads.all():
                 blobs.extend(self._bead_blobs(bead))
@@ -845,6 +860,8 @@ class Suite:
         blobs: list[tuple[str, object]] = [
             (f"bead.{bead_id}.title", getattr(bead, "title", "")),
             (f"bead.{bead_id}.description", getattr(bead, "description", "")),
+            (f"bead.{bead_id}.initial_note", getattr(bead, "initial_note", "")),
+            (f"bead.{bead_id}.attachments", getattr(bead, "attachments", ())),
             (f"bead.{bead_id}.fields", getattr(bead, "fields", {})),
             (f"bead.{bead_id}.status", getattr(bead, "status", "")),
             (f"bead.{bead_id}.external_ref", getattr(bead, "external_ref", "")),

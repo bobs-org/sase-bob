@@ -85,6 +85,11 @@ ledger stores it at reserve, and every later write and launch re-checks it
    supplied the route, and `public_ok` cannot lift it.
 4. `public_store`: the store is 🌐 and the destination is not in `public_ok`.
 
+For image tasks, the destination's bead store selects attachment visibility too.
+`public_ok` is the owner's standing approval for importing images into that public
+destination. An image for a private bead store stays private, even when its project
+also appears in `public_ok`.
+
 ## The tick
 
 The `bob_dispatch` axe routine runs one **tick** every 60 seconds, through the
@@ -230,11 +235,18 @@ sase-bob's one adapter for sase's Python surface (`bob_sase.sase_api`):
      between the bead commit and the ledger write converges on one bead).
    - Anything else (two matches, another type, other fields, another request's bead)
      holds the request as `ID collision` and creates nothing.
-3. **Create.** Otherwise sase's own task-type validator checks the fields, then one
-   `task` bead is created `open` (never `ready`, which would race TaskTriage), with
-   mode-specific size (`large` for plan, `medium` otherwise), task type `bob`, the [fields](#the-bob-task-type),
-   `external_ref: bob:req:<digest12>`, creation reason `Bob #agent request`, and the
-   snapshot title as its title. It is committed under the same lock, then published.
+3. **Prepare and create.** For an image task, Bob exports each indexed image through
+   the targeted `--image-index` read. sase-bob validates the complete image set,
+   prepares a cleaned note projection and attachment manifest, then uploads the
+   bytes to the destination's attachment store and confirms each digest there. It
+   re-reads the task and destination before upload and again before creating the bead.
+   Sase's own task-type validator checks the fields, then one `task` bead is created
+   `open` (never `ready`, which would race TaskTriage), with mode-specific size
+   (`large` for plan, `medium` otherwise), task type `bob`, the
+   [fields](#the-bob-task-type), `external_ref: bob:req:<digest12>`, creation reason
+   `Bob #agent request`, and the snapshot title as its title. The initial note contains
+   attachment references; the manifest records safe names, digests, sizes, media
+   types, and visibility. The bead is committed under the same lock, then published.
 4. **Record.** The ledger records the bead ID (its published ID, after any relocation)
    and moves to `drafted`. A request's bead never changes, so a later route change can
    never draft a second bead in another project.
@@ -245,16 +257,27 @@ bead's stored description carries everything it needs (nothing relies on a
 
 - the vault rules: "This task lives in Bryan's Bob vault. Never edit vault files.
   Read-only `bob query` is fine.";
-- the snapshot, as quoted data inside one text fence: the title and at most 12 **open**
-  requirement lines, each at most 240 characters. Every link (wikilink, Markdown link,
-  bare URL) and image is stripped whole, target and alias alike. Met, dropped, or
-  carried requirements, note bullets, image paths, mail, and sibling or child tasks
-  never cross;
+- the cleaned snapshot, as quoted data inside one text fence: the title and at most 12
+  **open** requirement lines, each at most 240 characters, plus cleaned note context
+  in source order. Links are stripped whole, target and alias alike. Image embeds are
+  represented by generated `image-N.png` names; the initial note links to the mirrored
+  attachment. Source paths and raw image bytes never enter bead text or the manifest.
+  Met, dropped, or carried requirements, mail, and sibling or child tasks never cross;
 - the return contract. With `enforcement.enabled` off, that is a fenced
   `bob-return` block (`outcome`, `summary` ≤ 160, `verify` ≤ 240, `evidence` or
   `no_evidence: <reason>`). With it on, the fence is dropped and the worker is told
   to run `sase bead return <bead> -o … -s … -v … -e …` (or `-n '<reason>'`) before
   closing.
+
+**Image recovery and holds.** A preflight lookup happens before image export or upload.
+An exact existing generation is adopted only after its note, manifest, and stored bytes
+match the frozen snapshot. A conflict never rewrites an existing generation. An image
+task on an older Bob without `--image-index` is held as `image_capability`; text-only
+tasks still work. Invalid or policy-refused images hold as `image_refused`, an unknown
+destination store as `store_unknown`, and changed bytes or descriptors as
+`manifest_mismatch`. If uploaded bytes cannot be confirmed remotely, the request is
+held as `unpublished_bytes` and is not claimed. Transient store failures retry the same
+reservation.
 
 **Unpublished drafts.** A bead whose commit did not reach its store's remote is still
 recorded, with reason `unpublished`, so a retry never drafts a second one. Claim then

@@ -184,7 +184,7 @@ def test_a_draft_with_attachments_creates_one_note_with_manifest(
         "image": {"width": 8, "height": 6},
         "visibility": "private",
     }
-    note = "Images mirrored from the Bob task.\n\n@attachment:image-1.png\n"
+    note = "Images mirrored from the Bob task.\n\n@attachment:image-1.png"
     made = draft_in_store(store, REF, _draft(initial_note=note, attachments=(wire,)))
     assert made.matches == ()
     created = made.created

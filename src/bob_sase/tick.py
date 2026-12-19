@@ -143,6 +143,7 @@ class TickContext:
     research_support: ResearchSupport | None = None
     plan_support: PlanSupport | None = None
     admission: Admission | None = None
+    image_uploader: object | None = None
     report_failed: bool = False
 
 
@@ -176,6 +177,7 @@ def _draft_stage(ctx: TickContext) -> Mapping[str, int]:
         directory=ctx.directory,
         config=ctx.config,
         beads=ctx.beads,
+        image_uploader=ctx.image_uploader,
     )
 
 
@@ -213,6 +215,7 @@ def _reactions_stage(ctx: TickContext) -> Mapping[str, int]:
         gates=ctx.gates,
         agents=ctx.agents,
         admission=ctx.admission,
+        image_uploader=ctx.image_uploader,
     )
 
 
@@ -306,6 +309,7 @@ def run_tick(
     research_support: ResearchSupport | None = None,
     plan_support: PlanSupport | None = None,
     admission: Admission | None = None,
+    image_uploader: object | None = None,
     stages: Sequence[Stage] | None = None,
 ) -> TickResult:
     """Run one tick under the ledger's writer lock (or report ``busy``)."""
@@ -326,6 +330,7 @@ def run_tick(
                 research_support=research_support,
                 plan_support=plan_support,
                 admission=admission or SaseAdmission(),
+                image_uploader=image_uploader,
             )
             return _run_stages(ctx, default_stages() if stages is None else stages)
     except LedgerBusyError:

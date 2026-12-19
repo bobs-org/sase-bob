@@ -18,6 +18,7 @@ from e2e.harness import (
     LINK_RE,
     PROJECT_KEY,
     PROJECT_NAME,
+    SENTINEL_IMAGE,
     SENTINEL_MAIL,
     SENTINEL_NOTE,
     SENTINELS,
@@ -72,7 +73,11 @@ def test_worker_read_is_the_cleaned_snapshot(e2e: Suite) -> None:
     draft = e2e.worker_draft()
     assert draft.title == "Water the ferns"
     assert SENTINEL_MAIL not in draft.description
+    assert SENTINEL_NOTE in draft.description
+    assert "Notes:" in draft.description
     for sentinel in SENTINELS:
+        if sentinel == SENTINEL_NOTE:
+            continue
         assert sentinel not in draft.title
         assert sentinel not in draft.description
     quoted = [
@@ -82,11 +87,18 @@ def test_worker_read_is_the_cleaned_snapshot(e2e: Suite) -> None:
     assert SNAPSHOT_MARKER in draft.description
     assert len(quoted) <= SNAPSHOT_REQ_LIMIT
     assert all(len(req) <= SNAPSHOT_REQ_CHARS for req in quoted)
+    assert len(draft.attachments) == 1
+    assert draft.initial_note is not None
+    assert "@attachment:image-1.png" in draft.initial_note
+    assert SENTINEL_IMAGE not in draft.initial_note
+    assert draft.attachments[0]["visibility"] == "private"
+    assert e2e.image_uploader.verify(draft.attachments[0])
     rendered = e2e.render_worker_read(draft)
     e2e.scan_outputs(rendered)
     compact = " ".join(rendered.split())
     assert "Water the ferns" in compact
     assert f"Attach the signed copy {SNAPSHOT_MARKER} today" in compact
+    assert "@attachment:image-1.png" in rendered
     assert " ".join(VAULT_INSTRUCTIONS.split()) in compact
     assert f"```{FENCE_INFO}" in rendered
     for key in ("outcome:", "summary:", "verify:", "evidence:", "no_evidence:"):
@@ -95,6 +107,9 @@ def test_worker_read_is_the_cleaned_snapshot(e2e: Suite) -> None:
         e2e.gates.presentation(e2e.request().gate_request_id or "")
     )
     for sentinel in SENTINELS:
+        if sentinel == SENTINEL_NOTE:
+            assert sentinel in rendered
+            continue
         assert sentinel not in rendered
 
 
@@ -141,6 +156,9 @@ def test_snapshot_and_redo_feedback_stay_in_their_sections(e2e: Suite) -> None:
     draft = e2e.worker_draft()
     assert SNAPSHOT_MARKER in draft.description
     for sentinel in SENTINELS:
+        if sentinel == SENTINEL_NOTE:
+            assert sentinel in draft.description
+            continue
         assert sentinel not in draft.description
     redo = bead_redo_description(
         WorkerSnapshot(

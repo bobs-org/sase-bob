@@ -17,6 +17,7 @@ from bob_sase.ledger import Ledger, LedgerState, Request
 from bob_sase.reactions import run_reactions
 from bob_sase.sase_api import FakeAdmission, SaseApiError
 from bob_sase.sase_client import SaseProject
+from bob_sase.store import MemoryUploader
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_agents import FakeAgents, FakeNotifier
 from fakes.fake_beads import FakeBeads
@@ -59,6 +60,7 @@ class Harness:
         self.clock = clock
         self.vault = FakeVault()
         self.beads = FakeBeads()
+        self.image_uploader = MemoryUploader()
         self.gates = FakeGates()
         self.launcher = FakeLauncher()
         self.agents = FakeAgents()
@@ -92,6 +94,7 @@ class Harness:
             "directory": self.directory,
             "config": self.config,
             "beads": self.beads,
+            "image_uploader": self.image_uploader,
         }
         run_draft(**kw)
         run_claim(**kw)
@@ -116,6 +119,7 @@ class Harness:
             gates=self.gates,
             agents=self.agents,
             admission=self.admission,
+            image_uploader=self.image_uploader,
         )
 
     def tick(self) -> None:
@@ -919,7 +923,8 @@ def test_redo_refuses_adoption_with_digest_or_generation_mismatch(
     h.react()
 
     made = h.ledger.current_request(prior.anchor)
-    assert made is not None and made.state is S.RESERVED
+    assert made is not None and made.state is S.HELD
+    assert made.reason == "conflicting_generation"
     assert made.bead_id is None
     assert (
         len([bead for bead in h.beads.all() if bead.external_ref == made.external_ref])
@@ -943,7 +948,8 @@ def test_redo_refuses_ambiguous_adoption(h: Harness) -> None:
 
     h.react()
 
-    assert h.ledger.current_request(prior.anchor).state is S.RESERVED
+    assert h.ledger.current_request(prior.anchor).state is S.HELD
+    assert h.ledger.current_request(prior.anchor).reason == "conflicting_generation"
     assert (
         len([bead for bead in h.beads.all() if bead.external_ref == made.external_ref])
         == 2

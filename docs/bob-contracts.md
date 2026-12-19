@@ -107,6 +107,17 @@ The answer keeps the ordinary `request` object and adds `image`:
   hint to update bob-cli. The failure names no vault path and includes no
   bytes.
 
+For dispatch, sase-bob builds the worker snapshot from the request's title,
+open requirements, notes, and image embeds. It strips links and raw image
+targets from the cleaned text, keeps note context in source order, and
+replaces each image embed with a generated `image-N.png` label. The separate
+initial note contains attachment references. The bead stores only safe
+attachment metadata; source paths and image bytes are never included in the
+bead, ledger, logs, or worker description. Upload visibility follows the
+destination bead store. A public destination also requires the owner's
+existing `bob_sase.public_ok` approval; approval does not make a private
+destination public.
+
 ## Agent notes (`list`, `show`, and `agent_note` in bind and update results)
 
 - **Required:** `stem` and `state`.

@@ -35,8 +35,8 @@ Error messages never carry vault text, file names, or image bytes.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Any, Final, Protocol
+from dataclasses import dataclass, field, replace
+from typing import Any, Final, Literal, Protocol, cast
 
 from bob_sase.draft import ProjectedImage, TaskProjection
 from bob_sase.sase_api import (
@@ -88,6 +88,7 @@ class Uploader(Protocol):
         data: bytes,
         candidate_name: str,
         visibility: str,
+        source_path: str | None = None,
     ) -> Mapping[str, Any]:
         """Validate one image and return its ``initial_attachments`` wire."""
         ...
@@ -125,6 +126,7 @@ class MemoryUploader:
         data: bytes,
         candidate_name: str,
         visibility: str,
+        source_path: str | None = None,
     ) -> Mapping[str, Any]:
         import hashlib
 
@@ -197,6 +199,7 @@ def manifest_from_projection(
                 data=item.data,
                 candidate_name=item.name,
                 visibility=visibility,
+                source_path=item.source_paths[0] if item.source_paths else None,
             )
         except StoreError:
             raise
@@ -205,6 +208,22 @@ def manifest_from_projection(
                 "image_refused", "image validation refused", transient=False
             ) from exc
         _check_wire(item, wire, visibility)
+        # Repeated bytes can occur at multiple source paths. Check each path
+        # locally before accepting the shared payload for publication.
+        for source_path in item.source_paths[1:]:
+            checked = uploader.prepare(
+                data=item.data,
+                candidate_name=item.name,
+                visibility=visibility,
+                source_path=source_path,
+            )
+            _check_wire(item, checked, visibility)
+            if dict(checked) != dict(wire):
+                raise StoreError(
+                    "manifest_mismatch",
+                    "repeated image source produced a conflicting descriptor",
+                    transient=False,
+                )
         seen[item.sha256] = wire
         wires.append(wire)
     # Every generated token must survive in the note; otherwise the create
@@ -373,6 +392,7 @@ class HostUploader:
         data: bytes,
         candidate_name: str,
         visibility: str,
+        source_path: str | None = None,
     ) -> Mapping[str, Any]:
         from io import BytesIO
 
@@ -380,15 +400,12 @@ class HostUploader:
 
         if visibility not in ("public", "private"):
             raise StoreError("image_refused", "image audience refused", transient=False)
-        from contextlib import suppress
-
-        provenance = self.provenance
-        if hasattr(provenance, "_replace"):
-            with suppress(TypeError, ValueError):
-                provenance = provenance._replace(
-                    candidate_name=candidate_name,
-                    destination=visibility,
-                )
+        provenance = replace(
+            self.provenance,
+            candidate_name=candidate_name,
+            destination=visibility,
+            source_path=source_path,
+        )
         try:
             prepared = prepare_task_image_import(
                 self.destination_context, provenance, BytesIO(data)
@@ -467,6 +484,27 @@ def owner_authorizes_public(config: Any, project: Any) -> bool:
     return any(candidate in (key, name) for candidate in public_ok)
 
 
+def host_uploader_for(project: Any, config: Any, visibility: str) -> HostUploader:
+    """Build the host-mediated image writer for one canonical destination."""
+    from sase.bead.attachments import TaskImageSourceProvenance
+    from sase.config import get_machine_name
+
+    if visibility not in ("public", "private"):
+        raise StoreError("store_unknown", "destination visibility is unknown")
+    authorized = visibility == "private" or owner_authorizes_public(config, project)
+    if not authorized:
+        raise StoreError(
+            "image_refused", "public image publication is not owner-authorized"
+        )
+    provenance = TaskImageSourceProvenance(
+        caller="host",
+        writer=get_machine_name() or "",
+        owner_authorized=authorized,
+        destination=cast(Literal["public", "private"], visibility),
+    )
+    return HostUploader(project.key, provenance)
+
+
 def preflight_lookup(
     beads: Any, project_key: str, external_ref: str
 ) -> Sequence[BeadRecord]:
@@ -491,6 +529,7 @@ __all__ = [
     "StoreError",
     "Uploader",
     "beads_store_fresh",
+    "host_uploader_for",
     "manifest_from_projection",
     "owner_authorizes_public",
     "preflight_lookup",

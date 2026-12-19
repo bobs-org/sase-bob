@@ -27,19 +27,23 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final, Protocol
 
 from bob_sase.config import BobSaseConfig
-from bob_sase.draft import bead_redo_draft
+from bob_sase.draft import (
+    UNPUBLISHED,
+    bead_redo_draft,
+    prepare_dispatch_mirror,
+)
 from bob_sase.enforcement import research_lead_name
-from bob_sase.errors import BobCommandError, BobSaseError
+from bob_sase.errors import BobCommandError, BobImageUnavailableError, BobSaseError
 from bob_sase.intake import DIRECT_MODE, UNREVIEWED_STATES
 from bob_sase.launch import read_agent_meta
 from bob_sase.launch_gate import journal_rows, lookup_owned_grant, read_admission_status
 from bob_sase.ledger import Ledger, LedgerState, Request
 from bob_sase.ledger.store import BudgetExhaustedError, DigestCollisionError
-from bob_sase.models import AgentList, AgentNote, AgentRequest
+from bob_sase.models import AgentList, AgentNote, AgentRequest, RequestImage
 from bob_sase.sase_api import Admission, Beads, Gates, NamedAgentRecord, SaseApiError
 from bob_sase.sase_api import Agents as SaseAgents
 from bob_sase.sase_client import SaseProject
@@ -72,6 +76,12 @@ DROP_LANE_TRIP: Final = "unintended settlement"
 
 class ReactionBob(Protocol):
     """The ``bob`` verbs reactions call."""
+
+    def image_export_available(self) -> bool: ...
+
+    def request_image(
+        self, locator: str, *, expect: str, index: int
+    ) -> RequestImage: ...
 
     def list_agents(self) -> AgentList: ...
 
@@ -123,6 +133,7 @@ class Reactor:
     gates: Gates
     agents: SaseAgents
     admission: Admission | None = None
+    image_uploader: object | None = None
     counts: Counter[str] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
@@ -571,18 +582,93 @@ class Reactor:
         line = self._checked_redo_line(made, prior)
         if line is None:
             return False
+        directory = self.directory
+        if directory is None:
+            self.counts["deferred"] += 1
+            return False
         enforced = self.config.enforcement.enabled
         use_linker = made.mode == "research" and self.config.research.linker
-        draft = bead_redo_draft(
-            made,
-            line,
-            prior.bead_id,
-            feedback,
-            enforced=enforced,
-            research_linker=use_linker,
+        from bob_sase.store import (
+            PERMANENT_REASONS,
+            StoreError,
+            beads_store_fresh,
+            preflight_lookup,
+            recovered_draft_matches,
+            upload_all,
+            verify_recovered,
         )
+
         try:
+            matches = preflight_lookup(
+                self.beads, made.destination.key, made.external_ref
+            )
+            if matches and (
+                len(matches) != 1
+                or matches[0].task_type != BOB_TASK_TYPE
+                or matches[0].fields.get("request_digest") != made.digest12
+                or matches[0].fields.get("mode", DIRECT_MODE) != made.mode
+                or matches[0].fields.get("generation") != str(made.generation)
+            ):
+                self._hold_redo(made, "conflicting_generation")
+                return False
+            projection, prepared, uploader = prepare_dispatch_mirror(
+                bob=self.bob,
+                request=made,
+                line=line,
+                directory=directory,
+                config=self.config,
+                image_uploader=self.image_uploader,
+            )
+            base = bead_redo_draft(
+                made,
+                line,
+                prior.bead_id,
+                feedback,
+                enforced=enforced,
+                research_linker=use_linker,
+                projection=projection,
+            )
+            draft = replace(
+                base,
+                initial_note=prepared.draft.initial_note,
+                attachments=prepared.draft.attachments,
+            )
+            if prepared.wires:
+                current = self._checked_redo_line(made, prior)
+                if current is None:
+                    return False
+                project = next(
+                    (
+                        item
+                        for item in directory.projects()
+                        if item.key == made.destination.key
+                    ),
+                    None,
+                )
+                if project is None:
+                    raise StoreError("store_unknown", "destination project is unknown")
+                actual = beads_store_fresh(self.directory, project)
+                if getattr(actual, "visibility", "unknown") != prepared.visibility:
+                    raise StoreError(
+                        "destination_changed",
+                        "destination visibility changed",
+                        transient=True,
+                    )
+                if not matches:
+                    upload_all(prepared, uploader=uploader)
             found = self.beads.draft(made.destination.key, made.external_ref, draft)
+        except BobImageUnavailableError:
+            self._hold_redo(made, "image_capability")
+            return False
+        except StoreError as exc:
+            if exc.transient:
+                self.counts["deferred"] += 1
+            else:
+                self._hold_redo(
+                    made,
+                    exc.reason if exc.reason in PERMANENT_REASONS else "image_refused",
+                )
+            return False
         except SaseApiError:
             self.counts["deferred"] += 1
             return False
@@ -606,6 +692,11 @@ class Reactor:
             if owner is not None and owner.request_id != made.request_id:
                 self.counts["deferred"] += 1
                 return False
+            if not recovered_draft_matches(draft, match) or not verify_recovered(
+                match, uploader=uploader
+            ):
+                self._hold_redo(made, "manifest_mismatch")
+                return False
             self.ledger.transition(
                 made.request_id,
                 expect=S.RESERVED,
@@ -618,6 +709,11 @@ class Reactor:
         if found.created is None:
             self.counts["deferred"] += 1
             return False
+        if not recovered_draft_matches(draft, found.created) or not verify_recovered(
+            found.created, uploader=uploader
+        ):
+            self._hold_redo(made, "manifest_mismatch")
+            return False
         try:
             self.ledger.transition(
                 made.request_id,
@@ -625,6 +721,7 @@ class Reactor:
                 to=S.DRAFTED,
                 bead_id=found.created.id,
                 enforced=enforced,
+                reason=UNPUBLISHED if not found.published else None,
             )
         except Exception:
             self.counts["deferred"] += 1
@@ -635,6 +732,15 @@ class Reactor:
     def _claim_redo(self, made: Request, prior: Request) -> bool:
         if made.bead_id is None or prior.bead_id is None:
             return False
+        if made.reason == UNPUBLISHED:
+            found = self.beads.draft(made.destination.key, made.external_ref, None)
+            ids = {item.id for item in found.matches}
+            if made.bead_id not in ids:
+                if ids:
+                    self._hold_redo(made, "conflicting_generation")
+                else:
+                    self.counts["deferred"] += 1
+                return False
         line = self._checked_redo_line(made, prior)
         if line is None:
             return False
@@ -725,6 +831,7 @@ def run_reactions(
     gates: Gates,
     agents: SaseAgents,
     admission: Admission | None = None,
+    image_uploader: object | None = None,
 ) -> dict[str, int]:
     """One reactions pass; counts only, never vault text."""
     return dict(
@@ -737,6 +844,7 @@ def run_reactions(
             gates=gates,
             agents=agents,
             admission=admission,
+            image_uploader=image_uploader,
         ).run()
     )
 

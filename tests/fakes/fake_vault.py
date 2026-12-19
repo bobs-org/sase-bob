@@ -26,6 +26,7 @@ writes exactly.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import re
 from collections.abc import Sequence
@@ -38,7 +39,9 @@ from bob_sase.models import (
     AgentRequest,
     AnchorResult,
     BindResult,
+    ImagePosition,
     RefuseResult,
+    RequestImage,
     RequestsReport,
     UpdateResult,
 )
@@ -46,6 +49,9 @@ from bob_sase.models import (
 WRITE_VERBS = frozenset({"anchor", "refuse", "claim", "update"})
 #: The agents folder and year every fake agent link lives under.
 AGENTS_DIR = "agents/2026"
+_IMAGE_BYTES = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a4J8AAAAASUVORK5CYII="
+)
 
 
 def _hex(text: str, n: int) -> str:
@@ -91,6 +97,8 @@ class FakeVault:
         self.calls: list[tuple[str, ...]] = []
         self.fail_next: dict[str, str] = {}
         self.project = project
+        self.image_bytes = _IMAGE_BYTES
+        self.image_export = True
         #: Claimed agent notes by agent (bead) name: request, bead, and task.
         self.claims: dict[str, dict[str, Any]] = {}
         #: When True, a dispatch update reports a closed task lane (trip).
@@ -199,6 +207,36 @@ class FakeVault:
         self.calls.append(("requests", "--task", locator))
         path, task = self.resolve(locator)
         return AgentRequest.from_json(self.record(path, task))
+
+    def image_export_available(self) -> bool:
+        return self.image_export
+
+    def request_image(self, locator: str, *, expect: str, index: int) -> RequestImage:
+        """Return one deterministic synthetic image for dispatch tests."""
+        import hashlib
+
+        self.calls.append(
+            (
+                "requests",
+                "--task",
+                locator,
+                "--image-index",
+                str(index),
+                "--expect",
+                expect,
+            )
+        )
+        path, task = self.resolve(locator)
+        if index < 1 or index > len(task.images):
+            raise self._error("requests", "invalid_image_index", "invalid image index")
+        return RequestImage(
+            index=index,
+            size=len(self.image_bytes),
+            sha256=hashlib.sha256(self.image_bytes).hexdigest(),
+            data=self.image_bytes,
+            positions=(ImagePosition("title", 1, 1),),
+            note=path,
+        )
 
     def request_for_note_line(self, note: str, line: int) -> AgentRequest:
         self.calls.append(("requests", "--note", note, "--line", str(line)))

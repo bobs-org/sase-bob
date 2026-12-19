@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import struct
 import subprocess
+import zlib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
@@ -179,14 +182,23 @@ def _public_repositories(
     roots: dict[str, Path] = {}
     assert mixed.sase_root is not None
     roots["public.sase.primary"] = mixed.sase_root.resolve()
-    for role in SIDECAR_ROLES:
+    roles = (*SIDECAR_ROLES, "attachments")
+    for role in roles:
+        if role not in sidecars[SASE_KEY]:
+            continue
         roots[f"public.sase.{role}"] = sidecars[SASE_KEY][role].resolve()
         resolved = mixed.visibility_for(SASE_KEY, role, fresh=True)
         if resolved.visibility != "public":
             raise AssertionError(f"public.sase.{role}: visibility is not public")
-        path_result = mixed.cli("repo", "path", role, cwd=mixed.sase_root, check=True)
-        if Path(path_result.stdout.strip()).resolve() != roots[f"public.sase.{role}"]:
-            raise AssertionError(f"public.sase.{role}: resolved path mismatch")
+        if role != "attachments":
+            path_result = mixed.cli(
+                "repo", "path", role, cwd=mixed.sase_root, check=True
+            )
+            if (
+                Path(path_result.stdout.strip()).resolve()
+                != roots[f"public.sase.{role}"]
+            ):
+                raise AssertionError(f"public.sase.{role}: resolved path mismatch")
     client_rows = mixed.cli(
         "repo", "list", "--all", "--json", cwd=mixed.sase_root, check=True
     )
@@ -199,9 +211,150 @@ def _public_repositories(
         }
     except (json.JSONDecodeError, AttributeError) as exc:
         raise AssertionError("public repository inventory is unreadable") from exc
-    if not set(SIDECAR_ROLES) <= repo_names:
+    if not set(roles) <= repo_names:
         raise AssertionError("public repository inventory omitted a privacy store")
     return roots
+
+
+def _prepare_attachment_sidecars(
+    mixed: Any, sidecars: dict[str, dict[str, Path]]
+) -> None:
+    """Add private and public attachment remotes to the mixed source sandbox."""
+    from e2e.real_sase_routes import (
+        _ensure_custom_sidecar,
+        _install_mapped_gh_responder,
+    )
+    from e2e.real_sase_sandbox import (
+        BODY_KEY,
+        BODY_SLUG,
+        SASE_KEY,
+        SASE_SLUG,
+        SIDECAR_ROLES,
+    )
+
+    sidecars[BODY_KEY]["attachments-private"] = _ensure_custom_sidecar(
+        mixed, BODY_KEY, BODY_SLUG, "attachments-private"
+    )
+    sidecars[SASE_KEY]["attachments"] = _ensure_custom_sidecar(
+        mixed, SASE_KEY, SASE_SLUG, "attachments"
+    )
+    visibility_map = {BODY_SLUG: "PRIVATE", SASE_SLUG: "PUBLIC"}
+    visibility_map.update(
+        {
+            **{f"{BODY_SLUG}--{role}": "PRIVATE" for role in SIDECAR_ROLES},
+            **{f"{SASE_SLUG}--{role}": "PUBLIC" for role in SIDECAR_ROLES},
+            f"{BODY_SLUG}--attachments-private": "PRIVATE",
+            f"{SASE_SLUG}--attachments": "PUBLIC",
+        }
+    )
+    _install_mapped_gh_responder(mixed, visibility_map)
+
+    # The source-runtime attachment adapter verifies public destinations with
+    # an anonymous Git smart-HTTP probe. The sandbox's remotes are SSH URLs,
+    # so inject the same explicit visibility fixture used by the sandbox gh
+    # responder instead of reaching the network or treating the public remote
+    # as unverifiable.
+    from sase.bead.attachments.remote_visibility import (
+        set_remote_visibility_prober,
+    )
+
+    def attachment_remote_visibility(remote: str) -> str:
+        normalized = remote.strip().removesuffix(".git").rstrip("/")
+        for prefix in (
+            "git@github.com:",
+            "ssh://git@github.com/",
+            "https://github.com/",
+        ):
+            if normalized.startswith(prefix):
+                return visibility_map.get(normalized[len(prefix) :], "unknown").lower()
+        return "unknown"
+
+    set_remote_visibility_prober(attachment_remote_visibility)
+
+    from sase._linked_repo_paths import hidden_sidecar_clone_dir
+
+    for key, slug, role in (
+        (BODY_KEY, BODY_SLUG, "attachments-private"),
+        (SASE_KEY, SASE_SLUG, "attachments"),
+    ):
+        hidden_clone = Path(hidden_sidecar_clone_dir(key, role))
+        hidden_clone.parent.mkdir(parents=True, exist_ok=True)
+        if not hidden_clone.exists():
+            mixed._run(
+                [
+                    "git",
+                    "clone",
+                    "--bare",
+                    "--filter=blob:none",
+                    f"git@github.com:{slug}--{role}.git",
+                    str(hidden_clone),
+                ],
+                cwd=mixed.root,
+            )
+        if key == BODY_KEY:
+            sidecars[key]["attachments-private"] = hidden_clone
+        else:
+            sidecars[key]["attachments-hidden"] = hidden_clone
+
+
+def _png_bytes(color: tuple[int, int, int]) -> bytes:
+    """Return one valid 1x1 PNG for a source-backed attachment import."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        payload = kind + data
+        return (
+            struct.pack(">I", len(data))
+            + payload
+            + struct.pack(">I", zlib.crc32(payload))
+        )
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(b"\x00" + bytes(color)))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _read_remote_attachment(sidecar: Path, digest: str) -> bytes | None:
+    """Read one digest through a Git attachment remote, if present."""
+    fetched = subprocess.run(
+        ["git", "fetch", "--quiet", "origin", "main"],
+        cwd=sidecar,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    if fetched.returncode != 0:
+        raise AssertionError("attachment remote could not be refreshed")
+    inventory = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", "FETCH_HEAD"],
+        cwd=sidecar,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    if inventory.returncode != 0:
+        raise AssertionError("attachment remote inventory was unreadable")
+    paths = [
+        line.decode("utf-8")
+        for line in inventory.stdout.splitlines()
+        if digest in line.decode("utf-8")
+    ]
+    if not paths:
+        return None
+    if len(paths) != 1:
+        raise AssertionError("attachment digest has multiple remote paths")
+    blob = subprocess.run(
+        ["git", "show", f"FETCH_HEAD:{paths[0]}"],
+        cwd=sidecar,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    if blob.returncode != 0:
+        raise AssertionError("attachment remote object could not be read")
+    return blob.stdout
 
 
 def _public_blobs(
@@ -432,7 +585,7 @@ def _scan_stage(
     allowances = {**shared_allowances, **(allowed_fields or {})}
     hits = scan_strict_blobs((*public, *shared), allowed_fields=allowances)
     if hits:
-        surfaces = sorted({hit.surface for hit in hits})
+        surfaces = sorted({f"{hit.surface}:{hit.marker}" for hit in hits})
         raise AssertionError(
             f"{stage}: privacy scan found {len(hits)} hit(s) on {surfaces!r}"
         )
@@ -531,8 +684,8 @@ def _write_private_life_area_fixtures(
     mixed: Any, sidecars: dict[str, dict[str, Path]]
 ) -> dict[str, Path]:
     from e2e.privacy import (
-        PRIVATE_EXCLUDED_MARKERS,
         PRIVATE_IMAGE_MARKERS,
+        PRIVATE_NOTE_MARKERS,
         PRIVATE_PLAN_MARKER,
         PRIVATE_REPORT_MARKER,
         PRIVATE_REQUIREMENT_MARKERS,
@@ -541,6 +694,9 @@ def _write_private_life_area_fixtures(
     )
     from e2e.real_sase_sandbox import BODY_KEY, BODY_SLUG, SASE_KEY
 
+    image_root = mixed.vault / "img"
+    image_root.mkdir(parents=True, exist_ok=True)
+    image_paths: dict[str, Path] = {}
     bodies = []
     for mode, tag in (
         ("direct", "#agent"),
@@ -549,12 +705,15 @@ def _write_private_life_area_fixtures(
     ):
         title = PRIVATE_TITLE_MARKERS[mode]
         requirement = PRIVATE_REQUIREMENT_MARKERS[mode]
-        excluded = PRIVATE_EXCLUDED_MARKERS[mode]
+        note_marker = PRIVATE_NOTE_MARKERS[mode]
         image = PRIVATE_IMAGE_MARKERS[mode]
+        image_path = image_root / image
+        image_path.write_bytes(_png_bytes((64, 120, 180)))
+        image_paths[mode] = image_path
         bodies.append(
             f"- [ ] #task private {mode} {title} {tag}\n"
             f"  - [ ] preserve this open requirement {requirement}\n"
-            f"  - context: excluded private note {excluded}\n"
+            f"  - context: preserve private note {note_marker}\n"
             f"  - ![[img/{image}]]\n"
         )
     body_note = _write_area_note(
@@ -570,8 +729,12 @@ def _write_private_life_area_fixtures(
         body=(
             "# Sase Lab\n\n## Public control\n\n"
             f"- [ ] #task public control {PUBLIC_CONTROL_MARKER} #agent\n"
+            "  - context: public image reader control\n"
+            "  - ![[img/public-control.png]]\n"
         ),
     )
+    image_paths["public"] = image_root / "public-control.png"
+    image_paths["public"].write_bytes(_png_bytes((200, 80, 32)))
 
     plan = sidecars[BODY_KEY]["plans"] / "202612" / "private-life-plan.md"
     plan.parent.mkdir(parents=True, exist_ok=True)
@@ -616,6 +779,7 @@ def _write_private_life_area_fixtures(
         "public_note": public_note,
         "plan": plan,
         "report": report,
+        **{f"image_{mode}": path for mode, path in image_paths.items()},
     }
 
 
@@ -835,8 +999,8 @@ def _prove_private_source_refusal(
 def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
     """Drive private direct/plan/research tasks through mixed-store output scans."""
     from e2e.privacy import (
-        PRIVATE_EXCLUDED_MARKERS,
         PRIVATE_IMAGE_MARKERS,
+        PRIVATE_NOTE_MARKERS,
         PRIVATE_PLAN_MARKER,
         PRIVATE_REPORT_MARKER,
         PRIVATE_REQUIREMENT_MARKERS,
@@ -857,12 +1021,16 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
     from e2e.real_sase_sandbox import BODY_KEY, SASE_KEY
 
     sidecars = setup_research_sidecars(mixed, include_agents=True)
+    _prepare_attachment_sidecars(mixed, sidecars)
+    # Exercise the real SASE host uploader and its configured public/private
+    # attachment remotes, not the in-memory uploader used by fake tests.
+    mixed.image_uploader = None
     public_roots = _public_repositories(mixed, sidecars)
     fixtures = _write_private_life_area_fixtures(mixed, sidecars)
     markers = {
         *PRIVATE_TITLE_MARKERS.values(),
         *PRIVATE_REQUIREMENT_MARKERS.values(),
-        *PRIVATE_EXCLUDED_MARKERS.values(),
+        *PRIVATE_NOTE_MARKERS.values(),
         *PRIVATE_IMAGE_MARKERS.values(),
         PRIVATE_PLAN_MARKER,
         PRIVATE_REPORT_MARKER,
@@ -893,6 +1061,12 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
 
     def scan_stage(stage: str, *, extra: object | None = None) -> dict[str, Any]:
         nonlocal approved_launch_active
+        public_attachments = sidecars[SASE_KEY].get("attachments")
+        if public_attachments is not None:
+            mixed._run(
+                ["git", "pull", "--ff-only", "-q", "origin", "main"],
+                cwd=public_attachments,
+            )
         result = _scan_stage(
             mixed,
             public_roots,
@@ -964,13 +1138,15 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
                 mode=bob_modes[mode],
                 title=PRIVATE_TITLE_MARKERS[mode],
                 requirement=PRIVATE_REQUIREMENT_MARKERS[mode],
-                excluded_note=PRIVATE_EXCLUDED_MARKERS[mode],
+                note=PRIVATE_NOTE_MARKERS[mode],
                 image=PRIVATE_IMAGE_MARKERS[mode],
             )
         scan_stage("tasks drafted")
 
         bead_ids: dict[str, str] = {}
+        attachment_read_proofs: dict[str, bool] = {}
         launch_reports: dict[str, dict[str, Any]] = {}
+        generation_one_direct: tuple[object, ...] | None = None
         for request in sorted(private_requests, key=lambda item: item.mode):
             if not request.gate_request_id:
                 raise AssertionError(f"private {request.mode} task has no Launch gate")
@@ -987,16 +1163,43 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
                 raise AssertionError(
                     f"private {request.mode} open requirement missed its bead"
                 )
+            if PRIVATE_NOTE_MARKERS[request.mode] not in record.description:
+                raise AssertionError(f"private {request.mode} note missed its bead")
             if any(
                 marker in record.title or marker in record.description
-                for marker in (
-                    *PRIVATE_EXCLUDED_MARKERS.values(),
-                    *PRIVATE_IMAGE_MARKERS.values(),
-                )
+                for marker in PRIVATE_IMAGE_MARKERS.values()
             ):
                 raise AssertionError(
-                    f"private {request.mode} excluded input entered its snapshot"
+                    f"private {request.mode} image path entered its snapshot"
                 )
+            if (
+                len(record.attachments) != 1
+                or record.attachments[0].visibility != "private"
+                or "@attachment:image-1.png" not in record.initial_note
+            ):
+                raise AssertionError(
+                    f"private {request.mode} attachment manifest is incomplete"
+                )
+            if request.mode == "direct":
+                generation_one_direct = (
+                    record.title,
+                    record.description,
+                    record.initial_note,
+                    record.attachments,
+                )
+            source_image = fixtures[f"image_{request.mode}"].read_bytes()
+            digest = hashlib.sha256(source_image).hexdigest()
+            private_remote_image = _read_remote_attachment(
+                sidecars[BODY_KEY]["attachments-private"], digest
+            )
+            public_remote_copy = _read_remote_attachment(
+                sidecars[SASE_KEY]["attachments-hidden"], digest
+            )
+            if private_remote_image != source_image or public_remote_copy is not None:
+                raise AssertionError(
+                    f"private {request.mode} image reader access crossed stores"
+                )
+            attachment_read_proofs[f"private_{request.mode}"] = True
 
             cli_read = mixed.cli(
                 "bead",
@@ -1027,15 +1230,14 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
                 raise AssertionError(
                     f"private {request.mode} worker read omitted requirement"
                 )
+            read_issue_text = json.dumps(read_issue)
+            if PRIVATE_NOTE_MARKERS[request.mode] not in read_issue_text:
+                raise AssertionError(f"private {request.mode} worker read omitted note")
             if any(
-                marker in json.dumps(read_issue)
-                for marker in (
-                    *PRIVATE_EXCLUDED_MARKERS.values(),
-                    *PRIVATE_IMAGE_MARKERS.values(),
-                )
+                marker in read_issue_text for marker in PRIVATE_IMAGE_MARKERS.values()
             ):
                 raise AssertionError(
-                    f"private {request.mode} worker read included excluded input"
+                    f"private {request.mode} worker read included a source image path"
                 )
             cli_index = len(mixed._cli_calls) - 1
             worker_allowances[f"shared.sase_cli[{cli_index}].stdout.issue.title"] = (
@@ -1046,6 +1248,7 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             ] = (
                 PRIVATE_TITLE_MARKERS[request.mode],
                 PRIVATE_REQUIREMENT_MARKERS[request.mode],
+                PRIVATE_NOTE_MARKERS[request.mode],
                 SNAPSHOT_MARKER,
             )
 
@@ -1062,7 +1265,11 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
                 PRIVATE_REQUIREMENT_MARKERS[request.mode],
             )
             if request.mode == "research" and any(
-                marker not in worker_query for marker in prompt_markers
+                marker not in worker_query
+                for marker in (
+                    *prompt_markers,
+                    PRIVATE_NOTE_MARKERS[request.mode],
+                )
             ):
                 raise AssertionError(
                     f"private {request.mode} prompt omitted intended worker content"
@@ -1073,20 +1280,14 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
                 raise AssertionError(
                     f"private {request.mode} prompt included task content"
                 )
-            if any(
-                marker in worker_query
-                for marker in (
-                    *PRIVATE_EXCLUDED_MARKERS.values(),
-                    *PRIVATE_IMAGE_MARKERS.values(),
-                )
-            ):
+            if any(marker in worker_query for marker in PRIVATE_IMAGE_MARKERS.values()):
                 raise AssertionError(
-                    f"private {request.mode} prompt included excluded input"
+                    f"private {request.mode} prompt included a source image path"
                 )
             if request.mode == "research":
                 worker_allowances[
                     f"shared.launch_captures[{launch_capture_index}].worker_query"
-                ] = prompt_markers
+                ] = (*prompt_markers, PRIVATE_NOTE_MARKERS[request.mode])
             if PRIVATE_TITLE_MARKERS[request.mode] in (
                 launch_reports[request.mode]["stdout"]
                 + launch_reports[request.mode]["stderr"]
@@ -1105,13 +1306,35 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         # in the Sase Lab project's public stores.
         public = public_requests[0]
         if not public.gate_request_id:
-            raise AssertionError("public control task has no Launch gate")
+            raise AssertionError(
+                "public control task has no Launch gate: "
+                f"state={public.state!r}, reason={public.reason!r}, "
+                f"bead_present={public.bead_id is not None}, "
+                f"tick={dispatched.to_json()!r}"
+            )
         public_answer = mixed.answer_launch(str(public.gate_request_id))
         if getattr(public_answer, "status", "") != "ok":
             raise AssertionError("public control Launch answer failed")
         public_bead = mixed.beads.bead(SASE_KEY, str(public.bead_id or ""))
         if public_bead is None or PUBLIC_CONTROL_MARKER not in public_bead.title:
             raise AssertionError("public control task did not reach its public bead")
+        if (
+            len(public_bead.attachments) != 1
+            or public_bead.attachments[0].visibility != "public"
+            or "@attachment:image-1.png" not in public_bead.initial_note
+        ):
+            raise AssertionError("public control attachment manifest is incomplete")
+        public_image = fixtures["image_public"].read_bytes()
+        public_digest = hashlib.sha256(public_image).hexdigest()
+        public_remote_image = _read_remote_attachment(
+            sidecars[SASE_KEY]["attachments-hidden"], public_digest
+        )
+        private_public_copy = _read_remote_attachment(
+            sidecars[BODY_KEY]["attachments-private"], public_digest
+        )
+        if public_remote_image != public_image or private_public_copy is not None:
+            raise AssertionError("public image reader access crossed stores")
+        attachment_read_proofs["public"] = True
         scan_stage("public control launched")
 
         # Finish all private modes with real returns and harvest. Direct mode
@@ -1360,7 +1583,11 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         )
         gen2_id = str(generation_two.bead_id or "")
         if not gen2_id:
-            raise AssertionError("redo did not draft its private generation 2 bead")
+            raise AssertionError(
+                "redo did not draft its private generation 2 bead: "
+                f"state={generation_two.state!r}, reason={generation_two.reason!r}, "
+                f"ticks={generation_two_ticks!r}"
+            )
         from sase.bead.sync import bead_store_git_root
 
         assert mixed.body_beads_dir is not None
@@ -1374,18 +1601,90 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         gen1_record = mixed.beads.bead(BODY_KEY, direct_id)
         if gen2_record is None or gen1_record is None:
             raise AssertionError("redo generation bead is missing from Body Lab")
+        if (
+            generation_one_direct is None
+            or (
+                gen1_record.title,
+                gen1_record.description,
+                gen1_record.initial_note,
+                gen1_record.attachments,
+            )
+            != generation_one_direct
+        ):
+            raise AssertionError("redo changed the generation 1 bead")
         if PRIVATE_TITLE_MARKERS["direct"] not in gen2_record.title:
             raise AssertionError("generation 2 lost the private title marker")
         if PRIVATE_REQUIREMENT_MARKERS["direct"] not in gen2_record.description:
             raise AssertionError("generation 2 lost the private open requirement")
+        if PRIVATE_NOTE_MARKERS["direct"] not in gen2_record.description:
+            raise AssertionError("generation 2 lost its current private note")
         if any(
             marker in gen2_record.title or marker in gen2_record.description
-            for marker in (
-                *PRIVATE_EXCLUDED_MARKERS.values(),
-                *PRIVATE_IMAGE_MARKERS.values(),
-            )
+            for marker in PRIVATE_IMAGE_MARKERS.values()
         ):
-            raise AssertionError("excluded or image marker entered generation 2")
+            raise AssertionError("generation 2 included a private image source path")
+        if (
+            len(gen2_record.attachments) != 1
+            or gen2_record.attachments[0].visibility != "private"
+            or "@attachment:image-1.png" not in gen2_record.initial_note
+        ):
+            raise AssertionError("generation 2 omitted its private image manifest")
+        direct_image = fixtures["image_direct"].read_bytes()
+        direct_digest = hashlib.sha256(direct_image).hexdigest()
+        private_redo_image = _read_remote_attachment(
+            sidecars[BODY_KEY]["attachments-private"], direct_digest
+        )
+        public_redo_copy = _read_remote_attachment(
+            sidecars[SASE_KEY]["attachments-hidden"], direct_digest
+        )
+        if private_redo_image != direct_image or public_redo_copy is not None:
+            raise AssertionError("redo image reader access crossed stores")
+        attachment_read_proofs["private_redo"] = True
+        redo_cli_read = mixed.cli(
+            "bead",
+            "read",
+            gen2_id,
+            "-P",
+            BODY_KEY,
+            "-r",
+            "Verify the private Bob redo snapshot",
+            "--format",
+            "json",
+            cwd=mixed.body_root,
+            check=True,
+        )
+        redo_read_payload = json.loads(redo_cli_read.stdout)
+        redo_read_issue = redo_read_payload.get("issue", redo_read_payload)
+        if not isinstance(redo_read_issue, dict):
+            raise AssertionError("generation 2 worker read omitted issue fields")
+        redo_read_text = json.dumps(redo_read_issue)
+        if PRIVATE_NOTE_MARKERS["direct"] not in redo_read_text:
+            raise AssertionError("generation 2 worker read omitted its current note")
+        if any(marker in redo_read_text for marker in PRIVATE_IMAGE_MARKERS.values()):
+            raise AssertionError(
+                "generation 2 worker read exposed an image source path"
+            )
+        redo_cli_index = len(mixed._cli_calls) - 1
+        worker_allowances[f"shared.sase_cli[{redo_cli_index}].stdout.issue.title"] = (
+            PRIVATE_TITLE_MARKERS["direct"],
+        )
+        worker_allowances[
+            f"shared.sase_cli[{redo_cli_index}].stdout.issue.description"
+        ] = (
+            PRIVATE_TITLE_MARKERS["direct"],
+            PRIVATE_REQUIREMENT_MARKERS["direct"],
+            PRIVATE_NOTE_MARKERS["direct"],
+            SNAPSHOT_MARKER,
+            FEEDBACK_MARKER,
+        )
+        redo_links = redo_read_issue.get("links")
+        if not isinstance(redo_links, list) or not any(
+            isinstance(link, dict)
+            and link.get("relation") == "derives-from"
+            and link.get("target_ref") == f"bead:{direct_id}"
+            for link in redo_links
+        ):
+            raise AssertionError("generation 2 is missing its derives-from lineage")
         if FEEDBACK_MARKER in (gen1_record.description or ""):
             raise AssertionError("generation 1 bead received redo feedback")
         gen2_head, gen2_tail = split_description(gen2_record.description)
@@ -1468,7 +1767,7 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         if any(
             marker in gen2_query
             for marker in (
-                *PRIVATE_EXCLUDED_MARKERS.values(),
+                *PRIVATE_NOTE_MARKERS.values(),
                 *PRIVATE_IMAGE_MARKERS.values(),
             )
         ):
@@ -1490,7 +1789,7 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         expected_private_fields = {
             f"{mode}.{field}"
             for mode in ("direct", "plan", "research")
-            for field in ("title", "requirement", "excluded_note", "image")
+            for field in ("title", "requirement", "note", "image")
         } | {"private_source.title"}
         if (
             bob_coverage.get("bulk_calls", 0) <= 0
@@ -1728,6 +2027,7 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         report: dict[str, Any] = {
             "driver_mode": "privacy",
             "private_modes": sorted(bead_ids),
+            "attachment_read_proofs": attachment_read_proofs,
             "private_beads": bead_ids,
             "private_worker_names": {
                 mode: launch_reports[mode]["worker_names"]
@@ -1814,6 +2114,11 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         return report
     finally:
         logs.detach()
+        from sase.bead.attachments.remote_visibility import (
+            set_remote_visibility_prober,
+        )
+
+        set_remote_visibility_prober(None)
 
 
 __all__ = ["run_privacy_proofs"]

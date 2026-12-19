@@ -40,6 +40,7 @@ from bob_sase.ledger import Ledger, LedgerState, Request, request_digest
 from bob_sase.models import AgentRequest, ImagePosition, RequestImage, TaskSnapshot
 from bob_sase.returns import FENCE_INFO
 from bob_sase.sase_client import SaseProject
+from bob_sase.store import MemoryUploader
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_beads import FakeBeads, StoredBead
 from fakes.fake_bob import FakeBob, fixture_json
@@ -90,6 +91,7 @@ class Harness:
         self.clock = clock
         self.vault = FakeVault()
         self.beads = FakeBeads()
+        self.image_uploader = MemoryUploader()
         self.directory = Directory()
         self.block: dict[str, Any] = {
             "dispatch_ok": ["bob-cli", "sase"],
@@ -108,6 +110,7 @@ class Harness:
             "directory": self.directory,
             "config": self.config,
             "beads": self.beads,
+            "image_uploader": self.image_uploader,
         }
 
     def intake(self, *, advance: float = 60) -> dict[str, int]:
@@ -528,12 +531,12 @@ def test_bead_draft_and_redo_share_the_projection(h: Harness) -> None:
     assert not leaks_links(redo.description)
 
 
-def test_live_draft_still_omits_notes_without_a_projection(h: Harness) -> None:
+def test_live_draft_includes_the_cleaned_note_projection(h: Harness) -> None:
     h.reserve(tagged("Water the plants", notes=[{"text": "NOTE-SENTINEL", "depth": 1}]))
     h.draft()
     (bead,) = h.beads.all()
-    assert "NOTE-SENTINEL" not in bead.description
-    assert "Notes:" not in bead.description
+    assert "NOTE-SENTINEL" in bead.description
+    assert "Notes:" in bead.description
 
 
 def _agent_request(*, images: list[str] | None = None) -> AgentRequest:
@@ -626,7 +629,8 @@ def test_a_reserved_request_becomes_one_bead_and_one_claim(h: Harness) -> None:
     assert bead.creation_reason == "Bob #agent request"
     assert "- every Monday" in bead.description
     assert "done already" not in bead.description
-    assert "SENTINEL" not in bead.description
+    assert "NOTE-SENTINEL" in bead.description
+    assert "IMAGE-SENTINEL.png" not in bead.description
     assert h.request().state is S.DRAFTED
     assert h.request().bead_id == bead.id == "bob-cli-1"
 
@@ -657,8 +661,10 @@ def test_an_enforced_draft_stamps_the_generation_and_drops_bob_return(
     assert "sase bead return" in bead.description
 
 
-def test_only_the_title_and_open_reqs_cross_into_the_bead(h: Harness) -> None:
-    """Sentinels in every other part of the vault never reach the bead."""
+def test_cleaned_notes_cross_but_paths_and_other_task_content_do_not(
+    h: Harness,
+) -> None:
+    """Only the matching task's cleaned notes join title and open reqs."""
     task = tagged(
         "Plan the trip [[NOTE-NAME-SENTINEL]] ![[img/TITLE-IMAGE-SENTINEL.png]]",
         reqs=[
@@ -677,7 +683,26 @@ def test_only_the_title_and_open_reqs_cross_into_the_bead(h: Harness) -> None:
     h.tick()
     (bead,) = h.beads.all()
     surfaces = [bead.title, bead.description, *bead.fields.values()]
-    assert not any("SENTINEL" in text for text in surfaces)
+    assert "NOTE-BULLET-SENTINEL" in bead.description
+    assert "image-1.png" not in bead.description  # no task image was embedded
+    assert bead.initial_note.startswith("Images mirrored from the Bob task.")
+    assert len(bead.attachments) == 1
+    assert bead.attachments[0]["visibility"] == "private"
+    assert not any(
+        marker in text
+        for marker in (
+            "NOTE-NAME-SENTINEL",
+            "TITLE-IMAGE-SENTINEL",
+            "MAIL-LINK-SENTINEL",
+            "REQ-IMAGE-SENTINEL",
+            "URL-SENTINEL",
+            "MET-REQ-SENTINEL",
+            "DROPPED-REQ-SENTINEL",
+            "SIBLING-TASK-SENTINEL",
+            "IMAGE-PATH-SENTINEL",
+        )
+        for text in surfaces
+    )
     assert bead.title == "Plan the trip"
     assert "- book seats" in bead.description
     assert "- see and" in bead.description
@@ -724,6 +749,71 @@ def test_a_crash_after_draft_then_a_retry_gives_one_bead(h: Harness) -> None:
     assert len(h.beads.all()) == 1
     assert h.request().state is S.DRAFTED
     assert h.request().bead_id == "bob-cli-1"
+
+
+def test_image_crash_replay_adopts_only_the_verified_frozen_manifest(
+    h: Harness,
+) -> None:
+    task = tagged(
+        "Water",
+        notes=[{"text": "See ![[img/secret.png|width=320]]", "depth": 1}],
+        images=["img/secret.png"],
+    )
+    h.reserve(task)
+    h.beads.crash_after_create = True
+    assert Counter(h.draft())["deferred"] == 1
+    (bead,) = h.beads.all()
+    assert "See image-1.png" in bead.description
+    assert "img/secret.png" not in bead.description
+    assert bead.initial_note.endswith("@attachment:image-1.png")
+    assert len(bead.attachments) == 1
+    assert h.image_uploader.uploads == 1
+
+    counts = Counter(h.draft())
+    assert counts["adopted"] == 1
+    assert h.request().state is S.DRAFTED
+    assert h.image_uploader.uploads == 1
+    assert len(h.beads.all()) == 1
+
+
+def test_image_bytes_changed_under_the_same_source_holds_the_replay(
+    h: Harness,
+) -> None:
+    h.reserve(tagged("Water", images=["img/secret.png"]))
+    h.beads.crash_after_create = True
+    assert Counter(h.draft())["deferred"] == 1
+    h.vault.image_bytes = b"different image bytes"
+
+    counts = Counter(h.draft())
+    assert counts["held"] == 1
+    assert h.request().state is S.HELD
+    assert h.request().reason == "manifest_mismatch"
+    assert h.image_uploader.uploads == 1
+    assert len(h.beads.all()) == 1
+
+
+def test_legacy_bob_holds_an_image_task_without_creating_a_bead(h: Harness) -> None:
+    h.reserve(tagged("Water", images=["img/secret.png"]))
+    h.vault.image_export = False
+
+    counts = Counter(h.draft())
+    assert counts["held"] == 1
+    assert h.request().state is S.HELD
+    assert h.request().reason == "image_capability"
+    assert h.beads.all() == []
+
+
+def test_public_mode_visibility_does_not_publish_images_for_private_bead_store(
+    h: Harness,
+) -> None:
+    h.block["public_ok"] = ["bob-cli"]
+    h.directory.stores["bob-cli"] = PUBLIC
+    h.directory.beads_store = lambda _project: PRIVATE
+    h.reserve(tagged("Water", images=["img/secret.png"]))
+
+    assert Counter(h.draft())["drafted"] == 1
+    (bead,) = h.beads.all()
+    assert bead.attachments[0]["visibility"] == "private"
 
 
 def test_a_crash_after_claim_then_a_retry_gives_one_note_and_pickup(
@@ -815,7 +905,7 @@ def test_an_id_collision_holds_and_creates_nothing(
     held = h.request()
     assert held.state is S.HELD and held.reason == ID_COLLISION
     assert held.bead_id is None
-    assert h.beads.creates() == 1 and len(h.beads.all()) == 1
+    assert h.beads.creates() == 0 and len(h.beads.all()) == 1
 
 
 def test_two_matching_beads_are_a_collision(h: Harness) -> None:

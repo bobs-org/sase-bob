@@ -10,8 +10,8 @@ import pytest
 
 from e2e.privacy import (
     FEEDBACK_MARKER,
-    PRIVATE_EXCLUDED_MARKERS,
     PRIVATE_IMAGE_MARKERS,
+    PRIVATE_NOTE_MARKERS,
     PRIVATE_PLAN_MARKER,
     PRIVATE_REPORT_MARKER,
     PRIVATE_REQUIREMENT_MARKERS,
@@ -45,6 +45,14 @@ def test_real_privacy_sentinels_cover_return_redo_grants_and_logs(
 
     assert report["driver_mode"] == "privacy"
     assert report["private_modes"] == ["direct", "plan", "research"]
+    assert set(report["attachment_read_proofs"]) == {
+        "private_direct",
+        "private_plan",
+        "private_research",
+        "private_redo",
+        "public",
+    }
+    assert all(report["attachment_read_proofs"].values())
     assert report["launch_output_redacted"] is True
     assert report["private_plan_present"] is True
     assert report["private_report_present"] is True
@@ -98,7 +106,7 @@ def test_real_privacy_sentinels_cover_return_redo_grants_and_logs(
     expected_private_fields = {
         f"{mode}.{field}"
         for mode in ("direct", "plan", "research")
-        for field in ("title", "requirement", "excluded_note", "image")
+        for field in ("title", "requirement", "note", "image")
     } | {"private_source.title"}
     assert set(request_coverage["expected_private_fields"]) == expected_private_fields
     assert set(request_coverage["seen_private_fields"]) == expected_private_fields
@@ -108,13 +116,14 @@ def test_real_privacy_sentinels_cover_return_redo_grants_and_logs(
     )
     assert len(report["scan_stages"]) >= 8
     assert all(stage["private_marker_hits"] == 0 for stage in report["scan_stages"])
-    assert all(stage["public_store_count"] == 5 for stage in report["scan_stages"])
+    assert all(stage["public_store_count"] == 6 for stage in report["scan_stages"])
     required_surfaces = {
         "public.sase.primary",
         "public.sase.beads",
         "public.sase.plans",
         "public.sase.research",
         "public.sase.agents",
+        "public.sase.attachments",
         "shared.dispatch.sqlite",
         "shared.dispatch.sqlite.raw",
         "shared.approved_launch.sqlite",
@@ -141,7 +150,7 @@ def test_real_privacy_sentinels_cover_return_redo_grants_and_logs(
         for marker in (
             *PRIVATE_TITLE_MARKERS.values(),
             *PRIVATE_REQUIREMENT_MARKERS.values(),
-            *PRIVATE_EXCLUDED_MARKERS.values(),
+            *PRIVATE_NOTE_MARKERS.values(),
             *PRIVATE_IMAGE_MARKERS.values(),
             PRIVATE_PLAN_MARKER,
             PRIVATE_REPORT_MARKER,
@@ -157,7 +166,7 @@ def test_real_privacy_sentinels_cover_return_redo_grants_and_logs(
 def test_bob_request_collection_scans_warnings_and_unrelated_commands() -> None:
     title = PRIVATE_TITLE_MARKERS["direct"]
     requirement = PRIVATE_REQUIREMENT_MARKERS["direct"]
-    excluded = PRIVATE_EXCLUDED_MARKERS["direct"]
+    excluded = PRIVATE_NOTE_MARKERS["direct"]
     image = PRIVATE_IMAGE_MARKERS["direct"]
     identity = ("areas/body-lab.md", "intent-123")
     record = {
@@ -255,7 +264,7 @@ def test_bob_request_collection_scans_warnings_and_unrelated_commands() -> None:
         mode="agent",
         title=title,
         requirement=requirement,
-        excluded_note=excluded,
+        note=excluded,
         image=image,
     )
     blobs, allowances, coverage = collect_bob_request_blobs(
@@ -300,7 +309,7 @@ def test_bob_request_collection_scans_warnings_and_unrelated_commands() -> None:
 def test_bob_request_collection_allows_consumed_tag_snapshots() -> None:
     title = PRIVATE_TITLE_MARKERS["direct"]
     requirement = PRIVATE_REQUIREMENT_MARKERS["direct"]
-    excluded = PRIVATE_EXCLUDED_MARKERS["direct"]
+    excluded = PRIVATE_NOTE_MARKERS["direct"]
     image = PRIVATE_IMAGE_MARKERS["direct"]
     identity = ("areas/body-lab.md", "intent-original")
     record = {
@@ -372,7 +381,7 @@ def test_bob_request_collection_allows_consumed_tag_snapshots() -> None:
                 mode="agent",
                 title=title,
                 requirement=requirement,
-                excluded_note=excluded,
+                note=excluded,
                 image=image,
             )
         },
@@ -405,7 +414,7 @@ def test_bob_request_collection_allows_consumed_tag_snapshots() -> None:
 def test_bob_request_warning_leak_control_keeps_worker_allowances() -> None:
     title = PRIVATE_TITLE_MARKERS["direct"]
     requirement = PRIVATE_REQUIREMENT_MARKERS["direct"]
-    excluded = PRIVATE_EXCLUDED_MARKERS["direct"]
+    excluded = PRIVATE_NOTE_MARKERS["direct"]
     image = PRIVATE_IMAGE_MARKERS["direct"]
     identity = ("areas/body-lab.md", "intent-123")
     record = {
@@ -455,7 +464,7 @@ def test_bob_request_warning_leak_control_keeps_worker_allowances() -> None:
                 mode="agent",
                 title=title,
                 requirement=requirement,
-                excluded_note=excluded,
+                note=excluded,
                 image=image,
             )
         },
