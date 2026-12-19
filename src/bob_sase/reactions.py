@@ -35,11 +35,12 @@ from bob_sase.draft import bead_redo_draft
 from bob_sase.enforcement import research_lead_name
 from bob_sase.errors import BobCommandError, BobSaseError
 from bob_sase.intake import DIRECT_MODE, UNREVIEWED_STATES
+from bob_sase.launch import read_agent_meta
 from bob_sase.launch_gate import journal_rows, lookup_owned_grant, read_admission_status
 from bob_sase.ledger import Ledger, LedgerState, Request
 from bob_sase.ledger.store import BudgetExhaustedError, DigestCollisionError
 from bob_sase.models import AgentList, AgentNote, AgentRequest
-from bob_sase.sase_api import Admission, Beads, Gates, SaseApiError
+from bob_sase.sase_api import Admission, Beads, Gates, NamedAgentRecord, SaseApiError
 from bob_sase.sase_api import Agents as SaseAgents
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import recheck_destination
@@ -271,19 +272,24 @@ class Reactor:
             bead_error = True
         if bead is not None and bead.in_progress:
             return True
-        agent_name = (
-            (bead.assignee if bead is not None and bead.assignee else None)
-            or request.lead_agent
-            or research_lead_name(request.bead_id)
-            if request.mode == "research"
-            else request.bead_id
-        )
+        if request.mode == "research":
+            agent_name = (
+                (bead.assignee if bead is not None and bead.assignee else None)
+                or request.lead_agent
+                or research_lead_name(request.bead_id)
+            )
+        else:
+            agent_name = _worker_agent_for(request)
         try:
             lookup = self.agents.lookup(agent_name)
         except Exception:
             return None
         if lookup.unavailable:
             return None
+        if not _agent_matches_generation(request, lookup.agent):
+            if bead_error:
+                return None
+            return False
         if lookup.live_count > 0:
             return True
         if lookup.agent is not None and lookup.agent.is_live:
@@ -691,6 +697,22 @@ class Reactor:
             self.counts["deferred"] += 1
             return
         self.counts["backfilled"] += 1
+
+
+def _worker_agent_for(request: Request) -> str:
+    """The named SASE agent reactions should look up for this generation."""
+    return request.worker_agent or request.bead_id or ""
+
+
+def _agent_matches_generation(request: Request, agent: NamedAgentRecord | None) -> bool:
+    """True when ``agent`` is this generation, not a later reuse of its name."""
+    if request.worker_run is None:
+        return True
+    if agent is None or agent.artifacts_dir is None:
+        return False
+    if agent.artifacts_dir.name == request.worker_run:
+        return True
+    return read_agent_meta(agent.artifacts_dir).get("bead_id") == request.bead_id
 
 
 def run_reactions(

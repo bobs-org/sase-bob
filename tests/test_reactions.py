@@ -225,6 +225,24 @@ def test_drop_after_review_moves_ledger_only(h: Harness) -> None:
     assert bead is not None and not bead.is_closed
 
 
+def _stamp_attached(
+    h: Harness,
+    request: Request,
+    *,
+    agent: str,
+    run: str,
+    source: str = "cli",
+) -> Request:
+    h.ledger._conn.execute(
+        "UPDATE requests SET worker_agent = ?, worker_run = ?, claim_source = ? "
+        "WHERE request_id = ?",
+        (agent, run, source, request.request_id),
+    )
+    found = h.ledger.request(request.request_id)
+    assert found is not None
+    return found
+
+
 def test_drop_with_live_worker_never_kills_it(h: Harness) -> None:
     request = h.claim_one()
     assert request.bead_id is not None
@@ -1057,3 +1075,78 @@ def test_research_drop_checks_lead_agent_live_status(h: Harness) -> None:
     assert updated.state is S.DROPPED
     assert updated.bead_settled == "left_open"
     assert h.beads.get(req.bead_id).status == "open"
+
+
+def test_drop_with_attached_live_worker_never_kills_it(
+    h: Harness, tmp_path: Path
+) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    arts = tmp_path / "20261215170000"
+    arts.mkdir()
+    request = _stamp_attached(h, request, agent="1o3", run=arts.name)
+    h.agents.seed("1o3", is_live=True, artifacts_dir=arts)
+    h.vault.set_note_state(request.bead_id, "dropped")
+    h.tick()
+    dropped = h.ledger.request(request.request_id)
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert dropped.bead_settled == "left_open"
+    bead = h.beads.bead(request.destination.key, request.bead_id)
+    assert bead is not None and not bead.is_closed
+    assert request.bead_id not in h.agents.finds
+    assert "1o3" in h.agents.finds
+
+
+def test_drop_ignores_recycled_short_name(h: Harness, tmp_path: Path) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    spoof = tmp_path / "other-run"
+    spoof.mkdir()
+    request = _stamp_attached(h, request, agent="1o3", run="orig-run")
+    h.agents.seed("1o3", is_live=True, artifacts_dir=spoof)
+    h.vault.set_note_state(request.bead_id, "dropped")
+    h.tick()
+    dropped = h.ledger.request(request.request_id)
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert dropped.bead_settled == "closed"
+    bead = h.beads.bead(request.destination.key, request.bead_id)
+    assert bead is not None and bead.is_closed
+
+
+def test_drop_attached_later_turn_matches_bound_bead(
+    h: Harness, tmp_path: Path
+) -> None:
+    request = h.claim_one()
+    assert request.bead_id is not None
+    later = tmp_path / "20261215180000"
+    later.mkdir()
+    (later / "agent_meta.json").write_text(
+        f'{{"bead_id": "{request.bead_id}"}}', encoding="utf-8"
+    )
+    request = _stamp_attached(h, request, agent="1o3", run="20261215170000")
+    h.agents.seed("1o3", is_live=True, artifacts_dir=later)
+    h.vault.set_note_state(request.bead_id, "dropped")
+    h.tick()
+    dropped = h.ledger.request(request.request_id)
+    assert dropped is not None and dropped.state is S.DROPPED
+    assert dropped.bead_settled == "left_open"
+    bead = h.beads.bead(request.destination.key, request.bead_id)
+    assert bead is not None and not bead.is_closed
+
+
+def test_redo_of_claimed_generation_holds_when_not_dispatchable(h: Harness) -> None:
+    request = h.claim_one()
+    request = h.to_review(request)
+    assert request.bead_id is not None
+    request = _stamp_attached(h, request, agent="worker-1", run="20261215170000")
+    h.vault.set_note_state(request.bead_id, "review")
+    h.vault.set_change_request(request.bead_id, "change-claimed", "please fix")
+    h.block["dispatch_ok"] = []
+    counts = h.react()
+    assert counts.get("held") == 1
+    current = h.ledger.current_request(request.anchor)
+    assert current is not None
+    assert current.request_id == request.request_id
+    assert current.generation == 1
+    assert current.state is S.REVIEW
+    assert h.launcher.submits == []

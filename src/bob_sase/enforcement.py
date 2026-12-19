@@ -387,7 +387,8 @@ def _failed_reason(outcome: str | None) -> str:
     return REASON_RUN_FAILED
 
 
-def _agent_owns_report(owner: str, publisher_name: str) -> bool:
+def agent_owns_report(owner: str, publisher_name: str) -> bool:
+    """True when ``owner`` is ``publisher_name`` or a later turn of it."""
     cleaned = owner.strip()
     if not cleaned:
         return False
@@ -405,7 +406,7 @@ def _verified_research_report_ref(
 ) -> str | None:
     evidence_set = set(evidence)
     for report in reversed(candidates):
-        if not _agent_owns_report(report.agent_name, publisher_name):
+        if not agent_owns_report(report.agent_name, publisher_name):
             continue
         if not is_explicit_artifact_ref(report.ref):
             continue
@@ -498,6 +499,7 @@ __all__ = [
     "ModeCapabilities",
     "PlanSupport",
     "ResearchSupport",
+    "agent_owns_report",
     "detect_enforcement_support",
     "detect_epic4_support",
     "detect_mode_capabilities",

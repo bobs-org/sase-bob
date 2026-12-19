@@ -32,9 +32,12 @@ from bob_sase.harvest import (
     TRIP_SETTLEMENT,
     UNPROVEN,
     WAITING_REASON,
+    _agent_matches_generation,
     _artifact_count,
     _completion_facts,
     _rfc3339,
+    _verified_skill_linker_report,
+    _worker_agent_for,
     dispatch_status,
     load_last_tick,
     pause_dispatch,
@@ -42,13 +45,22 @@ from bob_sase.harvest import (
     run_harvest,
 )
 from bob_sase.intake import NotWriterError, run_intake
-from bob_sase.ledger import Ledger, LedgerState, Request, ledger_path, open_ledger
+from bob_sase.ledger import (
+    IllegalTransitionError,
+    Ledger,
+    LedgerState,
+    Request,
+    ledger_path,
+    open_ledger,
+)
 from bob_sase.sase_api import (
     BeadReturnFacts,
     FakeAdmission,
     FakeResearchClan,
     HostCompletionRecord,
+    NamedAgentRecord,
     ResearchReportFacts,
+    SaseApiError,
 )
 from bob_sase.sase_client import SaseProject
 from bob_sase.tick import run_tick
@@ -465,6 +477,22 @@ def _enforced(h: Harness) -> Request:
     assert req.enforced
     assert req.bead_id is not None
     return req
+
+
+def _stamp_attached(
+    h: Harness,
+    request: Request,
+    *,
+    agent: str,
+    run: str,
+    source: str = "cli",
+) -> Request:
+    h.ledger._conn.execute(
+        "UPDATE requests SET worker_agent = ?, worker_run = ?, claim_source = ? "
+        "WHERE request_id = ?",
+        (agent, run, source, request.request_id),
+    )
+    return h._req(request.request_id)
 
 
 def test_enforcement_off_is_byte_identical_to_epic_2(
@@ -1800,3 +1828,362 @@ def test_harvest_tolerates_older_dispatch_update_without_gate_id(h: Harness) -> 
     h.harvest()
     assert h.vault.note(req.bead_id) == ("needs_you", WAITING_REASON)
     assert "gate_id" not in h.vault.claims[req.bead_id]
+
+
+# --------------------------------------------------------------------------- #
+# Attached workers: worker_agent / worker_run, direct->plan, skill linker
+# --------------------------------------------------------------------------- #
+
+
+def test_worker_identity_matches_run_or_bound_bead(h: Harness, tmp_path: Path) -> None:
+    req = h.to_launching(h.claim("Water")[0], acked=True)
+    assert req.bead_id is not None
+    assert _worker_agent_for(req) == req.bead_id
+    assert _agent_matches_generation(req, None)
+
+    original = _meta(tmp_path / "20261215170000")
+    later = _meta(tmp_path / "20261215180000", bead_id=req.bead_id)
+    attached = _stamp_attached(h, req, agent="1o3", run=original.name)
+    assert _worker_agent_for(attached) == "1o3"
+
+    same_run = NamedAgentRecord(
+        name="1o3", artifacts_dir=original, is_done=False, outcome=None, is_live=True
+    )
+    later_turn = NamedAgentRecord(
+        name="1o3--2", artifacts_dir=later, is_done=False, outcome=None, is_live=True
+    )
+    spoof_dir = _meta(tmp_path / "20261216000000", bead_id="other-bead")
+    spoof = NamedAgentRecord(
+        name="1o3", artifacts_dir=spoof_dir, is_done=False, outcome=None, is_live=True
+    )
+    missing = NamedAgentRecord(
+        name="1o3", artifacts_dir=None, is_done=False, outcome=None, is_live=True
+    )
+    assert _agent_matches_generation(attached, same_run)
+    assert _agent_matches_generation(attached, later_turn)
+    assert not _agent_matches_generation(attached, spoof)
+    assert not _agent_matches_generation(attached, None)
+    assert not _agent_matches_generation(attached, missing)
+
+
+def test_attached_live_worker_writes_running(h: Harness, tmp_path: Path) -> None:
+    req = h.to_launching(h.claim("Water")[0], acked=True)
+    arts = _meta(tmp_path / "20261215170000")
+    req = _stamp_attached(h, req, agent="1o3", run=arts.name)
+    h.agents.seed("1o3", is_live=True, artifacts_dir=arts)
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("running", "")
+    assert "1o3" in h.agents.finds
+    assert req.bead_id not in h.agents.finds
+
+
+def test_attached_enforced_settled_review_uses_worker_agent(
+    h: Harness, tmp_path: Path
+) -> None:
+    req = _enforced(h)
+    arts = _meta(tmp_path / "20261215170000", bead_id=req.bead_id)
+    req = _stamp_attached(h, req, agent="worker-1", run=arts.name)
+    h.agents.seed("worker-1", is_done=True, artifacts_dir=arts)
+    h.beads.close_done(req.bead_id, return_record=DONE_RETURN)
+    h.host_completion.seed("worker-1", "settled", outcome="completed")
+    h.harvest()
+    assert h._req(req.request_id).state is S.REVIEW
+    assert h.vault.note(req.bead_id) == ("review", "")
+
+
+def test_attached_enforced_failed_uses_worker_agent(h: Harness, tmp_path: Path) -> None:
+    req = _enforced(h)
+    arts = _meta(tmp_path / "20261215170000", bead_id=req.bead_id)
+    req = _stamp_attached(h, req, agent="worker-1", run=arts.name)
+    h.agents.seed("worker-1", artifacts_dir=arts)
+    h.host_completion.seed("worker-1", "failed", outcome="timeout")
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("failed", "timeout")
+    assert h._req(req.request_id).state is S.FAILED
+
+
+def test_attached_multi_turn_session_matches_bound_bead(
+    h: Harness, tmp_path: Path
+) -> None:
+    req = _enforced(h)
+    later = _meta(tmp_path / "20261215180000", bead_id=req.bead_id)
+    req = _stamp_attached(h, req, agent="1o3", run="20261215170000")
+    h.agents.seed("1o3", is_done=True, artifacts_dir=later)
+    h.beads.close_done(req.bead_id, return_record=DONE_RETURN)
+    h.host_completion.seed("1o3", "settled", outcome="completed")
+    h.harvest()
+    assert h._req(req.request_id).state is S.REVIEW
+    assert h.vault.note(req.bead_id) == ("review", "")
+
+
+def test_attached_recycled_short_name_stays_checking(
+    h: Harness, tmp_path: Path
+) -> None:
+    req = _enforced(h)
+    spoof = _meta(tmp_path / "20261216000000", bead_id="other-bead")
+    req = _stamp_attached(h, req, agent="1o3", run="20261215170000")
+    h.agents.seed("1o3", is_live=True, artifacts_dir=spoof)
+    h.beads.close_done(req.bead_id, return_record=DONE_RETURN)
+    h.host_completion.seed("1o3", "settled", outcome="completed")
+    h.vault.set_note_state(req.bead_id, "running")
+    h.ledger.annotate(req.request_id, expect=S.LAUNCHED, note_state="running")
+    h.harvest()
+    assert h._req(req.request_id).state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == ("running", "")
+    assert h.vault.facts(req.bead_id)["observed_at"]
+
+
+def test_attached_recycled_name_does_not_write_running(
+    h: Harness, tmp_path: Path
+) -> None:
+    req = h.to_launching(h.claim("Water")[0], acked=True)
+    spoof = _meta(tmp_path / "other-run", bead_id="nope")
+    req = _stamp_attached(h, req, agent="1o3", run="orig-run")
+    h.agents.seed("1o3", is_live=True, artifacts_dir=spoof)
+    h.vault.set_note_state(req.bead_id, "claimed")
+    h.ledger.annotate(req.request_id, expect=S.LAUNCHED, note_state="claimed")
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("claimed", "")
+    assert h._req(req.request_id).state is S.LAUNCHED
+
+
+def test_attached_plan_lookup_uses_worker_agent(h: Harness, tmp_path: Path) -> None:
+    req = h.to_launching(h.claim_plan(), acked=True)
+    arts = _meta(tmp_path / "20261215170000", bead_id=req.bead_id)
+    req = _stamp_attached(h, req, agent="planner-1", run=arts.name)
+    h.agents.seed("planner-1", is_live=True, artifacts_dir=arts)
+    h.host_completion.seed("planner-1", "running")
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("running", "")
+    assert req.bead_id not in h.host_completion.records
+
+
+def test_direct_to_plan_escalation_maps_epic_progress_then_review(h: Harness) -> None:
+    req = _enforced(h)
+    h.block["modes"] = {"plan": True}
+    h.beads.set_status(req.bead_id, "in_progress")
+    epic = _seed_plan_epic(h, req)
+    phase = _seed_plan_phase(h, req, epic)
+    h.host_completion.seed(req.bead_id, "settled")
+    h.host_completion.seed(phase.id, "running")
+    h.harvest()
+    upgraded = h._req(req.request_id)
+    assert upgraded.mode == "plan"
+    assert upgraded.state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == ("running", "")
+    assert h.vault.claims[req.bead_id]["progress"] == "Epic · 0/1"
+
+    h.beads.get(epic.id).status = "closed"
+    h.beads.get(epic.id).resolution = "done"
+    h.beads.get(phase.id).status = "closed"
+    h.beads.get(phase.id).resolution = "done"
+    h.host_completion.seed(f"{epic.id}.land", "settled", outcome="completed")
+    h.beads.close_done(req.bead_id, return_record=DONE_RETURN)
+    h.harvest()
+    assert h._req(req.request_id).state is S.REVIEW
+    assert h.vault.note(req.bead_id) == ("review", "")
+    assert h.vault.claims[req.bead_id]["progress"] == "Epic · 1/1"
+
+
+def test_direct_open_bead_without_child_plan_still_fails(h: Harness) -> None:
+    req = _enforced(h)
+    h.block["modes"] = {"plan": True}
+    h.beads.set_status(req.bead_id, "in_progress")
+    h.host_completion.seed(req.bead_id, "settled")
+    h.harvest()
+    assert h._req(req.request_id).mode == "direct"
+    assert h._req(req.request_id).state is S.FAILED
+    assert h.vault.note(req.bead_id) == ("failed", REASON_NO_RETURN)
+
+
+def test_direct_child_plan_does_not_upgrade_when_plan_mode_is_off(h: Harness) -> None:
+    req = _enforced(h)
+    _seed_plan_epic(h, req)
+    h.beads.set_status(req.bead_id, "in_progress")
+    h.host_completion.seed(req.bead_id, "settled")
+    h.harvest()
+    assert h._req(req.request_id).mode == "direct"
+    assert h._req(req.request_id).state is S.FAILED
+
+
+def test_direct_plan_escalation_skips_when_issue_tree_fails(h: Harness) -> None:
+    req = _enforced(h)
+    h.block["modes"] = {"plan": True}
+    h.beads.set_status(req.bead_id, "in_progress")
+    _seed_plan_epic(h, req)
+    h.beads.fail_list.add(req.destination.key)
+    h.host_completion.seed(req.bead_id, "settled")
+    h.harvest()
+    assert h._req(req.request_id).mode == "direct"
+    assert h._req(req.request_id).state is S.FAILED
+
+
+def test_direct_plan_escalation_skips_invalid_issue_tree(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    req = _enforced(h)
+    h.block["modes"] = {"plan": True}
+    h.beads.set_status(req.bead_id, "in_progress")
+    monkeypatch.setattr(h.beads, "issue_tree", lambda _project: [{"id": 1}])
+    h.host_completion.seed(req.bead_id, "settled")
+    h.harvest()
+    assert h._req(req.request_id).mode == "direct"
+    assert h._req(req.request_id).state is S.FAILED
+
+
+def test_direct_plan_escalation_skips_upgrade_mode_error(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    req = _enforced(h)
+    h.block["modes"] = {"plan": True}
+    h.beads.set_status(req.bead_id, "in_progress")
+    _seed_plan_epic(h, req)
+    h.host_completion.seed(req.bead_id, "settled")
+
+    def _boom(*_args: object, **_kwargs: object) -> Request:
+        raise IllegalTransitionError("only direct -> plan is allowed")
+
+    monkeypatch.setattr(h.ledger, "upgrade_mode", _boom)
+    h.harvest()
+    assert h._req(req.request_id).mode == "direct"
+    assert h._req(req.request_id).state is S.FAILED
+
+
+def test_skill_claimed_linker_completes_verified_report(h: Harness) -> None:
+    req, clan, lead = _launch_research(h, linker=True)
+    assert req.bead_id is not None
+    req = _stamp_attached(h, req, agent=lead, run="20261215170000", source="skill")
+    linker = f"{clan}.linker"
+    report = ResearchReportFacts(
+        artifact_id="link001",
+        ref="file:explicit:link001",
+        label="research:202612/cache/cache.md",
+        agent_name=f"{linker}--2",
+    )
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=HostCompletionRecord(verdict="settled", outcome="completed"),
+        linker_name=linker,
+        linker=HostCompletionRecord(verdict="settled", outcome="completed"),
+        canonical_report=report,
+    )
+    h.research_clan.seed_report(linker, report)
+    h.beads.get(req.bead_id).return_record = BeadReturnFacts(
+        outcome="done",
+        summary="Lead recorded the final",
+        verify="See linker",
+        evidence=("file:explicit:lead99",),
+    )
+    h.harvest()
+    closed = h.beads.get(req.bead_id)
+    assert closed.status == "closed" and closed.resolution == "done"
+    assert closed.return_record is not None
+    assert "file:explicit:link001" in closed.return_record.evidence
+    assert "research:202612/cache/cache.md" in closed.return_record.evidence
+    assert h.request(req.bead_id).state is S.REVIEW
+    assert h.vault.note(req.bead_id) == ("review", "")
+    assert h.request(req.bead_id).report_artifact == "file:explicit:link001"
+    assert ("complete_research", req.destination.key, req.bead_id) in h.beads.ops
+
+
+def test_skill_claimed_linker_missing_report_fails_closed(h: Harness) -> None:
+    req, clan, lead = _launch_research(h, linker=True)
+    assert req.bead_id is not None
+    req = _stamp_attached(h, req, agent=lead, run="20261215170000", source="skill")
+    linker = f"{clan}.linker"
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=HostCompletionRecord(verdict="settled", outcome="completed"),
+        linker_name=linker,
+        linker=HostCompletionRecord(verdict="settled", outcome="completed"),
+    )
+    h.beads.get(req.bead_id).return_record = BeadReturnFacts(
+        outcome="done",
+        summary="Lead finished",
+        verify="No linker report",
+        evidence=("file:explicit:lead99",),
+    )
+    h.harvest()
+    assert h.request(req.bead_id).state is S.FAILED
+    assert h.request(req.bead_id).reason == REASON_REPORT_NOT_REGISTERED
+    assert h.beads.get(req.bead_id).status == "in_progress"
+    assert h.vault.note(req.bead_id) == ("failed", REASON_REPORT_NOT_REGISTERED)
+
+
+def test_skill_claimed_linker_complete_error_stays_checking(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    req, clan, lead = _launch_research(h, linker=True)
+    assert req.bead_id is not None
+    req = _stamp_attached(h, req, agent=lead, run="20261215170000", source="skill")
+    linker = f"{clan}.linker"
+    report = ResearchReportFacts(
+        artifact_id="link001",
+        ref="file:explicit:link001",
+        label="research:202612/cache/cache.md",
+        agent_name=linker,
+    )
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=HostCompletionRecord(verdict="settled", outcome="completed"),
+        linker_name=linker,
+        linker=HostCompletionRecord(verdict="settled", outcome="completed"),
+        canonical_report=report,
+    )
+    h.research_clan.seed_report(linker, report)
+    h.beads.get(req.bead_id).return_record = BeadReturnFacts(
+        outcome="done",
+        summary="Lead recorded the final",
+        verify="See linker",
+        evidence=("file:explicit:lead99",),
+    )
+    h.vault.set_note_state(req.bead_id, "running")
+    h.ledger.annotate(req.request_id, expect=S.LAUNCHED, note_state="running")
+
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise SaseApiError("bead_complete_research")
+
+    monkeypatch.setattr(h.beads, "complete_verified_research", _boom)
+    h.harvest()
+    assert h.request(req.bead_id).state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == ("running", "")
+    assert h.beads.get(req.bead_id).status == "in_progress"
+
+
+def test_verified_skill_linker_report_filters_owner_and_label() -> None:
+    linker = "research.x.linker"
+    owned = ResearchReportFacts(
+        artifact_id="ok",
+        ref="file:explicit:ok",
+        label="research:202612/cache/cache.md",
+        agent_name=linker,
+    )
+    wrong_owner = ResearchReportFacts(
+        artifact_id="lead",
+        ref="file:explicit:lead",
+        label="research:202612/cache/cache.md",
+        agent_name="research.x.final",
+    )
+    bad_ref = ResearchReportFacts(
+        artifact_id="draft",
+        ref="file:implicit:draft",
+        label="research:202612/cache/cache.md",
+        agent_name=linker,
+    )
+    bad_label = ResearchReportFacts(
+        artifact_id="final",
+        ref="file:explicit:final",
+        label="research:202612/cache/cache__final.md",
+        agent_name=linker,
+    )
+    clan = FakeResearchClan().seed_clan(
+        "research.x",
+        lead_name="research.x.final",
+        canonical_report=wrong_owner,
+    )
+    found = _verified_skill_linker_report(clan, (bad_ref, bad_label, owned), linker)
+    assert found == owned
+    assert _verified_skill_linker_report(None, (wrong_owner, bad_ref), linker) is None

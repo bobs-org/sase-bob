@@ -40,12 +40,17 @@ from bob_sase.config import BobSaseConfig
 from bob_sase.draft import leaks_links
 from bob_sase.enforcement import (
     REASON_NO_RETURN,
+    REASON_REPORT_NOT_REGISTERED,
+    EnforcedMapping,
     EnforcementSupport,
     PlanSupport,
     ResearchSupport,
+    agent_owns_report,
     detect_enforcement_support,
     detect_plan_support,
     detect_research_support,
+    is_canonical_research_label,
+    is_explicit_artifact_ref,
     map_enforced_note,
     map_research_note,
     research_clan_from_lead,
@@ -74,10 +79,12 @@ from bob_sase.launch_gate import (
 )
 from bob_sase.ledger import (
     Clock,
+    IllegalTransitionError,
     Ledger,
     LedgerError,
     LedgerState,
     Request,
+    StaleStateError,
     new_york_day,
     open_ledger,
 )
@@ -99,6 +106,7 @@ from bob_sase.sase_api import (
     Notifier,
     ResearchClanLookup,
     ResearchClanRecord,
+    ResearchReportFacts,
     SaseApiError,
     SaseHostCompletion,
     SaseResearchClan,
@@ -261,7 +269,7 @@ class Harvest:
             if lookup.unavailable:
                 return
         else:
-            lookup = self.agents.lookup(bead_id)
+            lookup = self.agents.lookup(_worker_agent_for(request))
             if lookup.unavailable:
                 return
             bead = None
@@ -274,12 +282,18 @@ class Harvest:
                 request_id=request.request_id,
             )
 
+        if request.mode != "research":
+            bead = self.beads.bead(request.destination.key, bead_id)
+            if not _agent_matches_generation(request, lookup.agent):
+                if self._privacy_leak(request, bead):
+                    self._trip(TRIP_PRIVACY)
+                    return
+                self._write_checking(request)
+                return
+
         if lookup.live_count > 1 or self._duplicate_beads(request):
             self._trip(TRIP_DUPLICATE)
             return
-
-        if request.mode != "research":
-            bead = self.beads.bead(request.destination.key, bead_id)
         if self._privacy_leak(request, bead):
             self._trip(TRIP_PRIVACY)
             return
@@ -367,19 +381,22 @@ class Harvest:
                     skipped.add(project)
                     continue
             lookup_name = (
-                request.lead_agent or research_lead_name(request.bead_id)
+                (request.lead_agent or research_lead_name(request.bead_id))
                 if request.mode == "research"
-                else request.bead_id
+                else _worker_agent_for(request)
             )
             lookup = self.agents.lookup(lookup_name)
+            matched = _agent_matches_generation(request, lookup.agent)
             proofs.append(
                 {
                     "project": project,
                     "bead_id": request.bead_id,
                     "live_agent_named_bead": bool(
-                        lookup.agent and lookup.agent.is_live
+                        matched and lookup.agent and lookup.agent.is_live
                     ),
-                    "done_marker_exists": bool(lookup.agent and lookup.agent.is_done),
+                    "done_marker_exists": bool(
+                        matched and lookup.agent and lookup.agent.is_done
+                    ),
                 }
             )
         if skipped and not by_project:
@@ -705,7 +722,12 @@ class Harvest:
             if children
             else None
         )
-        completion = self._host().lookup(request.bead_id)
+        if request.worker_run is not None and not _agent_matches_generation(
+            request, lookup.agent
+        ):
+            self._write_checking(request)
+            return
+        completion = self._host().lookup(_worker_agent_for(request))
 
         if child_epic is None:
             if lookup.pending_gate:
@@ -1061,6 +1083,91 @@ class Harvest:
             self.plan_support = detect_plan_support()
         return self.plan_support.ready
 
+    def _escalate_direct_to_plan(
+        self,
+        request: Request,
+        lookup: AgentLookup,
+        bead: BeadRecord,
+    ) -> bool:
+        """Upgrade a mid-turn ``/sase_plan`` child epic from direct to plan."""
+        if (
+            not self.config.modes.plan
+            or not self.config.enforcement.enabled
+            or not self._enforcement_ready()
+            or not self._plan_ready()
+            or request.bead_id is None
+        ):
+            return False
+        read_tree = getattr(self.beads, "issue_tree", None)
+        if not callable(read_tree):
+            return False
+        try:
+            issue_rows = read_tree(request.destination.key)
+        except SaseApiError:
+            return False
+        if not _valid_issue_tree(issue_rows):
+            return False
+        if not any(
+            row["parent_id"] == request.bead_id
+            and _canonical_issue_type(row["issue_type"]) == "plan"
+            for row in issue_rows
+        ):
+            return False
+        try:
+            upgraded = self.ledger.upgrade_mode(
+                request.request_id, expect=request.state, to_mode="plan"
+            )
+        except (IllegalTransitionError, StaleStateError, LedgerError):
+            return False
+        self._map_plan(upgraded, lookup, bead)
+        return True
+
+    def _skill_claimed_research_mapping(
+        self,
+        request: Request,
+        bead: BeadRecord | None,
+        *,
+        clan: ResearchClanRecord | None,
+        reports: Sequence[ResearchReportFacts],
+        publisher: HostCompletionRecord | None,
+        publisher_name: str,
+        use_linker: bool,
+        linker_expected: bool,
+    ) -> EnforcedMapping | None:
+        """Complete a skill-claimed linker handoff, or the ordinary research map.
+
+        ``None`` means this tick already wrote Checking and should return.
+        """
+        if (
+            request.claim_source == "skill"
+            and use_linker
+            and request.bead_id is not None
+            and publisher is not None
+            and publisher.verdict == "settled"
+            and bead is not None
+            and not bead.is_closed
+            and bead.return_record is not None
+            and bead.return_record.outcome == "done"
+        ):
+            verified = _verified_skill_linker_report(clan, reports, publisher_name)
+            if verified is None:
+                return EnforcedMapping(
+                    "failed", REASON_REPORT_NOT_REGISTERED, write_return=True
+                )
+            try:
+                bead = self.beads.complete_verified_research(
+                    request.destination.key,
+                    request.bead_id,
+                    canonical_ref=verified.ref,
+                    canonical_label=verified.label,
+                )
+            except SaseApiError:
+                self._write_checking(request)
+                return None
+        return map_research_note(
+            clan, bead, reports=reports, linker_expected=linker_expected
+        )
+
     def _map_enforced(
         self,
         request: Request,
@@ -1070,8 +1177,21 @@ class Harvest:
         if not self._enforcement_ready():
             self._write_checking(request)
             return
-        completion = self._host().lookup(request.bead_id or "")
+        if request.worker_run is not None and not _agent_matches_generation(
+            request, lookup.agent
+        ):
+            self._write_checking(request)
+            return
+        completion = self._host().lookup(_worker_agent_for(request))
         mapped = map_enforced_note(completion, bead)
+        if (
+            mapped.state == "failed"
+            and mapped.reason == REASON_NO_RETURN
+            and bead is not None
+            and not bead.is_closed
+            and self._escalate_direct_to_plan(request, lookup, bead)
+        ):
+            return
         if mapped.checking:
             self._write_checking(request)
             return
@@ -1164,9 +1284,18 @@ class Harvest:
             and publisher.verdict == "settled"
             else ()
         )
-        mapped = map_research_note(
-            clan, bead, reports=reports, linker_expected=linker_expected
+        mapped = self._skill_claimed_research_mapping(
+            request,
+            bead,
+            clan=clan,
+            reports=reports,
+            publisher=publisher,
+            publisher_name=publisher_name,
+            use_linker=use_linker,
+            linker_expected=linker_expected,
         )
+        if mapped is None:
+            return
         if mapped.checking:
             self._write_checking(request)
             return
@@ -1705,6 +1834,45 @@ def _live_facts(
         "launched_at": _text(meta.get("started_at")) or _text(meta.get("launched_at")),
         "model": _text(meta.get("model")),
     }
+
+
+def _worker_agent_for(request: Request) -> str:
+    """The named SASE agent harvest should look up for this generation."""
+    return request.worker_agent or request.bead_id or ""
+
+
+def _agent_matches_generation(request: Request, agent: NamedAgentRecord | None) -> bool:
+    """True when ``agent`` is this generation, not a later reuse of its name."""
+    if request.worker_run is None:
+        return True
+    if agent is None or agent.artifacts_dir is None:
+        return False
+    if agent.artifacts_dir.name == request.worker_run:
+        return True
+    return read_agent_meta(agent.artifacts_dir).get("bead_id") == request.bead_id
+
+
+def _verified_skill_linker_report(
+    clan: ResearchClanRecord | None,
+    reports: Sequence[ResearchReportFacts],
+    publisher_name: str,
+) -> ResearchReportFacts | None:
+    """The publisher's canonical explicit report, if one is registered."""
+    candidates: list[ResearchReportFacts] = []
+    if clan is not None and clan.canonical_report is not None:
+        candidates.append(clan.canonical_report)
+    for item in reports:
+        if all(existing.ref != item.ref for existing in candidates):
+            candidates.append(item)
+    for report in reversed(candidates):
+        if not agent_owns_report(report.agent_name, publisher_name):
+            continue
+        if not is_explicit_artifact_ref(report.ref):
+            continue
+        if not is_canonical_research_label(report.label):
+            continue
+        return report
+    return None
 
 
 def _research_lead_for(request: Request, bead: BeadRecord | None) -> str:
