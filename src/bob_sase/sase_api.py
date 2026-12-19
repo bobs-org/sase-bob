@@ -132,6 +132,35 @@ class BeadReturnFacts:
 
 
 @dataclass(frozen=True)
+class StoredAttachment:
+    """One attachment on a stored bead, for mirror-recovery comparison.
+
+    Compared by name, digest, size, and audience: a file that changed under
+    the same path (same name, different digest or size) never counts as the
+    frozen draft's recovery, and a visibility change never adopts silently.
+    """
+
+    name: str
+    sha256: str
+    size_bytes: int = 0
+    visibility: str = "private"
+    mime_type: str = ""
+
+    def matches(self, other: Mapping[str, Any]) -> bool:
+        """True when a draft wire describes exactly this stored object."""
+        try:
+            size = int(other.get("size_bytes", other.get("size", -1)))
+        except (TypeError, ValueError):
+            return False
+        return (
+            str(other.get("name", "")) == self.name
+            and str(other.get("sha256", "")) == self.sha256
+            and size == self.size_bytes
+            and str(other.get("visibility", "")) == self.visibility
+        )
+
+
+@dataclass(frozen=True)
 class BeadRecord:
     """The facts of one bead the bridge acts on."""
 
@@ -154,6 +183,10 @@ class BeadRecord:
     return_record: BeadReturnFacts | None = None
     #: Assigned agent name (e.g. ``research.<slug>.final``), when populated.
     assignee: str | None = None
+    #: The generated initial note text, when the bead was drafted with one.
+    initial_note: str = ""
+    #: The stored attachment roster, for retry-recovery comparison.
+    attachments: tuple[StoredAttachment, ...] = ()
 
     @property
     def is_closed(self) -> bool:
@@ -191,7 +224,75 @@ class BeadRecord:
             resolution=None if resolution in (None, "") else str(resolution),
             return_record=_return_facts(getattr(issue, "return_record", None)),
             assignee=_optional_text(getattr(issue, "assignee", None)),
+            initial_note=_initial_note_text(issue),
+            attachments=_stored_attachments(issue),
         )
+
+
+def _initial_note_text(issue: Any) -> str:
+    """The first note's text, when the bead was drafted with an initial note."""
+    notes = getattr(issue, "notes", ()) or ()
+    if not notes:
+        return ""
+    first = notes[0]
+    text = getattr(first, "text", first)
+    if isinstance(text, str):
+        return text
+    return str(getattr(first, "body", "") or "")
+
+
+def _stored_attachments(issue: Any) -> tuple[StoredAttachment, ...]:
+    """The bead's current attachment roster as comparable records."""
+    found: list[StoredAttachment] = []
+    for note in getattr(issue, "notes", ()) or ():
+        for attachment in getattr(note, "attachments", ()) or ():
+            name = str(getattr(attachment, "name", "") or "")
+            sha256 = str(getattr(attachment, "sha256", "") or "")
+            if not name or not sha256:
+                continue
+            try:
+                size = int(getattr(attachment, "size_bytes", 0) or 0)
+            except (TypeError, ValueError):
+                size = 0
+            visibility = getattr(attachment, "visibility", None)
+            visibility = getattr(visibility, "value", visibility)
+            found.append(
+                StoredAttachment(
+                    name=name,
+                    sha256=sha256,
+                    size_bytes=size,
+                    visibility=str(visibility or "private"),
+                    mime_type=str(getattr(attachment, "mime_type", "") or ""),
+                )
+            )
+    # The latest note wins per name, matching the shared roster helper.
+    by_name: dict[str, StoredAttachment] = {}
+    for item in found:
+        by_name[item.name] = item
+    return tuple(by_name[name] for name in sorted(by_name))
+
+
+def draft_manifest_matches(draft: BeadDraft, record: BeadRecord) -> bool:
+    """True when ``record`` carries exactly the draft's frozen attachment set.
+
+    Compared by name, digest, size, and audience: a file that changed under
+    the same path, or a visibility change, never counts as a recovery. An
+    empty draft manifest matches only an empty roster.
+    """
+    expected = tuple(dict(item) for item in draft.attachments)
+    if not expected and not record.attachments:
+        if draft.initial_note:
+            return record.initial_note == draft.initial_note
+        return True
+    if len(expected) != len(record.attachments):
+        return False
+    stored_by_name = {item.name: item for item in record.attachments}
+    for wire in expected:
+        name = str(wire.get("name", ""))
+        stored = stored_by_name.get(name)
+        if stored is None or not stored.matches(wire):
+            return False
+    return not (draft.initial_note and record.initial_note != draft.initial_note)
 
 
 def _provenance(value: object) -> Mapping[str, str] | None:
@@ -234,6 +335,14 @@ class BeadDraft:
     #: When set, the draft writes a ``derives-from`` bead link to it after
     #: verifying the relation accepts a bead target.
     derives_from: str | None = None
+    #: The generated initial bead note with ``@attachment:<name>`` tokens.
+    #: Empty for text-only tasks; the store phase sets it from the shared
+    #: projection together with ``attachments`` below.
+    initial_note: str | None = None
+    #: One wire descriptor per distinct image, as the host
+    #: ``initial_attachments`` manifest expects (name, sha256, size_bytes,
+    #: mime_type, image dimensions, visibility). Empty for text-only tasks.
+    attachments: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -418,6 +527,39 @@ def machine_store(project: str) -> Iterator[tuple[Path, Path, Any]]:
         yield store.context.checkout_dir, store.beads_dir, store.context
 
 
+def _draft_attachment_problems(draft: BeadDraft) -> list[tuple[str, str]]:
+    """Attachment-manifest problems that refuse a create before any side effect."""
+    problems: list[tuple[str, str]] = []
+    wires = tuple(dict(item) for item in draft.attachments)
+    if not wires and not draft.initial_note:
+        return problems
+    if wires and not (draft.initial_note or "").strip():
+        problems.append(("initial_note", "attachments need note text"))
+        return problems
+    if not wires and (draft.initial_note or "").strip():
+        problems.append(("attachments", "initial note needs an attachment manifest"))
+        return problems
+    seen: set[str] = set()
+    for wire in wires:
+        name = str(wire.get("name", ""))
+        sha256 = str(wire.get("sha256", ""))
+        visibility = str(wire.get("visibility", ""))
+        if not name or name in seen:
+            problems.append(("attachments", f"conflicting descriptor for {name!r}"))
+            continue
+        seen.add(name)
+        if len(sha256) != 64 or any(
+            c not in "0123456789abcdef" for c in sha256.lower()
+        ):
+            problems.append(("attachments", f"invalid descriptor for {name!r}"))
+        if visibility not in ("public", "private"):
+            problems.append(("attachments", f"invalid audience for {name!r}"))
+        token = f"@attachment:{name}"
+        if token not in (draft.initial_note or ""):
+            problems.append(("initial_note", f"missing token for {name!r}"))
+    return problems
+
+
 def draft_bead(
     project: str,
     external_ref: str,
@@ -429,11 +571,19 @@ def draft_bead(
 
     With ``draft=None`` this is a lookup only and never writes. With a draft,
     a matching bead is normally returned unchanged; a redo draft repairs its
-    one missing lineage edge before the caller can adopt it.
+    one missing lineage edge before the caller can adopt it. A draft with an
+    attachment manifest creates the bead with that initial note in one
+    commit; retries reuse the frozen manifest and never rewrite another
+    generation.
     """
     if draft is not None:
         if draft.external_ref != external_ref:
             raise ValueError("the draft's external_ref must be the one looked up")
+        # Attachment problems are cheap and Rust-free: fail before field
+        # validation so an invalid manifest never reaches a store.
+        attachment_problems = _draft_attachment_problems(draft)
+        if attachment_problems:
+            raise FieldProblemError(attachment_problems)
         problems = _field_problems(draft.fields)
         if problems:
             raise FieldProblemError(problems)
@@ -518,10 +668,18 @@ def draft_in_store(
             target_id: str | None = None
             if draft.derives_from:
                 target_id = _verify_derives_from_target(project, draft.derives_from)
+            manifest = [dict(item) for item in draft.attachments]
+            notes_text = draft.initial_note or ""
+            if manifest and not notes_text.strip():
+                raise SaseApiError(
+                    "bead_draft", ValueError("attachments need note text")
+                )
             issue = project.create(
                 draft.title,
                 IssueType.TASK,
                 description=draft.description,
+                notes=notes_text,
+                initial_attachments=manifest or None,
                 external_ref=external_ref,
                 size=draft.size,
                 task_type=BOB_TASK_TYPE,
@@ -1989,6 +2147,7 @@ __all__ = [
     "SaseNotifier",
     "SaseResearchClan",
     "StoreOpener",
+    "StoredAttachment",
     "TurnBeadConflictError",
     "assign_in_progress_in_store",
     "bead_in_store",
@@ -1998,6 +2157,7 @@ __all__ = [
     "complete_verified_research_in_store",
     "draft_bead",
     "draft_in_store",
+    "draft_manifest_matches",
     "gate_state",
     "issue_tree_in_store",
     "issues_in_store",

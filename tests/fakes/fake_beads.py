@@ -48,6 +48,8 @@ class StoredBead:
     creation_reason: str = ""
     derives_from: str | None = None
     links: list[tuple[str, str, str]] = field(default_factory=list)
+    initial_note: str = ""
+    attachments: list[dict[str, Any]] = field(default_factory=list)
 
     close_reason: str = ""
     resolution: str = ""
@@ -57,6 +59,19 @@ class StoredBead:
     dependencies: list[tuple[str, str]] = field(default_factory=list)
 
     def record(self) -> BeadRecord:
+        from bob_sase.sase_api import StoredAttachment
+
+        stored = tuple(
+            StoredAttachment(
+                name=str(item.get("name", "")),
+                sha256=str(item.get("sha256", "")),
+                size_bytes=int(item.get("size_bytes", item.get("size", 0)) or 0),
+                visibility=str(item.get("visibility", "private")),
+                mime_type=str(item.get("mime_type", "")),
+            )
+            for item in self.attachments
+            if str(item.get("name", "")) and str(item.get("sha256", ""))
+        )
         return BeadRecord(
             id=self.id,
             status=self.status,
@@ -69,6 +84,8 @@ class StoredBead:
             resolution=self.resolution or None,
             return_record=self.return_record,
             assignee=self.assignee,
+            initial_note=self.initial_note,
+            attachments=stored,
         )
 
     def evaluator_dict(self) -> dict[str, Any]:
@@ -139,6 +156,8 @@ class FakeBeads:
                 if draft.derives_from
                 else []
             ),
+            initial_note=draft.initial_note or "",
+            attachments=[dict(item) for item in draft.attachments],
         )
         store.append(bead)
         if self.crash_after_create:

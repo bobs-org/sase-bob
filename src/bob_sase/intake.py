@@ -693,6 +693,29 @@ class SaseDirectory:
             self._visibility = self._load_visibility()
         return resolve_store_visibility(self._visibility, project, mode)
 
+    def beads_store(
+        self, project: SaseProject, *, fresh: bool = True
+    ) -> StoreVisibility:
+        """The actual destination ``beads`` store, resolved freshly by default.
+
+        The mode-wide exposure test stays on :meth:`visibility`: its aggregate
+        can be public solely because the primary, plans, or agents repo is
+        public, and that must never publish a private bead's images. Callers
+        check this store before export and again before upload. An in-tree
+        store falls back to the primary repo; an absent attachment sidecar is
+        never inferred from the primary's visibility here.
+        """
+        if self._visibility is None:
+            self._visibility = self._load_visibility()
+        lookup = self._visibility
+        for_store = getattr(lookup, "for_store", None)
+        if callable(for_store):
+            resolved: StoreVisibility = for_store(project, "beads", fresh=fresh)
+            return resolved
+        # Test doubles supply a mode-wide callable: keep their answer without
+        # pretending a missing sidecar was probed.
+        return resolve_store_visibility(lookup, project, DIRECT_MODE)
+
 
 def run_intake(
     *,

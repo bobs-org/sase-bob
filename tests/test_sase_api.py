@@ -168,6 +168,47 @@ def test_a_draft_creates_one_open_bob_bead_then_dedupes(store: Path) -> None:
 
 
 @pytest.mark.contract
+def test_a_draft_with_attachments_creates_one_note_with_manifest(
+    store: Path,
+) -> None:
+    """The store phase writes the frozen note and manifest in one create."""
+    import hashlib
+
+    payload = b"\x89PNG\r\n\x1a\n" + b"\x07" * 32
+    digest = hashlib.sha256(payload).hexdigest()
+    wire = {
+        "name": "image-1.png",
+        "sha256": digest,
+        "size_bytes": len(payload),
+        "mime_type": "image/png",
+        "image": {"width": 8, "height": 6},
+        "visibility": "private",
+    }
+    note = "Images mirrored from the Bob task.\n\n@attachment:image-1.png\n"
+    made = draft_in_store(store, REF, _draft(initial_note=note, attachments=(wire,)))
+    assert made.matches == ()
+    created = made.created
+    assert created is not None
+    assert created.initial_note == note
+    assert [item.name for item in created.attachments] == ["image-1.png"]
+    assert created.attachments[0].sha256 == digest
+    assert created.attachments[0].visibility == "private"
+
+    from bob_sase.sase_api import draft_manifest_matches
+
+    again = draft_in_store(store, REF, _draft(initial_note=note, attachments=(wire,)))
+    assert again.created is None
+    assert [m.id for m in again.matches] == [created.id]
+    assert draft_manifest_matches(
+        _draft(initial_note=note, attachments=(wire,)), again.matches[0]
+    )
+    changed = dict(wire, sha256="b" * 64)
+    assert not draft_manifest_matches(
+        _draft(initial_note=note, attachments=(changed,)), again.matches[0]
+    )
+
+
+@pytest.mark.contract
 def test_issue_tree_returns_text_free_hierarchy_facts(store: Path) -> None:
     made = draft_in_store(store, REF, _draft()).created
     assert made is not None
