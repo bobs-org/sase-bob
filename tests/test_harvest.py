@@ -3113,6 +3113,60 @@ def test_closed_child_land_question_survives_bare_unknown(h: Harness) -> None:
     assert len(h.vault.writes()) == writes
 
 
+def test_open_child_question_survives_inconclusive_poll_with_monitored_parent(
+    h: Harness,
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    h.host_completion.seed(
+        request.bead_id, "unknown", waiting=True, outcome="monitored"
+    )
+    h.host_completion.seed(f"{epic.id}.land", "unknown", waiting=True)
+    h.host_completion.seed(phase.id, "needs_you")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert h.vault.claims[request.bead_id]["progress"] == "Epic · 0/1"
+    observed = h.vault.facts(request.bead_id)["observed_at"]
+    writes = len(h.vault.writes())
+
+    # Inconclusive phase poll must retain needs_you even with gateway off,
+    # an idle lander waiting on unfinished phases, and a monitored parent.
+    h.host_completion.seed(phase.id, "unknown")
+    h.clock.advance(seconds=30)
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert h.vault.facts(request.bead_id)["observed_at"] == observed
+    assert len(h.vault.writes()) == writes
+
+    # Answering the phase question (gate_answered) transitions to queued.
+    h.host_completion.seed(phase.id, "unknown", outcome="gate_answered")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("queued", "")
+    assert h.vault.claims[request.bead_id]["progress"] == "Epic · 0/1"
+
+
+def test_closed_child_land_question_survives_bare_unknown_without_gateway(
+    h: Harness,
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    epic = _seed_plan_epic(h, request, status="closed", resolution="done")
+    land_name = f"{epic.id}.land"
+    h.host_completion.seed(land_name, "needs_you")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    observed = h.vault.facts(request.bead_id)["observed_at"]
+    writes = len(h.vault.writes())
+    h.host_completion.seed(land_name, "unknown")
+    h.clock.advance(seconds=30)
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert h.vault.facts(request.bead_id)["observed_at"] == observed
+    assert len(h.vault.writes()) == writes
+
+
 def test_direct_to_plan_escalation_survives_parent_closure(h: Harness) -> None:
     req = _enforced(h)
     assert req.bead_id is not None

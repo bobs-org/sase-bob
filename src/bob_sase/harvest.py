@@ -1024,7 +1024,7 @@ class Harvest:
             if land is None or land.verdict in ("", "unknown"):
                 if (
                     request.note_state == "needs_you"
-                    and request.note_gate_id
+                    and bool(request.note_progress)
                     and request.note_progress == progress
                     and (land is None or (not land.waiting and land.outcome is None))
                 ):
@@ -1236,12 +1236,25 @@ class Harvest:
             )
             return
 
+        # A lander blocked on unfinished phases (`waiting.json`) is idle rather
+        # than active child progress, so it must neither mask inconclusive
+        # phase reads nor suppress a failed monitor.
         child_execution = any(
             item is not None
             and (
                 item.verdict
                 in {"needs_you", "running", "settled", "failed", "finalizer_failed"}
-                or item.waiting
+                or (item.waiting and (item is not land or all_phases_done))
+                or item.outcome in {"gate_answered", "plan_committed"}
+            )
+            for item in checks
+        )
+        inconclusive_checks = all(
+            item is None
+            or (
+                item.verdict in ("", "unknown")
+                and (not item.waiting or (item is land and not all_phases_done))
+                and item.outcome is None
             )
             for item in checks
         )
@@ -1249,10 +1262,7 @@ class Harvest:
             request.note_state == "running"
             and not child_execution
             and request.note_progress is not None
-            and all(
-                item is None or (item.verdict in {"", "unknown"} and not item.waiting)
-                for item in checks
-            )
+            and inconclusive_checks
         ):
             # Preserve the last proven child activity through a temporary lookup
             # gap without renewing its observation timestamp. A first graph
@@ -1277,20 +1287,9 @@ class Harvest:
 
         if (
             request.note_state == "needs_you"
-            and request.note_gate_id
+            and bool(request.note_progress)
             and request.note_progress == progress
-            and not child_execution
-            and not waiting
-            and live is None
-            and failed is None
-            and (
-                completion is None
-                or (
-                    completion.verdict in ("", "unknown")
-                    and not completion.waiting
-                    and completion.outcome is None
-                )
-            )
+            and inconclusive_checks
         ):
             # Retain a known child question through absence or inconclusive
             # reads without refreshing its timestamp. A real answer, current
