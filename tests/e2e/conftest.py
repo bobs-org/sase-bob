@@ -45,6 +45,13 @@ _SOURCE_SETUP = (
 )
 
 
+def _explicit_gateway(config: pytest.Config) -> bool:
+    return any(
+        Path(arg.split("::", 1)[0]).name == "test_real_sase_gateway.py"
+        for arg in config.args
+    )
+
+
 def pytest_collection_modifyitems(
     config: pytest.Config, items: list[pytest.Item]
 ) -> None:
@@ -52,6 +59,8 @@ def pytest_collection_modifyitems(
         return
     skip = pytest.mark.skip(reason="BOB_E2E_BIN unset; e2e needs a debug bob")
     for item in items:
+        if item.path.name == "test_real_sase_gateway.py" and _explicit_gateway(config):
+            continue
         if item.get_closest_marker("e2e"):
             item.add_marker(skip)
 
@@ -222,3 +231,29 @@ def e2e(
     suite = Suite(tmp_path, monkeypatch, bob_e2e_bin)
     suite.setup()
     yield suite
+
+
+@pytest.fixture(scope="session")
+def sase_gateway_bin(pytestconfig: pytest.Config) -> Path:
+    """Keep ordinary debug-bob runs independent of the gateway checkout."""
+    raw = os.environ.get("SASE_GATEWAY_BIN", "").strip()
+    if not raw:
+        if _explicit_gateway(pytestconfig):
+            pytest.fail("explicit gateway tests require SASE_GATEWAY_BIN")
+        pytest.skip("SASE_GATEWAY_BIN unset")
+    path = Path(raw)
+    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+        pytest.fail("SASE_GATEWAY_BIN must be an absolute executable path")
+    return path.resolve()
+
+
+@pytest.fixture(scope="session")
+def bob_plugins_source(sase_gateway_bin: Path) -> Path:
+    root = _source_path("BOB_PLUGINS_SOURCE")
+    for name in (
+        "scripts/e2e-epic5-gateway-driver.cjs",
+        "plugins/bob-ledger-tools/main.js",
+    ):
+        if not (root / name).is_file():
+            pytest.fail(f"BOB_PLUGINS_SOURCE missing {name}")
+    return root

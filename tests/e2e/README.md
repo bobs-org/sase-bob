@@ -166,3 +166,44 @@ SASE_RUST_CORE_PATH=<sase-core-checkout> \
 just e2e tests/e2e/test_real_sase_routes.py
 ```
 
+## Live gateway and Obsidian plugin
+
+The optional `gateway` driver runs six tests against a loopback `sase_gateway`,
+the source SASE CLI, debug Bob, and the built Bob Ledger Tools plugin under
+Node. It uses the same source environment as the rest of the suite. Open
+`gh:bobs-org/bob-plugins` through `/sase_repo` and use Node with built-in
+`fetch`. Prepare the two additional checkouts locally.
+
+```bash
+# In sase-core
+cargo build --locked -p sase_gateway --bin sase_gateway
+
+# In bob-plugins
+npm ci
+npm run build:check
+```
+
+Run the gateway tests from the sase-bob checkout. Use the debug binaries
+under `$CARGO_TARGET_DIR` if Cargo has a custom target directory.
+
+```bash
+BOB_E2E_BIN=<bob-cli-checkout>/target/debug/bob \
+SASE_PYTHON_PATH=<sase-source-checkout> \
+SASE_RUST_CORE_PATH=<sase-core-checkout> \
+SASE_GATEWAY_BIN=<sase-core-checkout>/target/debug/sase_gateway \
+BOB_PLUGINS_SOURCE=<bob-plugins-checkout> \
+just e2e tests/e2e/test_real_sase_gateway.py
+```
+
+The full `just e2e` run includes these tests when `SASE_GATEWAY_BIN` is set
+and skips just this module when it is absent. Explicitly selecting the file
+requires both paths. The driver passes `E2E_GATEWAY_SCENARIO` to an isolated
+child for each case. It pairs a disposable device, answers plan, dispatch
+and question gates, and checks stale, handled, offline, unauthorized and
+replayed requests. The suite also checks for credential leaks, mobile
+fallback, filtered status-bar queues and the disabled defaults.
+
+The gateway binds only to loopback. Each case owns a private temporary SASE
+home, vault and device storage. The bridge runs the source CLI and intercepts
+the final agent spawn so no provider runs. The plugin reads real Markdown
+through the Node driver. No live vault, plugin deployment or service is needed.

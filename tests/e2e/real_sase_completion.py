@@ -532,6 +532,8 @@ def run_completion_failure_proofs(suite: Any) -> dict[str, Any]:
 
 def run_legacy_compatibility_proofs(suite: Any) -> dict[str, Any]:
     """Unenforced best-effort Review survives the switch; fresh gen is strict."""
+    from sase.config.core import clear_config_cache
+
     gate = suite.fixture_report()
     legacy_bead = str(gate["bead_id"])
     legacy_gate = str(gate["gate_id"])
@@ -550,6 +552,8 @@ def run_legacy_compatibility_proofs(suite: Any) -> dict[str, Any]:
     # Reopen in a fresh driver view after the config change so both stamps
     # must survive a restart.
     suite._write_effective_config(enforcement=True)
+    # Reopening the fixture reuses this process and its merged config cache.
+    clear_config_cache()
     suite.reopen()
     reopened_legacy = suite.request()
     if reopened_legacy.enforced:

@@ -28,8 +28,11 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "capture",
         "plans",
         "routes",
+        "gateway",
     }:
         raise ValueError(f"unsupported e2e driver mode: {mode!r}")
+    if mode == "gateway":
+        os.umask(0o077)
     world = Path(source_env["E2E_WORLD_ROOT"]).resolve()
     bob_bin = Path(source_env["E2E_BOB_BIN"]).resolve()
     sase_source = Path(source_env["E2E_SASE_SOURCE"]).resolve()
@@ -60,6 +63,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "capture",
         "plans",
         "routes",
+        "gateway",
     }:
         # A prior sandbox run in this world leaves its responder behind;
         # drop it before the ambient check, then reinstall it per run.
@@ -127,6 +131,14 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         value = source_env.get(key, "").strip()
         if value:
             env[key] = value
+    if mode == "gateway":
+        for key in (
+            "E2E_GATEWAY_SCENARIO",
+            "E2E_NODE_BIN",
+            "SASE_GATEWAY_BIN",
+            "BOB_PLUGINS_SOURCE",
+        ):
+            env[key] = source_env[key]
     os.environ.clear()
     os.environ.update(env)
     return world, bob_bin, sase_source, core_source, bob_source, dropped, mode
@@ -285,6 +297,10 @@ def main() -> int:
             report, owned = run_plans_driver(world, bob_bin)
             suite.close()
             suite = owned
+        elif mode == "gateway":
+            from e2e.real_sase_gateway import run_gateway_scenario
+
+            report = run_gateway_scenario(suite, os.environ["E2E_GATEWAY_SCENARIO"])
         elif mode == "routes":
             from e2e.real_sase_routes import run_routes_driver
 

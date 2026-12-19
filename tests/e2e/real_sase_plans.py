@@ -494,7 +494,10 @@ def _dispatch_plan_task(
             f"got status={bound_issue.status!r} assignee={bound_issue.assignee!r}"
         )
 
-    planner_ts = clock.next_ts()
+    # A real gate gets the current wall-clock second. Dating its creator
+    # in the future can overwrite the planner when a tick takes two seconds.
+    planner_ts = (datetime.now(UTC) - timedelta(seconds=2)).strftime("%Y%m%d%H%M%S")
+    clock.advance_past(planner_ts)
     planner_turn = _materialize_turn(
         project_key=SASE_KEY,
         project_file=_sase_project_file(mixed),

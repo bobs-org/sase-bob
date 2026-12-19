@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -30,6 +31,15 @@ def run_real_sase_case(
         "E2E_BOB_SOURCE": str(runtime["bob_source"].resolve()),
         "E2E_DRIVER_MODE": mode,
     }
+    if mode == "gateway":
+        node = shutil.which("node")
+        if not node:
+            raise AssertionError("gateway e2e requires Node with fetch on PATH")
+        env.update(
+            E2E_NODE_BIN=str(Path(node).resolve()),
+            SASE_GATEWAY_BIN=str(runtime["gateway"]),
+            BOB_PLUGINS_SOURCE=str(runtime["plugins"]),
+        )
     env.update(hostile_overrides or {})
     env.update(extra_env or {})
     return subprocess.run(
