@@ -905,10 +905,18 @@ class Harvest:
                 return
             if completion.verdict == "needs_you":
                 kind = completion.pending_gate_kind
+                if _is_plan_approval_gate(kind):
+                    reason = (
+                        "waiting"
+                        if _proven_plan_question(request, lookup, completion)
+                        else "plan approval"
+                    )
+                else:
+                    reason = "waiting"
                 self._write_plan_note(
                     request,
                     "needs_you",
-                    "waiting" if not _is_plan_approval_gate(kind) else "plan approval",
+                    reason,
                     bead,
                     completion,
                     lookup,
@@ -1021,15 +1029,46 @@ class Harvest:
 
         if epic_status == "closed" and epic_resolution == "done":
             land = self._host().lookup(f"{child_epic['id']}.land")
+            land_id = f"{child_epic['id']}.land"
+            retained_closed = _decode_plan_questions(request.plan_question)
+            retained_closed = (
+                {k: v for k, v in retained_closed.items() if k == land_id}
+                if retained_closed
+                else {}
+            )
             if land is None or land.verdict in ("", "unknown"):
+                bare = land is None or (not land.waiting and land.outcome is None)
                 if (
                     request.note_state == "needs_you"
-                    and bool(request.note_progress)
-                    and request.note_progress == progress
-                    and (land is None or (not land.waiting and land.outcome is None))
+                    and bool(request.note_progress or retained_closed)
+                    and bare
                 ):
-                    # Retain a closed child's land question through a missing
-                    # lookup or bare unknown without refreshing its timestamp.
+                    if request.note_progress == progress:
+                        # Retain a closed child's land question through a missing
+                        # lookup or bare unknown without refreshing its timestamp.
+                        # Avoid a write on an unchanged gap; keep the same
+                        # protections for gateway-disabled requests via retained
+                        # state rather than the published gate_id.
+                        return
+                    # Keep progress current without refreshing the question's
+                    # timestamp.
+                    expected_ids: tuple[str, ...] = ()
+                    if retained_closed:
+                        expected_ids = tuple(retained_closed.values())
+                    elif request.note_gate_id:
+                        expected_ids = (request.note_gate_id,)
+                    self._write_plan_note(
+                        request,
+                        "needs_you",
+                        request.note_reason or "waiting",
+                        bead,
+                        None,
+                        lookup,
+                        progress=progress,
+                        unique_ids=expected_ids or None,
+                        refresh_observation=False,
+                        plan_questions=retained_closed or None,
+                    )
                     return
                 self._write_plan_note(
                     request,
@@ -1043,9 +1082,11 @@ class Harvest:
                         request.note_state != QUEUED
                         or request.note_progress != progress
                     ),
+                    plan_questions={},
                 )
                 return
             if land.verdict == "needs_you":
+                retained_closed[land_id] = land.pending_notification_id or ""
                 self._write_plan_note(
                     request,
                     "needs_you",
@@ -1055,6 +1096,7 @@ class Harvest:
                     lookup,
                     progress=progress,
                     unique_ids=(land.pending_notification_id or "",),
+                    plan_questions=retained_closed,
                 )
                 return
             if land.verdict == "running":
@@ -1066,6 +1108,7 @@ class Harvest:
                     land,
                     lookup,
                     progress=progress,
+                    plan_questions={},
                 )
                 return
             if land.verdict == "finalizer_failed":
@@ -1077,6 +1120,7 @@ class Harvest:
                     land,
                     lookup,
                     progress=progress,
+                    plan_questions={},
                 )
                 return
             if land.verdict == "failed":
@@ -1088,6 +1132,7 @@ class Harvest:
                     land,
                     lookup,
                     progress=progress,
+                    plan_questions={},
                 )
                 return
             if land.verdict != "settled":
@@ -1157,6 +1202,170 @@ class Harvest:
         ]
         land = self._host().lookup(f"{child_epic['id']}.land")
         checks.append(land)
+        land_id = f"{child_epic['id']}.land"
+        # Per-worker retained questions (v9): which selected child and which
+        # phase or land worker actually asked. Keyed by child ID so a
+        # replacement child never inherits its predecessor's pending ID and no
+        # facts leak across requests (per-request row).
+        retained = _decode_plan_questions(request.plan_question)
+        current_ids = {str(row["id"]) for row in phase_rows} | {land_id}
+        retained = {k: v for k, v in retained.items() if k in current_ids}
+        phase_status = {
+            str(row["id"]): str(row.get("status", "")).casefold() for row in phase_rows
+        }
+        # Drop retained questions for closed phases: closure supersedes.
+        for wid in list(retained):
+            if wid != land_id and phase_status.get(wid) == "closed":
+                del retained[wid]
+        record_by_id: dict[str, HostCompletionRecord | None] = {}
+        for row, rec in zip(active_phases, checks[:-1], strict=True):
+            record_by_id[str(row["id"])] = rec
+        # Look up open but inactive phases too so a new question or superseding
+        # evidence there is resolved per worker rather than aggregated away.
+        for row in phase_rows:
+            pid = str(row["id"])
+            if pid in record_by_id or phase_status.get(pid) == "closed":
+                continue
+            try:
+                record_by_id[pid] = self._host().lookup(pid)
+            except Exception:
+                record_by_id[pid] = None
+        record_by_id[land_id] = land
+        # Resolve evidence for each worker before aggregating. A real answer,
+        # explicit wait, replacement gate, resumed execution, terminal result
+        # or closure of that phase supersedes its question.
+        for wid, rec in list(record_by_id.items()):
+            if wid != land_id and phase_status.get(wid) == "closed":
+                retained.pop(wid, None)
+                continue
+            if rec is None:
+                # Missing lookup is inconclusive: keep any retained question.
+                continue
+            if rec.verdict == "needs_you":
+                # Replacement gate supersedes: store the current notification.
+                retained[wid] = rec.pending_notification_id or ""
+                continue
+            if rec.verdict in ("", "unknown"):
+                if rec.waiting and wid == land_id:
+                    # An open epic with unfinished phases and a land question
+                    # followed by the lander's own wait clears the question. A
+                    # passive lander wait alone leaves a missing phase's
+                    # question alone (other workers' retained entries stay).
+                    retained.pop(wid, None)
+                    continue
+                if rec.waiting:
+                    # Passive wait is idle, not proof of execution: keep.
+                    continue
+                if rec.outcome == "gate_answered":
+                    # Real answer supersedes this worker's question.
+                    retained.pop(wid, None)
+                    continue
+                if rec.outcome is not None:
+                    # Any other outcome is new evidence: supersede to avoid
+                    # retaining a stale question through contradictory reads,
+                    # including unknown/gated with no wait.
+                    retained.pop(wid, None)
+                    continue
+                # Bare unknown with no wait/outcome: inconclusive, keep.
+                continue
+            # Running, settled, failed, finalizer_failed: resumed execution,
+            # terminal result or settled delivery supersedes this worker.
+            retained.pop(wid, None)
+        current_waiting_ids = [
+            wid
+            for wid, rec in record_by_id.items()
+            if rec is not None and rec.verdict == "needs_you"
+        ]
+        current_waiting_recs = [
+            record_by_id[wid]
+            for wid in current_waiting_ids
+            if record_by_id[wid] is not None
+        ]
+        # Preserve the unique opaque notification rule across workers. While a
+        # retained worker is unresolved, a missed lookup for it cannot establish
+        # that another worker's ID is unique: include retained notifications in
+        # the uniqueness check and never substitute the spent launch ID.
+        if current_waiting_recs:
+            ordered_ids = sorted(retained)
+            effective_ids = tuple(retained[w] for w in ordered_ids)
+            # waiting[0] priority stays the first current needs_you in checks
+            # order for facts; unique_ids uses all unresolved workers.
+            first_current = next(
+                (
+                    item
+                    for item in checks
+                    if item is not None and item.verdict == "needs_you"
+                ),
+                current_waiting_recs[0],
+            )
+            self._write_plan_note(
+                request,
+                "needs_you",
+                "waiting",
+                bead,
+                first_current,
+                lookup,
+                progress=progress,
+                unique_ids=effective_ids,
+                plan_questions=dict(retained),
+            )
+            return
+        if retained:
+            # No current needs_you, only retained gaps: preserve the right
+            # worker's question through missing/unknown gaps, contradictory
+            # unknown/gated with no wait, sibling waits, live siblings,
+            # closing siblings (progress change) and parent failures. Keep
+            # progress current without refreshing the timestamp; avoid a write
+            # on an unchanged gap. Same protections for missing land and
+            # gateway-disabled (retained state, not published gate_id).
+            if request.note_state == "needs_you":
+                ordered_ids = sorted(retained)
+                effective_ids = tuple(retained[w] for w in ordered_ids)
+                expected_gate: str | None
+                try:
+                    expected_gate = self._resolved_gate_id(
+                        request,
+                        "needs_you",
+                        completion=None,
+                        unique_ids=effective_ids,
+                        publish=True,
+                    )
+                except Exception:
+                    expected_gate = None
+                same_gate = (expected_gate or None) == (request.note_gate_id or None)
+                same_reason = (request.note_reason or "waiting") == "waiting"
+                if request.note_progress == progress and same_gate and same_reason:
+                    return
+                self._write_plan_note(
+                    request,
+                    "needs_you",
+                    request.note_reason or "waiting",
+                    bead,
+                    None,
+                    lookup,
+                    progress=progress,
+                    unique_ids=effective_ids or None,
+                    refresh_observation=False,
+                    plan_questions=dict(retained),
+                )
+                return
+            # Note is not needs_you but unresolved questions remain (e.g. after
+            # reopen): restore without claiming new liveness.
+            ordered_ids = sorted(retained)
+            effective_ids = tuple(retained[w] for w in ordered_ids)
+            self._write_plan_note(
+                request,
+                "needs_you",
+                "waiting",
+                bead,
+                None,
+                lookup,
+                progress=progress,
+                unique_ids=effective_ids or None,
+                refresh_observation=False,
+                plan_questions=dict(retained),
+            )
+            return
         waiting = [
             item for item in checks if item is not None and item.verdict == "needs_you"
         ]
@@ -1172,6 +1381,7 @@ class Harvest:
                 unique_ids=tuple(
                     item.pending_notification_id or "" for item in waiting
                 ),
+                plan_questions={},
             )
             return
 
@@ -1188,6 +1398,7 @@ class Harvest:
                 live,
                 lookup,
                 progress=progress,
+                plan_questions=dict(retained),
             )
             return
 
@@ -1206,6 +1417,7 @@ class Harvest:
                 land,
                 lookup,
                 progress=progress,
+                plan_questions=dict(retained),
             )
             return
 
@@ -1233,18 +1445,21 @@ class Harvest:
                 failed,
                 lookup,
                 progress=progress,
+                plan_questions=dict(retained),
             )
             return
 
-        # A lander blocked on unfinished phases (`waiting.json`) is idle rather
-        # than active child progress, so it must neither mask inconclusive
-        # phase reads nor suppress a failed monitor.
+        # Separate a wait from proof that execution took over. A lander blocked
+        # on unfinished phases (`waiting.json`) is idle rather than active
+        # child progress, so it must neither mask inconclusive phase reads nor
+        # suppress a failed monitor. A passive unknown+waiting alone never
+        # proves takeover; only real child questions, live work, child failures,
+        # settled delivery or gate_answered/plan_committed outcomes do.
         child_execution = any(
             item is not None
             and (
                 item.verdict
                 in {"needs_you", "running", "settled", "failed", "finalizer_failed"}
-                or (item.waiting and (item is not land or all_phases_done))
                 or item.outcome in {"gate_answered", "plan_committed"}
             )
             for item in checks
@@ -1269,10 +1484,16 @@ class Harvest:
             # observation (no Epic progress yet) is not a gap: fall through to
             # Queued or a confirmed parent failure with fresh progress.
             return
+        # Once the child has demonstrably taken over (Epic progress already
+        # written), an old launch failure must not reappear on a gap or wait.
+        # Preserve priority for real child questions, live work, child failures
+        # and settled delivery.
+        took_over = bool(request.note_progress and "Epic" in request.note_progress)
         if (
             completion is not None
             and completion.verdict in {"failed", "finalizer_failed"}
             and not child_execution
+            and not took_over
         ):
             self._write_plan_note(
                 request,
@@ -1282,6 +1503,7 @@ class Harvest:
                 completion,
                 lookup,
                 progress=progress,
+                plan_questions=dict(retained),
             )
             return
 
@@ -1312,6 +1534,7 @@ class Harvest:
             refresh_observation=(
                 request.note_state != QUEUED or request.note_progress != progress
             ),
+            plan_questions=dict(retained),
         )
 
     def _write_plan_note(
@@ -1327,6 +1550,7 @@ class Harvest:
         progress: str,
         unique_ids: Sequence[str] | None = None,
         refresh_observation: bool = True,
+        plan_questions: Mapping[str, str] | None = None,
     ) -> None:
         if state in REVIEW_NOTES and (
             completion is None
@@ -1366,6 +1590,18 @@ class Harvest:
         )
         if not written:
             return
+        if plan_questions is not None:
+            encoded = _encode_plan_questions(plan_questions)
+            if (encoded or None) != (request.plan_question or None):
+                try:
+                    self.ledger.annotate(
+                        request.request_id,
+                        expect=request.state,
+                        plan_question=encoded,
+                    )
+                except (LedgerError, StaleStateError):
+                    self.counts["deferred"] += 1
+                    return
         target = _ledger_state(state)
         if (
             request.state in (S.LAUNCHED, S.REVOKED, S.LAUNCHING)
@@ -2264,6 +2500,76 @@ def _epic_progress(
         and str(row.get("resolution") or "done").casefold() == "done"
     )
     return f"Epic · {done}/{len(phases)}", phases
+
+
+def _decode_plan_questions(raw: str | None) -> dict[str, str]:
+    """Retained per-worker needs_you evidence (v9), keyed by child worker ID."""
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(data, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in data.items():
+        if isinstance(key, str) and key.strip() and isinstance(value, str):
+            out[key.strip()] = value
+    return out
+
+
+def _encode_plan_questions(mapping: Mapping[str, str]) -> str | None:
+    """Encode retained questions, or None when empty (no retained question)."""
+    cleaned = {k: v for k, v in mapping.items() if k}
+    if not cleaned:
+        return None
+    return json.dumps(
+        {k: cleaned[k] for k in sorted(cleaned)}, sort_keys=True, separators=(",", ":")
+    )
+
+
+def _proven_plan_question(
+    request: Request, lookup: AgentLookup, completion: HostCompletionRecord | None
+) -> bool:
+    """Whether a kindless needs_you is proven by pending_question.json.
+
+    Checks member identity and generation before consulting the marker, keeps
+    the plan fallback when uncertain, and lets an explicit kind or a different
+    current turn win.
+    """
+    if completion is None or completion.verdict != "needs_you":
+        return False
+    kind = completion.pending_gate_kind
+    if kind is not None and str(kind).strip() != "":
+        return False
+    agent = lookup.agent
+    if agent is None or agent.is_done:
+        return False
+    if not _agent_matches_generation(request, agent):
+        return False
+    if not agent.has_pending_question:
+        return False
+    if agent.artifacts_dir is None:
+        return False
+    latest = completion.latest_turn
+    if not latest:
+        return False
+    worker_name = _worker_agent_for(request)
+    if latest not in (agent.name, worker_name):
+        return False
+    launched = completion.launched_at
+    if not launched:
+        return False
+    dir_name = agent.artifacts_dir.name
+    if launched == dir_name:
+        return True
+    try:
+        if _rfc3339(launched) is not None and _rfc3339(launched) == _rfc3339(dir_name):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _is_unproven(request: Request) -> bool:

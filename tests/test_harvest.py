@@ -3251,3 +3251,242 @@ def test_upgraded_plan_tracks_child_epic_after_worker_name_reused(
     assert h._req(req.request_id).state is S.REVIEW
     assert h.vault.note(req.bead_id) == ("review", "")
     assert h.vault.claims[req.bead_id]["progress"] == "Epic · 1/1"
+
+
+# --------------------------------------------------------------------------- #
+# preserve_worker_questions: keep the right worker's question across gaps
+# --------------------------------------------------------------------------- #
+
+
+def _seed_two_phases(h: Harness, request: Request) -> tuple[Any, Any, Any]:
+    epic = _seed_plan_epic(h, request)
+    first = _seed_plan_phase(h, request, epic, ident="1")
+    second = _seed_plan_phase(h, request, epic, ident="2")
+    return epic, first, second
+
+
+def test_sibling_wait_does_not_clear_retained_question(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    h.block["gateway"] = {"gate_id": True}
+    _epic, first, second = _seed_two_phases(h, request)
+    h.host_completion.seed(first.id, "needs_you", pending_notification_id="n-a")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    observed = h.vault.facts(request.bead_id)["observed_at"]
+    writes = len(h.vault.writes())
+    h.host_completion.miss(first.id)
+    h.host_completion.seed(second.id, "unknown", waiting=True)
+    h.clock.advance(seconds=30)
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert h.vault.claims[request.bead_id]["gate_id"] == "n-a"
+    assert h.vault.facts(request.bead_id)["observed_at"] == observed
+    assert len(h.vault.writes()) == writes
+
+
+def test_sibling_running_does_not_clear_retained_question(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    h.block["gateway"] = {"gate_id": True}
+    _epic, first, second = _seed_two_phases(h, request)
+    h.host_completion.seed(first.id, "needs_you", pending_notification_id="n-a")
+    h.harvest()
+    observed = h.vault.facts(request.bead_id)["observed_at"]
+    writes = len(h.vault.writes())
+    h.host_completion.miss(first.id)
+    h.host_completion.seed(second.id, "running")
+    h.clock.advance(seconds=30)
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert h.vault.claims[request.bead_id]["gate_id"] == "n-a"
+    assert h.vault.facts(request.bead_id)["observed_at"] == observed
+    assert len(h.vault.writes()) == writes
+
+
+def test_closing_sibling_updates_progress_without_refreshing_question(
+    h: Harness,
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    h.block["gateway"] = {"gate_id": True}
+    _epic, first, second = _seed_two_phases(h, request)
+    h.host_completion.seed(first.id, "needs_you", pending_notification_id="n-a")
+    h.harvest()
+    assert h.vault.claims[request.bead_id]["progress"] == "Epic · 0/2"
+    observed = h.vault.facts(request.bead_id)["observed_at"]
+    h.host_completion.miss(first.id)
+    h.beads.get(second.id).status = "closed"
+    h.beads.get(second.id).resolution = "done"
+    h.clock.advance(seconds=30)
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert h.vault.claims[request.bead_id]["gate_id"] == "n-a"
+    assert h.vault.claims[request.bead_id]["progress"] == "Epic · 1/2"
+    assert h.vault.facts(request.bead_id)["observed_at"] == observed
+
+
+def test_parent_failure_does_not_make_retained_question_terminal(
+    h: Harness,
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    _epic, first, _second = _seed_two_phases(h, request)
+    h.host_completion.seed(first.id, "needs_you", pending_notification_id="n-a")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    h.host_completion.miss(first.id)
+    h.host_completion.seed(request.bead_id, "failed", outcome="followup_failed")
+    h.clock.advance(seconds=30)
+    h.harvest()
+    assert h.request(request.bead_id).state is S.LAUNCHED
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert h.vault.claims[request.bead_id]["progress"] == "Epic · 0/2"
+    assert h.notifier.posts == []
+
+
+def test_unknown_gated_with_no_wait_preserves_question(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    h.block["gateway"] = {"gate_id": True}
+    epic, first, _second = _seed_two_phases(h, request)
+    h.host_completion.seed(first.id, "needs_you", pending_notification_id="n-a")
+    h.harvest()
+    observed = h.vault.facts(request.bead_id)["observed_at"]
+    writes = len(h.vault.writes())
+    h.host_completion.seed(first.id, "unknown", waiting=False, pending_gate_id="g-a")
+    h.host_completion.miss(f"{epic.id}.land")
+    h.clock.advance(seconds=30)
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert h.vault.claims[request.bead_id]["gate_id"] == "n-a"
+    assert h.vault.facts(request.bead_id)["observed_at"] == observed
+    assert len(h.vault.writes()) == writes
+
+
+def test_two_questions_then_inconclusive_then_answer_keeps_unique_rule(
+    h: Harness,
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    h.block["gateway"] = {"gate_id": True}
+    _epic, first, second = _seed_two_phases(h, request)
+    h.host_completion.seed(first.id, "needs_you", pending_notification_id="n-a")
+    h.host_completion.seed(second.id, "needs_you", pending_notification_id="n-b")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert "gate_id" not in h.vault.claims[request.bead_id]
+    h.host_completion.miss(first.id)
+    h.clock.advance(seconds=10)
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert "gate_id" not in h.vault.claims[request.bead_id]
+    h.host_completion.seed(first.id, "unknown", outcome="gate_answered")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert h.vault.claims[request.bead_id]["gate_id"] == "n-b"
+
+
+def test_land_wait_clears_land_question_but_not_phase_question(
+    h: Harness,
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    land_name = f"{epic.id}.land"
+    h.host_completion.seed(phase.id, "needs_you", pending_notification_id="n-p")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    h.host_completion.miss(phase.id)
+    h.host_completion.seed(land_name, "needs_you", pending_notification_id="n-l")
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    h.host_completion.seed(land_name, "unknown", waiting=True)
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    h.host_completion.miss(land_name)
+    h.host_completion.miss(request.bead_id)
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+
+
+def test_first_unknown_waiting_with_parent_failure_is_failed(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    h.host_completion.seed(phase.id, "unknown", waiting=True)
+    h.host_completion.miss(f"{epic.id}.land")
+    h.host_completion.seed(request.bead_id, "failed", outcome="followup_failed")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.FAILED
+    assert h.vault.note(request.bead_id) == ("failed", "followup failed")
+    assert h.vault.claims[request.bead_id]["progress"] == "Epic · 0/1"
+    assert len(h.notifier.posts) == 1
+
+
+def test_old_launch_failure_does_not_reappear_after_takeover(
+    h: Harness,
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    land_name = f"{epic.id}.land"
+    h.host_completion.seed(phase.id, "running")
+    h.host_completion.miss(land_name)
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("running", "")
+    h.host_completion.miss(phase.id)
+    h.host_completion.miss(land_name)
+    h.host_completion.seed(request.bead_id, "failed", outcome="followup_failed")
+    h.clock.advance(seconds=30)
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("running", "")
+    assert h.request(request.bead_id).state is S.LAUNCHED
+
+
+def test_kindless_needs_you_with_pending_question_uses_waiting(
+    h: Harness, tmp_path: Path
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    arts = tmp_path / "20261215170000"
+    arts.mkdir()
+    (arts / "agent_meta.json").write_text(
+        json.dumps({"hostname": "athena"}), encoding="utf-8"
+    )
+    (arts / "pending_question.json").write_text("{}", encoding="utf-8")
+    h.agents.seed(request.bead_id, is_live=True, artifacts_dir=arts)
+    h.host_completion.seed(
+        request.bead_id,
+        "needs_you",
+        pending_notification_id="n-kindless",
+        latest_turn=request.bead_id,
+        launched_at="20261215170000",
+    )
+    h.harvest()
+    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+
+
+def test_replacement_child_does_not_inherit_old_pending_id(
+    h: Harness,
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    h.block["gateway"] = {"gate_id": True}
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    h.host_completion.seed(phase.id, "needs_you", pending_notification_id="n-old")
+    h.harvest()
+    assert h.vault.claims[request.bead_id]["gate_id"] == "n-old"
+    stored = h._req(request.request_id).plan_question
+    assert stored is not None and "n-old" in stored
+    new_epic = _seed_plan_epic(h, request)
+    new_phase = _seed_plan_phase(h, request, new_epic, ident="1")
+    h.host_completion.miss(phase.id)
+    h.host_completion.seed(new_phase.id, "needs_you", pending_notification_id="n-new")
+    h.harvest()
+    assert h.vault.claims[request.bead_id]["gate_id"] == "n-new"
+    assert "n-old" not in (h._req(request.request_id).plan_question or "")

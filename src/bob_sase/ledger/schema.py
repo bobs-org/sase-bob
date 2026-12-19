@@ -196,6 +196,13 @@ _V8: Final = (
     "CREATE INDEX requests_by_lead ON requests (lead_agent)",
 )
 
+#: v9 (plan questions): per-worker retained needs_you evidence for child-epic
+#: mapping. JSON object mapping child worker ID (phase or land) to its opaque
+#: notification ID (or "" when the question has none). NULL means no retained
+#: question. Survives ledger reopen; keyed by child ID so a replacement child
+#: never inherits its predecessor's pending ID.
+_V9: Final = ("ALTER TABLE requests ADD COLUMN plan_question TEXT",)
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     (1, _V1),
     (2, _V2),
@@ -205,6 +212,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (6, _V6),
     (7, _V7),
     (8, _V8),
+    (9, _V9),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 

@@ -241,6 +241,9 @@ class Request:
     worker_agent: str | None = None
     worker_run: str | None = None
     claim_source: str = "intake"
+    #: Retained per-worker plan questions (schema v9); NULL means none.
+    #: JSON object mapping child worker ID to opaque notification ID (or "").
+    plan_question: str | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -323,6 +326,7 @@ class Request:
             worker_agent=_maybe_column(row, "worker_agent"),
             worker_run=_maybe_column(row, "worker_run"),
             claim_source=_maybe_column(row, "claim_source", "intake") or "intake",
+            plan_question=_maybe_column(row, "plan_question"),
         )
 
 

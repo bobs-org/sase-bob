@@ -150,7 +150,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 8
+    assert ledger.schema_version == SCHEMA_VERSION == 9
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -265,7 +265,7 @@ def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> Non
     assert "grant_state" not in names and "granted_at" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 8
+    assert ledger.schema_version == SCHEMA_VERSION == 9
     assert ledger.launch_authority() == "gate"
     assert ledger.launch_decisions_enabled()
     conn = _raw(ledger)
@@ -285,7 +285,7 @@ def test_v5_adds_redo_change_id_defaulting_to_null(tmp_path: Path) -> None:
     assert "redo_change_id" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 8
+    assert ledger.schema_version == SCHEMA_VERSION == 9
     conn = _raw(ledger)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
     assert "redo_change_id" in columns
@@ -332,7 +332,7 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 8
+    assert ledger.schema_version == SCHEMA_VERSION == 9
     migrated = ledger.request("req-v5")
     assert migrated is not None
     assert migrated.mode == "direct"
@@ -343,6 +343,7 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     assert migrated.note_gate_id is None
     assert migrated.claim_source == "intake"
     assert migrated.worker_agent is migrated.worker_run is None
+    assert migrated.plan_question is None
 
     # Reserve research mode, annotate v6 columns, and verify redo preserves mode.
     obs = ledger.observe(
@@ -438,21 +439,49 @@ def test_migrates_intake_rows_preserving_gateway_ids(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 8
+    assert ledger.schema_version == SCHEMA_VERSION == 9
     migrated = ledger.request("req-v6")
     assert migrated is not None
     assert migrated.gate_notification_id == ("pending" if version == 7 else None)
     assert migrated.note_gate_id == ("last" if version == 7 else None)
     assert migrated.claim_source == "intake"
     assert migrated.worker_agent is migrated.worker_run is None
+    assert migrated.plan_question is None
     annotated = ledger.annotate(
         migrated.request_id,
         expect=S.CLAIMED,
         gate_notification_id="n-bob-launch-bob-cli-1",
         note_gate_id="n-bob-launch-bob-cli-1",
+        plan_question='{"bob-cli-1.1.1":"n-phase-1"}',
     )
     assert annotated.gate_notification_id == "n-bob-launch-bob-cli-1"
     assert annotated.note_gate_id == "n-bob-launch-bob-cli-1"
+    assert annotated.plan_question == '{"bob-cli-1.1.1":"n-phase-1"}'
+    ledger.close()
+
+
+def test_v9_adds_nullable_plan_question_defaulting_to_null(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:8])
+    assert schema_version(conn) == 8
+    names = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+    assert "plan_question" not in names
+    conn.close()
+    ledger = Ledger.connect(path)
+    assert ledger.schema_version == SCHEMA_VERSION == 9
+    names = {row[1] for row in ledger._conn.execute("PRAGMA table_info(requests)")}
+    assert "plan_question" in names
+    req = _reserved(ledger)
+    assert req.plan_question is None
+    annotated = ledger.annotate(
+        req.request_id, expect=S.RESERVED, plan_question='{"a.1":"n-a"}'
+    )
+    assert annotated.plan_question == '{"a.1":"n-a"}'
+    cleared = ledger.annotate(
+        annotated.request_id, expect=S.RESERVED, plan_question=None
+    )
+    assert cleared.plan_question is None
     ledger.close()
 
 
@@ -554,9 +583,9 @@ def test_a_newer_ledger_refuses(tmp_path: Path) -> None:
     path = tmp_path / "dispatch.sqlite"
     Ledger.connect(path).close()
     conn = sqlite3.connect(path, isolation_level=None)
-    conn.execute("PRAGMA user_version = 9")
+    conn.execute("PRAGMA user_version = 10")
     conn.close()
-    with pytest.raises(LedgerSchemaError, match="schema v9, newer than"):
+    with pytest.raises(LedgerSchemaError, match="schema v10, newer than"):
         Ledger.connect(path)
 
 
