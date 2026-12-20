@@ -394,6 +394,7 @@ def claim_for_running_agent(
             image_uploader=image_uploader,
             worker_agent=target.worker_agent,
             lead_agent=caller.lead_agent,
+            ledger=None,
         )
         if isinstance(mirror_probe, ClaimResult):
             return mirror_probe
@@ -1173,6 +1174,7 @@ def _attach_with_lock(
             image_uploader=image_uploader,
             worker_agent=target.worker_agent,
             lead_agent=caller.lead_agent,
+            ledger=ledger,
         )
         if isinstance(checked_mirror, ClaimResult):
             return checked_mirror
@@ -1305,6 +1307,7 @@ def _prepare_claim_mirror(
     request_id: str | None = None,
     worker_agent: str | None = None,
     lead_agent: str | None = None,
+    ledger: Ledger | None = None,
 ) -> tuple[TaskProjection, PreparedMirror, Uploader] | ClaimResult:
     from bob_sase.store import PERMANENT_REASONS, TRANSIENT_REASONS, StoreError
 
@@ -1318,6 +1321,7 @@ def _prepare_claim_mirror(
             image_uploader=image_uploader,
             caller="agent",
             authorized_visibility=target.store.visibility,
+            ledger=ledger,
         )
     except BobImageUnavailableError:
         return ClaimResult(
@@ -1536,6 +1540,7 @@ def _drive_attach_pipeline(
                 request_id=req.request_id,
                 worker_agent=target.worker_agent,
                 lead_agent=caller.lead_agent,
+                ledger=ledger,
             )
             if isinstance(checked_mirror, ClaimResult):
                 return checked_mirror

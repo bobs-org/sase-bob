@@ -120,25 +120,37 @@ Four additive schema-2 fields on `snapshot` supply the task body.
 | `rows[]` | Authored rows in document order. Each carries `id`, `parent`, `depth`, and a role. Requirements, notes, drawers, checklists, continuations and subtask stubs use inline parts. Code carries `info` and `text`. |
 | `attachments[]` | One entry per distinct target with `n`, `kind`, `ext`, `status`, `owners`, and optional `path` and `size_bytes`. |
 | `metadata` | Type, priority, created, scheduled, start and due dates, and authored tags. Only populated fields appear. |
+| `relations[]` | Managed Depends-On, Blocks, Links, and Linked-from lines. Each entry has `kind`, `origin` (`authored` or `generated`), and `targets[]` (display plus the same facts as an inline link target). Optional: older snapshots without the field stay mirror-capable. An unknown kind or origin holds the request. |
 
-`AgentRequest.mirror_capable` requires all four fields and known row roles,
+`AgentRequest.mirror_capable` requires the four core fields and known row roles,
 requirement states, part types, link target kinds, attachment kinds and statuses.
-Older responses still parse for other operations. A missing or unrecognized
+When `relations` is present, every entry must use a known kind and origin. Older
+responses still parse for other operations. A missing or unrecognized
 projection holds the mirror as `media_capability`. The same hold protects
 against dangling parent or embed references, inconsistent owners, and empty
 notes. The bridge never reconstructs the body from legacy `reqs` or `notes`.
 
 The quoted title and requirements are unabridged. Only the compact bead title
-has a 160-character limit. Pending requirements retain their paths, birth
+has a 160-character limit. After the title, a bead mirror adds
+`Task: <locator> · in <residence stem> ‹ <ancestor stems…>` unless the task
+chain is in `private_sources`. Pending requirements retain their paths, birth
 minutes and nested notes. Each met, moot, dropped, carried or excluded
 requirement gets a marked line under **Retired requirements**. Task notes
 retain source order. The direct SASE block stays separate from these rows.
 
-Beads strip inline links and mark a link-only row as `[link withheld]`.
-Remote media and embedded notes get labelled placeholders. The local prompt
-can show link destinations and read-only attachment paths. The renderer
-accounts for each row ID and attachment number as rendered, placeholdered,
-or held. A hold stops the entire draft before export or upload.
+Beads keep inline link display text. A task target with a bound bead becomes
+`display (bead:<id>)`. Vetted `https://` URLs (no userinfo, not an IP literal,
+not `localhost` / `*.local` / `*.ts.net`, no credential-like query keys) are
+kept as `display <url>`. Other URLs keep display plus `[link withheld]`. A
+target whose `chain_stems` meets `private_sources`, or whose `mail` is true,
+becomes `[private link]`. `missing` and `ambiguous` targets keep display. The
+Related section renders each managed-line target through the same policy plus
+its lane, and the draft writes a SASE `related` link (`why`: `Bob <kind>`) to
+each bound bead that `project.show` can resolve in the destination store. Remote
+media and embedded notes get labelled placeholders. The local prompt can show
+raw locators and read-only attachment paths. The renderer accounts for each row
+ID and attachment number as rendered, placeholdered, or held. A hold stops the
+entire draft before export or upload.
 
 | Reason | Cause |
 | --- | --- |

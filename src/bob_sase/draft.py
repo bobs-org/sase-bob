@@ -43,7 +43,7 @@ Nothing here puts vault text in the ledger or the counts.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
@@ -76,6 +76,7 @@ from bob_sase.models import (
 from bob_sase.prompt import quote, return_instructions
 from bob_sase.sase_api import (
     BeadDraft,
+    BeadDraftLink,
     BeadRecord,
     Beads,
     DraftResult,
@@ -282,9 +283,19 @@ def prepare_bead_projection(
     attachments: Sequence[RequestAttachment] = (),
     *,
     render: MirrorRender | None = None,
+    private_sources: Iterable[str] = (),
+    bound_beads: Mapping[str, str] | None = None,
 ) -> TaskProjection:
     """Build the stable attachment note, deduplicating identical bytes."""
-    worker = _require_complete(render or render_task_mirror(line, MirrorPolicy.bead))
+    worker = _require_complete(
+        render
+        or render_task_mirror(
+            line,
+            MirrorPolicy.bead,
+            private_sources=private_sources,
+            bound_beads=bound_beads,
+        )
+    )
     if attachments and [item.index for item in attachments] != [
         item.attachment_index for item in worker.attachments
     ]:
@@ -297,7 +308,13 @@ def prepare_bead_projection(
         for item in worker.attachments
     ):
         worker = _require_complete(
-            render_task_mirror(line, MirrorPolicy.bead, attachment_labels=names)
+            render_task_mirror(
+                line,
+                MirrorPolicy.bead,
+                attachment_labels=names,
+                private_sources=private_sources,
+                bound_beads=bound_beads,
+            )
         )
     return TaskProjection(worker, _initial_bead_note(manifest), manifest)
 
@@ -307,11 +324,21 @@ def load_task_attachments(
     request: AgentRequest,
     *,
     render: MirrorRender | None = None,
+    private_sources: Iterable[str] = (),
+    bound_beads: Mapping[str, str] | None = None,
 ) -> tuple[RequestAttachment, ...]:
     """Read each selected attachment in mirror order, after holds pass."""
     from bob_sase.store import StoreError
 
-    mirror = _require_complete(render or render_task_mirror(request, MirrorPolicy.bead))
+    mirror = _require_complete(
+        render
+        or render_task_mirror(
+            request,
+            MirrorPolicy.bead,
+            private_sources=private_sources,
+            bound_beads=bound_beads,
+        )
+    )
     if not mirror.attachments:
         return ()
     read_attachment: Any = None
@@ -409,6 +436,18 @@ def load_task_attachments(
     return tuple(exported)
 
 
+def bound_beads_from_ledger(ledger: Ledger | None) -> dict[str, str]:
+    """Map a bound task locator or bead id onto the ledger's bead id."""
+    mapping: dict[str, str] = {}
+    if ledger is None:
+        return mapping
+    for request in ledger.requests():
+        if request.bead_id:
+            mapping[request.bead_id] = request.bead_id
+            mapping[request.anchor] = request.bead_id
+    return mapping
+
+
 def prepare_task_mirror(
     *,
     bob: AttachmentBob,
@@ -419,6 +458,7 @@ def prepare_task_mirror(
     image_uploader: Any = None,
     caller: Literal["host", "agent"] = "host",
     authorized_visibility: str | None = None,
+    ledger: Ledger | None = None,
 ) -> tuple[TaskProjection, PreparedMirror, Uploader]:
     """Export and validate the current snapshot without uploading bytes.
 
@@ -438,7 +478,16 @@ def prepare_task_mirror(
         manifest_from_projection,
     )
 
-    render = _require_complete(render_task_mirror(line, MirrorPolicy.bead))
+    private_sources = frozenset(stem.casefold() for stem in config.private_sources)
+    bound_beads = bound_beads_from_ledger(ledger)
+    render = _require_complete(
+        render_task_mirror(
+            line,
+            MirrorPolicy.bead,
+            private_sources=private_sources,
+            bound_beads=bound_beads,
+        )
+    )
     if render.attachments and image_uploader is None:
         from bob_sase import sase_api
 
@@ -452,8 +501,20 @@ def prepare_task_mirror(
                 "attachment_capability",
                 "this sase cannot import task attachments",
             )
-    attachments = load_task_attachments(bob, line, render=render)
-    projection = prepare_bead_projection(line, attachments, render=render)
+    attachments = load_task_attachments(
+        bob,
+        line,
+        render=render,
+        private_sources=private_sources,
+        bound_beads=bound_beads,
+    )
+    projection = prepare_bead_projection(
+        line,
+        attachments,
+        render=render,
+        private_sources=private_sources,
+        bound_beads=bound_beads,
+    )
     if not attachments:
         uploader = image_uploader or MemoryUploader()
         prepared = manifest_from_projection(
@@ -507,6 +568,7 @@ def prepare_dispatch_mirror(
     directory: Directory,
     config: BobSaseConfig,
     image_uploader: Any = None,
+    ledger: Ledger | None = None,
 ) -> tuple[TaskProjection, PreparedMirror, Uploader]:
     """Export and validate a ledger request's snapshot without uploading bytes."""
     return prepare_task_mirror(
@@ -516,6 +578,7 @@ def prepare_dispatch_mirror(
         directory=directory,
         config=config,
         image_uploader=image_uploader,
+        ledger=ledger,
     )
 
 
@@ -597,6 +660,13 @@ def bead_description(
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
+def _draft_links(snapshot: MirrorRender) -> tuple[BeadDraftLink, ...]:
+    return tuple(
+        BeadDraftLink(target=f"bead:{bead_id}", why=f"Bob {kind}")
+        for kind, bead_id in snapshot.related_beads
+    )
+
+
 def _creation_reason(mode: str) -> str:
     if mode == "research":
         return "Bob #agent_research request"
@@ -660,6 +730,7 @@ def bead_draft(
             else _creation_reason(mode)
         ),
         derives_from=derives_from,
+        links=_draft_links(snapshot),
     )
 
 
@@ -748,6 +819,7 @@ def bead_redo_draft(
             else _creation_reason(mode)
         ),
         derives_from=prior_bead_id,
+        links=_draft_links(snapshot),
     )
 
 
@@ -909,6 +981,7 @@ class Drafter:
             directory=self.directory,
             config=self.config,
             image_uploader=self.image_uploader,
+            ledger=self.ledger,
         )
         base = bead_draft(
             request,
@@ -1275,6 +1348,7 @@ __all__ = [
     "bead_draft",
     "bead_redo_description",
     "bead_redo_draft",
+    "bound_beads_from_ledger",
     "clean_line",
     "leaks_links",
     "load_task_attachments",

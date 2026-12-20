@@ -42,6 +42,8 @@ DRAFT_WORKFLOW: Final = "bob_dispatch:draft"
 DRAFT_AUTHOR: Final = "bob-dispatch"
 #: Why a drafted bead exists (its ``creation_reason``).
 CREATION_REASON: Final = "Bob #agent request"
+#: Catalog slug for Bob managed-line targets rewritten onto a bound bead.
+RELATED_RELATION: Final = "related"
 #: The resolution a dropped or cancelled ``bob`` bead closes with. sase's
 #: resolutions are ``done``, ``canceled``, and ``superseded``.
 CANCELED_RESOLUTION: Final = "canceled"
@@ -348,6 +350,15 @@ def _return_facts(value: object) -> BeadReturnFacts | None:
 
 
 @dataclass(frozen=True)
+class BeadDraftLink:
+    """One typed SASE link the draft writes after the bead is created."""
+
+    target: str
+    relation: str = RELATED_RELATION
+    why: str = ""
+
+
+@dataclass(frozen=True)
 class BeadDraft:
     """One ``bob`` bead the bridge would create."""
 
@@ -368,6 +379,8 @@ class BeadDraft:
     #: One wire descriptor per distinct mirrored attachment, as the host
     #: ``initial_attachments`` manifest expects. Empty for text-only tasks.
     attachments: tuple[Mapping[str, Any], ...] = ()
+    #: Bound Bob-relation targets rewritten to beads in this store.
+    links: tuple[BeadDraftLink, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -526,6 +539,41 @@ def _ensure_derives_from_link(
         target_ref,
         DERIVES_FROM_RELATION,
         f"generation {generation} from requested changes",
+        origin="derived",
+    )
+    return True
+
+
+def _ensure_related_link(project: Any, issue_id: str, link: BeadDraftLink) -> bool:
+    """Write one Bob-relation edge when the target bead is in this store.
+
+    Other-store or missing beads are skipped so a related task in a different
+    project cannot fail the draft.
+    """
+    relation = link.relation or RELATED_RELATION
+    try:
+        target_issue = project.show(link.target)
+    except Exception:
+        return False
+    target_ref = f"bead:{target_issue.id}"
+    try:
+        issue = project.show(issue_id)
+    except Exception as exc:
+        raise SaseApiError("bead_link", exc) from exc
+    already = [
+        item
+        for item in issue.links
+        if item.relation == relation
+        and getattr(item, "direction", "out") == "out"
+        and item.target_ref == target_ref
+    ]
+    if already:
+        return False
+    project.add_link(
+        str(issue.id),
+        target_ref,
+        relation,
+        link.why,
         origin="derived",
     )
     return True
@@ -718,6 +766,8 @@ def draft_in_store(
                     target_id,
                     generation=draft.fields.get("generation", "?"),
                 )
+            for link in draft.links:
+                _ensure_related_link(project, str(issue.id), link)
             created_id = str(issue.id)
             record = BeadRecord.of(issue)
             mutation.commit(f"chore(beads): draft bob bead {created_id}")
@@ -2693,11 +2743,13 @@ __all__ = [
     "NOTIFY_SENDER",
     "PENDING_QUESTION_FILE",
     "READY_STATUS",
+    "RELATED_RELATION",
     "WAITING_FILE",
     "Admission",
     "AgentLookup",
     "Agents",
     "BeadDraft",
+    "BeadDraftLink",
     "BeadRecord",
     "BeadReturnFacts",
     "Beads",

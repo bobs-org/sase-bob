@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from itertools import chain
 from pathlib import PurePosixPath
 from typing import Final, Literal
+from urllib.parse import parse_qsl, urlsplit
 
 from bob_sase.models import (
     AgentRequest,
     InlinePart,
+    LinkTarget,
     TaskAttachment,
     TaskMetadata,
     TaskRow,
+    TaskSnapshot,
 )
 
 
@@ -56,12 +60,77 @@ class MirrorRender:
     attachments: tuple[MirrorAttachment, ...] = ()
     holds: tuple[str, ...] = ()
     parity: MirrorParity = field(default_factory=MirrorParity)
+    #: Bob relation kind plus bound bead id, in first-seen order.
+    related_beads: tuple[tuple[str, str], ...] = ()
 
 
-def _link(part: InlinePart, policy: MirrorPolicy) -> str:
-    """Beads still strip links. Local prompts retain their read-only context."""
-    if policy == MirrorPolicy.bead:
-        return ""
+_CREDENTIAL_QUERY_KEYS: Final = frozenset(
+    {"token", "key", "sig", "secret", "auth", "code"}
+)
+RELATION_HEADINGS: Final = (
+    ("depends-on", "Depends on"),
+    ("blocks", "Blocks"),
+    ("links", "Links"),
+    ("linked-from", "Linked from"),
+)
+
+
+def _public_https(url: str) -> bool:
+    """True for an https URL a public bead may keep as an autolink."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    folded = host.casefold().rstrip(".")
+    if folded == "localhost" or folded.endswith((".local", ".ts.net")):
+        return False
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return False
+    query_keys = {
+        key.casefold() for key, _ in parse_qsl(parsed.query, keep_blank_values=True)
+    }
+    return query_keys.isdisjoint(_CREDENTIAL_QUERY_KEYS)
+
+
+def _bound_bead_id(target: LinkTarget, bound: Mapping[str, str]) -> str | None:
+    if target.kind != "task":
+        return None
+    if target.locator and target.locator in bound:
+        return bound[target.locator]
+    for stem in target.agent_stems:
+        if stem in bound:
+            return bound[stem]
+    return None
+
+
+def _chain_stems(request: AgentRequest) -> tuple[str, ...]:
+    if request.parent_chain:
+        return tuple(entry.stem for entry in request.parent_chain)
+    stem = PurePosixPath(request.residence).stem or request.residence
+    return (stem,)
+
+
+def _locator_header(request: AgentRequest, private: frozenset[str]) -> str | None:
+    stems = _chain_stems(request)
+    if any(stem.casefold() in private for stem in stems):
+        return None
+    tail = "".join(f" ‹ {stem}" for stem in stems[1:])  # noqa: RUF001
+    return f"Task: {request.locator} · in {stems[0]}{tail}"
+
+
+def _local_link(part: InlinePart) -> str:
+    """Local prompts retain raw locators and URLs."""
     target = part.target
     address = part.url
     if target:
@@ -69,6 +138,55 @@ def _link(part: InlinePart, policy: MirrorPolicy) -> str:
     if part.display and address and address != part.display:
         return f"{part.display} ({address})"
     return part.display or address or "[link withheld]"
+
+
+@dataclass(frozen=True)
+class SurgicalLinks:
+    """Bead link policy: display, vetted https, bead rewrites, withheld labels."""
+
+    private_sources: frozenset[str] = frozenset()
+    bound_beads: Mapping[str, str] = field(default_factory=dict)
+
+    def __call__(self, part: InlinePart, policy: MirrorPolicy) -> str:
+        if policy == MirrorPolicy.local_prompt:
+            return _local_link(part)
+        if part.t == "url":
+            return self.render_url(part.display, part.url or "")
+        if part.t == "link":
+            if part.target is None:
+                return part.display or "[link withheld]"
+            return self.render_target(part.display, part.target, with_lane=False)
+        return part.display or ""
+
+    def render_url(self, display: str, url: str) -> str:
+        if _public_https(url):
+            return f"{display} <{url}>".strip()
+        return f"{display} [link withheld]".strip()
+
+    def render_target(
+        self, display: str, target: LinkTarget, *, with_lane: bool
+    ) -> str:
+        private = target.mail or any(
+            stem.casefold() in self.private_sources for stem in target.chain_stems
+        )
+        if private:
+            return "[private link]"
+        if target.kind in {"missing", "ambiguous"}:
+            body = display or target.kind
+        else:
+            bead_id = _bound_bead_id(target, self.bound_beads)
+            if bead_id:
+                body = f"{display} (bead:{bead_id})".strip()
+            else:
+                body = display or target.stem or ""
+        if with_lane and target.lane and body != "[private link]":
+            return f"{body} [{target.lane}]".strip()
+        return body or "[link withheld]"
+
+
+def _link(part: InlinePart, policy: MirrorPolicy) -> str:
+    """Default renderer: surgical on beads, raw locators on local prompts."""
+    return SurgicalLinks()(part, policy)
 
 
 def _metadata(meta: TaskMetadata) -> str:
@@ -177,14 +295,17 @@ class _Renderer:
         policy: MirrorPolicy,
         links: LinkRenderer,
         attachment_labels: Mapping[int, str],
+        surgical: SurgicalLinks,
     ):
         self.policy = policy
         self.links = links
+        self.surgical = surgical
         self.holds: list[str] = []
         self.attachments: list[MirrorAttachment] = []
         self.labels: dict[int, str] = {}
         self.attachment_states: dict[int, Disposition] = {}
         self.row_states: dict[str, Disposition] = {}
+        self.related_beads: tuple[tuple[str, str], ...] = ()
         snap = request.snapshot
         paths = {request.residence, *snap.images}
         paths.update(item.path for item in snap.attachments or () if item.path)
@@ -194,6 +315,10 @@ class _Renderer:
         ):
             paths.update(
                 part.target.path for part in parts if part.target and part.target.path
+            )
+        for relation in snap.relations or ():
+            paths.update(
+                item.target.path for item in relation.targets if item.target.path
             )
         paths.update(path.rsplit("/", 1)[-1] for path in snap.images)
         self.paths = sorted(filter(None, paths), key=len, reverse=True)
@@ -279,6 +404,37 @@ class _Renderer:
                 return "[link withheld]", "placeholdered"
         return body, state
 
+    def _related_section(self, snap: TaskSnapshot) -> list[str]:
+        if self.policy != MirrorPolicy.bead or not snap.relations:
+            return []
+        groups: dict[str, list[str]] = {kind: [] for kind, _ in RELATION_HEADINGS}
+        related: list[tuple[str, str]] = []
+        for relation in snap.relations:
+            bucket = groups.get(relation.kind)
+            if bucket is None:
+                continue
+            for item in relation.targets:
+                bucket.append(
+                    "- "
+                    + self.surgical.render_target(
+                        item.display, item.target, with_lane=True
+                    )
+                )
+                bead_id = _bound_bead_id(item.target, self.surgical.bound_beads)
+                if bead_id:
+                    related.append((relation.kind, bead_id))
+        self.related_beads = tuple(dict.fromkeys(related))
+        lines: list[str] = []
+        for kind, heading in RELATION_HEADINGS:
+            items = groups[kind]
+            if not items:
+                continue
+            if not lines:
+                lines.append("Related:")
+            lines.append(f"{heading}:")
+            lines.extend(items)
+        return lines
+
     def render(self, request: AgentRequest) -> MirrorRender:
         snap = request.snapshot
         assert snap.title_parts is not None and snap.metadata is not None
@@ -286,9 +442,16 @@ class _Renderer:
         if not title:
             self.holds.append("media_capability")
         lines = [title]
+        if self.policy == MirrorPolicy.bead:
+            header = _locator_header(request, self.surgical.private_sources)
+            if header:
+                lines.append(header)
         metadata = _metadata(snap.metadata)
         if metadata:
             lines.append(self.protect(metadata))
+        related = self._related_section(snap)
+        if related:
+            lines.extend(["", *related])
 
         # Bob already reports pre-order. Descendants inherit the owner's
         # section, even when a retired branch sits inside a pending one.
@@ -348,6 +511,7 @@ class _Renderer:
             attachments=tuple(self.attachments),
             holds=tuple(dict.fromkeys(self.holds)),
             parity=MirrorParity(self.row_states, self.attachment_states),
+            related_beads=self.related_beads,
         )
 
 
@@ -355,9 +519,11 @@ def render_task_mirror(
     request: AgentRequest,
     policy: MirrorPolicy,
     *,
-    links: LinkRenderer = _link,
+    links: LinkRenderer | None = None,
     image_labels: Mapping[int, str] | None = None,
     attachment_labels: Mapping[int, str] | None = None,
+    private_sources: Iterable[str] = (),
+    bound_beads: Mapping[str, str] | None = None,
 ) -> MirrorRender:
     """Render without IO. Holds veto the entire bead before attachment export."""
     if policy not in (MirrorPolicy.bead, MirrorPolicy.local_prompt):
@@ -372,7 +538,12 @@ def render_task_mirror(
             ),
         )
     labels = attachment_labels if attachment_labels is not None else image_labels
-    return _Renderer(request, policy, links, labels or {}).render(request)
+    surgical = SurgicalLinks(
+        frozenset(stem.casefold() for stem in private_sources),
+        dict(bound_beads or {}),
+    )
+    hook = links if links is not None else surgical
+    return _Renderer(request, policy, hook, labels or {}, surgical).render(request)
 
 
 #: Link and image syntax, stripped whole (target, alias, label, and URL), so
@@ -396,6 +567,26 @@ def clean_line(text: str) -> str:
     return " ".join(text.split())
 
 
+_MARKDOWN_LINK: Final = re.compile(r"!?\[[^\]]*\]\(([^)]*)\)")
+_FORBIDDEN_SCHEME: Final = re.compile(r"(?i)\b(?:mailto:|(?:file|obsidian|http)://)")
+
+
 def leaks_links(text: str) -> bool:
-    """True when ``text`` still contains link or image syntax harvest must refuse."""
-    return bool(text) and any(pattern.search(text) for pattern in _STRIPPED)
+    """True when bead or gate text still contains raw vault or forbidden-scheme links.
+
+    Surgical renders may keep display text, ``bead:<id>`` rewrites, vetted
+    ``https://`` autolinks, and the locator header. Harvest trips on wikilinks,
+    markdown whose target is not ``https:`` or ``bead:``, and ``mailto:`` /
+    ``file://`` / ``obsidian://`` / ``http://``.
+    """
+    if not text:
+        return False
+    if "[[" in text or _FORBIDDEN_SCHEME.search(text):
+        return True
+    for match in _MARKDOWN_LINK.finditer(text):
+        dest = match.group(1).strip().strip("<>").split()[0] if match.group(1) else ""
+        folded = dest.casefold()
+        if folded.startswith(("https:", "bead:")):
+            continue
+        return True
+    return False

@@ -37,6 +37,7 @@ from bob_sase.sase_api import (
     DRAFT_WORKFLOW,
     NOTIFY_SENDER,
     BeadDraft,
+    BeadDraftLink,
     BeadRecord,
     DraftResult,
     FieldProblemError,
@@ -316,6 +317,39 @@ def test_a_redo_draft_repairs_an_interrupted_canonical_lineage_link(
     assert links[0].origin == "derived"
     with bead_store_mutation(cwd=store, no_push=True) as mutation:
         assert len(mutation.project.list_issues()) == 2
+
+
+@pytest.mark.contract
+def test_related_bead_links_are_written_and_missing_targets_are_skipped(
+    store: Path,
+) -> None:
+    from sase.bead.cli_common import bead_store_mutation
+
+    peer = draft_in_store(store, REF, _draft("Peer task")).created
+    assert peer is not None
+    other_digest = request_digest("00000000-0000-4000-8000-000000000003")
+    other_ref = f"bob:req:{other_digest}"
+    drafted = draft_in_store(
+        store,
+        other_ref,
+        _draft(
+            "Related task",
+            external_ref=other_ref,
+            fields=bob_task_fields(request_digest=other_digest, generation=1),
+            links=(
+                BeadDraftLink(target=peer.id, why="Bob depends-on"),
+                BeadDraftLink(target="missing-bead-id", why="Bob links"),
+            ),
+        ),
+    ).created
+    assert drafted is not None
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        persisted = mutation.project.show(drafted.id)
+    related = [link for link in persisted.links if link.relation == "related"]
+    assert len(related) == 1
+    assert related[0].target_ref == f"bead:{peer.id}"
+    assert related[0].direction == "out"
+    assert related[0].origin == "derived"
 
 
 @pytest.mark.contract

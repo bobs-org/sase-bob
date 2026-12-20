@@ -11,8 +11,9 @@ from bob_sase.draft import bead_description, leaks_links
 from bob_sase.mirror import MirrorPolicy, render_task_mirror
 from bob_sase.models import AgentRequest
 from bob_sase.prompt import snapshot_text
-from bob_sase.store import StoreError
 from fakes.fake_bob import fixture_json
+
+HEADER = "Task: project.md#^item · in project"
 
 
 def _request(name: str = "task", **updates: Any) -> AgentRequest:
@@ -24,12 +25,15 @@ def _request(name: str = "task", **updates: Any) -> AgentRequest:
 def test_flicker_is_a_video_hold_not_an_empty_note() -> None:
     request = _request("flicker")
     mirror = render_task_mirror(request, MirrorPolicy.bead)
-    assert mirror.text == "Fix main deck flicker!\n\nNotes:\n- video-1.mp4"
-    assert mirror.holds == ("attachment_unsupported",)
-    assert mirror.parity.rows == {"r1": "held"}
-    assert mirror.parity.attachments == {1: "held"}
-    with pytest.raises(StoreError, match="attachment type"):
-        bead_description(mirror)
+    assert mirror.holds == ()
+    assert mirror.text == (f"Fix main deck flicker!\n{HEADER}\n\nNotes:\n- video-1.mp4")
+    assert mirror.parity.rows == {"r1": "rendered"}
+    assert mirror.parity.attachments == {1: "rendered"}
+    quoted = bead_description(mirror)
+    assert HEADER in quoted
+    assert "video-1.mp4" in quoted
+    assert "private.mp4" not in quoted
+    assert not leaks_links(quoted)
     prompt = snapshot_text(request, Path("/vault"))
     assert "Notes:\n- video-1.mp4" in prompt
     assert "video-1.mp4: /vault/vid/private.mp4" in prompt
@@ -37,11 +41,12 @@ def test_flicker_is_a_video_hold_not_an_empty_note() -> None:
 
 def test_task_mirror_golden_and_local_context() -> None:
     request = _request()
-    mirror = render_task_mirror(request, MirrorPolicy.bead)
+    mirror = render_task_mirror(request, MirrorPolicy.bead, private_sources={"private"})
     assert mirror.holds == ()
     assert mirror.text == (
         "Fix sase-bob integration so bob beads are full mirrors of the Obsidian task!"
         " image-1.png\n"
+        f"{HEADER}\n"
         "Type: dev · Priority: high · Created: 2026-12-20 · Scheduled: 2026-12-21"
         " · Start: 2026-12-22 · Due: 2026-12-23 · Tags: #work #release\n\n"
         "Requirements:\n"
@@ -57,19 +62,21 @@ def test_task_mirror_golden_and_local_context() -> None:
         "  - [ ] Redo image-1.png\n"
         "  ````sh\n    echo '```'\n    echo '$(inert)'\n  ````\n"
         "- Subtask [next]: Check links\n"
-        "- See for details\n"
+        "- See [private link] for details web <https://private.example>\n"
         "- [remote media withheld] [embedded note withheld]"
     )
     quoted = bead_description(mirror)
     assert f"`````text\n{mirror.text}\n`````" in quoted
     assert not leaks_links(quoted)
-    assert "private" not in quoted and "secret" not in quoted
+    assert "secret" not in quoted
+    assert "private.md" not in quoted
     assert "private" not in repr(mirror)
     local = snapshot_text(request, Path("/vault"))
     assert "secret (private.md#^other)" in local
     assert "project.md#^private" in local
     assert "image-1.png: /vault/img/private.png" in local
     assert "vault/secret.md" not in local
+    assert HEADER not in local
 
 
 def test_parity_oracle_for_every_role_part_and_kind() -> None:
@@ -109,18 +116,27 @@ def test_parity_oracle_for_every_role_part_and_kind() -> None:
     mirror = render_task_mirror(request, MirrorPolicy.bead)
     assert mirror.holds == ("attachment_unsupported",)
     assert mirror.parity.rows == {
-        row["id"]: "rendered" if i < 12 else "placeholdered" if i == 12 else "held"
+        row["id"]: ("placeholdered" if i == 12 else "held" if i == 17 else "rendered")
         for i, row in enumerate(rows, 1)
     }
     assert mirror.parity.attachments == {
-        a["n"]: "rendered"
-        if a["n"] <= 2
-        else "placeholdered"
-        if a["n"] <= 4
-        else "held"
+        a["n"]: (
+            "placeholdered"
+            if a["n"] in {3, 4}
+            else "held"
+            if a["kind"] == "file"
+            else "rendered"
+        )
         for a in attachments
     }
-    assert [a.label for a in mirror.attachments] == ["image-1.png", "image-2.jpg"]
+    assert [a.label for a in mirror.attachments] == [
+        "image-1.png",
+        "image-2.jpg",
+        "video-1.mov",
+        "audio-1.mp3",
+        "pdf-1.pdf",
+        "text-1.md",
+    ]
     for label in ("video-1.mov", "audio-1.mp3", "pdf-1.pdf", "text-1.md", "file-1.zip"):
         assert f"- {label}" in mirror.text
     assert "- ·" not in mirror.text
@@ -229,8 +245,11 @@ def test_literal_paths_are_withheld_without_swallowing_generated_labels() -> Non
 def test_no_legacy_index_guess_from_an_image_basename() -> None:
     request = _request(images=["elsewhere/private.png", "img/other.jpg"])
     mirror = render_task_mirror(request, MirrorPolicy.bead)
-    assert mirror.holds == ("media_capability",)
-    assert mirror.parity.attachments[1] == "held"
+    assert not mirror.holds
+    by_n = {item.source.n: item for item in mirror.attachments}
+    assert by_n[1].label == "image-1.png"
+    assert by_n[1].image_index is None
+    assert by_n[2].image_index == 2
 
 
 def test_malformed_new_fields_do_not_raise_or_leak_into_a_scan() -> None:
@@ -239,3 +258,305 @@ def test_malformed_new_fields_do_not_raise_or_leak_into_a_scan() -> None:
     mirror = render_task_mirror(request, MirrorPolicy.bead)
     assert mirror.holds == ("media_capability",)
     assert not mirror.text
+
+
+def _capable(**snapshot: Any) -> AgentRequest:
+    data = fixture_json("mirror_flicker.json")
+    data["snapshot"] = {
+        "title": snapshot.get("title", "Create it!"),
+        "title_parts": snapshot.get(
+            "title_parts", [{"t": "text", "text": "Create it!"}]
+        ),
+        "rows": snapshot.get("rows", []),
+        "attachments": snapshot.get("attachments", []),
+        "images": snapshot.get("images", []),
+        "metadata": snapshot.get("metadata", {"tags": []}),
+        "reqs": [],
+        "notes": [],
+        "relations": snapshot.get("relations", []),
+    }
+    if "parent_chain" in snapshot:
+        data["parent_chain"] = snapshot["parent_chain"]
+    return AgentRequest.from_json(data, schema_version=2)
+
+
+def _link_target(**fields: Any) -> dict[str, Any]:
+    target = {
+        "kind": "note",
+        "chain_stems": [],
+        "agent_stems": [],
+        "mail": False,
+    }
+    target.update(fields)
+    return target
+
+
+def test_surgical_keeps_wikilink_display() -> None:
+    request = _capable(
+        title="Create sase_podcasts project!",
+        title_parts=[
+            {"t": "text", "text": "Create "},
+            {
+                "t": "link",
+                "display": "sase_podcasts",
+                "target": _link_target(kind="note", stem="sase_podcasts"),
+            },
+            {"t": "text", "text": " project!"},
+        ],
+    )
+    mirror = render_task_mirror(request, MirrorPolicy.bead)
+    assert mirror.text.split("\n", 1)[0] == "Create sase_podcasts project!"
+    assert HEADER in mirror.text
+    assert "[[" not in mirror.text
+    assert not leaks_links(bead_description(mirror))
+
+
+def test_surgical_rewrites_bound_beads_and_renders_relations() -> None:
+    request = _capable(
+        relations=[
+            {
+                "kind": "depends-on",
+                "origin": "authored",
+                "targets": [
+                    {
+                        "display": "Prepare",
+                        **_link_target(
+                            kind="task",
+                            locator="projects/other.md#^prep",
+                            title="Setup",
+                            lane="next",
+                            chain_stems=["other", "area"],
+                            agent_stems=["k3"],
+                        ),
+                    },
+                    {
+                        "display": "Closed",
+                        **_link_target(
+                            kind="task",
+                            locator="work.md#^local",
+                            lane="done",
+                            chain_stems=["work"],
+                        ),
+                    },
+                ],
+            },
+            {
+                "kind": "links",
+                "origin": "authored",
+                "targets": [
+                    {
+                        "display": "follow-up",
+                        **_link_target(kind="ambiguous"),
+                    },
+                    {
+                        "display": "thread",
+                        **_link_target(kind="note", mail=True, chain_stems=["thread"]),
+                    },
+                ],
+            },
+        ]
+    )
+    mirror = render_task_mirror(
+        request,
+        MirrorPolicy.bead,
+        bound_beads={"k3": "k3", "projects/other.md#^prep": "k3"},
+    )
+    assert "Related:" in mirror.text
+    assert "Depends on:" in mirror.text
+    assert "- Prepare (bead:k3) [next]" in mirror.text
+    assert "- Closed [done]" in mirror.text
+    assert "Links:" in mirror.text
+    assert "- follow-up" in mirror.text
+    assert "- [private link]" in mirror.text
+    assert mirror.related_beads == (("depends-on", "k3"),)
+    quoted = bead_description(mirror)
+    assert not leaks_links(quoted)
+    assert "bead:k3" in quoted
+
+
+def test_surgical_private_source_link_and_omitted_locator_header() -> None:
+    request = _capable(
+        title_parts=[
+            {"t": "text", "text": "See "},
+            {
+                "t": "link",
+                "display": "journal",
+                "target": _link_target(
+                    kind="note", stem="journal", chain_stems=["journal"]
+                ),
+            },
+        ],
+        parent_chain=[
+            {
+                "stem": "journal",
+                "kind": "area",
+                "project_name_aliases": [],
+                "sase_project": None,
+            }
+        ],
+    )
+    mirror = render_task_mirror(request, MirrorPolicy.bead, private_sources={"Journal"})
+    assert mirror.text.split("\n", 1)[0] == "See [private link]"
+    assert "Task:" not in mirror.text
+    assert "journal" not in mirror.text
+
+
+@pytest.mark.parametrize(
+    ("url", "kept"),
+    [
+        ("https://example.com/x", True),
+        ("https://example.com/x?q=1", True),
+        ("https://user:pass@example.com/x", False),
+        ("https://127.0.0.1/x", False),
+        ("https://[::1]/x", False),
+        ("https://localhost/x", False),
+        ("https://box.local/x", False),
+        ("https://host.ts.net/x", False),
+        ("https://example.com/x?token=1", False),
+        ("http://example.com/x", False),
+        ("mailto:a@example.com", False),
+        ("file:///etc/passwd", False),
+        ("obsidian://open?file=x", False),
+    ],
+)
+def test_surgical_url_classes(url: str, kept: bool) -> None:
+    request = _capable(
+        rows=[
+            {
+                "id": "r1",
+                "parent": None,
+                "depth": 1,
+                "role": "note",
+                "parts": [{"t": "url", "display": "web", "url": url}],
+            }
+        ]
+    )
+    mirror = render_task_mirror(request, MirrorPolicy.bead)
+    if kept:
+        assert f"web <{url}>" in mirror.text
+        assert "[link withheld]" not in mirror.text
+    else:
+        assert "web [link withheld]" in mirror.text
+        assert url not in mirror.text
+
+
+def test_surgical_empty_https_display_is_an_autolink() -> None:
+    request = _capable(
+        rows=[
+            {
+                "id": "r1",
+                "parent": None,
+                "depth": 1,
+                "role": "note",
+                "parts": [{"t": "url", "display": "", "url": "https://example.com"}],
+            }
+        ]
+    )
+    mirror = render_task_mirror(request, MirrorPolicy.bead)
+    assert "- <https://example.com>" in mirror.text
+    assert not leaks_links(bead_description(mirror))
+
+
+@pytest.mark.parametrize(
+    ("kind", "display", "extra", "expected"),
+    [
+        ("task", "Prep", {}, "Prep"),
+        ("note", "Area", {}, "Area"),
+        ("missing", "absent", {}, "absent"),
+        ("ambiguous", "dup", {}, "dup"),
+        ("task", "Mail", {"mail": True}, "[private link]"),
+    ],
+)
+def test_surgical_target_classes(
+    kind: str, display: str, extra: dict[str, Any], expected: str
+) -> None:
+    request = _capable(
+        rows=[
+            {
+                "id": "r1",
+                "parent": None,
+                "depth": 1,
+                "role": "note",
+                "parts": [
+                    {
+                        "t": "link",
+                        "display": display,
+                        "target": _link_target(kind=kind, **extra),
+                    }
+                ],
+            }
+        ]
+    )
+    mirror = render_task_mirror(request, MirrorPolicy.bead)
+    assert f"- {expected}" in mirror.text
+
+
+@pytest.mark.parametrize(
+    ("kind", "heading"),
+    [
+        ("depends-on", "Depends on"),
+        ("blocks", "Blocks"),
+        ("links", "Links"),
+        ("linked-from", "Linked from"),
+    ],
+)
+def test_surgical_relation_headings(kind: str, heading: str) -> None:
+    request = _capable(
+        relations=[
+            {
+                "kind": kind,
+                "origin": "authored"
+                if kind in {"depends-on", "links"}
+                else "generated",
+                "targets": [{"display": "Peer", **_link_target(kind="note")}],
+            }
+        ]
+    )
+    mirror = render_task_mirror(request, MirrorPolicy.bead)
+    assert f"{heading}:\n- Peer" in mirror.text
+
+
+def test_unknown_relation_kind_holds_the_mirror() -> None:
+    request = _request(
+        relations=[
+            {
+                "kind": "mentions",
+                "origin": "authored",
+                "targets": [{"display": "x", **_link_target()}],
+            }
+        ]
+    )
+    assert not request.mirror_capable
+    assert render_task_mirror(request, MirrorPolicy.bead).holds == ("media_capability",)
+
+
+def test_older_snapshots_without_relations_stay_capable() -> None:
+    data = fixture_json("mirror_task.json")
+    assert "relations" not in data["snapshot"]
+    request = AgentRequest.from_json(data, schema_version=2)
+    assert request.mirror_capable
+    assert request.snapshot.relations is None
+
+
+@pytest.mark.parametrize(
+    ("text", "leaks"),
+    [
+        ("see [[secret-note]]", True),
+        ("see ![[img/a.png]]", True),
+        ("see [docs](obsidian://open)", True),
+        ("see [docs](http://example.com)", True),
+        ("mailto:a@example.com", True),
+        ("file:///tmp/x", True),
+        ("obsidian://open", True),
+        ("see [docs](https://example.com/x)", False),
+        ("see [bead](bead:k3)", False),
+        ("see docs <https://example.com/x>", False),
+        ("Prepare (bead:k3)", False),
+        (HEADER, False),
+        ("see tmp/not-an-image.png", False),
+        ("[private link]", False),
+        ("web [link withheld]", False),
+    ],
+)
+def test_harvest_leak_trips_on_forbidden_forms_only(text: str, leaks: bool) -> None:
+    assert leaks_links(text) is leaks

@@ -258,6 +258,65 @@ class LinkTarget:
             mail=_opt_bool(data, "mail", "target", False),
         )
 
+    @property
+    def known(self) -> bool:
+        return self.kind in {"task", "note", "missing", "ambiguous"}
+
+
+RELATION_KINDS: Final[frozenset[str]] = frozenset(
+    {"depends-on", "blocks", "links", "linked-from"}
+)
+RELATION_ORIGINS: Final[frozenset[str]] = frozenset({"authored", "generated"})
+
+
+@dataclass(frozen=True, repr=False)
+class RelationTarget:
+    """One managed-line target: display plus the same facts as an inline link."""
+
+    display: str
+    target: LinkTarget
+
+    @classmethod
+    def from_json(cls, value: object) -> RelationTarget:
+        data = require_mapping(value, "relation target")
+        return cls(
+            display=_opt_str(data, "display", "relation target") or "",
+            target=LinkTarget.from_json(data),
+        )
+
+    @property
+    def known(self) -> bool:
+        return self.target.known
+
+
+@dataclass(frozen=True)
+class TaskRelation:
+    """One managed Depends-On, Blocks, Links, or Linked-from line."""
+
+    kind: str
+    origin: str
+    targets: tuple[RelationTarget, ...]
+
+    @classmethod
+    def from_json(cls, value: object) -> TaskRelation:
+        data = require_mapping(value, "relation")
+        items = data.get("targets")
+        if not isinstance(items, list):
+            raise BobContractError("relation.targets: expected a list")
+        return cls(
+            kind=_req_str(data, "kind", "relation"),
+            origin=_req_str(data, "origin", "relation"),
+            targets=tuple(RelationTarget.from_json(item) for item in items),
+        )
+
+    @property
+    def known(self) -> bool:
+        return (
+            self.kind in RELATION_KINDS
+            and self.origin in RELATION_ORIGINS
+            and all(item.known for item in self.targets)
+        )
+
 
 @dataclass(frozen=True, repr=False)
 class InlinePart:
@@ -449,6 +508,7 @@ class TaskSnapshot:
     rows: tuple[TaskRow, ...] | None = None
     attachments: tuple[TaskAttachment, ...] | None = None
     metadata: TaskMetadata | None = None
+    relations: tuple[TaskRelation, ...] | None = None
 
     @classmethod
     def from_json(cls, value: object, context: str) -> TaskSnapshot:
@@ -504,13 +564,22 @@ class TaskSnapshot:
             metadata = (
                 TaskMetadata.from_json(data["metadata"]) if "metadata" in data else None
             )
+            relations = (
+                tuple(
+                    TaskRelation.from_json(item)
+                    for item in _list(data, "relations", context)
+                )
+                if "relations" in data
+                else None
+            )
         except BobContractError:
-            title_parts = rows = attachments = metadata = None
+            title_parts = rows = attachments = metadata = relations = None
         return cls(
             title_parts=title_parts,
             rows=rows,
             attachments=attachments,
             metadata=metadata,
+            relations=relations,
             title=_req_str(data, "title", context),
             reqs=tuple(reqs),
             notes=tuple(notes),
@@ -857,6 +926,7 @@ class AgentRequest:
                 row.known and all(part.known for part in row.parts) for row in snap.rows
             )
             and all(item.known for item in snap.attachments)
+            and (snap.relations is None or all(item.known for item in snap.relations))
         )
 
     @property
@@ -1299,6 +1369,8 @@ __all__ = [
     "AGENT_STATES",
     "IMAGE_OWNER_KINDS",
     "REFUSE_ACTIONS",
+    "RELATION_KINDS",
+    "RELATION_ORIGINS",
     "REQUEST_MODES",
     "SASE_BLOCK_DIAGNOSTIC_CODES",
     "SASE_BLOCK_REVISION_PATTERN",
@@ -1314,6 +1386,7 @@ __all__ = [
     "LinkTarget",
     "ParentChainEntry",
     "RefuseResult",
+    "RelationTarget",
     "RequestAttachment",
     "RequestFlags",
     "RequestImage",
@@ -1325,6 +1398,7 @@ __all__ = [
     "TaskAttachment",
     "TaskMetadata",
     "TaskNote",
+    "TaskRelation",
     "TaskReq",
     "TaskRow",
     "TaskSnapshot",

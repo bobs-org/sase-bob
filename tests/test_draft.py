@@ -25,7 +25,7 @@ from bob_sase.draft import (
     bead_redo_draft,
     clean_line,
     leaks_links,
-    load_task_images,
+    load_task_attachments,
     prepare_bead_projection,
     run_claim,
     run_draft,
@@ -37,7 +37,7 @@ from bob_sase.mirror import MirrorRender
 from bob_sase.models import (
     AgentRequest,
     ImagePosition,
-    RequestImage,
+    RequestAttachment,
     SaseBlock,
 )
 from bob_sase.returns import FENCE_INFO
@@ -269,17 +269,39 @@ def _notes(worker: MirrorRender) -> list[str]:
     return worker.text.partition("Notes:\n")[2].splitlines()
 
 
+def _ext_of(data: bytes) -> str:
+    if data.startswith(b"\x89PNG"):
+        return "png"
+    if data.startswith(b"\xff\xd8"):
+        return "jpg"
+    if data.startswith(b"GIF"):
+        return "gif"
+    if len(data) >= 12 and data[8:12] == b"WEBP":
+        return "webp"
+    if data.startswith(b"BM"):
+        return "bmp"
+    if data.startswith((b"II*\x00", b"MM\x00*")):
+        return "tiff"
+    if b"ftypheic" in data[:32]:
+        return "heic"
+    if b"ftypavif" in data[:32]:
+        return "avif"
+    return "png"
+
+
 def _exported(
     *,
     index: int = 1,
     data: bytes = PNG,
     note: str = "bob.md",
     positions: tuple[ImagePosition, ...] | None = None,
-) -> RequestImage:
+) -> RequestAttachment:
     if positions is None:
         positions = (ImagePosition("note", 1, 1, line=12),)
-    return RequestImage(
+    return RequestAttachment(
         index=index,
+        kind="image",
+        ext=_ext_of(data),
         size=len(data),
         sha256=hashlib.sha256(data).hexdigest(),
         data=data,
@@ -291,7 +313,10 @@ def _exported(
 def test_projection_without_notes_matches_the_live_worker() -> None:
     snapshot = _snapshot(reqs=[_req("weekly")])
     projection = prepare_bead_projection(snapshot)
-    assert projection.worker.text == "Water the plants\n\nRequirements:\n1. [ ] weekly"
+    header = f"Task: {snapshot.locator} · in bob"
+    assert projection.worker.text == (
+        f"Water the plants\n{header}\n\nRequirements:\n1. [ ] weekly"
+    )
     assert projection.initial_note is None
     assert projection.manifest == ()
 
@@ -338,7 +363,7 @@ def test_projection_preserves_backticks_directives_and_path_like_tokens() -> Non
     assert not leaks_links(text)
 
 
-def test_projection_strips_links_and_labels_an_otherwise_empty_row() -> None:
+def test_projection_keeps_link_display_and_vetted_https() -> None:
     snapshot = _snapshot(
         notes=[
             _note("see [[Secret Note]] and [docs](https://example.invalid/x)"),
@@ -346,11 +371,12 @@ def test_projection_strips_links_and_labels_an_otherwise_empty_row() -> None:
         ]
     )
     notes = _notes(prepare_bead_projection(snapshot).worker)
-    assert notes[0] == "- see and"
-    assert notes[1] == "- [link withheld]"
+    assert notes[0] == "- see private and web <https://example.invalid/x>"
+    assert notes[1] == "- private"
     text = bead_description(prepare_bead_projection(snapshot).worker)
     assert "Secret Note" not in text
-    assert "example.invalid" not in text
+    assert "example.invalid" in text
+    assert "[[" not in text
     assert not leaks_links(text)
 
 
@@ -403,8 +429,8 @@ def test_projection_reuses_a_name_for_repeated_bytes() -> None:
         "image-2.jpg",
     ]
     assert projection.manifest[0].indexes == (1, 3)
-    assert projection.manifest[0].mime_type == "image/png"
-    assert projection.manifest[1].mime_type == "image/jpeg"
+    assert projection.manifest[0].ext == "png"
+    assert projection.manifest[1].ext == "jpg"
     assert "img/" not in (projection.initial_note or "")
     assert projection.initial_note is not None
     assert "@attachment:image-1.png" in projection.initial_note
@@ -443,7 +469,8 @@ def test_projection_keeps_title_only_images_on_the_manifest() -> None:
     )
     snapshot = _snapshot(title="Fix ![[img/a.png]]", images=["img/a.png"])
     projection = prepare_bead_projection(snapshot, (image,))
-    assert projection.worker.text == "Fix image-1.png"
+    header = f"Task: {snapshot.locator} · in bob"
+    assert projection.worker.text == f"Fix image-1.png\n{header}"
     assert not _notes(projection.worker)
     assert [item.name for item in projection.manifest] == ["image-1.png"]
     assert projection.initial_note is not None
@@ -459,10 +486,10 @@ def test_projection_detects_gif_webp_and_unknown_image_bytes() -> None:
     unknown = _exported(index=3, data=b"not-an-image")
     snapshot = _snapshot(images=["a.gif", "b.webp", "c.bin"])
     projection = prepare_bead_projection(snapshot, (gif, webp, unknown))
-    assert [item.mime_type for item in projection.manifest] == [
-        "image/gif",
-        "image/webp",
-        "image/png",
+    assert [item.ext for item in projection.manifest] == [
+        "gif",
+        "webp",
+        "png",
     ]
     assert [item.name for item in projection.manifest] == [
         "image-1.gif",
@@ -478,11 +505,11 @@ def test_projection_detects_bmp_tiff_and_isobmff_image_bytes() -> None:
     avif = _exported(index=4, data=b"\x00\x00\x00\x18ftypavif" + b"\x00" * 12)
     snapshot = _snapshot(images=["a.bmp", "b.tiff", "c.heic", "d.avif"])
     projection = prepare_bead_projection(snapshot, (bmp, tiff_le, heic, avif))
-    assert [item.mime_type for item in projection.manifest] == [
-        "image/bmp",
-        "image/tiff",
-        "image/heic",
-        "image/avif",
+    assert [item.ext for item in projection.manifest] == [
+        "bmp",
+        "tiff",
+        "heic",
+        "avif",
     ]
     assert [item.name for item in projection.manifest] == [
         "image-1.bmp",
@@ -571,24 +598,24 @@ def _agent_request(*, images: list[str] | None = None) -> AgentRequest:
     return _snapshot(images=images or [])
 
 
-def test_load_task_images_skips_text_only_tasks(fake_bob: FakeBob) -> None:
+def test_load_task_attachments_skips_text_only_tasks(fake_bob: FakeBob) -> None:
     fake_bob.without_image_export()
-    assert load_task_images(BobClient("bob"), _agent_request()) == ()
+    assert load_task_attachments(BobClient("bob"), _agent_request()) == ()
 
 
-def test_load_task_images_fails_closed_when_bob_cannot_export(
+def test_load_task_attachments_fails_closed_when_bob_cannot_export(
     fake_bob: FakeBob,
 ) -> None:
     fake_bob.without_image_export()
     with pytest.raises(
-        BobImageUnavailableError, match="cannot export task images"
+        BobImageUnavailableError, match="cannot export task attachments"
     ) as excinfo:
-        load_task_images(BobClient("bob"), _agent_request(images=["img/a.png"]))
+        load_task_attachments(BobClient("bob"), _agent_request(images=["img/a.png"]))
     assert "img/a.png" not in str(excinfo.value)
     assert "bob.md" not in str(excinfo.value)
 
 
-def test_load_task_images_streams_each_index(fake_bob: FakeBob) -> None:
+def test_load_task_attachments_streams_each_index(fake_bob: FakeBob) -> None:
     fake_bob.modern()
     fake_bob.respond(
         [
@@ -596,18 +623,18 @@ def test_load_task_images_streams_each_index(fake_bob: FakeBob) -> None:
             "requests",
             "--task",
             "bob.md#^gkeep-images",
-            "--image-index",
+            "--attachment-index",
         ],
         fixture="agents_requests_image.json",
     )
     request = AgentRequest.from_json(
         fixture_json("agents_requests_image.json")["request"]
     )
-    images = load_task_images(BobClient("bob"), request)
+    images = load_task_attachments(BobClient("bob"), request)
     assert len(images) == 1
     assert images[0].index == 1
     assert fake_bob.argvs()[-1][4:8] == [
-        "--image-index",
+        "--attachment-index",
         "1",
         "--expect",
         "234ada6d5833",
@@ -700,7 +727,7 @@ def test_cleaned_notes_cross_but_paths_and_other_task_content_do_not(
     assert "image-1.png" in bead.description
     assert "[met] MET-REQ-SENTINEL" in bead.description
     assert "[dropped] DROPPED-REQ-SENTINEL" in bead.description
-    assert bead.initial_note.startswith("Images mirrored from the Bob task.")
+    assert bead.initial_note.startswith("Attachments mirrored from the Bob task.")
     assert len(bead.attachments) == 1
     assert bead.attachments[0]["visibility"] == "private"
     assert not any(
@@ -710,15 +737,15 @@ def test_cleaned_notes_cross_but_paths_and_other_task_content_do_not(
             "TITLE-IMAGE-SENTINEL",
             "MAIL-LINK-SENTINEL",
             "REQ-IMAGE-SENTINEL",
-            "URL-SENTINEL",
             "SIBLING-TASK-SENTINEL",
             "IMAGE-PATH-SENTINEL",
         )
         for text in surfaces
     )
-    assert bead.title == "Plan the trip image-1.png"
-    assert "[ ] book seats" in bead.description
-    assert "[ ] see image-1.png and" in bead.description
+    assert "https://URL-SENTINEL" in bead.description
+    assert bead.title == "Plan the trip private image-1.png"
+    assert "[ ] book private seats" in bead.description
+    assert "[ ] see image-1.png and web <https://URL-SENTINEL>" in bead.description
     # The ledger holds locators and digests, never vault text.
     dump = "\n".join(h.ledger._conn.iterdump())
     assert "Plan the trip" not in dump and "SENTINEL" not in dump
@@ -849,7 +876,7 @@ def test_legacy_bob_holds_an_image_task_without_creating_a_bead(h: Harness) -> N
     counts = Counter(h.draft())
     assert counts["held"] == 1
     assert h.request().state is S.HELD
-    assert h.request().reason == "image_capability"
+    assert h.request().reason == "attachment_capability"
     assert h.beads.all() == []
 
 
@@ -1428,6 +1455,9 @@ def test_mirror_hold_precedes_image_export_and_creation(
         wire = {}
     else:
         wire["attachments"][0]["status"] = status
+        if status == "resolved":
+            wire["attachments"][0]["kind"] = "file"
+            wire["attachments"][0]["ext"] = "zip"
         # A valid image earlier in the task must not get uploaded on its own.
         wire["title_parts"].append({"t": "embed", "attachment": 2})
         wire["attachments"].append(
@@ -1467,7 +1497,7 @@ def test_legacy_image_indexes_follow_paths_instead_of_embed_ordinals(
         ("image-2.jpg", hashlib.sha256(JPEG).hexdigest()),
     ]
     assert bead.initial_note == (
-        "Images mirrored from the Bob task.\n\n"
+        "Attachments mirrored from the Bob task.\n\n"
         "@attachment:image-1.png\n@attachment:image-2.jpg"
     )
     assert "private.png" not in bead.description and "other.jpg" not in bead.description

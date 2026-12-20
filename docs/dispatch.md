@@ -324,12 +324,18 @@ bead's stored description carries everything it needs (nothing relies on a
 
 - the vault rules: "This task lives in Bryan's Bob vault. Never edit vault files.
   Read-only `bob query` is fine.";
-- the cleaned snapshot, as quoted data inside one text fence: the title and at most 12
-  **open** requirement lines, each at most 240 characters, plus cleaned note context
-  in source order. Links are stripped whole, target and alias alike. Media embeds are
+- the cleaned snapshot, as quoted data inside one text fence: the title, a locator
+  header (`Task: <locator> · in <residence> ‹ <ancestors…>`), metadata, a Related
+  section from managed Depends-On / Blocks / Links / Linked-from lines, then
+  requirements and notes in source order. Inline links keep their display text. A
+  task with a bound bead becomes `display (bead:<id>)`. Vetted `https://` URLs are
+  kept as autolinks; every other scheme, private-source target, and mail link is a
+  labelled placeholder (`[link withheld]` or `[private link]`). Media embeds are
   represented by generated kind-and-index names; the initial note links to each mirrored
   attachment. Source paths and raw attachment bytes never enter bead text or the manifest.
-  Met, dropped, or carried requirements, mail, and sibling or child tasks never cross;
+  Met, dropped, or carried requirements stay under Retired requirements. Harvest trips
+  on raw `[[wikilinks]]`, markdown whose target is not `https:` or `bead:`, and
+  `mailto:` / `file://` / `obsidian://` / `http://`;
 - the return contract. With `enforcement.enabled` off, that is a fenced
   `bob-return` block (`outcome`, `summary` ≤ 160, `verify` ≤ 240, `evidence` or
   `no_evidence: <reason>`). With it on, the fence is dropped and the worker is told

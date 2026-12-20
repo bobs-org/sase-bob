@@ -74,6 +74,35 @@ def test_requests_report_parses_the_fixture() -> None:
     assert research.mode == "agent_research"
 
 
+def test_snapshot_relations_parse_flattened_targets() -> None:
+    data = copy.deepcopy(fixture_json("mirror_task.json"))
+    data["snapshot"]["relations"] = [
+        {
+            "kind": "depends-on",
+            "origin": "authored",
+            "targets": [
+                {
+                    "display": "Prepare",
+                    "kind": "task",
+                    "locator": "projects/other.md#^prep",
+                    "lane": "next",
+                    "chain_stems": ["other"],
+                    "agent_stems": ["k3"],
+                    "mail": False,
+                }
+            ],
+        }
+    ]
+    request = AgentRequest.from_json(data, schema_version=2)
+    assert request.mirror_capable
+    relation = request.snapshot.relations
+    assert relation is not None
+    assert relation[0].kind == "depends-on"
+    assert relation[0].targets[0].display == "Prepare"
+    assert relation[0].targets[0].target.locator == "projects/other.md#^prep"
+    assert relation[0].targets[0].target.agent_stems == ("k3",)
+
+
 def test_request_image_parses_the_fixture() -> None:
     payload = fixture_json("agents_requests_image.json")
     image = RequestImage.from_json(payload["image"])

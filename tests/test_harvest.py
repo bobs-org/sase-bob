@@ -1006,6 +1006,19 @@ def test_a_privacy_leak_on_the_bead_trips(h: Harness) -> None:
     assert h.ledger.active_trip().reason == TRIP_PRIVACY
 
 
+def test_a_surgical_bead_description_does_not_trip_harvest(h: Harness) -> None:
+    req = h.to_launching(h.claim("Water")[0], acked=True)
+    h.beads.get(req.bead_id).description = (
+        "See [private link] for details web <https://example.com/x>\n"
+        "Task: bob.md#^item · in bob\n"
+        "Prepare (bead:k3)\n"
+        "see tmp/not-an-image.png\n"
+    )
+    counts = h.harvest()
+    assert counts["tripped"] == 0
+    assert h.ledger.active_trip() is None
+
+
 def test_cmdsub_preview_text_does_not_trip_harvest_privacy(h: Harness) -> None:
     request = h.claim("Shell task")[0]
     assert request.bead_id is not None

@@ -44,6 +44,7 @@ Options:
   -f, --format <FORMAT>      Output format: text or json
   -h, --help                 Show help
   -i, --image-index <N>      Read one 1-based image from this targeted task (JSON only)
+  --attachment-index <N>     Read one 1-based attachment from this task (JSON only)
   -t, --task <LOCATOR>       Report this one task, tagged or not
 """
 
