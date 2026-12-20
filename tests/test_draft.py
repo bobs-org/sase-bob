@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections import Counter
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -37,14 +38,20 @@ from bob_sase.draft import (
 from bob_sase.errors import BobImageUnavailableError
 from bob_sase.intake import CHANGED, NotWriterError, run_intake
 from bob_sase.ledger import Ledger, LedgerState, Request, request_digest
-from bob_sase.models import AgentRequest, ImagePosition, RequestImage, TaskSnapshot
+from bob_sase.models import (
+    AgentRequest,
+    ImagePosition,
+    RequestImage,
+    SaseBlock,
+    TaskSnapshot,
+)
 from bob_sase.returns import FENCE_INFO
 from bob_sase.sase_client import SaseProject
 from bob_sase.store import MemoryUploader
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_beads import FakeBeads, StoredBead
 from fakes.fake_bob import FakeBob, fixture_json
-from fakes.fake_vault import FakeVault, Task, calls_of, tagged
+from fakes.fake_vault import FakeVault, Task, calls_of, present_block, tagged
 from fakes.sase_data import PROJECTS
 
 S = LedgerState
@@ -92,6 +99,7 @@ class Harness:
         self.vault = FakeVault()
         self.beads = FakeBeads()
         self.image_uploader = MemoryUploader()
+        self.analyzer: Any | None = None
         self.directory = Directory()
         self.block: dict[str, Any] = {
             "dispatch_ok": ["bob-cli", "sase"],
@@ -111,6 +119,7 @@ class Harness:
             "config": self.config,
             "beads": self.beads,
             "image_uploader": self.image_uploader,
+            "analyzer": self.analyzer,
         }
 
     def intake(self, *, advance: float = 60) -> dict[str, int]:
@@ -120,6 +129,7 @@ class Harness:
             bob=self.vault,
             directory=self.directory,
             config=self.config,
+            analyzer=self.analyzer,
         )
         return report.as_counts()
 
@@ -577,6 +587,45 @@ def test_bead_draft_and_redo_share_the_projection(h: Harness) -> None:
     assert "keep me" not in tail
     assert not leaks_links(first.description)
     assert not leaks_links(redo.description)
+
+
+def test_sase_block_draft_carries_exact_text_size_and_linker(h: Harness) -> None:
+    from bob_sase.models import sase_block_digest
+
+    request = h.reserve(tagged("Research a topic"))
+    text = "#research_swarm(linker=true)\n"
+    line = replace(
+        h.vault.request_for_task(request.anchor),
+        sase_block=SaseBlock.from_json(present_block(text), "request.sase_block"),
+    )
+    request = replace(
+        request,
+        mode="research",
+        sase_block_digest=sase_block_digest(text),
+        bead_size="large",
+        research_linker=True,
+    )
+
+    draft = bead_draft(request, line)
+    redo = bead_redo_draft(request, line, "bob-cli-prior", "try again")
+    assert draft.fields["sase_block"] == text
+    assert draft.fields["sase_block_digest"] == sase_block_digest(text)
+    assert draft.fields["research_linker"] == "true"
+    assert draft.size == redo.size == "large"
+    assert draft.creation_reason == "Bob #agent request (sase block)"
+    assert redo.creation_reason == draft.creation_reason
+
+
+def test_sase_block_draft_refuses_a_digest_mismatch(h: Harness) -> None:
+    request = h.reserve(tagged("Research a topic"))
+    text = "#plan\n"
+    line = replace(
+        h.vault.request_for_task(request.anchor),
+        sase_block=SaseBlock.from_json(present_block(text), "request.sase_block"),
+    )
+    request = replace(request, sase_block_digest="sha256:" + "0" * 64)
+    with pytest.raises(ValueError, match="changed after request reservation"):
+        bead_draft(request, line)
 
 
 def test_live_draft_includes_the_cleaned_note_projection(h: Harness) -> None:

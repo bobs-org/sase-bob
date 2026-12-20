@@ -622,6 +622,10 @@ class Intake:
             ok.store.visibility,
             ok.supersedes,
             mode=ok.mode,
+            sase_block_digest=ok.sase_block_digest,
+            requires_cmdsub_gate=ok.requires_cmdsub_gate,
+            bead_size=ok.size,
+            research_linker=ok.research_linker,
         )
 
     def _hand_to(
@@ -633,6 +637,10 @@ class Intake:
         supersedes: str | None,
         *,
         mode: str = DIRECT_MODE,
+        sase_block_digest: str | None = None,
+        requires_cmdsub_gate: bool = False,
+        bead_size: str | None = None,
+        research_linker: bool = False,
     ) -> None:
         assert line.intent_digest is not None
         fingerprint = request_fingerprint(
@@ -640,6 +648,8 @@ class Intake:
             destination=destination,
             visibility=visibility,
             mode=mode,
+            sase_block_digest=sase_block_digest,
+            requires_cmdsub_gate=requires_cmdsub_gate,
         )
         try:
             made = self.ledger.reserve(
@@ -650,6 +660,10 @@ class Intake:
                 daily_cap=self.config.dispatch.daily_cap,
                 supersedes=supersedes,
                 mode=mode,
+                sase_block_digest=sase_block_digest,
+                requires_cmdsub_gate=requires_cmdsub_gate,
+                bead_size=bead_size,
+                research_linker=research_linker,
             )
         except BudgetExhaustedError:
             # Another reservation took the last slot first.

@@ -203,6 +203,15 @@ _V8: Final = (
 #: never inherits its predecessor's pending ID.
 _V9: Final = ("ALTER TABLE requests ADD COLUMN plan_question TEXT",)
 
+#: v10 (task-owned SASE blocks): retain only the opaque content digest and
+#: launch policy facts; raw block text stays on the live vault task/bead.
+_V10: Final = (
+    "ALTER TABLE requests ADD COLUMN sase_block_digest TEXT",
+    "ALTER TABLE requests ADD COLUMN requires_cmdsub_gate INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE requests ADD COLUMN bead_size TEXT",
+    "ALTER TABLE requests ADD COLUMN research_linker INTEGER NOT NULL DEFAULT 0",
+)
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     (1, _V1),
     (2, _V2),
@@ -213,6 +222,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (7, _V7),
     (8, _V8),
     (9, _V9),
+    (10, _V10),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 

@@ -33,6 +33,7 @@ from bob_sase.harvest import (
     TRIP_SETTLEMENT,
     UNPROVEN,
     WAITING_REASON,
+    Harvest,
     _agent_matches_generation,
     _artifact_count,
     _completion_facts,
@@ -46,6 +47,7 @@ from bob_sase.harvest import (
     run_harvest,
 )
 from bob_sase.intake import NotWriterError, run_intake
+from bob_sase.launch_gate import GateMember, gate_spec
 from bob_sase.ledger import (
     IllegalTransitionError,
     Ledger,
@@ -1002,6 +1004,48 @@ def test_a_privacy_leak_on_the_bead_trips(h: Harness) -> None:
     counts = h.harvest()
     assert counts["tripped"] == 1
     assert h.ledger.active_trip().reason == TRIP_PRIVACY
+
+
+def test_cmdsub_preview_text_does_not_trip_harvest_privacy(h: Harness) -> None:
+    request = h.claim("Shell task")[0]
+    assert request.bead_id is not None
+    private_text = "echo [[private-vault-note]] $(echo hi)\n"
+    gated = h.ledger.stage_gate(
+        request.request_id,
+        expect=S.CLAIMED,
+        gate_request_id="bob-launch-cmdsub",
+    )
+    spec = gate_spec(
+        "bob-launch-cmdsub",
+        [
+            GateMember(
+                bead_id=request.bead_id,
+                project=request.destination.name,
+                visibility=request.visibility,
+                size=request.effective_size,
+                requires_cmdsub_gate=True,
+                sase_block_text=private_text,
+                sase_block_digest="sha256:" + "a" * 64,
+                block_digest="sha256:" + "b" * 64,
+            )
+        ],
+        command_script=str,
+    )
+    h.gates.create(spec)
+    presentation = "\n".join(h.gates.presentation("bob-launch-cmdsub"))
+    preview = next(item for item in spec["resources"] if item["role"] == "preview")
+    assert "private-vault-note" not in presentation
+    assert "private-vault-note" in preview["content"]
+    harvester = Harvest(
+        ledger=h.ledger,
+        bob=h.vault,
+        config=h.config,
+        beads=h.beads,
+        gates=h.gates,
+        agents=h.agents,
+        notifier=h.notifier,
+    )
+    assert harvester._privacy_leak(gated, h.beads.get(request.bead_id)) is False
 
 
 def test_an_unintended_settlement_trips(h: Harness, tmp_path: Path) -> None:

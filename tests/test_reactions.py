@@ -1019,11 +1019,14 @@ def test_redo_under_gate_and_approved_claims_for_gates_stage(h: Harness) -> None
 
 
 def test_research_redo_preserves_mode_size_linker_and_derives_from(
-    h: Harness,
+    h: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     h.block["enforcement"] = {"enabled": True}
     h.block["modes"] = {"research": True}
     h.block["research"] = {"linker": True}
+    monkeypatch.setattr(
+        "bob_sase.enforcement.detect_research_swarm_macro", lambda: True
+    )
     h.intake(advance=0)
     h.vault.add("bob.md", tagged("Compare SQLite engines", mode="agent_research"))
     h.intake()
@@ -1058,9 +1061,14 @@ def test_research_redo_preserves_mode_size_linker_and_derives_from(
     assert h.vault.claims[nxt.bead_id]["size"] == "medium"
 
 
-def test_research_drop_checks_lead_agent_live_status(h: Harness) -> None:
+def test_research_drop_checks_lead_agent_live_status(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
     h.block["enforcement"] = {"enabled": True}
     h.block["modes"] = {"research": True}
+    monkeypatch.setattr(
+        "bob_sase.enforcement.detect_research_swarm_macro", lambda: True
+    )
     h.intake(advance=0)
     h.vault.add("bob.md", tagged("Survey vector stores", mode="agent_research"))
     h.intake()

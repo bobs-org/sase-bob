@@ -51,11 +51,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, Protocol
 
@@ -95,9 +96,7 @@ from bob_sase.sase_api import (
     Launcher,
     SaseApiError,
 )
-from bob_sase.scan import recheck_destination
 from bob_sase.task_types import BOB_TASK_TYPE
-from bob_sase.visibility import resolve_store_visibility
 
 S = LedgerState
 
@@ -195,6 +194,10 @@ class GateMember:
     project: str
     visibility: str
     size: str
+    requires_cmdsub_gate: bool = False
+    sase_block_text: str | None = None
+    sase_block_digest: str | None = None
+    block_digest: str | None = None
 
     @property
     def destination(self) -> str:
@@ -209,7 +212,7 @@ class GateMember:
             bead_id=request.bead_id,
             project=request.destination.name,
             visibility=request.visibility,
-            size=bead.size or "medium",
+            size=bead.size or request.effective_size,
         )
 
 
@@ -286,22 +289,73 @@ def gate_spec(
         }
         for option in OPTIONS
     ]
+    cmdsub_members = [member for member in members if member.requires_cmdsub_gate]
+    if cmdsub_members and len(members) != 1:
+        raise ValueError("command-substitution gates must be individual")
+    payload: dict[str, Any] = {
+        "source": "bob_dispatch",
+        "beads": [member.bead_id for member in members],
+    }
+    presentation: dict[str, Any] = {
+        "sender": GATE_SENDER,
+        "icon": GATE_ICON,
+        "title": gate_title(members),
+        "notes": gate_notes(members),
+        "tags": ["bob", "dispatch"],
+    }
+    if cmdsub_members:
+        member = cmdsub_members[0]
+        if (
+            member.sase_block_text is None
+            or member.sase_block_digest is None
+            or member.block_digest is None
+        ):
+            raise ValueError("command-substitution gate requires exact block facts")
+        presentation["title"] = f"Confirm $(...) launch {member.bead_id}?"
+        presentation["notes"] = [
+            f"{member.bead_id} {member.destination}",
+            "This SASE block contains $(...) shell command substitution and "
+            "requires manual review.",
+            f"sase_block_digest: {member.sase_block_digest}",
+            f"block_digest: {member.block_digest}",
+        ]
+        fence = "`" * max(
+            3,
+            max(
+                (len(run) for run in re.findall(r"`+", member.sase_block_text)),
+                default=0,
+            )
+            + 1,
+        )
+        line_ending = "" if member.sase_block_text.endswith("\n") else "\n"
+        preview = (
+            f"sase_block_digest: {member.sase_block_digest}\n"
+            f"block_digest: {member.block_digest}\n\n"
+            f"{fence}\n{member.sase_block_text}{line_ending}"
+            f"{fence}\n"
+        )
+        presentation["preview"] = "preview/sase_block.md"
+        resources.append(
+            {
+                "path": "preview/sase_block.md",
+                "role": "preview",
+                "content": preview,
+            }
+        )
+        payload.update(
+            {
+                "requires_cmdsub_gate": True,
+                "sase_block_digest": member.sase_block_digest,
+                "block_digest": member.block_digest,
+            }
+        )
     return {
         "schema_version": 3,
         "kind": "custom",
         "request_id": gate_id,
         "producer": {"agent": GATE_SENDER},
-        "payload": {
-            "source": "bob_dispatch",
-            "beads": [member.bead_id for member in members],
-        },
-        "presentation": {
-            "sender": GATE_SENDER,
-            "icon": GATE_ICON,
-            "title": gate_title(members),
-            "notes": gate_notes(members),
-            "tags": ["bob", "dispatch"],
-        },
+        "payload": payload,
+        "presentation": presentation,
         "query": GATE_QUERY,
         "primary_branch": [LAUNCH],
         "options": options,
@@ -353,6 +407,7 @@ class LaunchDesk:
         admission: Admission | None = None,
         skip_grants: bool = False,
         gateway_support: GatewaySupport | None = None,
+        analyzer: Any | None = None,
     ) -> None:
         self.ledger = ledger
         self.bob = bob
@@ -364,6 +419,7 @@ class LaunchDesk:
         self.admission = admission
         self.skip_grants = skip_grants
         self.gateway_support = gateway_support
+        self.analyzer = analyzer
         self.counts: Counter[str] = Counter()
         self._unreviewed: int | None = None
         self._note_states: dict[str, str] | None = None
@@ -399,13 +455,16 @@ class LaunchDesk:
         if authority == "approved":
             if self._note_states is None:
                 self.counts["deferred"] += 1
-            elif (
-                self.admission is not None
-                and not self.skip_grants
-                and self.ledger.get_meta(LAUNCH_ROLLBACK_KEY) != "active"
-            ):
+            else:
+                self._stage_cmdsub_gates()
+                self._repair_gated()
                 self._launch_approved()
-                self._grant_claimed()
+                if (
+                    self.admission is not None
+                    and not self.skip_grants
+                    and self.ledger.get_meta(LAUNCH_ROLLBACK_KEY) != "active"
+                ):
+                    self._grant_claimed()
         elif self.ledger.launch_decisions_enabled():
             if self._note_states is None:
                 self.counts["deferred"] += 1
@@ -547,6 +606,7 @@ class LaunchDesk:
             request.claim_source != "intake"
             or request.state is not S.CLAIMED
             or request.bead_id is None
+            or request.requires_cmdsub_gate
         ):
             return False
         if request.launch_submitted_at is not None:
@@ -621,21 +681,37 @@ class LaunchDesk:
                 started += 1
 
     def _stage_new(self) -> None:
-        members: list[tuple[Request, GateMember]] = []
+        ordinary: list[tuple[Request, GateMember]] = []
         for request in self._intake_requests(S.CLAIMED):
             if request.grant_backed or self._note_dropped(request):
                 continue
             member = self._member(request)
             if member is not None:
-                members.append((request, member))
-        if not members:
+                if request.requires_cmdsub_gate:
+                    self._stage(gate_id_for(member.bead_id), [(request, member)])
+                else:
+                    ordinary.append((request, member))
+        if not ordinary:
             return
-        if len(members) > self.config.dispatch.batch_gate_over:
-            gate_id = batch_gate_id(member.bead_id for _, member in members)
-            self._stage(gate_id, members)
+        if len(ordinary) > self.config.dispatch.batch_gate_over:
+            gate_id = batch_gate_id(member.bead_id for _, member in ordinary)
+            self._stage(gate_id, ordinary)
             return
-        for request, member in members:
+        for request, member in ordinary:
             self._stage(gate_id_for(member.bead_id), [(request, member)])
+
+    def _stage_cmdsub_gates(self) -> None:
+        """Give every command-substitution request an individual human gate."""
+        for request in self._intake_requests(S.CLAIMED):
+            if (
+                not request.requires_cmdsub_gate
+                or request.grant_backed
+                or self._note_dropped(request)
+            ):
+                continue
+            member = self._member(request)
+            if member is not None:
+                self._stage(gate_id_for(member.bead_id), [(request, member)])
 
     def _stage(
         self, gate_id: str, members: Sequence[tuple[Request, GateMember]]
@@ -681,7 +757,32 @@ class LaunchDesk:
         if bead is None or bead.is_closed:
             self._hold(request, CHANGED)
             return None
-        return GateMember.of(request, bead)
+        member = GateMember.of(request, bead)
+        if not request.requires_cmdsub_gate:
+            return member
+        try:
+            if self.recheck(request) is not None:
+                self._hold(request, CHANGED)
+                return None
+            line = self.bob.request_for_task(request.anchor)
+        except (BobCommandError, SaseApiError):
+            self.counts["deferred"] += 1
+            return None
+        if (
+            not line.sase_block.is_present
+            or line.sase_block.revision != request.sase_block_digest
+            or line.sase_block.text is None
+            or not self._bead_matches(request, bead)
+        ):
+            self._hold(request, CHANGED)
+            return None
+        return replace(
+            member,
+            requires_cmdsub_gate=True,
+            sase_block_text=line.sase_block.text,
+            sase_block_digest=request.sase_block_digest,
+            block_digest=line.digest,
+        )
 
     def _repair_gated(self) -> None:
         """Create missing gates; replace answered ones that took no effect."""
@@ -952,25 +1053,27 @@ class LaunchDesk:
 
     def _route_drifted(self, request: Request, line: AgentRequest) -> bool:
         projects = self.directory.projects()
-        if recheck_destination(
+        from bob_sase.scan import classify
+
+        item = classify(
             line,
-            request.destination,
             projects=projects,
             config=self.config,
             visibility=self.directory.visibility,
             mode=request.mode,
             capabilities=getattr(self, "_mode_capabilities", None),
-        ):
-            return True
-        key = request.destination.key
-        project = next((p for p in projects if p.key == key), None)
-        if project is None:  # pragma: no cover - recheck refuses a lost route
+            analyzer=self.analyzer,
+        )
+        if item.refusals or item.route is None or item.store is None:
             return True
         return (
-            resolve_store_visibility(
-                self.directory.visibility, project, request.mode
-            ).visibility
-            != request.visibility
+            item.route.project.key != request.destination.key
+            or item.store.visibility != request.visibility
+            or item.effective_mode != request.mode
+            or item.requires_cmdsub_gate != request.requires_cmdsub_gate
+            or item.size != request.effective_size
+            or item.sase_block_digest != request.sase_block_digest
+            or item.research_linker != request.research_linker
         )
 
     def _writer_check(self, request: Request, line: AgentRequest) -> str | None:
@@ -1000,7 +1103,7 @@ class LaunchDesk:
     @staticmethod
     def _bead_matches(request: Request, bead: BeadRecord | None) -> bool:
         """The bead is still this generation's, open, and nobody's worker yet."""
-        return (
+        matches = (
             bead is not None
             and bead.status == "open"
             and bead.task_type == BOB_TASK_TYPE
@@ -1008,6 +1111,20 @@ class LaunchDesk:
             and bead.fields.get("request_digest") == request.digest12
             and bead.fields.get("mode", "direct") == request.mode
             and bead.fields.get("generation") == str(request.generation)
+            and bead.fields.get("sase_block_digest") == request.sase_block_digest
+        )
+        if not matches or bead is None:
+            return False
+        if request.sase_block_digest is not None:
+            from bob_sase.models import sase_block_digest
+
+            block = bead.fields.get("sase_block")
+            return (
+                isinstance(block, str)
+                and sase_block_digest(block) == request.sase_block_digest
+            )
+        return (
+            "sase_block" not in bead.fields and "sase_block_digest" not in bead.fields
         )
 
     def _unreviewed_count(self) -> int:
@@ -1024,8 +1141,7 @@ class LaunchDesk:
         """What a Launch or Drop answer to ``gate_id`` does."""
         if not self._load_note_states():
             return GateOutcome("failed", "card state unavailable; nothing changed")
-        if self.ledger.launch_authority() == "approved":
-            return GateOutcome("refused", APPROVED_REFUSED_DETAIL)
+        approved = self.ledger.launch_authority() == "approved"
         if not self.ledger.launch_decisions_enabled():
             return GateOutcome(
                 "refused",
@@ -1037,6 +1153,10 @@ class LaunchDesk:
             for request in members
             if request.claim_source == "intake" and request.state is S.GATED
         ]
+        if approved and (
+            not gated or not all(request.requires_cmdsub_gate for request in gated)
+        ):
+            return GateOutcome("refused", APPROVED_REFUSED_DETAIL)
         if not gated:
             return GateOutcome(
                 "refused", "nothing changed: this gate was already answered"
@@ -1242,6 +1362,7 @@ def run_gates(
     admission: Admission | None = None,
     skip_grants: bool = False,
     gateway_support: GatewaySupport | None = None,
+    analyzer: Any | None = None,
 ) -> dict[str, int]:
     """One tick's launch-gate pass; counts only."""
     desk = LaunchDesk(
@@ -1255,6 +1376,7 @@ def run_gates(
         admission=admission,
         skip_grants=skip_grants,
         gateway_support=gateway_support,
+        analyzer=analyzer,
     )
     return dict(desk.run_stage())
 

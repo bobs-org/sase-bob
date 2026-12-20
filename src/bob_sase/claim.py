@@ -86,7 +86,7 @@ from bob_sase.sase_api import (
     bind_turn_bead,
 )
 from bob_sase.scan import Route, qualify_exposure
-from bob_sase.task_types import BOB_MODES, BOB_TASK_TYPE, mode_size
+from bob_sase.task_types import BOB_MODES, BOB_TASK_TYPE
 from bob_sase.tick import default_directory
 from bob_sase.visibility import StoreVisibility, resolve_store_visibility
 
@@ -273,6 +273,10 @@ class _ResolvedTarget:
     worker_agent: str
     assignee: str
     caller_owns_bead: bool
+    sase_block_digest: str | None = None
+    requires_cmdsub_gate: bool = False
+    bead_size: str | None = None
+    research_linker: bool = False
 
 
 @dataclass(frozen=True)
@@ -763,6 +767,10 @@ def _resolve_route_and_privacy(
         worker_agent=worker_agent,
         assignee=assignee,
         caller_owns_bead=caller_owns_bead,
+        sase_block_digest=resolved.digest,
+        requires_cmdsub_gate=resolved.has_command_substitution,
+        bead_size=resolved.size if resolved.present else None,
+        research_linker=resolved.linker_requested,
     )
 
 
@@ -1180,6 +1188,10 @@ def _attach_with_lock(
         lead_agent=caller.lead_agent,
         mode=target.mode,
         supersedes=supersedes,
+        sase_block_digest=target.sase_block_digest,
+        requires_cmdsub_gate=target.requires_cmdsub_gate,
+        bead_size=target.bead_size,
+        research_linker=target.research_linker,
     ).request
     return _drive_attach_pipeline(
         ledger=ledger,
@@ -1473,7 +1485,11 @@ def _drive_attach_pipeline(
     prepared_mirror: tuple[TaskProjection, PreparedMirror, Uploader] | None = None,
 ) -> ClaimResult:
     enforced = config.enforcement.enabled
-    use_linker = req.mode == "research" and config.research.linker
+    use_linker = req.mode == "research" and (
+        req.research_linker
+        if req.sase_block_digest is not None
+        else config.research.linker
+    )
 
     if req.state is S.RESERVED:
         mirror = prepared_mirror
@@ -1540,7 +1556,7 @@ def _drive_attach_pipeline(
                 expect=claim_digest,
                 project=req.destination.name,
                 mode=req.mode,
-                size=mode_size(req.mode),
+                size=req.effective_size,
                 visibility=req.visibility,
                 supersedes=supersedes_stem,
             )

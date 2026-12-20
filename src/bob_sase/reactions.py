@@ -47,9 +47,9 @@ from bob_sase.models import AgentList, AgentNote, AgentRequest, RequestImage
 from bob_sase.sase_api import Admission, Beads, Gates, NamedAgentRecord, SaseApiError
 from bob_sase.sase_api import Agents as SaseAgents
 from bob_sase.sase_client import SaseProject
-from bob_sase.scan import recheck_destination
-from bob_sase.task_types import BOB_TASK_TYPE, mode_size
-from bob_sase.visibility import StoreVisibility, resolve_store_visibility
+from bob_sase.scan import ScanItem, classify
+from bob_sase.task_types import BOB_TASK_TYPE
+from bob_sase.visibility import StoreVisibility
 
 S = LedgerState
 
@@ -439,18 +439,33 @@ class Reactor:
         current = self.ledger.current_request(request.anchor)
         if current is None or current.request_id != request.request_id:
             return
-        _line, reason = self._redo_check(request, check_caps=True)
+        _line, item, reason = self._redo_check(request, check_caps=True)
         if reason is not None:
             self.counts["held"] += 1
             return
+        assert item is not None and item.route is not None and item.store is not None
         try:
+            from bob_sase.ledger.rows import request_fingerprint
+
             made = self.ledger.reserve_redo(
                 request,
-                destination=request.destination,
-                visibility=request.visibility,
-                fingerprint=request.fingerprint,
+                destination=item.route.destination,
+                visibility=item.store.visibility,
+                fingerprint=request_fingerprint(
+                    intent_digest=request.intent_digest,
+                    destination=item.route.destination,
+                    visibility=item.store.visibility,
+                    mode=item.effective_mode or request.mode,
+                    sase_block_digest=item.sase_block_digest,
+                    requires_cmdsub_gate=item.requires_cmdsub_gate,
+                ),
                 daily_cap=self.config.dispatch.daily_cap,
                 change_id=change.id,
+                sase_block_digest=item.sase_block_digest,
+                requires_cmdsub_gate=item.requires_cmdsub_gate,
+                bead_size=item.size,
+                research_linker=item.research_linker,
+                mode=item.effective_mode or request.mode,
             )
         except (BudgetExhaustedError, DigestCollisionError):
             self.counts["deferred"] += 1
@@ -466,14 +481,14 @@ class Reactor:
 
     def _redo_check(
         self, request: Request, *, check_caps: bool
-    ) -> tuple[AgentRequest | None, str | None]:
+    ) -> tuple[AgentRequest | None, ScanItem | None, str | None]:
         """Return the checked live task snapshot or a safe hold reason."""
         dispatch = self.config.dispatch
         if not dispatch.enabled:
-            return None, "dispatch paused"
+            return None, None, "dispatch paused"
         try:
             if self.ledger.active_trip() is not None:
-                return None, "dispatch tripped"
+                return None, None, "dispatch tripped"
             if check_caps:
                 from bob_sase.ledger.rows import new_york_day
 
@@ -481,58 +496,48 @@ class Reactor:
                     self.ledger.budget_used(new_york_day(self.ledger.now()))
                     >= dispatch.daily_cap
                 ):
-                    return None, "daily cap"
+                    return None, None, "daily cap"
                 unreviewed = sum(
                     note.state in UNREVIEWED_STATES
                     for note in self.bob.list_agents().agents
                 )
                 if unreviewed >= dispatch.unreviewed_hold:
-                    return None, "review backlog"
+                    return None, None, "review backlog"
         except Exception:
-            return None, "dispatch facts unavailable"
+            return None, None, "dispatch facts unavailable"
         if self.ledger.launch_authority() == "approved":
             if self.admission is None:
-                return None, "launch authority unavailable"
+                return None, None, "launch authority unavailable"
             status = read_admission_status(self.admission)
             if status is None or not isinstance(status.get("paused"), bool):
-                return None, "launch authority unavailable"
+                return None, None, "launch authority unavailable"
             if status["paused"]:
-                return None, "admission paused"
+                return None, None, "admission paused"
         if self.directory is None:
-            return None, "route unavailable"
+            return None, None, "route unavailable"
         try:
             line = self.bob.request_for_task(request.anchor)
             projects = list(self.directory.projects())
-            refusals = recheck_destination(
+            item = classify(
                 line,
-                request.destination,
                 projects=projects,
                 config=self.config,
                 visibility=self.directory.visibility,
                 mode=request.mode,
                 capabilities=getattr(self, "_mode_capabilities", None),
             )
-            project = next(
-                (item for item in projects if item.key == request.destination.key),
-                None,
-            )
-            if project is None:
-                return None, "route unavailable"
-            if (
-                resolve_store_visibility(
-                    self.directory.visibility, project, request.mode
-                ).visibility
-                != request.visibility
-            ):
-                return None, "visibility changed"
         except Exception:
-            return None, "route unavailable"
-        if refusals:
-            return None, "destination not dispatchable"
-        return line, None
+            return None, None, "route unavailable"
+        if item.refusals or item.route is None or item.store is None:
+            return None, None, "destination not dispatchable"
+        if item.route.project.key != request.destination.key:
+            return None, None, "destination changed"
+        if item.store.visibility != request.visibility:
+            return None, None, "visibility changed"
+        return line, item, None
 
     def _checked_redo_line(self, made: Request, prior: Request) -> AgentRequest | None:
-        line, reason = self._redo_check(prior, check_caps=False)
+        line, _item, reason = self._redo_check(prior, check_caps=False)
         if reason is not None:
             self._hold_redo(made, reason)
             return None
@@ -557,7 +562,7 @@ class Reactor:
             return
         feedback = change.feedback
         if made.state is S.HELD and made.held_from in (S.RESERVED, S.DRAFTED):
-            _line, reason = self._redo_check(prior, check_caps=False)
+            _line, _item, reason = self._redo_check(prior, check_caps=False)
             if reason is not None:
                 self._hold_redo(made, reason)
                 return
@@ -587,7 +592,11 @@ class Reactor:
             self.counts["deferred"] += 1
             return False
         enforced = self.config.enforcement.enabled
-        use_linker = made.mode == "research" and self.config.research.linker
+        use_linker = made.mode == "research" and (
+            made.research_linker
+            if made.sase_block_digest is not None
+            else self.config.research.linker
+        )
         from bob_sase.store import (
             PERMANENT_REASONS,
             StoreError,
@@ -755,7 +764,7 @@ class Reactor:
                 expect=line.digest,
                 project=made.destination.name,
                 mode=made.mode,
-                size=mode_size(made.mode),
+                size=made.effective_size,
                 visibility=made.visibility,
                 supersedes=prior.bead_id,
             )
@@ -789,7 +798,7 @@ class Reactor:
             return
         if note.origin is not None and note.origin != "dispatch":
             return
-        want_size = mode_size(request.mode) if note.size is None else None
+        want_size = request.effective_size if note.size is None else None
         want_visibility = request.visibility if note.visibility is None else None
         if want_size is None and want_visibility is None:
             return

@@ -40,12 +40,17 @@ from bob_sase.launch_gate import (
     run_gates,
 )
 from bob_sase.ledger import Ledger, LedgerState, Request, ledger_path, writer_lock
-from bob_sase.sase_api import FakeAdmission
+from bob_sase.sase_api import (
+    FakeAdmission,
+    FakeSaseBlockAnalyzer,
+    SaseBlockAnalysisFacts,
+    validate_gate_spec,
+)
 from bob_sase.sase_client import SaseProject
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_beads import FakeBeads
 from fakes.fake_gates import FakeGates, FakeLauncher
-from fakes.fake_vault import FakeVault, Task, tagged
+from fakes.fake_vault import FakeVault, Task, present_block, tagged
 from fakes.sase_data import PROJECTS
 
 S = LedgerState
@@ -96,6 +101,7 @@ class Harness:
         self.admission = FakeAdmission()
         self.directory = Directory()
         self.gateway_support = GatewaySupport(bob_gate_id=True, pending_gate=True)
+        self.analyzer: Any | None = None
         self.block: dict[str, Any] = {
             "dispatch_ok": ["bob-cli", "sase"],
             "dispatch": {"enabled": True, "settle_seconds": 60},
@@ -117,6 +123,7 @@ class Harness:
             launcher=self.launcher,
             admission=self.admission,
             gateway_support=self.gateway_support,
+            analyzer=self.analyzer,
         )
 
     def intake(self, *, advance: float = 60) -> None:
@@ -126,6 +133,7 @@ class Harness:
             bob=self.vault,
             directory=self.directory,
             config=self.config,
+            analyzer=self.analyzer,
         )
 
     def draft_and_claim(self) -> None:
@@ -163,6 +171,7 @@ class Harness:
                 launcher=self.launcher,
                 admission=self.admission,
                 gateway_support=self.gateway_support,
+                analyzer=self.analyzer,
             )
         )
 
@@ -190,6 +199,26 @@ def h(tmp_path: Path) -> Iterator[Harness]:
     harness = Harness(tmp_path / "dispatch.sqlite", Clock())
     yield harness
     harness.ledger.close()
+
+
+def _claim_cmdsub_tasks(h: Harness, *texts: str) -> list[Task]:
+    facts = SaseBlockAnalysisFacts(
+        has_command_substitution=True,
+        output_stores=("beads", "agents", "primary"),
+    )
+    h.analyzer = FakeSaseBlockAnalyzer(default=facts)
+    h.intake(advance=0)
+    tasks = h.vault.add(
+        "bob.md",
+        *(
+            tagged(f"Shell task {index}", sase_block=present_block(text))
+            for index, text in enumerate(texts, start=1)
+        ),
+    )
+    h.intake()
+    h.intake()
+    h.draft_and_claim()
+    return tasks
 
 
 # --------------------------------------------------------------------------- #
@@ -254,6 +283,30 @@ def test_gate_ids_number_restages() -> None:
 def test_a_gate_needs_a_member() -> None:
     with pytest.raises(ValueError, match="at least one"):
         gate_spec("bob-launch-x", [], command_script=str)
+
+
+def test_cmdsub_gate_contains_private_block_only_in_preview_resource() -> None:
+    text = "echo $(printf hi) ````\n"
+    member = _member(
+        requires_cmdsub_gate=True,
+        sase_block_text=text,
+        sase_block_digest="sha256:" + "a" * 64,
+        block_digest="sha256:" + "b" * 64,
+    )
+    spec = gate_spec("bob-launch-sase-x7", [member], command_script=str)
+    presentation = spec["presentation"]
+    resources = {item["path"]: item for item in spec["resources"]}
+    assert presentation["title"] == "Confirm $(...) launch sase-x7?"
+    assert presentation["preview"] == "preview/sase_block.md"
+    assert "sase_block_digest: sha256:" + "a" * 64 in "\n".join(presentation["notes"])
+    assert "block_digest: sha256:" + "b" * 64 in "\n".join(presentation["notes"])
+    preview = resources["preview/sase_block.md"]
+    assert preview["role"] == "preview"
+    assert "`````\necho $(printf hi) ````\n`````" in preview["content"]
+    assert spec["payload"]["requires_cmdsub_gate"] is True
+    assert spec["payload"]["sase_block_digest"] == "sha256:" + "a" * 64
+    assert spec["payload"]["block_digest"] == "sha256:" + "b" * 64
+    validate_gate_spec(spec)
 
 
 # --------------------------------------------------------------------------- #
@@ -364,6 +417,48 @@ def test_a_bead_store_outage_defers_staging(h: Harness) -> None:
 # --------------------------------------------------------------------------- #
 # Launch
 # --------------------------------------------------------------------------- #
+
+
+def test_cmdsub_requests_get_individual_gates_under_gate_authority(h: Harness) -> None:
+    _claim_cmdsub_tasks(h, "echo $(one)\n", "echo $(two)\n")
+    assert h.gates_stage()["gated"] == 2
+    assert sorted(h.gates.pending()) == ["bob-launch-bob-cli-1", "bob-launch-bob-cli-2"]
+    assert all(
+        h.gates.specs[gate_id]["payload"]["requires_cmdsub_gate"] is True
+        for gate_id in h.gates.pending()
+    )
+
+
+def test_cmdsub_requests_still_get_confirmation_under_approved_authority(
+    h: Harness,
+) -> None:
+    _claim_cmdsub_tasks(h, "echo $(hi)\n")
+    h.ledger._set_launch_authority("approved")
+    assert h.gates_stage()["gated"] == 1
+    assert h.gates.pending() == [GATE]
+    assert h.admission.grants == {}
+    preview = next(
+        resource
+        for resource in h.gates.specs[GATE]["resources"]
+        if resource["role"] == "preview"
+    )
+    assert "echo $(hi)" in preview["content"]
+    assert h.answer("launch").status == "ok"
+    assert h.launcher.submits == [(BOB_CLI, "bob-cli-1")]
+
+
+@pytest.mark.parametrize("drift", ["vault", "bead"])
+def test_cmdsub_digest_drift_holds_gate_launch(h: Harness, drift: str) -> None:
+    (task,) = _claim_cmdsub_tasks(h, "echo $(hi)\n")
+    assert h.gates_stage()["gated"] == 1
+    if drift == "vault":
+        task.sase_block = present_block("echo $(changed)\n")
+    else:
+        h.beads.stores[BOB_CLI][0].fields["sase_block"] = "echo $(changed)\n"
+    outcome = h.answer("launch")
+    assert outcome.status == "refused"
+    assert outcome.detail == "nothing launched: bob-cli-1 held (changed)"
+    assert h.launcher.submits == []
 
 
 def test_launch_rechecks_then_submits_and_queues_the_note(h: Harness) -> None:

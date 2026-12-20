@@ -150,7 +150,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 9
+    assert ledger.schema_version == SCHEMA_VERSION == 10
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -265,7 +265,7 @@ def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> Non
     assert "grant_state" not in names and "granted_at" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 9
+    assert ledger.schema_version == SCHEMA_VERSION == 10
     assert ledger.launch_authority() == "gate"
     assert ledger.launch_decisions_enabled()
     conn = _raw(ledger)
@@ -285,7 +285,7 @@ def test_v5_adds_redo_change_id_defaulting_to_null(tmp_path: Path) -> None:
     assert "redo_change_id" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 9
+    assert ledger.schema_version == SCHEMA_VERSION == 10
     conn = _raw(ledger)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
     assert "redo_change_id" in columns
@@ -332,7 +332,7 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 9
+    assert ledger.schema_version == SCHEMA_VERSION == 10
     migrated = ledger.request("req-v5")
     assert migrated is not None
     assert migrated.mode == "direct"
@@ -439,7 +439,7 @@ def test_migrates_intake_rows_preserving_gateway_ids(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 9
+    assert ledger.schema_version == SCHEMA_VERSION == 10
     migrated = ledger.request("req-v6")
     assert migrated is not None
     assert migrated.gate_notification_id == ("pending" if version == 7 else None)
@@ -469,7 +469,7 @@ def test_v9_adds_nullable_plan_question_defaulting_to_null(tmp_path: Path) -> No
     assert "plan_question" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 9
+    assert ledger.schema_version == SCHEMA_VERSION == 10
     names = {row[1] for row in ledger._conn.execute("PRAGMA table_info(requests)")}
     assert "plan_question" in names
     req = _reserved(ledger)
@@ -482,6 +482,48 @@ def test_v9_adds_nullable_plan_question_defaulting_to_null(tmp_path: Path) -> No
         annotated.request_id, expect=S.RESERVED, plan_question=None
     )
     assert cleared.plan_question is None
+    ledger.close()
+
+
+def test_v10_adds_sase_block_dispatch_facts(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:9])
+    assert schema_version(conn) == 9
+    names = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+    assert (
+        not {
+            "sase_block_digest",
+            "requires_cmdsub_gate",
+            "bead_size",
+            "research_linker",
+        }
+        & names
+    )
+    conn.close()
+
+    ledger = Ledger.connect(path)
+    assert ledger.schema_version == SCHEMA_VERSION == 10
+    legacy = _reserved(ledger)
+    assert legacy.sase_block_digest is None
+    assert legacy.requires_cmdsub_gate is False
+    assert legacy.bead_size is None and legacy.effective_size == "medium"
+    assert legacy.research_linker is False
+    rich = _reserve(
+        ledger,
+        _anchored(
+            ledger,
+            ObservedLine("bob.md@block", 0, "bob.md", "block-intent"),
+            "block",
+        ),
+        sase_block_digest="sha256:" + "a" * 64,
+        requires_cmdsub_gate=True,
+        bead_size="large",
+        research_linker=True,
+    )
+    assert rich.sase_block_digest == "sha256:" + "a" * 64
+    assert rich.requires_cmdsub_gate is True
+    assert rich.effective_size == "large" and rich.research_linker is True
     ledger.close()
 
 
@@ -583,9 +625,9 @@ def test_a_newer_ledger_refuses(tmp_path: Path) -> None:
     path = tmp_path / "dispatch.sqlite"
     Ledger.connect(path).close()
     conn = sqlite3.connect(path, isolation_level=None)
-    conn.execute("PRAGMA user_version = 10")
+    conn.execute("PRAGMA user_version = 11")
     conn.close()
-    with pytest.raises(LedgerSchemaError, match="schema v10, newer than"):
+    with pytest.raises(LedgerSchemaError, match="schema v11, newer than"):
         Ledger.connect(path)
 
 
@@ -1316,6 +1358,15 @@ def test_request_fingerprint_tracks_every_part() -> None:
         {"mode": "plan"},
     ):
         assert request_fingerprint(**{**base, **change}) != fingerprint
+    assert (
+        request_fingerprint(**base, sase_block_digest="sha256:" + "a" * 64)
+        != fingerprint
+    )
+    assert request_fingerprint(
+        **base,
+        sase_block_digest="sha256:" + "a" * 64,
+        requires_cmdsub_gate=True,
+    ) != request_fingerprint(**base, sase_block_digest="sha256:" + "a" * 64)
 
 
 def test_request_digest_is_twelve_hex() -> None:
@@ -1514,8 +1565,16 @@ def test_attach_uses_no_observation_or_budget_and_chains_terminal_generation(
         visibility="private",
         fingerprint="redo",
         daily_cap=1,
+        sase_block_digest="sha256:" + "b" * 64,
+        requires_cmdsub_gate=True,
+        bead_size="large",
+        research_linker=True,
+        mode="plan",
     ).request
     assert redo.generation == 3 and redo.claim_source == "intake"
+    assert redo.sase_block_digest == "sha256:" + "b" * 64
+    assert redo.requires_cmdsub_gate and redo.effective_size == "large"
+    assert redo.research_linker and redo.mode == "plan"
     assert redo.worker_agent is redo.worker_run is redo.lead_agent is None
     assert ledger.budget_used(new_york_day(NOON)) == 1
 

@@ -54,10 +54,24 @@ def request_digest(request_id: str) -> str:
 
 
 def request_fingerprint(
-    *, intent_digest: str, destination: Destination, visibility: str, mode: str
+    *,
+    intent_digest: str,
+    destination: Destination,
+    visibility: str,
+    mode: str,
+    sase_block_digest: str | None = None,
+    requires_cmdsub_gate: bool = False,
 ) -> str:
     """What a request was reserved as; a later mismatch is drift."""
-    parts = (intent_digest, destination.key, destination.name, visibility, mode)
+    parts: tuple[str, ...] = (
+        intent_digest,
+        destination.key,
+        destination.name,
+        visibility,
+        mode,
+    )
+    if sase_block_digest is not None or requires_cmdsub_gate:
+        parts += (sase_block_digest or "", "1" if requires_cmdsub_gate else "0")
     return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
@@ -99,6 +113,15 @@ def _maybe_column(
     except (IndexError, KeyError):
         return default
     return default if value is None else cast(str, value)
+
+
+def _maybe_column_int(row: sqlite3.Row, name: str, default: int = 0) -> int:
+    """Read a migrated optional integer column, returning ``default`` if absent."""
+    try:
+        value = row[name]
+    except (IndexError, KeyError):
+        return default
+    return default if value is None else int(value)
 
 
 def utc_now() -> datetime:
@@ -244,6 +267,14 @@ class Request:
     #: Retained per-worker plan questions (schema v9); NULL means none.
     #: JSON object mapping child worker ID to opaque notification ID (or "").
     plan_question: str | None = None
+    #: Exact sase-block digest, or None for a legacy request (schema v10).
+    sase_block_digest: str | None = None
+    #: Human gate is mandatory when the block uses shell command substitution.
+    requires_cmdsub_gate: bool = False
+    #: Derived Bob bead size; None preserves the legacy mode-derived size.
+    bead_size: str | None = None
+    #: Whether research delivery requested a linker (schema v10).
+    research_linker: bool = False
 
     @property
     def is_terminal(self) -> bool:
@@ -279,6 +310,15 @@ class Request:
     def digest_ok(self) -> bool:
         """The stored ``digest12`` still matches the request ID."""
         return request_digest(self.request_id) == self.digest12
+
+    @property
+    def effective_size(self) -> str:
+        """The persisted block size or legacy size derived from the mode."""
+        if self.bead_size is not None:
+            return self.bead_size
+        from bob_sase.task_types import mode_size
+
+        return mode_size(self.mode)
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Request:
@@ -327,6 +367,12 @@ class Request:
             worker_run=_maybe_column(row, "worker_run"),
             claim_source=_maybe_column(row, "claim_source", "intake") or "intake",
             plan_question=_maybe_column(row, "plan_question"),
+            sase_block_digest=_maybe_column(row, "sase_block_digest"),
+            requires_cmdsub_gate=bool(
+                _maybe_column_int(row, "requires_cmdsub_gate", 0)
+            ),
+            bead_size=_maybe_column(row, "bead_size"),
+            research_linker=bool(_maybe_column_int(row, "research_linker", 0)),
         )
 
 

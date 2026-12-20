@@ -13,7 +13,12 @@ import pytest
 from bob_sase import handoff as handoff_module
 from bob_sase.commands import run_dispatch_handoff
 from bob_sase.handoff import dispatch_handoff
-from bob_sase.launch_gate import APPROVED_REFUSED_DETAIL, gate_command
+from bob_sase.launch_gate import (
+    APPROVED_REFUSED_DETAIL,
+    GateMember,
+    gate_command,
+    gate_spec,
+)
 from bob_sase.ledger import (
     LAUNCH_ROLLBACK_KEY,
     Ledger,
@@ -172,7 +177,6 @@ def test_apply_and_revert_survive_ledger_reopen_and_make_claim_gateable(
 
     h.desk().run_stage()
     assert len(h.gates.creates) == 1
-
     output = StringIO()
     assert run_dispatch_handoff("check", out=output, env=env, admission=admission) == 0
     assert len(output.getvalue().splitlines()) == 1
@@ -182,6 +186,46 @@ def test_apply_and_revert_survive_ledger_reopen_and_make_claim_gateable(
     h.desk().answer("launch", h.gates.creates[0])
     h.desk().run_stage()
     assert len(h.gates.creates) == 1
+
+
+def test_revert_keeps_an_active_cmdsub_confirmation_gate(setup_handoff: Any) -> None:
+    env, h = setup_handoff
+    request = _claimed(h)[0]
+    gate_id = f"bob-launch-{request.bead_id}"
+    h.ledger._conn.execute(
+        "UPDATE requests SET requires_cmdsub_gate = 1, "
+        "sase_block_digest = ? WHERE request_id = ?",
+        ("sha256:" + "a" * 64, request.request_id),
+    )
+    request = h.ledger.stage_gate(
+        request.request_id, expect=S.CLAIMED, gate_request_id=gate_id
+    )
+    h.gates.create(
+        gate_spec(
+            gate_id,
+            [
+                GateMember(
+                    bead_id=request.bead_id or "",
+                    project=request.destination.name,
+                    visibility=request.visibility,
+                    size=request.effective_size,
+                    requires_cmdsub_gate=True,
+                    sase_block_text="echo $(hi)\n",
+                    sase_block_digest=request.sase_block_digest,
+                    block_digest="sha256:" + "b" * 64,
+                )
+            ],
+            command_script=str,
+        )
+    )
+    h.ledger._set_launch_authority("approved")
+
+    reverted = dispatch_handoff("revert", env=env, admission=h.admission)
+
+    assert reverted["status"] == "ok" and reverted["authority"] == "gate"
+    assert reverted["pending_gates"] == 1
+    assert h.gates.state(gate_id) == "pending"
+    assert h.gates.cancels == []
 
 
 def test_revert_finds_lost_grant_ack_revokes_only_this_bridge_and_clears_claim(

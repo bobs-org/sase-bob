@@ -409,6 +409,10 @@ class Ledger:
         daily_cap: int,
         supersedes: str | None = None,
         mode: str = "direct",
+        sase_block_digest: str | None = None,
+        requires_cmdsub_gate: bool = False,
+        bead_size: str | None = None,
+        research_linker: bool = False,
     ) -> Reservation:
         """Hand an anchored observation to a request, in one transaction.
 
@@ -456,6 +460,10 @@ class Ledger:
                 day=day,
                 daily_cap=daily_cap,
                 mode=mode,
+                sase_block_digest=sase_block_digest,
+                requires_cmdsub_gate=requires_cmdsub_gate,
+                bead_size=bead_size,
+                research_linker=research_linker,
             )
             self._hand_off(conn, obs, made.request.request_id, at)
             return made
@@ -496,6 +504,10 @@ class Ledger:
         mode: str = "direct",
         supersedes: str | None = None,
         fingerprint: str | None = None,
+        sase_block_digest: str | None = None,
+        requires_cmdsub_gate: bool = False,
+        bead_size: str | None = None,
+        research_linker: bool = False,
     ) -> Reservation:
         """Reserve an anchored task for an existing worker, without a launch debit.
 
@@ -530,6 +542,8 @@ class Ledger:
                     destination=destination,
                     visibility=visibility,
                     mode=mode,
+                    sase_block_digest=sase_block_digest,
+                    requires_cmdsub_gate=requires_cmdsub_gate,
                 ),
                 at=iso(now),
                 day=new_york_day(now),
@@ -539,6 +553,10 @@ class Ledger:
                 worker_agent=worker_agent,
                 worker_run=worker_run,
                 lead_agent=lead_agent,
+                sase_block_digest=sase_block_digest,
+                requires_cmdsub_gate=requires_cmdsub_gate,
+                bead_size=bead_size,
+                research_linker=research_linker,
             )
 
     def reserve_redo(
@@ -550,6 +568,11 @@ class Ledger:
         fingerprint: str,
         daily_cap: int,
         change_id: str,
+        sase_block_digest: str | None = None,
+        requires_cmdsub_gate: bool | None = None,
+        bead_size: str | None = None,
+        research_linker: bool | None = None,
+        mode: str | None = None,
     ) -> Reservation:
         """Reserve generation N+1 for a redo change request, idempotently.
 
@@ -584,8 +607,20 @@ class Ledger:
                 at=at,
                 day=day,
                 daily_cap=daily_cap,
-                mode=prior.mode,
+                mode=prior.mode if mode is None else mode,
                 redo_change_id=change_id,
+                sase_block_digest=sase_block_digest,
+                requires_cmdsub_gate=(
+                    prior.requires_cmdsub_gate
+                    if requires_cmdsub_gate is None
+                    else requires_cmdsub_gate
+                ),
+                bead_size=prior.bead_size if bead_size is None else bead_size,
+                research_linker=(
+                    prior.research_linker
+                    if research_linker is None
+                    else research_linker
+                ),
             )
 
     def _insert_request(
@@ -609,6 +644,10 @@ class Ledger:
         worker_agent: str | None = None,
         worker_run: str | None = None,
         lead_agent: str | None = None,
+        sase_block_digest: str | None = None,
+        requires_cmdsub_gate: bool = False,
+        bead_size: str | None = None,
+        research_linker: bool = False,
     ) -> Reservation:
         """Draw one identity inside the caller's transaction. Only launches pay."""
         if daily_cap is not None and self._budget_used(day) >= daily_cap:
@@ -632,8 +671,10 @@ class Ledger:
             "block_id, residence, intent_digest, project_key, project_name, "
             "visibility, fingerprint, budget_day, state, created_at, "
             "state_since, updated_at, redo_change_id, mode, claim_source, "
-            "worker_agent, worker_run, lead_agent) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "worker_agent, worker_run, lead_agent, sase_block_digest, "
+            "requires_cmdsub_gate, bead_size, research_linker) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, ?, ?, ?)",
             (
                 request_id,
                 digest12,
@@ -657,6 +698,10 @@ class Ledger:
                 worker_agent,
                 worker_run,
                 lead_agent,
+                sase_block_digest,
+                int(requires_cmdsub_gate),
+                bead_size,
+                int(research_linker),
             ),
         )
         if daily_cap is not None:

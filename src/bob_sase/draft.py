@@ -78,14 +78,11 @@ from bob_sase.sase_api import (
     DraftResult,
     SaseApiError,
 )
-from bob_sase.scan import recheck_destination
 from bob_sase.task_types import (
     BOB_TASK_TYPE,
     bob_task_fields,
-    mode_size,
     request_tag_mode,
 )
-from bob_sase.visibility import resolve_store_visibility
 
 if TYPE_CHECKING:
     from bob_sase.store import PreparedMirror, Uploader
@@ -742,7 +739,20 @@ def bead_draft(
         else WorkerSnapshot.of(line.snapshot)
     )
     mode = request.mode
-    use_linker = mode == "research" and research_linker
+    use_linker = mode == "research" and (
+        request.research_linker
+        if request.sase_block_digest is not None
+        else research_linker
+    )
+    block_text: str | None = None
+    if request.sase_block_digest is not None:
+        if (
+            not line.sase_block.is_present
+            or line.sase_block.revision != request.sase_block_digest
+            or line.sase_block.text is None
+        ):
+            raise ValueError("task sase block changed after request reservation")
+        block_text = line.sase_block.text
     return BeadDraft(
         title=snapshot.title,
         description=bead_description(
@@ -754,9 +764,15 @@ def bead_draft(
             generation=request.generation,
             mode=mode,
             research_linker=use_linker,
+            sase_block=block_text,
+            sase_block_digest=request.sase_block_digest,
         ),
-        size=mode_size(mode),
-        creation_reason=_creation_reason(mode),
+        size=request.effective_size,
+        creation_reason=(
+            "Bob #agent request (sase block)"
+            if request.sase_block_digest is not None
+            else _creation_reason(mode)
+        ),
         derives_from=derives_from,
     )
 
@@ -807,7 +823,20 @@ def bead_redo_draft(
         else WorkerSnapshot.of(line.snapshot)
     )
     mode = request.mode
-    use_linker = mode == "research" and research_linker
+    use_linker = mode == "research" and (
+        request.research_linker
+        if request.sase_block_digest is not None
+        else research_linker
+    )
+    block_text: str | None = None
+    if request.sase_block_digest is not None:
+        if (
+            not line.sase_block.is_present
+            or line.sase_block.revision != request.sase_block_digest
+            or line.sase_block.text is None
+        ):
+            raise ValueError("task sase block changed after request reservation")
+        block_text = line.sase_block.text
     return BeadDraft(
         title=snapshot.title,
         description=bead_redo_description(
@@ -823,9 +852,15 @@ def bead_redo_draft(
             generation=request.generation,
             mode=mode,
             research_linker=use_linker,
+            sase_block=block_text,
+            sase_block_digest=request.sase_block_digest,
         ),
-        size=mode_size(mode),
-        creation_reason=_creation_reason(mode),
+        size=request.effective_size,
+        creation_reason=(
+            "Bob #agent request (sase block)"
+            if request.sase_block_digest is not None
+            else _creation_reason(mode)
+        ),
         derives_from=prior_bead_id,
     )
 
@@ -847,6 +882,7 @@ class Drafter:
         config: BobSaseConfig,
         beads: Beads,
         image_uploader: object | None = None,
+        analyzer: Any | None = None,
     ) -> None:
         self.ledger = ledger
         self.bob = bob
@@ -854,6 +890,7 @@ class Drafter:
         self.config = config
         self.beads = beads
         self.image_uploader = image_uploader
+        self.analyzer = analyzer
         self.counts: Counter[str] = Counter()
 
     # ------------------------------------------------------------------ #
@@ -1060,6 +1097,19 @@ class Drafter:
             return None
         if match.fields.get("generation") != str(request.generation):
             return None
+        if match.fields.get("sase_block_digest") != request.sase_block_digest:
+            return None
+        if request.sase_block_digest is not None:
+            from bob_sase.models import sase_block_digest
+
+            block = match.fields.get("sase_block")
+            if (
+                not isinstance(block, str)
+                or sase_block_digest(block) != request.sase_block_digest
+            ):
+                return None
+        elif "sase_block" in match.fields or "sase_block_digest" in match.fields:
+            return None
         owner = self.ledger.request_for_bead(match.id)
         if owner is not None and owner.request_id != request.request_id:
             return None
@@ -1135,7 +1185,7 @@ class Drafter:
             expect=line.digest,
             project=request.destination.name,
             mode=request.mode,
-            size=mode_size(request.mode),
+            size=request.effective_size,
             visibility=request.visibility,
         )
 
@@ -1162,9 +1212,24 @@ class Drafter:
     def _reclaim(self, request: Request) -> bool:
         line = self.bob.request_for_task(request.anchor)
         if (
-            line.mode != request_tag_mode(request.mode)
+            line.mode
+            != (
+                "agent"
+                if request.sase_block_digest is not None
+                else request_tag_mode(request.mode)
+            )
             or line.intent_digest != request.intent_digest
+            or (
+                request.sase_block_digest is not None
+                and (
+                    not line.sase_block.is_present
+                    or line.sase_block.revision != request.sase_block_digest
+                )
+            )
+            or (request.sase_block_digest is None and not line.sase_block.is_absent)
         ):
+            return False
+        if self._drifted(request, line):
             return False
         result = self._bind(request, line)
         if result.changed:
@@ -1188,30 +1253,51 @@ class Drafter:
     def _drifted(self, request: Request, line: AgentRequest) -> bool:
         claimed = request.bead_id is not None and request.bead_id in line.link_stems
         if not claimed and (
-            line.mode != request_tag_mode(request.mode)
+            line.mode
+            != (
+                "agent"
+                if request.sase_block_digest is not None
+                else request_tag_mode(request.mode)
+            )
             or line.intent_digest != request.intent_digest
         ):
             return True
+        if request.sase_block_digest is not None:
+            if (
+                not line.sase_block.is_present
+                or line.sase_block.revision != request.sase_block_digest
+            ):
+                return True
+        elif not line.sase_block.is_absent:
+            return True
         projects = self.directory.projects()
-        refusals = recheck_destination(
+        from bob_sase.scan import classify
+
+        item = classify(
             line,
-            request.destination,
             projects=projects,
             config=self.config,
             visibility=self.directory.visibility,
             mode=request.mode,
             capabilities=getattr(self, "_mode_capabilities", None),
+            analyzer=self.analyzer,
         )
-        if refusals:
+        if item.refusals or item.route is None or item.store is None:
+            return True
+        if (
+            item.route.project.key != request.destination.key
+            or item.effective_mode != request.mode
+            or item.size != request.effective_size
+            or item.sase_block_digest != request.sase_block_digest
+            or item.requires_cmdsub_gate != request.requires_cmdsub_gate
+            or item.research_linker != request.research_linker
+        ):
             return True
         key = request.destination.key
         project = next((p for p in projects if p.key == key), None)
         if project is None:  # pragma: no cover - recheck refuses a lost route
             return True
-        store = resolve_store_visibility(
-            self.directory.visibility, project, request.mode
-        )
-        return store.visibility != request.visibility
+        return item.store.visibility != request.visibility
 
     def _hold(self, request: Request, reason: str) -> bool:
         """Hold a request in the ledger (only from a holdable state)."""
@@ -1244,6 +1330,7 @@ def run_draft(
     config: BobSaseConfig,
     beads: Beads,
     image_uploader: object | None = None,
+    analyzer: Any | None = None,
 ) -> dict[str, int]:
     """One draft pass; counts only."""
     drafter = Drafter(
@@ -1253,6 +1340,7 @@ def run_draft(
         config=config,
         beads=beads,
         image_uploader=image_uploader,
+        analyzer=analyzer,
     )
     return dict(drafter.draft_all())
 
@@ -1265,6 +1353,7 @@ def run_claim(
     config: BobSaseConfig,
     beads: Beads,
     image_uploader: object | None = None,
+    analyzer: Any | None = None,
 ) -> dict[str, int]:
     """One claim pass; raises :class:`NotWriterError` on bob's writer pin."""
     drafter = Drafter(
@@ -1274,6 +1363,7 @@ def run_claim(
         config=config,
         beads=beads,
         image_uploader=image_uploader,
+        analyzer=analyzer,
     )
     return dict(drafter.claim_all())
 
