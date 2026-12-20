@@ -578,8 +578,17 @@ def prepare_task_mirror(
     config: BobSaseConfig,
     image_uploader: Any = None,
     caller: Literal["host", "agent"] = "host",
+    authorized_visibility: str | None = None,
 ) -> tuple[TaskProjection, PreparedMirror, Uploader]:
-    """Export and validate the current snapshot without uploading bytes."""
+    """Export and validate the current snapshot without uploading bytes.
+
+    For agent claims, ``authorized_visibility`` is the mode visibility that
+    authorized the claim (the ``target.store.visibility`` from route and
+    privacy resolution, which includes the effective mode and SASE block
+    output stores). It is compared against the fresh ``beads`` store instead
+    of re-resolving a mode-wide visibility that would ignore the block's
+    stores and could observe a polluted resolver cache.
+    """
     from bob_sase.store import (
         MemoryUploader,
         StoreError,
@@ -609,10 +618,10 @@ def prepare_task_mirror(
     if caller == "agent":
         if store_visibility not in ("public", "private"):
             raise StoreError("store_unknown", "destination visibility is unknown")
-        vis_fn = getattr(directory, "visibility", None)
-        if callable(vis_fn):
-            mode_visibility = str(getattr(vis_fn(project), "visibility", "unknown"))
-            if mode_visibility == "private" and store_visibility == "public":
+        if authorized_visibility is not None:
+            if authorized_visibility not in ("public", "private"):
+                raise StoreError("store_unknown", "destination visibility is unknown")
+            if authorized_visibility == "private" and store_visibility == "public":
                 raise StoreError(
                     "destination_changed",
                     "destination visibility changed",

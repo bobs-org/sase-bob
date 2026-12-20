@@ -187,6 +187,11 @@ class BeadRecord:
     initial_note: str = ""
     #: The stored attachment roster, for retry-recovery comparison.
     attachments: tuple[StoredAttachment, ...] = ()
+    #: The initial note's own attachment descriptors, for publish-offer
+    #: identity. The full roster folds every note; this preserves which
+    #: attachments the generated note created so later additions, unrelated
+    #: notes, replacements, or published entries never become offers.
+    initial_attachments: tuple[StoredAttachment, ...] = ()
 
     @property
     def is_closed(self) -> bool:
@@ -226,6 +231,7 @@ class BeadRecord:
             assignee=_optional_text(getattr(issue, "assignee", None)),
             initial_note=_initial_note_text(issue),
             attachments=_stored_attachments(issue),
+            initial_attachments=_initial_attachments(issue),
         )
 
 
@@ -241,30 +247,51 @@ def _initial_note_text(issue: Any) -> str:
     return str(getattr(first, "body", "") or "")
 
 
+def _attachment_record(attachment: Any) -> StoredAttachment | None:
+    """One attachment as a comparable record, or None when unusable."""
+    name = str(getattr(attachment, "name", "") or "")
+    sha256 = str(getattr(attachment, "sha256", "") or "")
+    if not name or not sha256:
+        return None
+    try:
+        size = int(getattr(attachment, "size_bytes", 0) or 0)
+    except (TypeError, ValueError):
+        size = 0
+    visibility = getattr(attachment, "visibility", None)
+    visibility = getattr(visibility, "value", visibility)
+    return StoredAttachment(
+        name=name,
+        sha256=sha256,
+        size_bytes=size,
+        visibility=str(visibility or "private"),
+        mime_type=str(getattr(attachment, "mime_type", "") or ""),
+    )
+
+
+def _initial_attachments(issue: Any) -> tuple[StoredAttachment, ...]:
+    """The first note's own attachment descriptors, for publish-offer identity."""
+    notes = getattr(issue, "notes", ()) or ()
+    if not notes:
+        return ()
+    found: list[StoredAttachment] = []
+    for attachment in getattr(notes[0], "attachments", ()) or ():
+        record = _attachment_record(attachment)
+        if record is not None:
+            found.append(record)
+    by_name: dict[str, StoredAttachment] = {}
+    for item in found:
+        by_name[item.name] = item
+    return tuple(by_name[name] for name in sorted(by_name))
+
+
 def _stored_attachments(issue: Any) -> tuple[StoredAttachment, ...]:
     """The bead's current attachment roster as comparable records."""
     found: list[StoredAttachment] = []
     for note in getattr(issue, "notes", ()) or ():
         for attachment in getattr(note, "attachments", ()) or ():
-            name = str(getattr(attachment, "name", "") or "")
-            sha256 = str(getattr(attachment, "sha256", "") or "")
-            if not name or not sha256:
-                continue
-            try:
-                size = int(getattr(attachment, "size_bytes", 0) or 0)
-            except (TypeError, ValueError):
-                size = 0
-            visibility = getattr(attachment, "visibility", None)
-            visibility = getattr(visibility, "value", visibility)
-            found.append(
-                StoredAttachment(
-                    name=name,
-                    sha256=sha256,
-                    size_bytes=size,
-                    visibility=str(visibility or "private"),
-                    mime_type=str(getattr(attachment, "mime_type", "") or ""),
-                )
-            )
+            record = _attachment_record(attachment)
+            if record is not None:
+                found.append(record)
     # The latest note wins per name, matching the shared roster helper.
     by_name: dict[str, StoredAttachment] = {}
     for item in found:

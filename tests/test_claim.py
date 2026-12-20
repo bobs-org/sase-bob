@@ -1448,6 +1448,7 @@ def test_two_images_second_verify_failure_then_retry_attaches_both(
     assert h.beads.creates() == 0
     assert h.vault.claims == {}
     assert ledger_path(h.env).exists()
+    assert "bead_id" not in h.read_meta()
 
     uploader.fail_verify_names.clear()
     retry = h.claim("bob.md#^two1", image_uploader=uploader)
@@ -1687,3 +1688,324 @@ def test_derived_stores_drive_claim_exposure(h: ClaimHarness) -> None:
     assert res.reason == "public_store"
     assert ("beads", "research", "agents") in seen
     h.assert_zero_mutations()
+
+
+def test_private_authorization_with_public_beads_refuses_in_all_modes(
+    h: ClaimHarness,
+) -> None:
+    """Private explicit stores plus public beads refuses without mutation.
+
+    Covers plan mode, an explicit ``("beads", "agents")`` block, and ordinary
+    direct mode. The authorized private scope must never admit a public bead
+    store, even though only the beads sidecar probes public. Keeps the SASE
+    block opaque in the quoted task.
+    """
+
+    from bob_sase.sase_api import FakeSaseBlockAnalyzer, SaseBlockAnalysisFacts
+    from bob_sase.store import MemoryUploader
+    from fakes.fake_vault import present_block
+
+    block_text = "+bob-cli\n"
+    block_facts = SaseBlockAnalysisFacts(output_stores=("beads", "agents"))
+    analyzer = FakeSaseBlockAnalyzer(results={block_text: block_facts})
+
+    for idx, (label, mode, use_block) in enumerate(
+        [
+            ("plan", "plan", False),
+            ("explicit-block", "auto", True),
+            ("direct", "auto", False),
+        ]
+    ):
+        root = h.root / f"iso-{idx}"
+        root.mkdir(parents=True, exist_ok=True)
+
+        iso = ClaimHarness(root, Clock())
+        iso.block["public_ok"] = []
+        iso.directory.stores["bob-cli"] = PRIVATE
+        # Fresh beads probes report public; mode-wide stays private.
+        iso.directory.beads_store = lambda _project: PUBLIC  # type: ignore[method-assign]
+        task = _image_task(f"Shot {label}", f"iso{idx}", "img/a.png")
+        if use_block:
+            from fakes.fake_vault import tagged
+
+            task = tagged(
+                f"Shot {label}",
+                block_id=f"iso{idx}",
+                sase_block=present_block(block_text),
+            )
+            task.images = ["img/a.png"]
+        iso.vault.add("bob.md", task)
+        uploader = MemoryUploader()
+        res = iso.claim(
+            f"bob.md#^iso{idx}",
+            mode=mode,
+            image_uploader=uploader,
+            analyzer=analyzer if use_block else None,
+        )
+        assert res.status == "refused", label
+        assert res.reason == "destination_changed", label
+        assert iso.beads.creates() == 0, label
+        assert uploader.uploads == 0, label
+        assert iso.vault.claims == {}, label
+        assert not ledger_path(iso.env).exists(), label
+        assert "bead_id" not in iso.read_meta(), label
+        # SASE block text never reaches the quoted task on refusal.
+        if use_block:
+            assert block_text.strip() not in (res.message or ""), label
+
+
+def test_private_reservation_retry_with_public_scope_refuses_then_recovers(
+    h: ClaimHarness,
+) -> None:
+    """A private reservation never adopts public beads; private recovery works."""
+
+    from bob_sase.store import MemoryUploader
+
+    uploader = MemoryUploader()
+    h.directory.beads_store = lambda _project: PRIVATE  # type: ignore[method-assign]
+    h.vault.add("bob.md", _image_task("Crash then flip", "cr2", "img/a.png"))
+    h.beads.crash_after_create = True
+    with pytest.raises(SaseApiError):
+        h.claim("bob.md#^cr2", image_uploader=uploader)
+    assert len(h.beads.all()) == 1
+    assert uploader.uploads == 1
+
+    # Retry with mode and beads public plus public_ok must still refuse.
+    h.block["public_ok"] = ["bob-cli"]
+    h.directory.stores["bob-cli"] = PUBLIC
+    h.directory.beads_store = lambda _project: PUBLIC  # type: ignore[method-assign]
+    res = h.claim("bob.md#^cr2", image_uploader=uploader)
+    assert res.status == "refused" and res.reason == "destination_changed"
+    assert res.visibility == "private"
+    assert h.vault.claims == {}
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        req = ledger.current_request("bob.md#^cr2")
+        assert req is not None and req.state is S.RESERVED
+        assert req.bead_id is None
+        assert req.visibility == "private"
+    # No adoption and no further upload on the refused retry.
+    assert uploader.uploads == 1
+    assert len(h.beads.all()) == 1
+
+    # Private stores return: idempotent recovery attaches once without re-upload.
+    h.block["public_ok"] = []
+    h.directory.stores["bob-cli"] = PRIVATE
+    h.directory.beads_store = lambda _project: PRIVATE  # type: ignore[method-assign]
+    retry = h.claim("bob.md#^cr2", image_uploader=uploader)
+    assert retry.status == "attached"
+    assert retry.visibility == "private"
+    assert uploader.uploads == 1
+    assert len(h.beads.all()) == 1
+
+
+def test_text_only_replay_with_later_private_file_offers_nothing(
+    h: ClaimHarness,
+) -> None:
+    """A later private file on a text-only bead never becomes a publish offer."""
+
+    from bob_sase.store import MemoryUploader
+
+    h.block["public_ok"] = ["bob-cli"]
+    h.directory.stores["bob-cli"] = PUBLIC
+    h.vault.add("bob.md", tagged("Text only", block_id="txt9"))
+    res = h.claim("bob.md#^txt9", image_uploader=MemoryUploader())
+    assert res.status == "attached"
+    assert "/sase_gate" not in (res.delivery_instructions or "")
+
+    bead = h.beads.get("bob-cli-1")
+    bead.attachments.append(
+        {
+            "name": "later-report.txt",
+            "sha256": "a" * 64,
+            "size_bytes": 12,
+            "visibility": "private",
+            "mime_type": "text/plain",
+        }
+    )
+    replay = h.claim("bob.md#^txt9", image_uploader=MemoryUploader())
+    assert replay.status == "already_attached"
+    assert "/sase_gate" not in (replay.delivery_instructions or "")
+    assert "later-report" not in (replay.delivery_instructions or "")
+
+
+def test_image_replay_ignores_unrelated_replaced_and_published(
+    h: ClaimHarness,
+) -> None:
+    """Only the mirrored image with an intact private digest stays offerable."""
+
+    from bob_sase.store import MemoryUploader
+
+    h.block["public_ok"] = ["bob-cli"]
+    h.directory.stores["bob-cli"] = PUBLIC
+    h.vault.add("bob.md", _image_task("Shot", "img9", "img/a.png"))
+    uploader = MemoryUploader()
+    res = h.claim("bob.md#^img9", image_uploader=uploader)
+    assert res.status == "attached"
+    assert "sase bead attachment publish bob-cli-1 image-1.png --yes" in (
+        res.delivery_instructions or ""
+    )
+
+    # Unrelated PNGs and prose names never join the offer.
+    bead = h.beads.get("bob-cli-1")
+    bead.attachments.append(
+        {
+            "name": "unrelated.png",
+            "sha256": "b" * 64,
+            "size_bytes": 9,
+            "visibility": "private",
+            "mime_type": "image/png",
+        }
+    )
+    replay = h.claim("bob.md#^img9", image_uploader=uploader)
+    assert replay.status == "already_attached"
+    instructions = replay.delivery_instructions or ""
+    assert "image-1.png" in instructions
+    assert "unrelated.png" not in instructions
+
+    # A replaced digest stops the offer.
+    bead.attachments = [
+        dict(item, sha256="c" * 64) if item["name"] == "image-1.png" else item
+        for item in bead.attachments
+    ]
+    replaced = h.claim("bob.md#^img9", image_uploader=uploader)
+    assert replaced.status == "already_attached"
+    assert "/sase_gate" not in (replaced.delivery_instructions or "")
+
+    # Restore the digest from the initial descriptor.
+    initial_sha = next(
+        item["sha256"]
+        for item in bead.initial_attachments or []
+        if item["name"] == "image-1.png"
+    )
+    bead.attachments = [
+        dict(item, sha256=initial_sha) if item["name"] == "image-1.png" else item
+        for item in bead.attachments
+    ]
+    restored = h.claim("bob.md#^img9", image_uploader=uploader)
+    assert "image-1.png" in (restored.delivery_instructions or "")
+    bead.attachments = [
+        dict(item, visibility="public") if item["name"] == "image-1.png" else item
+        for item in bead.attachments
+    ]
+    published = h.claim("bob.md#^img9", image_uploader=uploader)
+    assert published.status == "already_attached"
+    assert "/sase_gate" not in (published.delivery_instructions or "")
+
+
+def test_sase_directory_cache_pollution_still_refuses_private_claim(
+    h: ClaimHarness, tmp_path: Path
+) -> None:
+    """Real resolver cache plus fresh public beads refuses a private claim.
+
+    Gives the project beads, agents and plans sidecars. Stubs only ``_lookup``
+    to report private except for fresh probes of the beads slug, which report
+    public. A fresh probe used to pollute the cached mode-wide answer and admit
+    a public bead; the authorized private scope must refuse instead.
+    """
+
+    from bob_sase.intake import SaseDirectory
+    from bob_sase.sase_api import FakeSaseBlockAnalyzer, SaseBlockAnalysisFacts
+    from bob_sase.sase_client import SaseProject, SaseRepo
+    from bob_sase.store import MemoryUploader
+    from bob_sase.visibility import VisibilityResolver
+
+    project = SaseProject(key=BOB_CLI, name="bob-cli", aliases=(), raw={})
+    repos = [
+        SaseRepo(
+            project="bob-cli",
+            project_key=BOB_CLI,
+            name="bob-cli",
+            kind="primary",
+            remote_url="https://github.com/testowner/test-primary",
+            raw={},
+        ),
+        SaseRepo(
+            project="bob-cli",
+            project_key=BOB_CLI,
+            name="beads",
+            kind="sidecar",
+            remote_url="https://github.com/testowner/test-beads",
+            raw={},
+        ),
+        SaseRepo(
+            project="bob-cli",
+            project_key=BOB_CLI,
+            name="agents",
+            kind="sidecar",
+            remote_url="https://github.com/testowner/test-agents",
+            raw={},
+        ),
+        SaseRepo(
+            project="bob-cli",
+            project_key=BOB_CLI,
+            name="plans",
+            kind="sidecar",
+            remote_url="https://github.com/testowner/test-plans",
+            raw={},
+        ),
+    ]
+    resolver = VisibilityResolver(repos, env={}, gh_bin="nonexistent-gh")
+
+    def fake_lookup(slug: str, *, fresh: bool = False):  # type: ignore[no-untyped-def]
+        from bob_sase.visibility import StoreVisibility
+
+        if fresh and slug == "testowner/test-beads":
+            return StoreVisibility(slug, "public", "gh")
+        return StoreVisibility(slug, "private", "gh")
+
+    resolver._lookup = fake_lookup  # type: ignore[method-assign]
+
+    def load_projects():  # type: ignore[no-untyped-def]
+        return [project]
+
+    def load_visibility():  # type: ignore[no-untyped-def]
+        return resolver
+
+    # Explicit block selecting private (beads, agents) with public beads fresh.
+    block_text = "+bob-cli\n"
+    analyzer = FakeSaseBlockAnalyzer(
+        results={block_text: SaseBlockAnalysisFacts(output_stores=("beads", "agents"))}
+    )
+    iso_root = tmp_path / "sase-dir-iso"
+    iso_root.mkdir(parents=True, exist_ok=True)
+    iso = ClaimHarness(iso_root, Clock())
+    iso.block["public_ok"] = []
+    iso.directory = SaseDirectory(load_projects, load_visibility)  # type: ignore[assignment]
+    task = tagged("Shot", block_id="sd1", sase_block=present_block(block_text))
+    task.images = ["img/a.png"]
+    iso.vault.add("bob.md", task)
+    uploader = MemoryUploader()
+    res = iso.claim("bob.md#^sd1", image_uploader=uploader, analyzer=analyzer)
+    assert res.status == "refused" and res.reason == "destination_changed"
+    assert iso.beads.creates() == 0
+    assert uploader.uploads == 0
+    assert iso.vault.claims == {}
+    assert not ledger_path(iso.env).exists()
+
+
+def test_research_swarm_only_worker_sees_publish_offer(h: ClaimHarness) -> None:
+    """The assigned .final worker gets the gate; the .linker does not."""
+
+    from bob_sase.store import MemoryUploader
+
+    h.block["public_ok"] = ["bob-cli"]
+    h.directory.stores["bob-cli"] = PUBLIC
+    h.vault.add("bob.md", _image_task("Research shot", "rs1", "img/a.png"))
+    uploader = MemoryUploader()
+    h.setup_swarm(clan="research.s7", agent="research.s7.cdx")
+    cdx_res = h.claim("bob.md#^rs1", source="macro", image_uploader=uploader)
+    assert cdx_res.status == "attached"
+    # The .cdx claimer is not the owning worker, so no gate.
+    assert "/sase_gate" not in (cdx_res.delivery_instructions or "")
+
+    h.setup_swarm(clan="research.s7", agent="research.s7.final")
+    final_res = h.claim("bob.md#^rs1", source="skill", image_uploader=uploader)
+    assert final_res.status == "already_attached"
+    assert "sase bead attachment publish" in (final_res.delivery_instructions or "")
+
+    h.setup_swarm(clan="research.s7", agent="research.s7.linker")
+    linker_res = h.claim("bob.md#^rs1", source="macro", image_uploader=uploader)
+    assert linker_res.status == "already_attached"
+    assert "/sase_gate" not in (linker_res.delivery_instructions or "")
+    # Linker delivery still arrives without the publish gate.
+    assert linker_res.delivery_instructions is not None

@@ -50,6 +50,9 @@ class StoredBead:
     links: list[tuple[str, str, str]] = field(default_factory=list)
     initial_note: str = ""
     attachments: list[dict[str, Any]] = field(default_factory=list)
+    #: The generated note's own descriptors at creation; later additions,
+    #: replacements, or published entries only change ``attachments``.
+    initial_attachments: list[dict[str, Any]] | None = None
 
     close_reason: str = ""
     resolution: str = ""
@@ -61,16 +64,26 @@ class StoredBead:
     def record(self) -> BeadRecord:
         from bob_sase.sase_api import StoredAttachment
 
-        stored = tuple(
-            StoredAttachment(
-                name=str(item.get("name", "")),
-                sha256=str(item.get("sha256", "")),
-                size_bytes=int(item.get("size_bytes", item.get("size", 0)) or 0),
-                visibility=str(item.get("visibility", "private")),
-                mime_type=str(item.get("mime_type", "")),
+        def _to_records(
+            items: list[dict[str, Any]],
+        ) -> tuple[StoredAttachment, ...]:
+            return tuple(
+                StoredAttachment(
+                    name=str(item.get("name", "")),
+                    sha256=str(item.get("sha256", "")),
+                    size_bytes=int(item.get("size_bytes", item.get("size", 0)) or 0),
+                    visibility=str(item.get("visibility", "private")),
+                    mime_type=str(item.get("mime_type", "")),
+                )
+                for item in items
+                if str(item.get("name", "")) and str(item.get("sha256", ""))
             )
-            for item in self.attachments
-            if str(item.get("name", "")) and str(item.get("sha256", ""))
+
+        stored = _to_records(self.attachments)
+        initial_source = (
+            self.initial_attachments
+            if self.initial_attachments is not None
+            else self.attachments
         )
         return BeadRecord(
             id=self.id,
@@ -86,6 +99,7 @@ class StoredBead:
             assignee=self.assignee,
             initial_note=self.initial_note,
             attachments=stored,
+            initial_attachments=_to_records(list(initial_source)),
         )
 
     def evaluator_dict(self) -> dict[str, Any]:
@@ -158,6 +172,7 @@ class FakeBeads:
             ),
             initial_note=draft.initial_note or "",
             attachments=[dict(item) for item in draft.attachments],
+            initial_attachments=[dict(item) for item in draft.attachments],
         )
         store.append(bead)
         if self.crash_after_create:

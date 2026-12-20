@@ -1335,6 +1335,7 @@ def _prepare_claim_mirror(
             config=config,
             image_uploader=image_uploader,
             caller="agent",
+            authorized_visibility=target.store.visibility,
         )
     except BobImageUnavailableError:
         return ClaimResult(
@@ -1411,7 +1412,7 @@ def _draft_or_recover_claim_bead(
             request_id=req.request_id,
             mode=req.mode,
             project=target.route.project.name,
-            visibility=target.store.visibility,
+            visibility=req.visibility,
             worker_agent=target.worker_agent,
             lead_agent=caller.lead_agent,
         )
@@ -1430,11 +1431,30 @@ def _draft_or_recover_claim_bead(
     try:
         matches = preflight_lookup(beads, req.destination.key, req.external_ref)
         if prepared.wires:
-            actual = beads_store_fresh(directory, target.route.project)
+            fresh_project = next(
+                (
+                    item
+                    for item in directory.projects()
+                    if item.key == req.destination.key
+                ),
+                target.route.project,
+            )
+            actual = beads_store_fresh(directory, fresh_project)
             actual_vis = getattr(actual, "visibility", "unknown")
             if actual_vis not in ("public", "private"):
                 raise StoreError("store_unknown", "destination visibility is unknown")
             if actual_vis != prepared.store_visibility:
+                raise StoreError(
+                    "destination_changed",
+                    "destination visibility changed",
+                    transient=True,
+                )
+            # A private reservation must never adopt or advance onto public
+            # beads, even when the new invocation resolves public with
+            # public_ok. The fresh beads store is authoritative; a private
+            # saved scope with public beads refuses. The inverse (public mode
+            # with private beads from another output) stays valid.
+            if req.visibility == "private" and actual_vis == "public":
                 raise StoreError(
                     "destination_changed",
                     "destination visibility changed",
@@ -1449,7 +1469,7 @@ def _draft_or_recover_claim_bead(
                     request_id=req.request_id,
                     mode=req.mode,
                     project=target.route.project.name,
-                    visibility=target.store.visibility,
+                    visibility=req.visibility,
                     worker_agent=target.worker_agent,
                     lead_agent=caller.lead_agent,
                 )
@@ -1652,7 +1672,7 @@ def _drive_attach_pipeline(
         request_id=req.request_id,
         mode=req.mode,
         project=target.route.project.name,
-        visibility=target.store.visibility,
+        visibility=req.visibility,
         note_stem=req.bead_id,
         worker_agent=target.worker_agent,
         lead_agent=caller.lead_agent,
@@ -1671,6 +1691,8 @@ def _drive_attach_pipeline(
                 beads=beads,
                 config=config,
                 is_owner=target.caller_owns_bead,
+                caller_agent=caller.facts.agent,
+                worker_agent=target.worker_agent,
             ),
         ),
         locator=req.anchor,
@@ -1737,7 +1759,7 @@ def _replay_launched(
         request_id=req.request_id,
         mode=req.mode,
         project=target.route.project.name,
-        visibility=target.store.visibility,
+        visibility=req.visibility,
         note_stem=req.bead_id,
         worker_agent=target.worker_agent,
         lead_agent=caller.lead_agent,
@@ -1756,6 +1778,8 @@ def _replay_launched(
                 beads=beads,
                 config=config,
                 is_owner=target.caller_owns_bead,
+                caller_agent=caller.facts.agent,
+                worker_agent=target.worker_agent,
             ),
         ),
         locator=req.anchor,
@@ -1787,6 +1811,29 @@ def _prior_bead_for_generation(ledger: Ledger, req: Request) -> str | None:
     return None
 
 
+_GENERATED_IMAGE_RE: Final = re.compile(
+    r"^image-(\d+)\.(png|jpg|gif|webp|bmp|tiff|heic|heif|avif)$"
+)
+_ATTACHMENT_TOKEN_RE: Final = re.compile(r"@attachment:([^\s]+)")
+
+
+def _generated_image_names(initial_note: str) -> tuple[str, ...]:
+    """Generated ``image-N.<ext>`` names quoted in the stored initial note.
+
+    Only the ``@attachment:`` tokens from ``draft._initial_bead_note`` with
+    canonical extensions qualify. Arbitrary note prose, later additions, and
+    unrelated filenames never become publish commands.
+    """
+    seen: list[str] = []
+    for match in _ATTACHMENT_TOKEN_RE.finditer(initial_note or ""):
+        name = match.group(1).strip().strip(",;")
+        if not name or name in seen:
+            continue
+        if _GENERATED_IMAGE_RE.match(name):
+            seen.append(name)
+    return tuple(seen)
+
+
 def _publishable_private_attachment_names(
     *,
     bead_id: str,
@@ -1796,22 +1843,42 @@ def _publishable_private_attachment_names(
     beads: Beads,
     config: BobSaseConfig,
     is_owner: bool,
+    caller_agent: str | None = None,
+    worker_agent: str | None = None,
 ) -> tuple[str, ...]:
-    """Private image names on a public ``public_ok`` bead store, else empty.
+    """Private mirrored image names on a public ``public_ok`` bead store.
 
-    Replay reads the stored roster and never reuploads. Claim never publishes.
+    Only the actual owning worker sees an offer, only for the task images the
+    claim mirrored (the generated initial note and its descriptors), and only
+    while the request's destination beads store is public with owner
+    authorization. Replay reads stored evidence without reupload; claim never
+    publishes. Suppress offers on any uncertainty.
     """
     if not is_owner:
+        return ()
+    if (
+        caller_agent is not None
+        and worker_agent is not None
+        and caller_agent != worker_agent
+    ):
         return ()
     from bob_sase.store import beads_store_fresh, owner_authorizes_public
 
     try:
-        store = beads_store_fresh(directory, project)
+        projects = directory.projects()
+    except Exception:
+        return ()
+    fresh_project = next(
+        (item for item in projects if getattr(item, "key", None) == destination_key),
+        project,
+    )
+    try:
+        store = beads_store_fresh(directory, fresh_project)
     except Exception:
         return ()
     if str(getattr(store, "visibility", "unknown")) != "public":
         return ()
-    if not owner_authorizes_public(config, project):
+    if not owner_authorizes_public(config, fresh_project):
         return ()
     try:
         record = beads.bead(destination_key, bead_id)
@@ -1819,11 +1886,28 @@ def _publishable_private_attachment_names(
         return ()
     if record is None:
         return ()
-    return tuple(
-        item.name
-        for item in record.attachments
-        if item.visibility == "private" and item.name
-    )
+    initial_note = getattr(record, "initial_note", "") or ""
+    names = _generated_image_names(initial_note)
+    if not names:
+        return ()
+    initial_by_name = {
+        item.name: item for item in getattr(record, "initial_attachments", ()) or ()
+    }
+    current_by_name = {item.name: item for item in record.attachments}
+    qualified: list[str] = []
+    for name in names:
+        initial = initial_by_name.get(name)
+        current = current_by_name.get(name)
+        if initial is None or current is None:
+            continue
+        if initial.sha256 != current.sha256:
+            continue
+        if initial.visibility != "private":
+            continue
+        if current.visibility != "private":
+            continue
+        qualified.append(name)
+    return tuple(qualified)
 
 
 def _image_publish_instruction_lines(bead_id: str, names: Sequence[str]) -> list[str]:
