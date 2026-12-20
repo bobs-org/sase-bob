@@ -107,6 +107,8 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "GIT_COMMITTER_NAME": "sase-bob e2e",
         "GIT_COMMITTER_EMAIL": "e2e@example.invalid",
     }
+    if mode == "mirror_proofs":
+        env["E2E_MIRROR_SECRET"] = source_env["E2E_MIRROR_SECRET"]
     scenario = source_env.get("E2E_AUTHORITY_SCENARIO", "").strip()
     if scenario:
         env["E2E_AUTHORITY_SCENARIO"] = scenario

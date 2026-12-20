@@ -62,6 +62,8 @@ SENTINEL_SIBLING: Final = "ZX9Q_SIBLING_TASK_PRIV"
 SENTINEL_LINKED: Final = "ZX9Q_LinkedPrivate"
 SENTINEL_ANCESTOR: Final = "ZX9Q_AncestorPrivate"
 SENTINEL_EMBEDDED: Final = "zx9q.example.invalid"
+VETTED_URL: Final = f"https://{SENTINEL_EMBEDDED}/n"
+TASK_HEADER: Final = f"Task: {NOTE}#^{BLOCK} · in garden-lab ‹ {SENTINEL_ANCESTOR}"  # noqa: RUF001
 SENTINELS: Final = (
     SENTINEL_NOTE,
     SENTINEL_CHILD,
@@ -195,6 +197,7 @@ class Suite:
             "daily_cap": 12,
         }
         self.public_ok: list[str] = [PROJECT_NAME]
+        self.private_sources: list[str] = []
         self.env: dict[str, str] = {}
         self._faults: dict[str, str] = {}
 
@@ -298,7 +301,7 @@ class Suite:
             block_bit = f" ^{block}" if block else ""
             tasks.append(
                 f"- [ ] #task {title} [[{SENTINEL_LINKED}|secret]] #agent{block_bit}\n"
-                f"  - {SENTINEL_NOTE} see https://{SENTINEL_EMBEDDED}/n\n"
+                f"  - {SENTINEL_NOTE} see {VETTED_URL}\n"
                 "  - [x] Check pot sizes\n"
                 "  - [ ] #task Inspect seedlings ^seedlings\n"
                 f"    - {SENTINEL_CHILD}\n"
@@ -394,6 +397,7 @@ class Suite:
                 "bob_bin": str(self.bob_bin),
                 "dispatch_ok": [PROJECT_NAME],
                 "public_ok": list(self.public_ok),
+                "private_sources": list(self.private_sources),
                 "dispatch": dict(self.dispatch),
             },
             source="e2e",

@@ -1265,7 +1265,7 @@ def test_claim_image_refusals_leave_zero_mutations(h: ClaimHarness) -> None:
     h.vault.add("bob.md", t1)
     h.vault.image_export = False
     cap_res = h.claim("bob.md#^ic1", image_uploader=MemoryUploader())
-    assert cap_res.status == "refused" and cap_res.reason == "image_capability"
+    assert cap_res.status == "refused" and cap_res.reason == "attachment_capability"
     assert h.beads.creates() == 0
     assert not ledger_path(h.env).exists()
 
@@ -1328,7 +1328,7 @@ class _FlipStore:
 
 
 @pytest.mark.parametrize("source", ["cli", "skill", "macro"])
-def test_public_ok_claim_attaches_private_images_and_offers_publish_gate(
+def test_public_ok_claim_attaches_public_images_without_publish_gate(
     h: ClaimHarness, source: str
 ) -> None:
     from bob_sase.store import MemoryUploader
@@ -1348,21 +1348,18 @@ def test_public_ok_claim_attaches_private_images_and_offers_publish_gate(
     assert res.visibility == "public"
     assert uploader.uploads == 1
     bead = h.beads.get("bob-cli-1")
-    assert bead.attachments[0]["visibility"] == "private"
+    assert len(bead.attachments) == 1
+    assert bead.attachments[0]["visibility"] == "public"
     assert bead.attachments[0]["name"] == "image-1.png"
-    instructions = res.delivery_instructions or ""
-    assert "/sase_gate" in instructions
-    assert "sase bead attachment publish bob-cli-1 image-1.png --yes" in instructions
+    assert uploader.verify(bead.attachments[0])
 
     replay = h.claim("bob.md#^pub1", source=source, image_uploader=uploader)
     assert replay.status == "already_attached"
     assert uploader.uploads == 1
-    replay_instructions = replay.delivery_instructions or ""
-    assert "/sase_gate" in replay_instructions
-    assert (
-        "sase bead attachment publish bob-cli-1 image-1.png --yes"
-        in replay_instructions
-    )
+    for result in (res, replay):
+        assert result.delivery_instructions
+        assert "/sase_gate" not in result.delivery_instructions
+        assert "attachment publish" not in result.delivery_instructions
 
 
 def test_public_mode_private_beads_attaches_without_publish_reminder(
@@ -1389,14 +1386,25 @@ def test_claim_without_injected_uploader_uses_agent_uploader(
     from bob_sase import sase_api
     from bob_sase.store import MemoryUploader
 
-    monkeypatch.setattr(sase_api, "agent_task_image_import_available", lambda: True)
+    monkeypatch.setattr(
+        sase_api, "agent_task_attachment_import_available", lambda: True
+    )
 
     def fail_host(*_args: object, **_kwargs: object) -> object:
         raise AssertionError("claim must not call host_uploader_for")
 
     monkeypatch.setattr("bob_sase.store.host_uploader_for", fail_host)
     uploader = MemoryUploader()
-    monkeypatch.setattr("bob_sase.store.agent_uploader_for", lambda _project: uploader)
+
+    def agent(
+        project: SaseProject, visibility: str, config: BobSaseConfig
+    ) -> MemoryUploader:
+        assert project.key == BOB_CLI
+        assert visibility == "private"
+        assert config == h.config
+        return uploader
+
+    monkeypatch.setattr("bob_sase.store.agent_uploader_for", agent)
     h.vault.add("bob.md", _image_task("Agent path", "ag1", "img/a.png"))
     res = h.claim("bob.md#^ag1")
     assert res.status == "attached" and res.bead_id == "bob-cli-1"
@@ -1404,12 +1412,14 @@ def test_claim_without_injected_uploader_uses_agent_uploader(
     assert h.beads.get("bob-cli-1").attachments[0]["visibility"] == "private"
 
 
-def test_missing_sase_agent_import_is_image_capability_with_sase_hint(
+def test_missing_sase_agent_import_is_attachment_capability_with_sase_hint(
     h: ClaimHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from bob_sase import sase_api
 
-    monkeypatch.setattr(sase_api, "agent_task_image_import_available", lambda: False)
+    monkeypatch.setattr(
+        sase_api, "agent_task_attachment_import_available", lambda: False
+    )
 
     def fail_host(*_args: object, **_kwargs: object) -> object:
         raise AssertionError("missing sase support must not call host_uploader_for")
@@ -1421,9 +1431,9 @@ def test_missing_sase_agent_import_is_image_capability_with_sase_hint(
     monkeypatch.setattr("bob_sase.store.agent_uploader_for", fail_agent)
     h.vault.add("bob.md", _image_task("Needs sase import", "cap1", "img/a.png"))
     res = h.claim("bob.md#^cap1")
-    assert res.status == "refused" and res.reason == "image_capability"
-    assert res.message == "this sase cannot import task images for agents"
-    assert res.hint == "update sase so agent task-image import is available"
+    assert res.status == "refused" and res.reason == "attachment_capability"
+    assert res.message == "this sase cannot import task attachments"
+    assert res.hint == "update sase so agent task-attachment import is available"
     assert h.beads.creates() == 0
     assert not ledger_path(h.env).exists()
     assert h.vault.claims == {}
@@ -1831,7 +1841,7 @@ def test_text_only_replay_with_later_private_file_offers_nothing(
 def test_image_replay_ignores_unrelated_replaced_and_published(
     h: ClaimHarness,
 ) -> None:
-    """Only the mirrored image with an intact private digest stays offerable."""
+    """Replaying a claim never publishes, replaces or offers later attachments."""
 
     from bob_sase.store import MemoryUploader
 
@@ -1841,9 +1851,8 @@ def test_image_replay_ignores_unrelated_replaced_and_published(
     uploader = MemoryUploader()
     res = h.claim("bob.md#^img9", image_uploader=uploader)
     assert res.status == "attached"
-    assert "sase bead attachment publish bob-cli-1 image-1.png --yes" in (
-        res.delivery_instructions or ""
-    )
+    assert "attachment publish" not in (res.delivery_instructions or "")
+    assert h.beads.get("bob-cli-1").attachments[0]["visibility"] == "public"
 
     # Unrelated PNGs and prose names never join the offer.
     bead = h.beads.get("bob-cli-1")
@@ -1859,17 +1868,17 @@ def test_image_replay_ignores_unrelated_replaced_and_published(
     replay = h.claim("bob.md#^img9", image_uploader=uploader)
     assert replay.status == "already_attached"
     instructions = replay.delivery_instructions or ""
-    assert "image-1.png" in instructions
+    assert "image-1.png" not in instructions
     assert "unrelated.png" not in instructions
 
-    # A replaced digest stops the offer.
+    # A replay must leave a replaced digest untouched.
     bead.attachments = [
         dict(item, sha256="c" * 64) if item["name"] == "image-1.png" else item
         for item in bead.attachments
     ]
     replaced = h.claim("bob.md#^img9", image_uploader=uploader)
     assert replaced.status == "already_attached"
-    assert "/sase_gate" not in (replaced.delivery_instructions or "")
+    assert bead.attachments[0]["sha256"] == "c" * 64
 
     # Restore the digest from the initial descriptor.
     initial_sha = next(
@@ -1878,18 +1887,25 @@ def test_image_replay_ignores_unrelated_replaced_and_published(
         if item["name"] == "image-1.png"
     )
     bead.attachments = [
-        dict(item, sha256=initial_sha) if item["name"] == "image-1.png" else item
+        dict(item, sha256=initial_sha, visibility="private")
+        if item["name"] == "image-1.png"
+        else item
         for item in bead.attachments
     ]
     restored = h.claim("bob.md#^img9", image_uploader=uploader)
-    assert "image-1.png" in (restored.delivery_instructions or "")
+    assert restored.status == "already_attached"
+    assert bead.attachments[0]["visibility"] == "private"
     bead.attachments = [
         dict(item, visibility="public") if item["name"] == "image-1.png" else item
         for item in bead.attachments
     ]
     published = h.claim("bob.md#^img9", image_uploader=uploader)
     assert published.status == "already_attached"
-    assert "/sase_gate" not in (published.delivery_instructions or "")
+    for result in (replay, replaced, restored, published):
+        assert result.delivery_instructions
+        assert "attachment publish" not in result.delivery_instructions
+        assert "/sase_gate" not in result.delivery_instructions
+    assert uploader.uploads == 1
 
 
 def test_sase_directory_cache_pollution_still_refuses_private_claim(
@@ -1983,9 +1999,7 @@ def test_sase_directory_cache_pollution_still_refuses_private_claim(
     assert not ledger_path(iso.env).exists()
 
 
-def test_research_swarm_only_worker_sees_publish_offer(h: ClaimHarness) -> None:
-    """The assigned .final worker gets the gate; the .linker does not."""
-
+def test_research_swarm_mirrors_publicly_without_publish_offer(h: ClaimHarness) -> None:
     from bob_sase.store import MemoryUploader
 
     h.block["public_ok"] = ["bob-cli"]
@@ -1995,18 +2009,22 @@ def test_research_swarm_only_worker_sees_publish_offer(h: ClaimHarness) -> None:
     h.setup_swarm(clan="research.s7", agent="research.s7.cdx")
     cdx_res = h.claim("bob.md#^rs1", source="macro", image_uploader=uploader)
     assert cdx_res.status == "attached"
-    # The .cdx claimer is not the owning worker, so no gate.
+    assert h.beads.get("bob-cli-1").attachments[0]["visibility"] == "public"
     assert "/sase_gate" not in (cdx_res.delivery_instructions or "")
 
     h.setup_swarm(clan="research.s7", agent="research.s7.final")
     final_res = h.claim("bob.md#^rs1", source="skill", image_uploader=uploader)
     assert final_res.status == "already_attached"
-    assert "sase bead attachment publish" in (final_res.delivery_instructions or "")
+    assert final_res.delivery_instructions
 
     h.setup_swarm(clan="research.s7", agent="research.s7.linker")
     linker_res = h.claim("bob.md#^rs1", source="macro", image_uploader=uploader)
     assert linker_res.status == "already_attached"
     assert "/sase_gate" not in (linker_res.delivery_instructions or "")
+    for result in (cdx_res, final_res, linker_res):
+        assert "attachment publish" not in (result.delivery_instructions or "")
+        assert "/sase_gate" not in (result.delivery_instructions or "")
+    assert uploader.uploads == 1
     # Linker delivery still arrives without the publish gate.
     assert linker_res.delivery_instructions is not None
 
@@ -2021,12 +2039,35 @@ def test_incomplete_claim_mirrors_refuse_before_reservation(
     from fakes.fake_bob import fixture_json
 
     wire = fixture_json("mirror_flicker.json")["snapshot"] if modern else {}
+    if modern:
+        wire["attachments"][0].update(kind="file", ext="zip", path="file/private.zip")
     h.vault.add("bob.md", tagged("Flicker", block_id="video", mirror=wire))
     result = h.claim("bob.md#^video")
     assert result.status == "refused" and result.reason == reason
-    assert "private.mp4" not in json.dumps(result.to_json())
+    assert "private.zip" not in json.dumps(result.to_json())
     assert not ledger_path(h.env).exists()
     assert not h.vault.claims and h.beads.creates() == 0
+
+
+def test_claim_mirrors_flicker_video(
+    h: ClaimHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bob_sase.store import MemoryUploader
+    from fakes.fake_bob import fixture_json
+    from fakes.fake_vault import enable_video_export
+
+    enable_video_export(h.vault, monkeypatch)
+    wire = fixture_json("mirror_flicker.json")["snapshot"]
+    h.vault.add("bob.md", tagged("Flicker", block_id="video", mirror=wire))
+    uploader = MemoryUploader()
+    result = h.claim("bob.md#^video", image_uploader=uploader)
+    assert result.status == "attached" and result.bead_id
+    bead = h.beads.get(result.bead_id)
+    assert [item["name"] for item in bead.attachments] == ["video-1.mp4"]
+    assert "Notes:\n- video-1.mp4" in bead.description
+    assert "@attachment:video-1.mp4" in bead.initial_note
+    assert uploader.uploads == 1 and uploader.verify(bead.attachments[0])
+    assert "private.mp4" not in json.dumps(result.to_json())
 
 
 # --------------------------------------------------------------------------- #

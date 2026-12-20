@@ -202,6 +202,14 @@ class TaskProjection:
     initial_note: str | None = None
     manifest: tuple[ProjectedAttachment, ...] = ()
 
+    def digest(self) -> str:
+        """Bind the rendered mirror to the bytes behind each attachment label."""
+        from bob_sase.mirror import mirror_digest
+
+        return mirror_digest(
+            self.worker, {item.name: item.sha256 for item in self.manifest}
+        )
+
 
 class AttachmentBob(Protocol):
     """Attachment-export verbs used by the task mirror."""
@@ -221,7 +229,10 @@ def _name_attachments(
     digest_indexes: dict[str, list[int]] = {}
     payloads: dict[str, RequestAttachment] = {}
     order: list[str] = []
+    # Bob exports by global index, but the renderer numbers each kind separately.
+    counts: Counter[str] = Counter()
     for attachment in attachments:
+        counts[attachment.kind] += 1
         digest_indexes.setdefault(attachment.sha256, []).append(attachment.index)
         existing_name = digest_name.get(attachment.sha256)
         if existing_name is not None:
@@ -238,7 +249,7 @@ def _name_attachments(
             from bob_sase.store import StoreError
 
             raise StoreError("manifest_mismatch", "attachment identity changed")
-        name = f"{attachment.kind}-{attachment.index}.{attachment.ext}"
+        name = f"{attachment.kind}-{counts[attachment.kind]}.{attachment.ext}"
         digest_name[attachment.sha256] = name
         names[attachment.index] = name
         payloads[attachment.sha256] = attachment
@@ -1256,10 +1267,7 @@ def persist_mirror_digest(
     ledger: Ledger, request_id: str, projection: TaskProjection
 ) -> None:
     """Record the content-bound mirror digest for one drafted generation."""
-    from bob_sase.mirror import mirror_digest
-
-    content = {item.name: item.sha256 for item in projection.manifest}
-    ledger.record_mirror_digest(request_id, mirror_digest(projection.worker, content))
+    ledger.record_mirror_digest(request_id, projection.digest())
 
 
 def run_draft(

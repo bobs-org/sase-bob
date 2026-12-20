@@ -137,7 +137,7 @@ class BeadReturnFacts:
 class StoredAttachment:
     """One attachment on a stored bead, for mirror-recovery comparison.
 
-    Compared by name, digest, size, and audience: a file that changed under
+    Compared by name, digest, size, MIME type, and audience: a file that changed under
     the same path (same name, different digest or size) never counts as the
     frozen draft's recovery, and a visibility change never adopts silently.
     """
@@ -158,6 +158,8 @@ class StoredAttachment:
             str(other.get("name", "")) == self.name
             and str(other.get("sha256", "")) == self.sha256
             and size == self.size_bytes
+            and bool(self.mime_type.strip())
+            and other.get("mime_type") == self.mime_type
             and str(other.get("visibility", "")) == self.visibility
         )
 
@@ -189,10 +191,7 @@ class BeadRecord:
     initial_note: str = ""
     #: The stored attachment roster, for retry-recovery comparison.
     attachments: tuple[StoredAttachment, ...] = ()
-    #: The initial note's own attachment descriptors, for publish-offer
-    #: identity. The full roster folds every note; this preserves which
-    #: attachments the generated note created so later additions, unrelated
-    #: notes, replacements, or published entries never become offers.
+    #: The initial note identifies the mirror files within the current roster.
     initial_attachments: tuple[StoredAttachment, ...] = ()
 
     @property
@@ -271,7 +270,7 @@ def _attachment_record(attachment: Any) -> StoredAttachment | None:
 
 
 def _initial_attachments(issue: Any) -> tuple[StoredAttachment, ...]:
-    """The first note's own attachment descriptors, for publish-offer identity."""
+    """The first note's own attachment descriptors, for mirror recovery."""
     notes = getattr(issue, "notes", ()) or ()
     if not notes:
         return ()
@@ -304,7 +303,7 @@ def _stored_attachments(issue: Any) -> tuple[StoredAttachment, ...]:
 def draft_manifest_matches(draft: BeadDraft, record: BeadRecord) -> bool:
     """True when ``record`` carries exactly the draft's frozen attachment set.
 
-    Compared by name, digest, size, and audience: a file that changed under
+    Compared by name, digest, size, MIME type, and audience: a file that changed under
     the same path, or a visibility change, never counts as a recovery. When
     attachments exist, only the generated initial mirror note is compared;
     later bead notes do not take part in recovery matching.
@@ -312,15 +311,20 @@ def draft_manifest_matches(draft: BeadDraft, record: BeadRecord) -> bool:
     expected = tuple(dict(item) for item in draft.attachments)
     if not expected:
         return not record.attachments and not draft.initial_note
-    if len(expected) != len(record.attachments):
+    if not draft.initial_note or record.initial_note != draft.initial_note:
         return False
-    stored_by_name = {item.name: item for item in record.attachments}
-    for wire in expected:
-        name = str(wire.get("name", ""))
-        stored = stored_by_name.get(name)
-        if stored is None or not stored.matches(wire):
-            return False
-    return bool(draft.initial_note) and record.initial_note == draft.initial_note
+    # A later upload cannot fill a gap in the generated mirror note.
+    initial = record.initial_attachments
+    if len(expected) != len(initial):
+        return False
+    by_name = {str(wire.get("name", "")): wire for wire in expected}
+    current = {item.name: item for item in record.attachments}
+    return all(
+        item.name in by_name
+        and item.matches(by_name[item.name])
+        and current.get(item.name) == item
+        for item in initial
+    )
 
 
 def _provenance(value: object) -> Mapping[str, str] | None:

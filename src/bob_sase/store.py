@@ -365,7 +365,7 @@ def upload_all(prepared: PreparedMirror, *, uploader: Uploader) -> None:
 def recovered_draft_matches(draft: BeadDraft, record: BeadRecord) -> bool:
     """True when a stored bead is this frozen draft's own recovery.
 
-    Compares by name, digest, size, and audience, including when a file
+    Compares by name, digest, size, MIME type, and audience, including when a file
     changed under the same path. Callers hold anything else without
     rewriting another generation.
     """
@@ -374,7 +374,11 @@ def recovered_draft_matches(draft: BeadDraft, record: BeadRecord) -> bool:
 
 def verify_recovered(record: BeadRecord, *, uploader: Uploader) -> bool:
     """True when every recovered attachment's bytes are in the destination."""
-    for stored in record.attachments:
+    if not record.initial_attachments:
+        return not record.attachments
+    for stored in record.initial_attachments:
+        if not stored.mime_type.strip():
+            return False
         wire = _wire_from_stored(stored)
         try:
             if not uploader.verify(wire):
@@ -634,6 +638,17 @@ def owner_authorizes_public(config: Any, project: Any) -> bool:
     return any(candidate in (key, name) for candidate in public_ok)
 
 
+def _attachment_writer() -> str:
+    from bob_sase import sase_api
+
+    writer = sase_api.machine_name().strip()
+    if not writer:
+        raise StoreError(
+            "image_refused", "configure the SASE writer with sase config init"
+        )
+    return writer
+
+
 def host_uploader_for(project: Any, config: Any, visibility: str) -> HostUploader:
     """Build the host-mediated attachment writer for one destination."""
     from bob_sase import sase_api
@@ -647,7 +662,7 @@ def host_uploader_for(project: Any, config: Any, visibility: str) -> HostUploade
         )
     provenance = sase_api.task_attachment_source_provenance(
         caller="host",
-        writer=sase_api.machine_name(),
+        writer=_attachment_writer(),
         owner_authorized=authorized,
         destination=cast(Literal["public", "private"], visibility),
     )
@@ -666,7 +681,7 @@ def agent_uploader_for(
         raise StoreError("store_unknown", "destination visibility is unknown")
     provenance = sase_api.task_attachment_source_provenance(
         caller="agent",
-        writer=sase_api.machine_name(),
+        writer=_attachment_writer(),
         owner_authorized=(
             visibility == "private"
             or (config is not None and owner_authorizes_public(config, project))

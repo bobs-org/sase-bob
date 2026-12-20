@@ -90,6 +90,10 @@ claim. `public_ok` is the owner's standing approval for importing task attachmen
 into that public destination. Attachments for a private bead store stay private,
 even when its project also appears in `public_ok`. All three paths use the store's
 visibility and confirm every imported attachment before attaching the agent.
+An agent claiming a task in an approved public store gets the verified public
+attachments immediately, without a separate publish gate. If the SASE machine
+identity is missing, the bridge refuses the import before staging any bytes.
+Run `sase config init` on the writer to configure that identity.
 
 ## `sase_block` dispatch
 
@@ -357,12 +361,14 @@ bead's stored description carries everything it needs (nothing relies on a
 - the cleaned snapshot, as quoted data inside one text fence: the title, a locator
   header (`Task: <locator> · in <residence> ‹ <ancestors…>`), metadata, a Related
   section from managed Depends-On / Blocks / Links / Linked-from lines, then
-  requirements and notes in source order. Inline links keep their display text. A
+  requirements and notes in source order. The header is omitted if the residence
+  or any ancestor is listed in `private_sources`. Inline links keep their display text. A
   task with a bound bead becomes `display (bead:<id>)`. Vetted `https://` URLs are
   kept as autolinks; every other scheme, private-source target, and mail link is a
   labelled placeholder (`[link withheld]` or `[private link]`). Media embeds are
-  represented by generated kind-and-index names; the initial note links to each mirrored
-  attachment. Source paths and raw attachment bytes never enter bead text or the manifest.
+  represented by names numbered separately by kind, such as `image-1.png` and
+  `video-1.mp4`. The initial note links to each mirrored attachment. Attachment
+  source paths and raw bytes never enter bead text or the manifest.
   Met, dropped, or carried requirements stay under Retired requirements. Retired
   rows render as one marked historical line each under a Retired requirements
   heading, never as active scope. Harvest trips on raw `[[wikilinks]]`, markdown
@@ -374,8 +380,10 @@ bead's stored description carries everything it needs (nothing relies on a
   mismatches instead of silently drifting. `sase bob mirror <locator>` prints
   this same render read-only — the bead text, planned attachments with audience,
   holds, a per-row and per-attachment parity table, and both the computed and
-  stored digests — without anchoring, locking the ledger for writing, or
-  touching the vault or the stores (see `commands.md`);
+  stored digests. It reads the current bytes through Bob's guarded export so
+  even a same-size edit changes the computed digest. It never anchors a task,
+  takes the ledger writer lock, uploads a file, or writes to the vault or stores
+  (see `commands.md`).
 - the return contract. With `enforcement.enabled` off, that is a fenced
   `bob-return` block (`outcome`, `summary` ≤ 160, `verify` ≤ 240, `evidence` or
   `no_evidence: <reason>`). With it on, the fence is dropped and the worker is told

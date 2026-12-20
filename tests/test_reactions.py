@@ -1176,12 +1176,36 @@ def test_redo_of_claimed_generation_holds_when_not_dispatchable(h: Harness) -> N
     assert h.launcher.submits == []
 
 
+def test_redo_drafts_flicker_video_in_generation_two(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fakes.fake_bob import fixture_json
+    from fakes.fake_vault import enable_video_export
+
+    prior = _prepare_redo(h)
+    enable_video_export(h.vault, monkeypatch)
+    _, task = h.vault.resolve(prior.anchor)
+    task.mirror = fixture_json("mirror_flicker.json")["snapshot"]
+    assert h.react()["redo_claimed"] == 1
+    current = h.ledger.current_request(prior.anchor)
+    assert current and current.generation == 2 and current.bead_id != prior.bead_id
+    assert current.bead_id and current.mirror_digest
+    bead = h.beads.get(current.bead_id)
+    assert [item["name"] for item in bead.attachments] == ["video-1.mp4"]
+    assert "Notes:\n- video-1.mp4" in bead.description
+    assert "@attachment:video-1.mp4" in bead.initial_note
+    assert len(h.beads.all()) == 2 and h.image_uploader.uploads == 1
+
+
 def test_redo_holds_the_new_generation_until_the_mirror_is_complete(h: Harness) -> None:
     from fakes.fake_bob import fixture_json
 
     prior = _prepare_redo(h)
     _, task = h.vault.resolve(prior.anchor)
     task.mirror = fixture_json("mirror_flicker.json")["snapshot"]
+    task.mirror["attachments"][0].update(
+        kind="file", ext="zip", path="file/private.zip"
+    )
     assert h.react()["held"] == 1
     current = h.ledger.current_request(prior.anchor)
     assert current and current.state is S.HELD and current.generation == 2

@@ -76,9 +76,11 @@ Its strict scan covers public repositories (working trees and reachable
 commits), shared SQLite tables and WAL bytes, gate and notification records,
 raw CLI streams, captured logging, proc/hook logs, submissions, and driver
 output. It scans each successful `bob agents requests` response by residence
-and intent identity, including warnings and targeted request envelopes, while
-keeping unrelated fields, public rows, argv, and stderr strict. The
-private-source case checks the persisted refusal observation and confirms
+and intent identity, including warnings and targeted request envelopes. Only
+matched Bob input fields may carry private markers in schema 2 title parts,
+rows, attachment paths and relation targets. Unrelated fields, public rows,
+argv and stderr stay strict. The private-source case checks the persisted
+refusal observation and confirms
 neither a matching request nor a new approved-launch grant or reservation
 appears across either tick. Captured-call leak controls plant markers in
 warnings, unrelated metadata, a public request row, and stderr. Run the privacy
@@ -91,6 +93,16 @@ SASE_PYTHON_PATH=<sase-source-checkout> \
 SASE_RUST_CORE_PATH=<sase-core-checkout> \
 just e2e tests/e2e/test_real_sase_privacy.py
 ```
+
+The mirror proof (`tests/e2e/test_real_sase_mirror.py`) reads the public Git
+objects back after dispatch and a marked-agent claim. It checks video, audio,
+PDF, HEIC, SVG and inline labels, refuses a synthetic secret and an oversized
+file, and verifies that changing video bytes changes the preview digest while
+the ledger retains the original. The claim subprocess uses the sandbox's SSH
+transport and visibility map. The privacy checks allow a residence path only
+in the expected task header on worker output. The fake-SASE suite also checks
+that a private ancestor suppresses the header and that a credential-bearing
+URL becomes `[link withheld]`.
 
 The mixed-mode sandbox (`E2E_DRIVER_MODE=sandbox`) builds distinct private
 `body` and public `sase` projects with real primaries, bead stores and

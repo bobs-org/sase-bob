@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import struct
 from pathlib import Path
 from typing import Any
@@ -40,15 +41,15 @@ def _svg_bytes() -> bytes:
 
 
 def _heic_bytes() -> bytes:
-    return struct.pack(">I4s", 24, b"ftyp") + b"heic" + b"\x00" * 12
+    return _mp4_bytes(b"photo").replace(b"isom", b"heic")
 
 
 def _mirror_secret() -> str:
-    return os.environ.get(SECRET_ENV_VAR, SECRET_FALLBACK)
+    return os.environ[SECRET_ENV_VAR]
 
 
 def _seed_vault(mixed: Any) -> dict[str, Any]:
-    from e2e.real_sase_privacy import _write_area_note
+    from e2e.real_sase_privacy import _jpeg_bytes, _png_bytes, _write_area_note
     from e2e.real_sase_sandbox import SASE_DISPLAY
 
     vault = mixed.vault
@@ -72,9 +73,9 @@ def _seed_vault(mixed: Any) -> dict[str, Any]:
         ),
     )
 
-    title_png = bytes([137, 80, 78, 71, 13, 10, 26, 10]) + b"\x00" * 64
+    title_png = _png_bytes((10, 25, 30))
     req_mp4 = _mp4_bytes(b"req" * 300)
-    check_jpg = b"\xff\xd8\xff\xe0" + b"\x00" * 64 + b"\xff\xd9"
+    check_jpg = _jpeg_bytes()
     heic = _heic_bytes()
     svg = _svg_bytes()
     audio = _m4a_bytes(b"audio" * 300)
@@ -95,7 +96,8 @@ def _seed_vault(mixed: Any) -> dict[str, Any]:
             "- [ ] #task title labels ![[img/mirror-title.png]] "
             f"{LABELS_MARKER} #agent\n"
             "  - [ ] req labels ![[vid/mirror-req.mp4]]\n"
-            "  - [ ] check labels ![[img/mirror-check.jpg]]\n"
+            "  - Checklist\n"
+            "    - [ ] check labels ![[img/mirror-check.jpg]]\n"
             "  - ![[img/mirror-brand.heic]]\n"
             "  - ![[img/mirror-vector.svg]]\n"
             "  - ![[vid/mirror-note.m4a]]\n"
@@ -201,6 +203,7 @@ def _claim_marked_agent(mixed: Any, agent_name: str) -> None:
     upsert_agent_index_row(artifacts, context="mirror e2e running worker index")
     worker_env = {
         "SASE_AGENT_NAME": agent_name,
+        "SASE_AGENT_TIMESTAMP": timestamp,
         "SASE_ARTIFACTS_DIR": str(artifacts),
         "SASE_AGENT_PROJECT_FILE": str(_sase_project_file(mixed)),
         "HOSTNAME": "athena",
@@ -226,6 +229,8 @@ def _mirror_cli(mixed: Any, locator: str) -> dict[str, Any]:
 
 def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
     """Prove the sase-21q reproduction, every policy edge, digest, and CLI."""
+    from sase.bead.sync import refresh_bead_store
+
     from bob_sase.ledger import LedgerState as _LedgerState
     from e2e.privacy import dump_sqlite
     from e2e.real_sase_privacy import (
@@ -236,9 +241,10 @@ def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
         _read_remote_attachment,
         _set_public_ok,
         _settle_dispatch,
+        without_task_header,
     )
     from e2e.real_sase_research import setup_research_sidecars
-    from e2e.real_sase_sandbox import BODY_DISPLAY, SASE_DISPLAY, SASE_KEY
+    from e2e.real_sase_sandbox import BODY_DISPLAY, BODY_KEY, SASE_DISPLAY, SASE_KEY
 
     sidecars = setup_research_sidecars(mixed, include_agents=True)
     _prepare_attachment_sidecars(mixed, sidecars)
@@ -249,6 +255,8 @@ def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
     seeds = _seed_vault(mixed)
     secret = str(seeds["secret_value"])
     _settle_dispatch(mixed, "mirror tooling")
+    assert mixed.sase_beads_dir is not None
+    refresh_bead_store(mixed.sase_beads_dir)
 
     # 1. The sase-21q reproduction: an embed-only video task mirrors publicly.
     flicker_req = _row_for(mixed, seeds["flicker"])
@@ -286,8 +294,28 @@ def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
         raise AssertionError("sase bob mirror hid the stored digest")
     if flicker_cli["holds"]:
         raise AssertionError(f"flicker preview holds: {flicker_cli['holds']}")
-    if set(flicker_cli["parity"]["rows"]) != {"r1"}:
+    if flicker_cli["parity"]["rows"] != {"r1": "rendered"}:
         raise AssertionError(f"flicker parity rows: {flicker_cli['parity']['rows']}")
+
+    # A same-size edit must change only the computed digest, without
+    # changing the stored one or publishing the new bytes.
+    video = mixed.vault / "vid/mirror-flicker.mp4"
+    changed = _mp4_bytes(_VIDEO_PAYLOAD[::-1])
+    video.write_bytes(changed)
+    try:
+        edited = _mirror_cli(mixed, flicker_req.anchor)
+        assert edited["render"] == flicker_cli["render"]
+        assert edited["mirror_digest"] != flicker_req.mirror_digest
+        assert edited["stored_mirror_digest"] == flicker_req.mirror_digest
+        assert (
+            _read_remote_attachment(
+                sidecars[SASE_KEY]["attachments-hidden"],
+                hashlib.sha256(changed).hexdigest(),
+            )
+            is None
+        )
+    finally:
+        video.write_bytes(seeds["flicker_bytes"])
 
     # 2. A claim from a marked agent publishes the same attachment publicly.
     claim_mp4 = _mp4_bytes(b"claim" * 300)
@@ -304,22 +332,49 @@ def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
     )
     (mixed.vault / "vid" / "mirror-claim.mp4").write_bytes(claim_mp4)
     tasks = mixed.bob().requests().requests
-    claim_tasks = [row for row in tasks if CLAIM_MARKER in (row.title or "")]
+    claim_tasks = [row for row in tasks if CLAIM_MARKER in row.snapshot.title]
     if len(claim_tasks) != 1 or not claim_tasks[0].eligible:
         raise AssertionError(f"expected one eligible claim task, got {claim_tasks!r}")
     _claim_marked_agent(mixed, "mirror-claim-worker")
-    claim_proc = mixed.cli(
-        "bob", "claim", claim_tasks[0].locator, "-f", "json", cwd=mixed.sase_root
+    # The claim runs in a separate interpreter. Share the sandbox's explicit
+    # attachment remote visibility there too, without probing real remotes.
+    # The agent subprocess drops GIT_SSH_COMMAND. Its default ssh must
+    # still use the isolated Git transport for these disposable remotes.
+    (mixed.root / "tools-bin" / "ssh").symlink_to("git-ssh")
+    hooks = mixed.root / "claim-hooks"
+    hooks.mkdir()
+    (hooks / "sitecustomize.py").write_text(
+        f"""from sase.bead.attachments import remote_visibility
+visibility = {_mirror_slug_map()!r}
+def probe(remote):
+    slug = remote.removeprefix("git@github.com:").removesuffix(".git")
+    return visibility.get(slug, "unknown").lower()
+remote_visibility.set_remote_visibility_prober(probe)
+""",
+        encoding="utf-8",
     )
+    mixed.env["PYTHONPATH"] = str(hooks)
+    try:
+        claim_proc = mixed.cli(
+            "bob", "claim", claim_tasks[0].locator, "-f", "json", cwd=mixed.sase_root
+        )
+    finally:
+        mixed.env.pop("PYTHONPATH")
     if claim_proc.returncode != 0:
         raise AssertionError(
             f"sase bob claim failed: {claim_proc.stderr or claim_proc.stdout}"
         )
     claim_result = json.loads(claim_proc.stdout)
+    if "attachment publish" in str(claim_result.get("delivery_instructions")):
+        raise AssertionError("claim offered a publish gate for public media")
     claim_bead_id = str(claim_result.get("bead_id") or "")
     if claim_result.get("status") != "attached" or not claim_bead_id:
         raise AssertionError(f"unexpected claim result: {claim_result}")
-    claim_bead = _bead_for(mixed, SASE_KEY, claim_tasks[0])
+    refresh_bead_store(mixed.sase_beads_dir)
+    claim_req = _row_for(mixed, claim_note)
+    if claim_req.bead_id != claim_bead_id:
+        raise AssertionError("claim result and ledger differ")
+    claim_bead = _bead_for(mixed, SASE_KEY, claim_req)
     if (
         len(claim_bead.attachments) != 1
         or claim_bead.attachments[0].name != "video-1.mp4"
@@ -345,14 +400,27 @@ def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
             f"secret clip did not hold image_refused: "
             f"{secret_req.state} {secret_req.reason}"
         )
-    if secret_req.mirror_digest is not None:
+    if secret_req.bead_id is not None or secret_req.mirror_digest is not None:
         raise AssertionError("a held request must not record a mirror digest")
+
+    clip_bytes = (mixed.vault / "file/clip-mirror-secret.md").read_bytes()
+    for remote in (
+        sidecars[SASE_KEY]["attachments-hidden"],
+        sidecars[BODY_KEY]["attachments-private"],
+    ):
+        if (
+            _read_remote_attachment(remote, hashlib.sha256(clip_bytes).hexdigest())
+            is not None
+        ):
+            raise AssertionError("secret clip reached an attachment remote")
 
     # 4. An over-cap file holds instead of attaching privately.
     overcap_req = _row_for(mixed, seeds["overcap"])
     if (
         overcap_req.state is not _LedgerState.HELD
         or overcap_req.reason != "attachment_too_large"
+        or overcap_req.bead_id is not None
+        or overcap_req.mirror_digest is not None
     ):
         raise AssertionError(
             f"over-cap file did not hold attachment_too_large: "
@@ -362,7 +430,9 @@ def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
     # 5. HEIC, SVG, audio, PDF, and title/req/checklist labels all attach.
     labels_req = _row_for(mixed, seeds["labels"])
     if labels_req.bead_id is None:
-        raise AssertionError("labels task was not drafted")
+        raise AssertionError(
+            f"labels task was not drafted: {labels_req.state} {labels_req.reason}"
+        )
     labels_bead = _bead_for(mixed, SASE_KEY, labels_req)
     names = sorted(item.name for item in labels_bead.attachments)
     if names != [
@@ -386,6 +456,13 @@ def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
             raise AssertionError(f"{name} bytes missed the public remote")
     labels_issue = _bead_text(mixed, SASE_KEY, str(labels_bead.id))
     labels_desc = str(labels_issue.get("description", ""))
+    for line in (
+        "title labels image-1.png",
+        "1. [ ] req labels video-1.mp4",
+        "  - [ ] check labels image-2.jpg",
+    ):
+        if line not in labels_desc:
+            raise AssertionError(f"attachment label misplaced: {line}")
     for name in seeds["label_files"]:
         if name not in labels_desc:
             raise AssertionError(f"labels description missed {name}")
@@ -393,19 +470,59 @@ def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
     # 6. Privacy sweep: no vault syntax, paths, or secret across surfaces.
     from bob_sase.ledger.rows import ledger_path
 
-    ledger_dump = json.dumps(dump_sqlite(ledger_path(mixed.env)))
+    ledger = dump_sqlite(ledger_path(mixed.env))
+    # Anchor, residence and block_id are the ledger's local task identity.
+    # Check every value against this fixture before scanning all other fields.
+    expected = {
+        note.relative_to(mixed.vault).as_posix()
+        for note in (
+            claim_note,
+            *(seeds[k] for k in ("flicker", "labels", "secret", "overcap")),
+        )
+    }
+    for table, field in (("observations", "locator"), ("requests", "anchor")):
+        for row in ledger[table]:
+            residence = row.pop("residence")
+            block_id = row.pop("block_id")
+            assert residence in expected
+            assert isinstance(block_id, str) and re.fullmatch("[a-z0-9-]+", block_id)
+            assert row.pop(field) == f"{residence}#^{block_id}"
+    if len(ledger["requests"]) != len(expected) or not ledger["observations"]:
+        raise AssertionError("missing ledger evidence")
+    ledger_dump = json.dumps(ledger)
     surfaces = {
-        "flicker description": flicker_desc,
-        "labels description": labels_desc,
-        "claim description": claim_desc,
-        "flicker cli": json.dumps(flicker_cli),
+        "flicker description": without_task_header(flicker_desc, flicker_req),
+        "labels description": without_task_header(labels_desc, labels_req),
+        "claim description": without_task_header(claim_desc, claim_req),
+        "flicker cli": json.dumps(
+            {
+                **flicker_cli,
+                "render": without_task_header(flicker_cli["render"], flicker_req),
+            }
+        ),
         "ledger": ledger_dump,
+        "claim result": json.dumps(claim_result),
+        "notes": json.dumps(
+            [bead.initial_note for bead in (flicker_bead, claim_bead, labels_bead)]
+        ),
+        "gates": "\n".join(
+            part
+            for req in (flicker_req, labels_req)
+            for part in mixed.gates.presentation(req.gate_request_id)
+        ),
+        "cli errors": json.dumps([call["stderr"] for call in mixed._cli_calls]),
+        "logs": "\n".join(
+            p.read_text(errors="replace")
+            for p in (mixed.root / "logs").rglob("*")
+            if p.is_file()
+        ),
     }
     forbidden = ["[[", "areas/", "img/", "vid/", "file/", secret, "mirror-secret"]
+    assert surfaces["gates"]
     for label, text in surfaces.items():
-        for marker in forbidden:
+        for number, marker in enumerate(forbidden):
             if marker in text:
-                raise AssertionError(f"{label} leaked {marker!r}")
+                raise AssertionError(f"{label} leaked forbidden marker {number}")
 
     return {
         "flicker_public_video": True,

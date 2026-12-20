@@ -2373,6 +2373,16 @@ def _git_show_remote(sidecar: Path, relpath: str) -> bytes:
     return blob.stdout
 
 
+def without_task_header(text: str, request: Any) -> str:
+    """Remove exactly one expected locator line from this parentless task."""
+    header = f"Task: {request.anchor} · in {Path(request.residence).stem}"
+    lines = text.splitlines()
+    if lines.count(header) != 1:
+        raise AssertionError("missing or duplicate mirror task header")
+    lines.remove(header)
+    return "\n".join(lines)
+
+
 def run_mirror_acceptance_proofs(mixed: Any) -> dict[str, Any]:
     """Prove remaining Section 6 note, JPEG, page, mixed-vis, and replay cases."""
     from sase.bead.sync import refresh_bead_store
@@ -2472,7 +2482,12 @@ def run_mirror_acceptance_proofs(mixed: Any) -> dict[str, Any]:
 
         two_bead = _bead_for(mixed, SASE_KEY, two_req)
         two_issue = _read_issue(mixed, two_bead.id, SASE_KEY, sase_root)
-        two_text = json.dumps(two_issue)
+        two_text = json.dumps(
+            {
+                **two_issue,
+                "description": without_task_header(two_issue["description"], two_req),
+            }
+        )
         if _MIRROR_NOTE_ALPHA not in two_text or _MIRROR_NOTE_BETA not in two_text:
             raise AssertionError("two distinct notes were not preserved")
         if "img/mirror-two.png" in two_text or "areas/sase-two-notes.md" in two_text:
@@ -2480,7 +2495,7 @@ def run_mirror_acceptance_proofs(mixed: Any) -> dict[str, Any]:
 
         only_bead = _bead_for(mixed, SASE_KEY, only_req)
         only_issue = _read_issue(mixed, only_bead.id, SASE_KEY, sase_root)
-        only_desc = str(only_issue.get("description", ""))
+        only_desc = without_task_header(only_issue["description"], only_req)
         if "@attachment:image-1.png" not in only_bead.initial_note:
             raise AssertionError("image-only note missed @attachment:image-1.png")
         if "image-1.png" not in only_desc:

@@ -66,6 +66,12 @@ REQUESTED_CHANGES: Final = "Requested changes"
 _FEEDBACK_FIELD_SURFACE = re.compile(
     r"^bob\[\d+\]\.(payload\.)?change_request\.feedback$"
 )
+_SNAPSHOT_V2_INPUT = re.compile(
+    r"snapshot\.(?:title_parts\[\d+\]\.text"
+    r"|rows\[\d+\]\.parts\[\d+\]\.(?:text|display)"
+    r"|attachments\[\d+\]\.path"
+    r"|relations\[\d+\]\.targets\[\d+\]\.(?:display|path))"
+)
 _FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 # Bob persists the change request in the agent vault note; the `- **feedback:**`
 # line is the source feedback field. Feedback anywhere else in a note is a leak.
@@ -73,8 +79,10 @@ _NOTE_FEEDBACK_LINE = re.compile(r"^-\s+\*\*feedback:\*\*\s")
 
 
 def _is_description_surface(surface: str) -> bool:
-    name = surface.rsplit(".", 1)[-1]
-    return name.startswith("description") or name.startswith("worker_read")
+    return (
+        re.fullmatch(r"bead\.[^.]+\.description|worker_read(?:\[\d+\])?", surface)
+        is not None
+    )
 
 
 @dataclass(frozen=True)
@@ -351,6 +359,15 @@ def collect_bob_request_blobs(
                     field_id = f"{expectation.label}.{field}"
                     seen_fields.add(field_id)
                     seen_fields_by_kind[kind].add(field_id)
+            # The ordered v2 fields duplicate the legacy snapshot. Only the
+            # matching Bob input may contain them, never a gate, log or output.
+            if response["schema_version"] == 2:
+                for leaf, text in walk_values("snapshot", record.get("snapshot")):
+                    if _SNAPSHOT_V2_INPUT.fullmatch(leaf):
+                        remember(
+                            f"{record_prefix}.{leaf}",
+                            tuple(m for m in expected_marker_values if m in text),
+                        )
             for _leaf_field, surface, text in leaves:
                 present = tuple(
                     marker for marker in expected_marker_values if marker in text
@@ -467,6 +484,20 @@ def scan_text(surface: str, text: str) -> list[MarkerHit]:
             )
             if tied_title and marker in note_section:
                 allowed_snapshot.add(marker)
+        from e2e.harness import TASK_HEADER, VETTED_URL
+
+        # Only the exact header and vetted autolink inside the quoted
+        # snapshot are public. Keep scanning the rest of the same field.
+        def redact_snapshot(match: re.Match[str]) -> str:
+            snapshot = match.group()
+            snapshot = re.sub(
+                rf"(?m)^[ \t]*{re.escape(TASK_HEADER)}$", "", snapshot, count=1
+            )
+            return snapshot.replace(f"<{VETTED_URL}>", "")
+
+        head = re.sub(
+            r"(?ms)^[ \t]*`{3,}text\n.*?^[ \t]*`{3,}$", redact_snapshot, head, count=1
+        )
         hits = _scan_text(f"{surface}/snapshot", head, frozenset(allowed_snapshot))
         if tail is not None:
             # Quoted Requested-changes block may carry feedback, but only

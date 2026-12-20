@@ -836,7 +836,25 @@ def run_mirror(
         private_sources=private_sources,
         bound_beads=bound,
     )
-    digest = mirror_digest(render)
+    if render.attachments and not render.holds:
+        from bob_sase.draft import load_task_attachments, prepare_bead_projection
+        from bob_sase.store import StoreError
+
+        try:
+            attachments = load_task_attachments(bob, request, render=render)
+            projection = prepare_bead_projection(
+                request,
+                attachments,
+                render=render,
+                private_sources=private_sources,
+                bound_beads=bound,
+            )
+        except (BobSaseError, StoreError):
+            return _mirror_failure(fmt, out, err)
+        render = projection.worker
+        digest = projection.digest()
+    else:
+        digest = mirror_digest(render)
     stored = _read_only_stored_digest(request, env)
 
     planned = [

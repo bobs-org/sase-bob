@@ -7,13 +7,14 @@ import json
 import os
 import subprocess
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from bob_sase.draft import ProjectedImage, TaskProjection
+from bob_sase.draft import ProjectedAttachment, TaskProjection
 from bob_sase.intake import SaseDirectory
 from bob_sase.mirror import MirrorRender
 from bob_sase.sase_api import (
@@ -54,11 +55,12 @@ def _projection(
         return TaskProjection(worker=worker)
     payload = data if data is not None else _png()
     images = tuple(
-        ProjectedImage(
+        ProjectedAttachment(
             name=f"image-{i + 1}.png",
             sha256=hashlib.sha256(payload + bytes([i])).hexdigest(),
             size=len(payload) + 1,
-            mime_type="image/png",
+            kind="image",
+            ext="png",
             data=payload + bytes([i]),
             indexes=(i + 1,),
         )
@@ -66,7 +68,7 @@ def _projection(
     )
     note = note_text
     if note is None:
-        note = "Images mirrored from the Bob task.\n\n" + "\n".join(
+        note = "Attachments mirrored from the Bob task.\n\n" + "\n".join(
             f"@attachment:{item.name}" for item in images
         )
     return TaskProjection(worker=worker, initial_note=note, manifest=images)
@@ -102,6 +104,16 @@ def _draft(
 
 
 def _record(note: str = "", wires: tuple[dict[str, Any], ...] = ()) -> BeadRecord:
+    stored = tuple(
+        StoredAttachment(
+            name=str(w.get("name", "")),
+            sha256=str(w.get("sha256", "")),
+            size_bytes=int(w.get("size_bytes", 0)),
+            visibility=str(w.get("visibility", "private")),
+            mime_type=str(w.get("mime_type", "")),
+        )
+        for w in wires
+    )
     return BeadRecord(
         id="sase-1",
         status="open",
@@ -109,16 +121,8 @@ def _record(note: str = "", wires: tuple[dict[str, Any], ...] = ()) -> BeadRecor
         external_ref="bob:req:abc123abc123",
         fields={"request_digest": "abc123abc123", "generation": "1"},
         initial_note=note,
-        attachments=tuple(
-            StoredAttachment(
-                name=str(w.get("name", "")),
-                sha256=str(w.get("sha256", "")),
-                size_bytes=int(w.get("size_bytes", 0)),
-                visibility=str(w.get("visibility", "private")),
-                mime_type=str(w.get("mime_type", "")),
-            )
-            for w in wires
-        ),
+        attachments=stored,
+        initial_attachments=stored,
     )
 
 
@@ -159,24 +163,26 @@ def test_repeated_bytes_reuse_one_name() -> None:
     digest = hashlib.sha256(payload).hexdigest()
     worker = MirrorRender("T")
     images = (
-        ProjectedImage(
+        ProjectedAttachment(
             name="image-1.png",
             sha256=digest,
             size=len(payload),
-            mime_type="image/png",
+            kind="image",
+            ext="png",
             data=payload,
             indexes=(1,),
         ),
-        ProjectedImage(
+        ProjectedAttachment(
             name="image-2.png",
             sha256=digest,
             size=len(payload),
-            mime_type="image/png",
+            kind="image",
+            ext="png",
             data=payload,
             indexes=(2,),
         ),
     )
-    note = "Images mirrored from the Bob task.\n\n@attachment:image-1.png"
+    note = "Attachments mirrored from the Bob task.\n\n@attachment:image-1.png"
     projection = TaskProjection(worker=worker, initial_note=note, manifest=images)
     prepared = manifest_from_projection(
         projection, visibility="private", uploader=MemoryUploader()
@@ -221,11 +227,12 @@ def test_projection_without_a_generated_note_fails_closed() -> None:
         worker=MirrorRender("T"),
         initial_note=None,
         manifest=(
-            ProjectedImage(
+            ProjectedAttachment(
                 name="image-1.png",
                 sha256="b" * 64,
                 size=33,
-                mime_type="image/png",
+                kind="image",
+                ext="png",
                 data=_png(),
                 indexes=(1,),
             ),
@@ -278,8 +285,6 @@ def test_projection_rejects_a_mismatched_wire_descriptor(
 
 
 def test_repeated_source_paths_must_produce_the_same_descriptor() -> None:
-    from dataclasses import replace
-
     projection = _projection(1)
     item = replace(projection.manifest[0], source_paths=("first.png", "second.png"))
     projection = replace(projection, manifest=(item,))
@@ -464,15 +469,52 @@ def test_verify_recovered_needs_every_byte_in_the_destination() -> None:
     assert verify_recovered(record, uploader=uploader) is True
 
 
+def test_recovery_refuses_a_missing_mime_type_without_guessing_png() -> None:
+    wire = _wire()
+    note = "n @attachment:image-1.png"
+    record = _record(note, (dict(wire, mime_type=""),))
+    uploader = MemoryUploader(stored={wire["sha256"]: b"bytes"})
+    assert not recovered_draft_matches(_draft(note, (wire,)), record)
+    assert not verify_recovered(record, uploader=uploader)
+
+
+def test_recovery_checks_initial_mirror_and_ignores_unrelated_later_files() -> None:
+    wire = _wire()
+    note = "n @attachment:image-1.png"
+    draft = _draft(note, (wire,))
+    initial = _record(note, (wire,)).attachments
+    other = _wire(name="later.png", digest="b" * 64)
+    record = replace(_record(note, (wire, other)), initial_attachments=initial)
+    uploader = MemoryUploader(stored={wire["sha256"]: b"bytes"})
+    assert recovered_draft_matches(draft, record)
+    assert verify_recovered(record, uploader=uploader)
+    changed = _record(note, (dict(wire, sha256="c" * 64),)).attachments
+    assert not recovered_draft_matches(draft, replace(record, attachments=changed))
+    assert not recovered_draft_matches(
+        draft, replace(record, initial_attachments=changed)
+    )
+
+
+def test_later_upload_cannot_replace_a_missing_initial_attachment() -> None:
+    wire = _wire()
+    note = "n @attachment:image-1.png"
+    record = replace(_record(note, (wire,)), initial_attachments=())
+    uploader = MemoryUploader(stored={wire["sha256"]: b"bytes"})
+    assert not recovered_draft_matches(_draft(note, (wire,)), record)
+    assert not verify_recovered(record, uploader=uploader)
+
+
 def test_verify_recovered_treats_reader_errors_as_missing_bytes() -> None:
-    record = _record("n @attachment:image-1.png", (dict(_wire(), mime_type=""),))
+    record = _record("n @attachment:image-1.png", (_wire(),))
+    seen = []
 
     class _Uploader:
         def verify(self, wire: Any) -> bool:
-            assert wire["mime_type"] == "image/png"
+            seen.append(wire["mime_type"])
             raise RuntimeError("remote reader failed")
 
     assert verify_recovered(record, uploader=_Uploader()) is False
+    assert seen == ["image/png"]
 
 
 def test_empty_manifest_matches_only_an_empty_roster() -> None:
@@ -584,13 +626,13 @@ def test_host_uploader_requires_owner_authorization_for_public_images(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import sase.config
-    from sase.bead.attachments.task_import import TaskImageSourceProvenance
+    from sase.bead.attachments.task_import import TaskAttachmentSourceProvenance
 
     monkeypatch.setattr(sase.config, "get_machine_name", lambda: "athena")
     project = SimpleNamespace(key="gh_o__sase", name="Sase Lab")
     private = host_uploader_for(project, SimpleNamespace(public_ok=()), "private")
     assert isinstance(private, HostUploader)
-    assert isinstance(private.provenance, TaskImageSourceProvenance)
+    assert isinstance(private.provenance, TaskAttachmentSourceProvenance)
     assert private.provenance.owner_authorized is True
     assert private.provenance.writer == "athena"
     assert private.provenance.destination == "private"
@@ -612,7 +654,7 @@ def test_host_uploader_requires_owner_authorization_for_public_images(
 def test_host_uploader_prepares_uploads_and_confirms_the_destination(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from sase.bead.attachments.task_import import TaskImageSourceProvenance
+    from sase.bead.attachments.task_import import TaskAttachmentSourceProvenance
 
     from bob_sase import sase_api
 
@@ -628,7 +670,10 @@ def test_host_uploader_prepares_uploads_and_confirms_the_destination(
         mime_type="image/png",
     )
 
-    def prepare(context: Any, provenance: Any, stream: Any) -> Any:
+    def prepare(
+        context: Any, provenance: Any, stream: Any, *, expected_kind: str
+    ) -> Any:
+        calls["kind"] = expected_kind
         calls["context"] = context
         calls["provenance"] = provenance
         calls["bytes"] = stream.read()
@@ -640,10 +685,10 @@ def test_host_uploader_prepares_uploads_and_confirms_the_destination(
     def confirm(prepared: Any) -> None:
         calls["confirmed"] = prepared
 
-    monkeypatch.setattr(sase_api, "prepare_task_image_import", prepare)
-    monkeypatch.setattr(sase_api, "upload_prepared_task_image", upload)
-    monkeypatch.setattr(sase_api, "confirm_prepared_task_image", confirm)
-    provenance = TaskImageSourceProvenance(
+    monkeypatch.setattr(sase_api, "prepare_task_attachment_import", prepare)
+    monkeypatch.setattr(sase_api, "upload_prepared_task_attachment", upload)
+    monkeypatch.setattr(sase_api, "confirm_prepared_task_attachment", confirm)
+    provenance = TaskAttachmentSourceProvenance(
         caller="host", writer="athena", owner_authorized=True
     )
     uploader = HostUploader("destination", provenance)
@@ -654,6 +699,9 @@ def test_host_uploader_prepares_uploads_and_confirms_the_destination(
         source_path="local/source.png",
     )
     assert made == wire
+    assert calls["kind"] == "image"
+    assert calls["provenance"].writer == "athena"
+    assert calls["provenance"].destination == "private"
     assert calls["context"] == "destination"
     assert calls["bytes"] == b"private-fixture"
     assert calls["provenance"].source_path == "local/source.png"
@@ -719,16 +767,17 @@ def test_host_uploader_maps_preparation_errors_without_exposing_details(
     reason: str,
     transient: bool,
 ) -> None:
-    from sase.bead.attachments.task_import import TaskImageSourceProvenance
+    from sase.bead.attachments.task_import import TaskAttachmentSourceProvenance
 
     from bob_sase import sase_api
 
-    def fail(*args: Any) -> Any:
+    def fail(*args: Any, expected_kind: str) -> Any:
+        assert expected_kind == "image"
         raise factory()
 
-    monkeypatch.setattr(sase_api, "prepare_task_image_import", fail)
+    monkeypatch.setattr(sase_api, "prepare_task_attachment_import", fail)
     uploader = HostUploader(
-        "destination", TaskImageSourceProvenance(caller="host", writer="athena")
+        "destination", TaskAttachmentSourceProvenance(caller="host", writer="athena")
     )
     with pytest.raises(StoreError) as excinfo:
         uploader.prepare(
@@ -743,12 +792,12 @@ def test_host_uploader_maps_preparation_errors_without_exposing_details(
 def test_host_uploader_refuses_unprepared_or_failed_uploads_and_verification(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from sase.bead.attachments.task_import import TaskImageSourceProvenance
+    from sase.bead.attachments.task_import import TaskAttachmentSourceProvenance
 
     from bob_sase import sase_api
 
     uploader = HostUploader(
-        "destination", TaskImageSourceProvenance(caller="host", writer="athena")
+        "destination", TaskAttachmentSourceProvenance(caller="host", writer="athena")
     )
     wire = _wire()
     with pytest.raises(StoreError) as excinfo:
@@ -766,8 +815,8 @@ def test_host_uploader_refuses_unprepared_or_failed_uploads_and_verification(
     )
     monkeypatch.setattr(
         sase_api,
-        "prepare_task_image_import",
-        lambda *args: imported,
+        "prepare_task_attachment_import",
+        lambda *args, expected_kind: imported,
     )
     uploader.prepare(
         data=b"private",
@@ -778,7 +827,7 @@ def test_host_uploader_refuses_unprepared_or_failed_uploads_and_verification(
     def fail_upload(prepared: Any) -> None:
         raise RuntimeError("remote write detail")
 
-    monkeypatch.setattr(sase_api, "upload_prepared_task_image", fail_upload)
+    monkeypatch.setattr(sase_api, "upload_prepared_task_attachment", fail_upload)
     with pytest.raises(StoreError) as excinfo:
         uploader.upload(wire)
     assert excinfo.value.reason == "upload_incomplete"
@@ -787,68 +836,68 @@ def test_host_uploader_refuses_unprepared_or_failed_uploads_and_verification(
     def fail_confirm(prepared: Any) -> None:
         raise RuntimeError("private store detail")
 
-    monkeypatch.setattr(sase_api, "confirm_prepared_task_image", fail_confirm)
+    monkeypatch.setattr(sase_api, "confirm_prepared_task_attachment", fail_confirm)
     assert uploader.verify(wire) is False
 
 
-def test_agent_uploader_is_private_only_and_never_calls_host_import(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("visibility", ["private", "public"])
+def test_agent_uploader_uses_store_audience_and_never_calls_host_import(
+    monkeypatch: pytest.MonkeyPatch, visibility: str
 ) -> None:
-    from sase.bead.attachments.task_import import TaskImageSourceProvenance
-
     from bob_sase import sase_api
 
     def fail_host(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("agent uploader must not call host import")
 
-    monkeypatch.setattr(sase_api, "prepare_task_image_import", fail_host)
-    provenance = TaskImageSourceProvenance(
-        caller="agent", writer="athena", owner_authorized=False, destination="private"
+    monkeypatch.setattr(sase_api, "prepare_task_attachment_import", fail_host)
+    monkeypatch.setattr(sase_api, "machine_name", lambda: "athena")
+    uploader = agent_uploader_for(
+        SimpleNamespace(key="destination"),
+        visibility,
+        SimpleNamespace(public_ok=("destination",)),
     )
-    uploader = AgentUploader("destination", provenance)
-    with pytest.raises(StoreError) as excinfo:
-        uploader.prepare(
-            data=b"private-fixture",
-            candidate_name="image-1.png",
-            visibility="public",
-        )
-    assert excinfo.value.reason == "image_refused"
+    wire = _wire(visibility=visibility)
+    imported = SimpleNamespace(visibility=visibility, wire=wire)
 
-    wire = _wire()
-    imported = SimpleNamespace(
-        visibility="private",
-        wire=wire,
-        stores={"git": object()},
-        tier_name="git",
-        sha256=wire["sha256"],
-        mime_type="image/png",
-    )
-    calls: dict[str, Any] = {}
-
-    def prepare(context: Any, provenance: Any, stream: Any) -> Any:
-        calls["context"] = context
-        calls["provenance"] = provenance
-        calls["bytes"] = stream.read()
+    def prepare(
+        context: Any, provenance: Any, stream: Any, *, expected_kind: str
+    ) -> Any:
+        assert expected_kind == "image"
+        assert context == "destination"
+        assert stream.read() == b"fixture"
+        assert provenance.caller == "agent"
+        assert provenance.writer == "athena"
+        assert provenance.owner_authorized is True
+        assert provenance.destination == visibility
+        assert provenance.source_path == "local/source.png"
         return imported
 
-    monkeypatch.setattr(sase_api, "prepare_agent_task_image_import", prepare)
-    monkeypatch.setattr(sase_api, "upload_prepared_task_image", lambda prepared: None)
-    monkeypatch.setattr(sase_api, "confirm_prepared_task_image", lambda prepared: None)
+    monkeypatch.setattr(sase_api, "prepare_agent_task_attachment_import", prepare)
+    monkeypatch.setattr(
+        sase_api, "upload_prepared_task_attachment", lambda prepared: None
+    )
+    monkeypatch.setattr(
+        sase_api, "confirm_prepared_task_attachment", lambda prepared: None
+    )
     made = uploader.prepare(
-        data=b"private-fixture",
+        data=b"fixture",
         candidate_name="image-1.png",
-        visibility="private",
+        visibility=visibility,
         source_path="local/source.png",
     )
     assert made == wire
-    assert calls["context"] == "destination"
-    assert calls["bytes"] == b"private-fixture"
-    assert calls["provenance"].caller == "agent"
-    assert calls["provenance"].destination == "private"
-    assert calls["provenance"].source_path == "local/source.png"
     uploader.upload(made)
     assert uploader.verify(made) is True
 
+
+def test_agent_uploader_rejects_mismatched_import_and_wire_visibility(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bob_sase import sase_api
+
+    monkeypatch.setattr(sase_api, "machine_name", lambda: "athena")
+    uploader = agent_uploader_for(SimpleNamespace(key="destination"), "private", None)
+    wire = _wire()
     public_prepared = SimpleNamespace(
         visibility="public",
         wire=_wire(visibility="public"),
@@ -858,7 +907,9 @@ def test_agent_uploader_is_private_only_and_never_calls_host_import(
         mime_type="image/png",
     )
     monkeypatch.setattr(
-        sase_api, "prepare_agent_task_image_import", lambda *_a, **_k: public_prepared
+        sase_api,
+        "prepare_agent_task_attachment_import",
+        lambda *_a, **_k: public_prepared,
     )
     with pytest.raises(StoreError) as excinfo:
         uploader.prepare(
@@ -877,7 +928,7 @@ def test_agent_uploader_is_private_only_and_never_calls_host_import(
         mime_type="image/png",
     )
     monkeypatch.setattr(
-        sase_api, "prepare_agent_task_image_import", lambda *_a, **_k: mixed
+        sase_api, "prepare_agent_task_attachment_import", lambda *_a, **_k: mixed
     )
     with pytest.raises(StoreError) as excinfo:
         uploader.prepare(
@@ -888,20 +939,38 @@ def test_agent_uploader_is_private_only_and_never_calls_host_import(
     assert excinfo.value.reason == "image_refused"
 
 
+@pytest.mark.parametrize("writer", ["", "  "])
+def test_uploaders_refuse_missing_writer_before_import(
+    monkeypatch: pytest.MonkeyPatch, writer: str
+) -> None:
+    from bob_sase import sase_api
+
+    monkeypatch.setattr(sase_api, "machine_name", lambda: writer)
+    project = SimpleNamespace(key="destination")
+    config = SimpleNamespace(public_ok=("destination",))
+    with pytest.raises(StoreError, match="sase config init") as host:
+        host_uploader_for(project, config, "public")
+    with pytest.raises(StoreError, match="sase config init") as agent:
+        agent_uploader_for(project, "private", config)
+    assert host.value.reason == agent.value.reason == "image_refused"
+
+
 def test_agent_uploader_for_builds_private_agent_provenance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import sase.config
-    from sase.bead.attachments.task_import import TaskImageSourceProvenance
+    from sase.bead.attachments.task_import import TaskAttachmentSourceProvenance
 
     monkeypatch.setattr(sase.config, "get_machine_name", lambda: "athena")
     project = SimpleNamespace(key="gh_o__sase", name="Sase Lab")
-    uploader = agent_uploader_for(project)
+    uploader = agent_uploader_for(project, "private", SimpleNamespace(public_ok=()))
     assert isinstance(uploader, AgentUploader)
-    assert isinstance(uploader.provenance, TaskImageSourceProvenance)
+    assert isinstance(uploader.provenance, TaskAttachmentSourceProvenance)
     assert uploader.provenance.caller == "agent"
     assert uploader.provenance.destination == "private"
-    assert uploader.provenance.owner_authorized is False
+    assert uploader.provenance.owner_authorized is True
+    unauthorized = agent_uploader_for(project, "public", SimpleNamespace(public_ok=()))
+    assert unauthorized.provenance.owner_authorized is False
     assert uploader.provenance.writer == "athena"
     assert uploader.destination_context == "gh_o__sase"
 
@@ -955,17 +1024,18 @@ def test_agent_uploader_maps_preparation_errors_without_exposing_details(
     reason: str,
     transient: bool,
 ) -> None:
-    from sase.bead.attachments.task_import import TaskImageSourceProvenance
+    from sase.bead.attachments.task_import import TaskAttachmentSourceProvenance
 
     from bob_sase import sase_api
 
-    def fail(*args: Any) -> Any:
+    def fail(*args: Any, expected_kind: str) -> Any:
+        assert expected_kind == "image"
         raise factory()
 
-    monkeypatch.setattr(sase_api, "prepare_agent_task_image_import", fail)
+    monkeypatch.setattr(sase_api, "prepare_agent_task_attachment_import", fail)
     uploader = AgentUploader(
         "destination",
-        TaskImageSourceProvenance(
+        TaskAttachmentSourceProvenance(
             caller="agent", writer="athena", destination="private"
         ),
     )
@@ -1112,21 +1182,21 @@ def test_host_uploader_round_trips_jpeg_bytes(
     from io import BytesIO
 
     from PIL import Image
-    from sase.bead.attachments.task_import import TaskImageSourceProvenance
+    from sase.bead.attachments.task_import import TaskAttachmentSourceProvenance
 
-    from bob_sase.sase_api import task_image_source_provenance
+    from bob_sase.sase_api import task_attachment_source_provenance
 
     setup = _private_image_destination(tmp_path, monkeypatch)
     buf = BytesIO()
     Image.new("RGB", (4, 3), color=(200, 30, 30)).save(buf, format="JPEG")
     jpeg = buf.getvalue()
-    provenance = task_image_source_provenance(
+    provenance = task_attachment_source_provenance(
         caller="host",
         writer="athena",
         owner_authorized=True,
         destination="private",
     )
-    assert isinstance(provenance, TaskImageSourceProvenance)
+    assert isinstance(provenance, TaskAttachmentSourceProvenance)
     uploader = HostUploader(setup["origin"], provenance)
     wire = uploader.prepare(
         data=jpeg,
@@ -1167,6 +1237,7 @@ def test_agent_prepare_task_mirror_round_trips_png_under_agent_marker(
 
     setup = _private_image_destination(tmp_path, monkeypatch)
     monkeypatch.setenv("SASE_AGENT_NAME", "worker")
+    monkeypatch.setattr("sase.config.get_machine_name", lambda: "athena")
     buf = BytesIO()
     Image.new("RGB", (4, 3), color=(20, 120, 220)).save(buf, format="PNG")
     png = buf.getvalue()
@@ -1202,15 +1273,21 @@ def test_agent_prepare_task_mirror_round_trips_png_under_agent_marker(
     object_path = f"files/objects/sha256/{sha[:2]}/{sha}"
     assert object_path in private_files or f"{object_path}.png" in private_files
 
+    # The generalized entrypoint downgrades an ambient host to the agent
+    # policy too. A private import succeeds and cannot widen its audience.
+    _, marked, host = prepare_task_mirror(
+        bob=vault,
+        destination_key="jpegdest",
+        line=line,
+        directory=_Directory(),
+        config=config,
+        caller="host",
+    )
+    assert isinstance(host, HostUploader)
+    assert marked.wires == prepared.wires
+    assert host.verify(marked.wires[0])
     with pytest.raises(StoreError) as excinfo:
-        prepare_task_mirror(
-            bob=vault,
-            destination_key="jpegdest",
-            line=line,
-            directory=_Directory(),
-            config=config,
-            caller="host",
-        )
+        host.prepare(data=png, candidate_name="image-1.png", visibility="public")
     assert excinfo.value.reason == "image_refused"
 
 

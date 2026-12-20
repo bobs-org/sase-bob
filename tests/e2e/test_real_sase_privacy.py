@@ -349,6 +349,63 @@ def test_bob_request_collection_scans_warnings_and_unrelated_commands() -> None:
         raise AssertionError("failed or malformed requests received allowances")
 
 
+@pytest.mark.parametrize("targeted", [True, False])
+def test_ordered_snapshot_allows_only_matched_v2_input_leaves(targeted: bool) -> None:
+    private = PRIVATE_TITLE_MARKERS["direct"]
+    identity = ("areas/private.md", "expected")
+    record = {
+        "residence": identity[0],
+        "intent_digest": identity[1],
+        "mode": "agent",
+        "snapshot": {
+            "title_parts": [{"text": private}],
+            "rows": [{"parts": [{"text": private, "display": private}]}],
+            "attachments": [{"path": private, "other": private}],
+            "relations": [
+                {"targets": [{"display": private, "path": private, "stem": private}]}
+            ],
+        },
+    }
+    argv = ["bob", "agents", "requests"]
+    if targeted:
+        argv.extend(["--task", "areas/private.md#^sample"])
+    envelope = {"request": record} if targeted else {"requests": [record]}
+    relative = "request" if targeted else "requests[0]"
+    calls = [
+        {
+            "argv": argv,
+            "returncode": 0,
+            "payload": {"schema_version": version, **envelope},
+        }
+        for version in (2, 1)
+    ]
+    blobs, allowed, _ = collect_bob_request_blobs(
+        calls,
+        expected_requests={
+            identity: BobRequestExpectation("direct", "agent", title=private)
+        },
+    )
+    prefix = f"shared.bob_cli[0].response.{relative}.snapshot."
+    fields = {
+        "title_parts[0].text",
+        "rows[0].parts[0].text",
+        "rows[0].parts[0].display",
+        "attachments[0].path",
+        "relations[0].targets[0].display",
+        "relations[0].targets[0].path",
+    }
+    assert set(allowed) == {prefix + field for field in fields}
+    hits = scan_strict_blobs([*blobs, ("gate", record)], allowed_fields=allowed)
+    assert {hit.surface for hit in hits if hit.surface.startswith(prefix)} == {
+        prefix + "attachments[0].other",
+        prefix + "relations[0].targets[0].stem",
+    }
+    for name in (f"shared.bob_cli[1].response.{relative}", "gate"):
+        assert {name + ".snapshot." + field for field in fields} <= {
+            hit.surface for hit in hits
+        }
+
+
 def test_bob_request_collection_allows_consumed_tag_snapshots() -> None:
     title = PRIVATE_TITLE_MARKERS["direct"]
     requirement = PRIVATE_REQUIREMENT_MARKERS["direct"]

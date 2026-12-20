@@ -41,6 +41,7 @@ from bob_sase.models import (
     BindResult,
     ImagePosition,
     RefuseResult,
+    RequestAttachment,
     RequestImage,
     RequestsReport,
     UpdateResult,
@@ -796,3 +797,38 @@ def strip_tag(task: Task, *, link: str | None = None) -> None:
 
 def calls_of(vault: FakeVault, verb: str) -> Sequence[tuple[str, ...]]:
     return [call for call in vault.calls if call[0] == verb]
+
+
+def enable_video_export(vault: FakeVault, monkeypatch: Any) -> None:
+    """Serve the flicker fixture through the guarded attachment verb."""
+
+    def export(locator: str, *, expect: str, index: int) -> RequestAttachment:
+        assert index == 1
+        assert expect == vault.request_for_task(locator).digest
+        vault.calls.append(
+            (
+                "requests",
+                "--task",
+                locator,
+                "--attachment-index",
+                str(index),
+                "--expect",
+                expect,
+            )
+        )
+        data = b"video" + bytes(118)
+        return RequestAttachment(
+            index=index,
+            kind="video",
+            ext="mp4",
+            size=len(data),
+            sha256=hashlib.sha256(data).hexdigest(),
+            data=data,
+            positions=(ImagePosition("note", 1, 1),),
+            note=locator.split("#")[0],
+        )
+
+    monkeypatch.setattr(
+        vault, "attachment_export_available", lambda: True, raising=False
+    )
+    monkeypatch.setattr(vault, "request_attachment", export, raising=False)

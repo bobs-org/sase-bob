@@ -149,6 +149,8 @@ def test_sase_api_exposes_task_image_helpers() -> None:
     assert callable(sase_api.confirm_prepared_task_image)
     assert callable(sase_api.task_image_source_provenance)
     assert sase_api.agent_task_image_import_available() is True
+    assert sase_api.task_attachment_import_available() is True
+    assert sase_api.agent_task_attachment_import_available() is True
     errors = sase_api.task_image_errors()
     assert errors.validation is not errors.store
     assert errors.policy is not errors.upload

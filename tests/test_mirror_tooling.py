@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from dataclasses import replace
@@ -20,7 +21,7 @@ from bob_sase.mirror import (
     mirror_digest,
     render_task_mirror,
 )
-from bob_sase.models import AgentRequest
+from bob_sase.models import AgentRequest, RequestAttachment
 from bob_sase.scan import Destination
 from fakes.fake_bob import fixture_json
 
@@ -155,6 +156,28 @@ def _install_mirror_clients(
     from bob_sase import bob_client, sase_client
     from bob_sase.sase_client import SaseProject
 
+    def export(
+        _client: Any, locator: str, *, expect: str, index: int
+    ) -> RequestAttachment:
+        assert locator == request.locator and expect == request.digest
+        assert request.snapshot.attachments
+        source = request.snapshot.attachments[index - 1]
+        data = f"fixture {index}".encode()
+        return RequestAttachment(
+            index=index,
+            kind=source.kind,
+            ext=source.ext,
+            size=len(data),
+            sha256=hashlib.sha256(data).hexdigest(),
+            data=data,
+            positions=(),
+            note=request.residence,
+        )
+
+    monkeypatch.setattr(
+        bob_client.BobClient, "attachment_export_available", lambda self: True
+    )
+    monkeypatch.setattr(bob_client.BobClient, "request_attachment", export)
     monkeypatch.setattr(
         bob_client.BobClient,
         "request_for_task",
@@ -195,7 +218,11 @@ def test_run_mirror_json_preview_has_no_vault_text(
     assert data["command"] == "mirror" and data["ok"] is True
     assert data["stored_mirror_digest"] is None
     assert data["mirror_digest"] == mirror_digest(
-        render_task_mirror(_request(), MirrorPolicy.bead)
+        render_task_mirror(_request(), MirrorPolicy.bead),
+        {
+            "image-1.png": hashlib.sha256(b"fixture 1").hexdigest(),
+            "image-2.jpg": hashlib.sha256(b"fixture 2").hexdigest(),
+        },
     )
     assert data["holds"] == []
     assert data["parity"]["rows"], "every row must be accounted for"
@@ -208,6 +235,28 @@ def test_run_mirror_json_preview_has_no_vault_text(
     assert "/vault" not in blob
     assert "private.md" not in blob
     assert "secret.md" not in blob
+
+
+@pytest.mark.usefixtures("use_config")
+def test_run_mirror_does_not_report_a_partial_digest_on_export_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from bob_sase.bob_client import BobClient
+    from bob_sase.errors import BobContractError
+
+    _install_mirror_clients(monkeypatch, _request())
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise BobContractError("img/private.png changed")
+
+    monkeypatch.setattr(BobClient, "request_attachment", fail)
+    assert main(["mirror", "project.md#^item", "-f", "json"], prog="sase bob") != 0
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert data["error"]["code"] == "mirror_unavailable"
+    assert (
+        "mirror_digest" not in data and "private.png" not in captured.out + captured.err
+    )
 
 
 @pytest.mark.usefixtures("use_config")

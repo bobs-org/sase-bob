@@ -16,11 +16,15 @@ from e2e.harness import (
     LINK_RE,
     PROJECT_KEY,
     PROJECT_NAME,
+    SENTINEL_ANCESTOR,
+    SENTINEL_EMBEDDED,
     SENTINEL_IMAGE,
     SENTINEL_MAIL,
     SENTINEL_NOTE,
     SENTINELS,
     SETTLE,
+    TASK_HEADER,
+    VETTED_URL,
     CrashInjected,
     Suite,
 )
@@ -69,19 +73,23 @@ def test_worker_read_is_the_cleaned_snapshot(e2e: Suite) -> None:
     e2e.advance(SETTLE)
     e2e.tick()
     draft = e2e.worker_draft()
-    assert draft.title == "Water the ferns"
+    assert draft.title == "Water the ferns secret"
+    assert TASK_HEADER in draft.description.splitlines()
+    assert f"<{VETTED_URL}>" in draft.description
     assert SENTINEL_MAIL not in draft.description
     assert SENTINEL_NOTE in draft.description
     assert "Notes:" in draft.description
     for sentinel in SENTINELS:
-        if sentinel == SENTINEL_NOTE:
-            continue
         assert sentinel not in draft.title
-        assert sentinel not in draft.description
+        if sentinel not in {SENTINEL_NOTE, SENTINEL_ANCESTOR, SENTINEL_EMBEDDED}:
+            assert sentinel not in draft.description
     assert "Requirements:" in draft.description
     assert "Retired requirements:\n1. [met] Check pot sizes" in draft.description
     assert "Inspect seedlings" in draft.description
-    assert f"[ ] Attach the signed copy {SNAPSHOT_MARKER} today" in draft.description
+    assert (
+        f"[ ] Attach the signed copy [private link] {SNAPSHOT_MARKER} today"
+        in draft.description
+    )
     assert len(draft.attachments) == 1
     assert draft.initial_note is not None
     assert "@attachment:image-1.png" in draft.initial_note
@@ -91,8 +99,8 @@ def test_worker_read_is_the_cleaned_snapshot(e2e: Suite) -> None:
     rendered = e2e.render_worker_read(draft)
     e2e.scan_outputs(rendered)
     compact = " ".join(rendered.split())
-    assert "Water the ferns" in compact
-    assert f"Attach the signed copy {SNAPSHOT_MARKER} today" in compact
+    assert "Water the ferns secret" in compact
+    assert f"Attach the signed copy [private link] {SNAPSHOT_MARKER} today" in compact
     assert "image-1.png" in rendered
     assert " ".join(VAULT_INSTRUCTIONS.split()) in compact
     assert f"```{FENCE_INFO}" in rendered
@@ -102,7 +110,7 @@ def test_worker_read_is_the_cleaned_snapshot(e2e: Suite) -> None:
         e2e.gates.presentation(e2e.request().gate_request_id or "")
     )
     for sentinel in SENTINELS:
-        if sentinel == SENTINEL_NOTE:
+        if sentinel in {SENTINEL_NOTE, SENTINEL_ANCESTOR, SENTINEL_EMBEDDED}:
             assert sentinel in rendered
             continue
         assert sentinel not in rendered
@@ -151,7 +159,7 @@ def test_snapshot_and_redo_feedback_stay_in_their_sections(e2e: Suite) -> None:
     draft = e2e.worker_draft()
     assert SNAPSHOT_MARKER in draft.description
     for sentinel in SENTINELS:
-        if sentinel == SENTINEL_NOTE:
+        if sentinel in {SENTINEL_NOTE, SENTINEL_ANCESTOR, SENTINEL_EMBEDDED}:
             assert sentinel in draft.description
             continue
         assert sentinel not in draft.description
@@ -190,7 +198,47 @@ def test_snapshot_and_redo_feedback_stay_in_their_sections(e2e: Suite) -> None:
     assert FEEDBACK_MARKER not in shown
 
 
-def test_video_only_note_holds_before_drafting(e2e: Suite) -> None:
+def test_private_ancestor_suppresses_task_header(e2e: Suite) -> None:
+    e2e.private_sources = [SENTINEL_ANCESTOR]
+    assert e2e.observe_and_settle().counts["claimed"] == 1
+    draft = e2e.worker_draft()
+    assert "Task:" not in draft.description
+    assert SENTINEL_ANCESTOR not in draft.description
+    e2e.scan_outputs()
+
+
+def test_unvetted_url_is_withheld(e2e: Suite) -> None:
+    e2e.write_note(tagged=True)
+    e2e.replace_note(e2e.read_note().replace(VETTED_URL, VETTED_URL + "?token=private"))
+    e2e.tick()
+    e2e.advance(SETTLE)
+    assert e2e.tick().counts["claimed"] == 1
+    draft = e2e.worker_draft()
+    assert f"{SENTINEL_NOTE} see [link withheld]" in draft.description
+    assert SENTINEL_EMBEDDED not in draft.description
+    assert "token=private" not in draft.description
+    e2e.scan_outputs()
+
+
+def test_surgical_exceptions_are_exact(e2e: Suite) -> None:
+    e2e.observe_and_settle()
+    draft = e2e.worker_draft()
+    assert not scan_text("bead.payload.description", draft.description)
+    assert scan_text("gate.description", draft.description)
+    for value in (SENTINEL_ANCESTOR, f"<{VETTED_URL}>"):
+        assert scan_text("gate.body", value)
+        assert scan_text("bead.payload.title", value)
+        assert scan_text("bead.payload.description", draft.description + value)
+        assert scan_text(
+            "bead.payload.description",
+            draft.description + "Requested changes\n" + value,
+        )
+    for extra in (SENTINEL_ANCESTOR, f"<{VETTED_URL}?token=private>"):
+        leak = draft.description.replace("Notes:", "Notes: " + extra)
+        assert scan_text("bead.payload.description", leak)
+
+
+def test_video_only_note_drafts_with_video_attachment(e2e: Suite) -> None:
     (e2e.vault / "vid").mkdir(exist_ok=True)
     (e2e.vault / "vid/private.mp4").write_bytes(b"synthetic video")
     e2e.write_tasks(
@@ -200,8 +248,13 @@ def test_video_only_note_holds_before_drafting(e2e: Suite) -> None:
     e2e.tick()
     e2e.advance(SETTLE)
     result = e2e.tick()
-    assert result.counts["held"] == 1
-    assert e2e.request().reason == "attachment_unsupported"
-    assert e2e.beads.all() == []
-    assert e2e.image_uploader.uploads == 0
+    assert result.counts["claimed"] == 1
+    draft = e2e.worker_draft()
+    assert "Notes:\n- video-1.mp4" in draft.description
+    assert "\n- ·" not in draft.description
+    assert "private.mp4" not in draft.description
+    assert draft.initial_note and "@attachment:video-1.mp4" in draft.initial_note
+    assert [item["name"] for item in draft.attachments] == ["video-1.mp4"]
+    assert e2e.image_uploader.uploads == 1
+    assert e2e.image_uploader.verify(draft.attachments[0])
     assert "private.mp4" not in str(e2e.dump_ledger())
