@@ -39,6 +39,7 @@ from bob_sase.models import (
     AnchorResult,
     BindResult,
     RefuseResult,
+    RequestAttachment,
     RequestImage,
     RequestsReport,
     UpdateResult,
@@ -55,6 +56,11 @@ DEFAULT_TIMEOUT_SECONDS: Final = 60.0
 _UNRECOGNIZED_AGENTS = re.compile(r"unrecognized subcommand '?agents'?")
 _UNRECOGNIZED_IMAGE_INDEX = re.compile(
     r"unexpected argument '--image-index'|unrecognized arguments?:.*--image-index",
+    re.IGNORECASE,
+)
+_UNRECOGNIZED_ATTACHMENT_INDEX = re.compile(
+    r"unexpected argument '--attachment-index'|"
+    r"unrecognized arguments?:.*--attachment-index",
     re.IGNORECASE,
 )
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:[-+]([0-9A-Za-z.+-]+))?")
@@ -252,6 +258,11 @@ class BobClient:
         help_text = self.agents_requests_help()
         return bool(help_text and "--image-index" in help_text)
 
+    def attachment_export_available(self) -> bool:
+        """True when this bob's requests help lists ``--attachment-index``."""
+        help_text = self.agents_requests_help()
+        return bool(help_text and "--attachment-index" in help_text)
+
     # ------------------------------------------------------------------ #
     # Read verbs
     # ------------------------------------------------------------------ #
@@ -337,6 +348,53 @@ class BobClient:
         image = RequestImage.from_json(data["image"], "image")
         _verify_exported_image(request, image, expect=expect, index=index)
         return image
+
+    def request_attachment(
+        self, locator: str, *, expect: str, index: int
+    ) -> RequestAttachment:
+        """Read one bounded task-owned attachment through ``--attachment-index``."""
+        if isinstance(index, bool) or index < 1:
+            raise ValueError("index must be a positive 1-based attachment index")
+        if not expect or not isinstance(expect, str):
+            raise ValueError("expect must be the current task block digest")
+        extra = (
+            "--task",
+            locator,
+            "--attachment-index",
+            str(index),
+            "--expect",
+            expect,
+        )
+        try:
+            data, version = self._run_json("agents requests", extra)
+        except BobCommandError as exc:
+            if _attachment_capability_missing(exc):
+                raise BobImageUnavailableError(
+                    "this bob cannot export task attachments",
+                    hint=(
+                        "update bob-cli so `bob agents requests --help` "
+                        "lists --attachment-index"
+                    ),
+                ) from None
+            raise
+        if "attachment" not in data:
+            raise BobContractError(
+                "`bob agents requests --attachment-index -f json` has no "
+                "`attachment` object",
+                hint="update bob-cli to a release that exports task attachments",
+            )
+        if "request" not in data:
+            raise BobContractError(
+                "`bob agents requests --attachment-index -f json` has no "
+                "`request` object",
+                hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
+            )
+        request = AgentRequest.from_json(
+            data["request"], "request", schema_version=version
+        )
+        attachment = RequestAttachment.from_json(data["attachment"], "attachment")
+        _verify_exported_attachment(request, attachment, expect=expect, index=index)
+        return attachment
 
     def list_agents(self) -> AgentList:
         """``bob agents list``: every agent note in the vault."""
@@ -624,7 +682,7 @@ class BobClient:
             argv=args,
             returncode=proc.returncode,
             stderr=stderr,
-            payload=mapping,
+            payload=_redact_attachment_payload(mapping) if mapping else None,
         )
 
 
@@ -683,6 +741,39 @@ def _verify_exported_image(
         raise BobContractError("exported image has no source positions")
 
 
+def _verify_exported_attachment(
+    request: AgentRequest,
+    attachment: RequestAttachment,
+    *,
+    expect: str,
+    index: int,
+) -> None:
+    """Check identity, digest, kind, index, and source positions."""
+    if request.digest != expect:
+        raise BobContractError(
+            "exported attachment request digest does not match --expect"
+        )
+    if attachment.index != index:
+        raise BobContractError(
+            f"exported attachment index {attachment.index} does not match "
+            f"--attachment-index {index}"
+        )
+    snapshot_attachments = request.snapshot.attachments or ()
+    if not 1 <= index <= len(snapshot_attachments):
+        raise BobContractError(
+            f"exported attachment index {index} is outside this task's attachment range"
+        )
+    source = snapshot_attachments[index - 1]
+    if attachment.kind != source.kind or attachment.ext != source.ext:
+        raise BobContractError("exported attachment kind does not match the task")
+    if attachment.note != request.residence:
+        raise BobContractError(
+            "exported attachment note does not match the task residence"
+        )
+    if not attachment.positions:
+        raise BobContractError("exported attachment has no source positions")
+
+
 def _image_capability_missing(exc: BobCommandError) -> bool:
     stderr = exc.stderr or ""
     message = exc.message or ""
@@ -692,14 +783,29 @@ def _image_capability_missing(exc: BobCommandError) -> bool:
     )
 
 
+def _attachment_capability_missing(exc: BobCommandError) -> bool:
+    stderr = exc.stderr or ""
+    message = exc.message or ""
+    return bool(
+        _UNRECOGNIZED_ATTACHMENT_INDEX.search(stderr)
+        or _UNRECOGNIZED_ATTACHMENT_INDEX.search(message)
+    )
+
+
 def _redact_image_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Drop image bytes from a JSON envelope before it is stored on an error."""
+    """Compatibility wrapper for redacting exported media from an error."""
+    return _redact_attachment_payload(payload)
+
+
+def _redact_attachment_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop exported image and attachment bytes before storing an error."""
     data = dict(payload)
-    image = data.get("image")
-    if isinstance(image, Mapping) and "base64" in image:
-        redacted = dict(image)
-        redacted["base64"] = "<redacted>"
-        data["image"] = redacted
+    for key in ("image", "attachment"):
+        media = data.get(key)
+        if isinstance(media, Mapping) and "base64" in media:
+            redacted = dict(media)
+            redacted["base64"] = "<redacted>"
+            data[key] = redacted
     return data
 
 

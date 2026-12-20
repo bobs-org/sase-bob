@@ -1,7 +1,7 @@
-"""Complete, retryable Bob bead creation with image attachments.
+"""Complete, retryable Bob bead creation with task attachments.
 
 The snapshot phase builds a shared :class:`~bob_sase.draft.TaskProjection`
-(quoted notes plus one manifest entry per distinct image). This module turns
+(quoted notes plus one manifest entry per distinct attachment). This module turns
 that frozen projection into a :class:`~bob_sase.sase_api.BeadDraft` with an
 initial note and an ``initial_attachments`` manifest, uploads every byte
 outside any bead lock, and creates the bead once with those attachments.
@@ -30,7 +30,7 @@ rewriting another generation. Transient errors retry on the same
 reservation; permanent failures surface a safe reason with documented
 recovery. An incomplete mirror is never claimed or launched.
 
-Error messages never carry vault text, file names, or image bytes.
+Error messages never carry vault text, file names, or attachment bytes.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal, Protocol, cast
 
-from bob_sase.draft import ProjectedImage, TaskProjection
+from bob_sase.draft import ProjectedAttachment, TaskProjection
 from bob_sase.mirror import HOLD_MESSAGES
 from bob_sase.sase_api import (
     BeadDraft,
@@ -63,6 +63,7 @@ TRANSIENT_REASONS: Final = frozenset(
 PERMANENT_REASONS: Final = frozenset(
     {
         *HOLD_MESSAGES,
+        "attachment_capability",
         "image_capability",
         "manifest_mismatch",
         "conflicting_generation",
@@ -84,7 +85,7 @@ class StoreError(Exception):
 
 
 class Uploader(Protocol):
-    """Synchronous image upload outside any bead lock, for tests and the host."""
+    """Synchronous attachment upload outside any bead lock."""
 
     def prepare(
         self,
@@ -93,8 +94,9 @@ class Uploader(Protocol):
         candidate_name: str,
         visibility: str,
         source_path: str | None = None,
+        expected_kind: str = "image",
     ) -> Mapping[str, Any]:
-        """Validate one image and return its ``initial_attachments`` wire."""
+        """Validate one attachment and return its ``initial_attachments`` wire."""
         ...
 
     def upload(self, wire: Mapping[str, Any]) -> None:
@@ -110,10 +112,9 @@ class Uploader(Protocol):
 class PreparedMirror:
     """A validated bead draft plus the wires its creation will attach.
 
-    ``visibility`` is the image audience every wire carries. ``store_visibility``
+    ``visibility`` is the audience every wire carries. ``store_visibility``
     is the bead-store visibility captured at preparation, compared on recheck.
-    Dispatch keeps the two equal; claim may attach private wires to a public
-    bead store.
+    Dispatch and claim use the store-selected visibility for both.
     """
 
     draft: BeadDraft
@@ -139,26 +140,29 @@ class MemoryUploader:
         candidate_name: str,
         visibility: str,
         source_path: str | None = None,
+        expected_kind: str = "image",
     ) -> Mapping[str, Any]:
         import hashlib
 
         if visibility not in ("public", "private"):
-            raise StoreError("image_refused", "image audience refused", transient=False)
+            raise StoreError(
+                "image_refused", "attachment audience refused", transient=False
+            )
         digest = hashlib.sha256(data).hexdigest()
-        return {
+        wire: dict[str, Any] = {
             "name": candidate_name,
             "sha256": digest,
             "size_bytes": len(data),
-            "mime_type": "image/png",
-            "image": {"width": 8, "height": 6},
+            "mime_type": "application/octet-stream",
             "visibility": visibility,
         }
+        return wire
 
     def upload(self, wire: Mapping[str, Any]) -> None:
         if self.fail_uploads > 0:
             self.fail_uploads -= 1
             raise StoreError(
-                "upload_incomplete", "image upload incomplete", transient=True
+                "upload_incomplete", "attachment upload incomplete", transient=True
             )
         import hashlib
 
@@ -186,15 +190,17 @@ def manifest_from_projection(
 ) -> PreparedMirror:
     """Build the frozen draft manifest without uploading any bytes.
 
-    Every image is validated up front; a single refusal fails the whole set
+    Every attachment is validated up front; a single refusal fails the whole set
     before any upload. Repeated bytes reuse one name and keep every note
     reference. Text-only projections stay byte-free with no note.
-    ``visibility`` is the image audience written on every wire.
-    ``store_visibility`` is the bead-store visibility captured now; it defaults
-    to the image audience (dispatch keeps the two equal).
+    ``visibility`` is the audience written on every wire. ``store_visibility``
+    is the bead-store visibility captured now; dispatch and claim use the same
+    selected value for both.
     """
     if visibility not in ("public", "private"):
-        raise StoreError("image_refused", "image audience refused", transient=False)
+        raise StoreError(
+            "image_refused", "attachment audience refused", transient=False
+        )
     captured_store = visibility if store_visibility is None else store_visibility
     if captured_store not in ("public", "private"):
         raise StoreError("store_unknown", "destination visibility is unknown")
@@ -207,7 +213,7 @@ def manifest_from_projection(
         )
     if projection.initial_note is None:
         raise StoreError(
-            "image_refused", "image task needs a generated note", transient=False
+            "image_refused", "attachment mirror needs a generated note", transient=False
         )
     wires: list[Mapping[str, Any]] = []
     seen: dict[str, Mapping[str, Any]] = {}
@@ -220,12 +226,13 @@ def manifest_from_projection(
                 candidate_name=item.name,
                 visibility=visibility,
                 source_path=item.source_paths[0] if item.source_paths else None,
+                expected_kind=item.kind,
             )
         except StoreError:
             raise
         except Exception as exc:
             raise StoreError(
-                "image_refused", "image validation refused", transient=False
+                "image_refused", "attachment validation refused", transient=False
             ) from exc
         _check_wire(item, wire, visibility)
         # Repeated bytes can occur at multiple source paths. Check each path
@@ -236,12 +243,13 @@ def manifest_from_projection(
                 candidate_name=item.name,
                 visibility=visibility,
                 source_path=source_path,
+                expected_kind=item.kind,
             )
             _check_wire(item, checked, visibility)
             if dict(checked) != dict(wire):
                 raise StoreError(
                     "manifest_mismatch",
-                    "repeated image source produced a conflicting descriptor",
+                    "repeated attachment source produced a conflicting descriptor",
                     transient=False,
                 )
         seen[item.sha256] = wire
@@ -253,7 +261,7 @@ def manifest_from_projection(
         token = f"@attachment:{wire.get('name', '')}"
         if token not in note:
             raise StoreError(
-                "image_refused", "generated note misses an image", transient=False
+                "image_refused", "generated note misses an attachment", transient=False
             )
     return PreparedMirror(
         draft=_draft_with(projection, note, tuple(wires)),
@@ -284,26 +292,32 @@ def _draft_with(
     )
 
 
-def _check_wire(item: ProjectedImage, wire: Mapping[str, Any], visibility: str) -> None:
-    """Fail closed when a prepared wire does not describe its image."""
+def _check_wire(
+    item: ProjectedAttachment, wire: Mapping[str, Any], visibility: str
+) -> None:
+    """Fail closed when a prepared wire does not describe its attachment."""
     if str(wire.get("name", "")) != item.name:
-        raise StoreError("image_refused", "image descriptor refused", transient=False)
+        raise StoreError(
+            "image_refused", "attachment descriptor refused", transient=False
+        )
     if str(wire.get("sha256", "")) != item.sha256:
         raise StoreError(
-            "manifest_mismatch", "image bytes changed under task", transient=False
+            "manifest_mismatch", "attachment bytes changed under task", transient=False
         )
     try:
         size = int(wire.get("size_bytes", -1))
     except (TypeError, ValueError):
         raise StoreError(
-            "image_refused", "image descriptor refused", transient=False
+            "image_refused", "attachment descriptor refused", transient=False
         ) from None
     if size != item.size:
         raise StoreError(
-            "manifest_mismatch", "image bytes changed under task", transient=False
+            "manifest_mismatch", "attachment bytes changed under task", transient=False
         )
     if str(wire.get("visibility", "")) != visibility:
-        raise StoreError("image_refused", "image audience refused", transient=False)
+        raise StoreError(
+            "image_refused", "attachment audience refused", transient=False
+        )
 
 
 def upload_all(prepared: PreparedMirror, *, uploader: Uploader) -> None:
@@ -330,7 +344,7 @@ def upload_all(prepared: PreparedMirror, *, uploader: Uploader) -> None:
             raise
         except Exception as exc:
             raise StoreError(
-                "upload_incomplete", "image upload incomplete", transient=True
+                "upload_incomplete", "attachment upload incomplete", transient=True
             ) from exc
         try:
             verified = uploader.verify(wire)
@@ -343,7 +357,7 @@ def upload_all(prepared: PreparedMirror, *, uploader: Uploader) -> None:
         if not verified:
             raise StoreError(
                 "unpublished_bytes",
-                "image bytes missing after upload",
+                "attachment bytes missing after upload",
                 transient=False,
             )
 
@@ -375,7 +389,7 @@ def _wire_from_stored(stored: StoredAttachment) -> Mapping[str, Any]:
         "name": stored.name,
         "sha256": stored.sha256,
         "size_bytes": stored.size_bytes,
-        "mime_type": stored.mime_type or "image/png",
+        "mime_type": stored.mime_type,
         "visibility": stored.visibility,
     }
 
@@ -385,7 +399,7 @@ def beads_store_fresh(directory: Any, project: Any) -> Any:
 
     Uses the directory's fresh per-store resolution when it has one so a
     public primary, plans, or agents repo never publishes a private bead's
-    images; otherwise keeps the mode-wide answer without inferring a missing
+    attachments; otherwise keeps the mode-wide answer without inferring a missing
     sidecar from the primary.
     """
     resolve = getattr(directory, "beads_store", None)
@@ -405,18 +419,30 @@ def _map_prepare_error(exc: BaseException) -> StoreError:
 
     errors = sase_api.task_image_errors()
     if isinstance(exc, errors.validation):
-        return StoreError("image_refused", "image validation refused", transient=False)
+        return StoreError(
+            "image_refused", "attachment validation refused", transient=False
+        )
     if isinstance(exc, errors.policy):
-        return StoreError("image_refused", "image request refused", transient=False)
+        if getattr(exc, "rule", "") == "over_cap":
+            return StoreError(
+                "attachment_too_large",
+                HOLD_MESSAGES["attachment_too_large"],
+                transient=False,
+            )
+        return StoreError(
+            "image_refused", "attachment request refused", transient=False
+        )
     if isinstance(exc, errors.store):
         if _unverifiable_store(exc):
             return StoreError(
                 "store_unknown", "destination visibility is unknown", transient=False
             )
-        return StoreError("image_refused", "image request refused", transient=False)
+        return StoreError(
+            "image_refused", "attachment request refused", transient=False
+        )
     if isinstance(exc, errors.upload):
         return StoreError(
-            "upload_incomplete", "image upload incomplete", transient=True
+            "upload_incomplete", "attachment upload incomplete", transient=True
         )
     return StoreError(
         "store_unavailable", "attachment store unavailable", transient=True
@@ -429,16 +455,24 @@ def _map_upload_error(exc: BaseException) -> StoreError:
 
     errors = sase_api.task_image_errors()
     if isinstance(exc, errors.validation):
-        return StoreError("image_refused", "image validation refused", transient=False)
+        return StoreError(
+            "image_refused", "attachment validation refused", transient=False
+        )
     if isinstance(exc, errors.policy):
-        return StoreError("image_refused", "image request refused", transient=False)
+        return StoreError(
+            "image_refused", "attachment request refused", transient=False
+        )
     if isinstance(exc, errors.store):
         if _unverifiable_store(exc):
             return StoreError(
                 "store_unknown", "destination visibility is unknown", transient=False
             )
-        return StoreError("image_refused", "image request refused", transient=False)
-    return StoreError("upload_incomplete", "image upload incomplete", transient=True)
+        return StoreError(
+            "image_refused", "attachment request refused", transient=False
+        )
+    return StoreError(
+        "upload_incomplete", "attachment upload incomplete", transient=True
+    )
 
 
 @dataclass
@@ -456,10 +490,10 @@ class _CachedSaseUploader:
         prepared = self._prepared.get(digest)
         if prepared is None:
             raise StoreError(
-                "image_refused", "image needs preparation first", transient=False
+                "image_refused", "attachment needs preparation first", transient=False
             )
         try:
-            sase_api.upload_prepared_task_image(prepared)
+            sase_api.upload_prepared_task_attachment(prepared)
         except Exception as exc:
             mapped = _map_upload_error(exc)
             raise mapped from exc
@@ -472,7 +506,7 @@ class _CachedSaseUploader:
         if prepared is None:
             return False
         try:
-            sase_api.confirm_prepared_task_image(prepared)
+            sase_api.confirm_prepared_task_attachment(prepared)
         except Exception:
             return False
         return True
@@ -480,10 +514,10 @@ class _CachedSaseUploader:
 
 @dataclass
 class HostUploader(_CachedSaseUploader):
-    """Synchronous host upload bound to one destination and provenance.
+    """Synchronous host attachment upload bound to one destination.
 
     Delegates policy, CAS staging, placement, upload, and remote confirmation
-    to the tested SASE task-image adapter through :mod:`bob_sase.sase_api`.
+    to SASE's verified task-attachment adapter through :mod:`bob_sase.sase_api`.
     This module never imports ``sase``.
     """
 
@@ -494,13 +528,16 @@ class HostUploader(_CachedSaseUploader):
         candidate_name: str,
         visibility: str,
         source_path: str | None = None,
+        expected_kind: str = "image",
     ) -> Mapping[str, Any]:
         from io import BytesIO
 
         from bob_sase import sase_api
 
         if visibility not in ("public", "private"):
-            raise StoreError("image_refused", "image audience refused", transient=False)
+            raise StoreError(
+                "image_refused", "attachment audience refused", transient=False
+            )
         provenance = replace(
             self.provenance,
             candidate_name=candidate_name,
@@ -508,14 +545,19 @@ class HostUploader(_CachedSaseUploader):
             source_path=source_path,
         )
         try:
-            prepared = sase_api.prepare_task_image_import(
-                self.destination_context, provenance, BytesIO(data)
+            prepared = sase_api.prepare_task_attachment_import(
+                self.destination_context,
+                provenance,
+                BytesIO(data),
+                expected_kind=expected_kind,
             )
         except Exception as exc:
             mapped = _map_prepare_error(exc)
             raise mapped from exc
         if prepared.visibility != visibility:
-            raise StoreError("image_refused", "image audience refused", transient=False)
+            raise StoreError(
+                "image_refused", "attachment audience refused", transient=False
+            )
         wire = dict(prepared.wire)
         self._prepared[str(wire.get("sha256", ""))] = prepared
         return wire
@@ -523,10 +565,10 @@ class HostUploader(_CachedSaseUploader):
 
 @dataclass
 class AgentUploader(_CachedSaseUploader):
-    """Synchronous agent upload that can only write private wires.
+    """Synchronous agent upload bound to the bead store's audience.
 
-    Uses :func:`bob_sase.sase_api.prepare_agent_task_image_import`. Requested
-    audience, prepared visibility, and wire visibility must all be private.
+    SASE's generalized agent entrypoint validates the caller and requested
+    audience before the upload is staged.
     """
 
     def prepare(
@@ -536,31 +578,41 @@ class AgentUploader(_CachedSaseUploader):
         candidate_name: str,
         visibility: str,
         source_path: str | None = None,
+        expected_kind: str = "image",
     ) -> Mapping[str, Any]:
         from io import BytesIO
 
         from bob_sase import sase_api
 
-        if visibility != "private":
-            raise StoreError("image_refused", "image audience refused", transient=False)
+        if visibility not in ("public", "private"):
+            raise StoreError(
+                "image_refused", "attachment audience refused", transient=False
+            )
         provenance = replace(
             self.provenance,
             candidate_name=candidate_name,
-            destination="private",
+            destination=cast(Literal["public", "private"], visibility),
             source_path=source_path,
         )
         try:
-            prepared = sase_api.prepare_agent_task_image_import(
-                self.destination_context, provenance, BytesIO(data)
+            prepared = sase_api.prepare_agent_task_attachment_import(
+                self.destination_context,
+                provenance,
+                BytesIO(data),
+                expected_kind=expected_kind,
             )
         except Exception as exc:
             mapped = _map_prepare_error(exc)
             raise mapped from exc
-        if prepared.visibility != "private":
-            raise StoreError("image_refused", "image audience refused", transient=False)
+        if prepared.visibility != visibility:
+            raise StoreError(
+                "image_refused", "attachment audience refused", transient=False
+            )
         wire = dict(prepared.wire)
-        if str(wire.get("visibility", "")) != "private":
-            raise StoreError("image_refused", "image audience refused", transient=False)
+        if str(wire.get("visibility", "")) != visibility:
+            raise StoreError(
+                "image_refused", "attachment audience refused", transient=False
+            )
         self._prepared[str(wire.get("sha256", ""))] = prepared
         return wire
 
@@ -568,8 +620,8 @@ class AgentUploader(_CachedSaseUploader):
 def owner_authorizes_public(config: Any, project: Any) -> bool:
     """True when the owner's ``public_ok`` enrolls this destination.
 
-    The ``public_images = existing`` decision treats that enrollment as
-    standing authorization for attached images; no second list is consulted.
+    The configured public enrollment is standing authorization for task
+    attachment mirrors; no second list is consulted.
     """
     public_ok = tuple(getattr(config, "public_ok", ()) or ())
     if not public_ok:
@@ -583,7 +635,7 @@ def owner_authorizes_public(config: Any, project: Any) -> bool:
 
 
 def host_uploader_for(project: Any, config: Any, visibility: str) -> HostUploader:
-    """Build the host-mediated image writer for one canonical destination."""
+    """Build the host-mediated attachment writer for one destination."""
     from bob_sase import sase_api
 
     if visibility not in ("public", "private"):
@@ -591,9 +643,9 @@ def host_uploader_for(project: Any, config: Any, visibility: str) -> HostUploade
     authorized = visibility == "private" or owner_authorizes_public(config, project)
     if not authorized:
         raise StoreError(
-            "image_refused", "public image publication is not owner-authorized"
+            "image_refused", "public attachment publication is not owner-authorized"
         )
-    provenance = sase_api.task_image_source_provenance(
+    provenance = sase_api.task_attachment_source_provenance(
         caller="host",
         writer=sase_api.machine_name(),
         owner_authorized=authorized,
@@ -602,15 +654,24 @@ def host_uploader_for(project: Any, config: Any, visibility: str) -> HostUploade
     return HostUploader(project.key, provenance)
 
 
-def agent_uploader_for(project: Any) -> AgentUploader:
-    """Build the agent-mediated private image writer for one destination."""
+def agent_uploader_for(
+    project: Any,
+    visibility: str = "private",
+    config: Any = None,
+) -> AgentUploader:
+    """Build the agent-mediated attachment writer for the bead-store audience."""
     from bob_sase import sase_api
 
-    provenance = sase_api.task_image_source_provenance(
+    if visibility not in ("public", "private"):
+        raise StoreError("store_unknown", "destination visibility is unknown")
+    provenance = sase_api.task_attachment_source_provenance(
         caller="agent",
         writer=sase_api.machine_name(),
-        owner_authorized=False,
-        destination="private",
+        owner_authorized=(
+            visibility == "private"
+            or (config is not None and owner_authorizes_public(config, project))
+        ),
+        destination=cast(Literal["public", "private"], visibility),
     )
     return AgentUploader(project.key, provenance)
 

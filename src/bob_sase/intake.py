@@ -817,7 +817,7 @@ class SaseDirectory:
 
         The mode-wide exposure test stays on :meth:`visibility`: its aggregate
         can be public solely because the primary, plans, or agents repo is
-        public, and that must never publish a private bead's images. Callers
+        public, and that must never publish a private bead's attachments. Callers
         check this store before export and again before upload. An in-tree
         store falls back to the primary repo; an absent attachment sidecar is
         never inferred from the primary's visibility here.

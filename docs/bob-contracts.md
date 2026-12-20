@@ -29,6 +29,7 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 | `bob agents requests`  | 1, 2    | no     | `requests[]`, `warnings[]`             | `RequestsReport` |
 | `… requests --task L`  | 1, 2    | no     | `request`, `warnings[]`                | `AgentRequest`   |
 | `… requests --task L --image-index N --expect D` | 1, 2 | no | `request`, `image`, `warnings[]` | `RequestImage` |
+| `… requests --task L --attachment-index N --expect D` | 1, 2 | no | `request`, `attachment`, `warnings[]` | `RequestAttachment` |
 | `bob agents list`      | 1       | no     | `agents[]`, `warnings[]`               | `AgentList`      |
 | `bob agents show`      | 1       | no     | `agent_note`                           | `AgentNote`      |
 | `bob agents bind`      | 1       | yes    | top level + `agent_note`               | `BindResult`     |
@@ -97,8 +98,8 @@ takes (`note:block-id`, `[[note#^block-id]]`, `note#^block-id`, or a stable key)
     `sase_project`;
   - `snapshot.reqs[]`: `{n, path, depth, state, text}` (bare strings also accepted);
   - `snapshot.notes[]`: `{stamp, signer, depth, text}` (bare strings also accepted);
-  - `snapshot.images[]` (vault-relative paths). These paths never cross into a
-    bead; sase-bob fetches bytes through the opt-in image read below;
+  - `snapshot.images[]` (legacy vault-relative paths). These paths never cross into a
+    bead; mirror bytes use the guarded attachment read below;
   - `flags`: `gmail`, `recurring`, `prj_line`;
   - `agent_links[]`: objects with `target` (also `stem` and `alias`);
   - the dispatch identity fields, which intake requires (a bob without them is too old
@@ -143,44 +144,44 @@ or held. A hold stops the entire draft before export or upload.
 | --- | --- |
 | `attachment_not_found` | A target is missing or ambiguous. |
 | `attachment_too_large` | A target exceeds Bob's export limit. |
-| `attachment_unsupported` | An unsupported file or a non-image attachment needs an importer the bridge cannot yet use. |
+| `attachment_unsupported` | A file, transclusion, remote target, or unsupported attachment kind cannot be imported. |
 
-### Guarded image reads
+### Guarded attachment reads
 
-Ordinary request records are byte-free. `BobClient.request_image` opts into one
-image from a targeted JSON request:
+Ordinary request records are byte-free. Task mirrors use `BobClient.request_attachment`
+to opt into one indexed attachment from a targeted JSON request:
 
 ```bash
-bob agents requests --task <locator> --image-index N --expect <digest> -f json
+bob agents requests --task <locator> --attachment-index N --expect <digest> -f json
 ```
 
-The answer keeps the ordinary `request` object and adds `image`:
+The answer keeps the ordinary `request` object and adds `attachment`:
 
-- **Required:** `index` (the 1-based snapshot position), `note` (the residence
+- **Required:** `index` (the 1-based `snapshot.attachments[]` position), `kind`,
+  `ext`, `note` (the residence
   note, used only to check identity), `positions[]`
   (`owner_kind` is `title`, `note`, `requirement`, or `checklist`;
   `owner_position` and `embed_position` are 1-based; `line` is the source
   line), `size`, `sha256` (64 hex), and standard `base64` bytes.
 - sase-bob verifies the sibling request's digest, the index bounds, the
   residence note, decoded length, and content digest, then drops the bytes
-  from repr, error payloads, and durable request fields. It streams one
-  image per call.
-- A bob whose `requests --help` does not list `--image-index` still serves
-  text-only tasks. An image task raises `BobImageUnavailableError` with a
-  hint to update bob-cli. The failure names no vault path and includes no
-  bytes.
+  from repr, error payloads, and durable request fields. It streams one file
+  per call and leaves media classification to SASE's verified importer.
+- A bob whose `requests --help` does not list `--attachment-index` still
+  serves text-only tasks. A task with attachments is held as
+  `attachment_capability`, with a hint to update bob-cli. The failure names
+  no vault path and includes no bytes.
+- Images, video, audio, PDFs, and scan-clean text clips use this entrypoint.
+  Remote media and embedded notes remain labelled placeholders. Identical
+  bytes share one stored attachment; the initial note contains generated
+  attachment references. Source paths and raw bytes stay out of the bead
+  description, fields, ledger, and logs.
+- Upload visibility follows the destination bead store for dispatch, redo,
+  and claim. `public_ok` authorizes a public destination; a private bead
+  store remains private even when its project is listed.
 
-For dispatch, sase-bob matches image paths to legacy `snapshot.images[]`
-indexes and exports in attachment order. A missing index holds the request
-as `media_capability`. Each occurrence gets a label such as `image-1.png`,
-including title, requirement and checklist embeds. Identical bytes share
-one stored attachment. The separate initial note contains attachment
-references. The bead stores only safe attachment metadata. Source paths
-and image bytes stay out of the description, bead fields, ledger and logs.
-Upload visibility follows the
-destination bead store. A public destination also requires the owner's
-existing `bob_sase.public_ok` approval; approval does not make a private
-destination public.
+The legacy `--image-index` entrypoint remains image-only and strict for callers
+that use it directly. Task mirrors use `--attachment-index` for every media kind.
 
 ## Agent notes (`list`, `show`, and `agent_note` in bind and update results)
 

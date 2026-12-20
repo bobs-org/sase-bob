@@ -608,6 +608,63 @@ class RequestImage:
         )
 
 
+@dataclass(frozen=True)
+class RequestAttachment:
+    """One bounded task-owned attachment from ``--attachment-index``."""
+
+    index: int
+    kind: str
+    ext: str
+    size: int
+    sha256: str
+    data: bytes = field(repr=False)
+    positions: tuple[ImagePosition, ...]
+    note: str = field(repr=False)
+
+    def __repr__(self) -> str:
+        return (
+            f"RequestAttachment(index={self.index}, kind={self.kind!r}, "
+            f"ext={self.ext!r}, size={self.size}, sha256={self.sha256!r}, "
+            f"positions={self.positions!r})"
+        )
+
+    @classmethod
+    def from_json(cls, value: object, context: str = "attachment") -> RequestAttachment:
+        data = require_mapping(value, context)
+        index = _req_positive_int(data, "index", context)
+        size = _req_positive_int(data, "size", context)
+        sha256 = _req_sha256(data, "sha256", context)
+        encoded = _req_str(data, "base64", context)
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise BobContractError(
+                f"{context}.base64: expected standard base64 attachment bytes"
+            ) from exc
+        if len(raw) != size:
+            raise BobContractError(
+                f"{context}: decoded length {len(raw)} does not match size"
+            )
+        if hashlib.sha256(raw).hexdigest() != sha256:
+            raise BobContractError(f"{context}: decoded bytes do not match sha256")
+        positions = tuple(
+            ImagePosition.from_json(item, f"{context}.positions[{i}]")
+            for i, item in enumerate(_list(data, "positions", context))
+        )
+        if not positions:
+            raise BobContractError(f"{context}.positions: expected a non-empty list")
+        return cls(
+            index=index,
+            kind=_req_str(data, "kind", context),
+            ext=_req_str(data, "ext", context),
+            size=size,
+            sha256=sha256,
+            data=raw,
+            positions=positions,
+            note=_req_str(data, "note", context),
+        )
+
+
 def sase_block_digest(text: str) -> str:
     """The ``sha256:<64-hex>`` digest of an exact ``sase`` block payload.
 
@@ -1257,6 +1314,7 @@ __all__ = [
     "LinkTarget",
     "ParentChainEntry",
     "RefuseResult",
+    "RequestAttachment",
     "RequestFlags",
     "RequestImage",
     "RequestMode",

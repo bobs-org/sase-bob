@@ -85,12 +85,11 @@ ledger stores it at reserve, and every later write and launch re-checks it
    supplied the route, and `public_ok` cannot lift it.
 4. `public_store`: the store is 🌐 and the destination is not in `public_ok`.
 
-For image tasks, the destination's bead store selects attachment visibility too.
-`public_ok` is the owner's standing approval for importing images into that public
-destination. An image for a private bead store stays private, even when its project
-also appears in `public_ok`. Tick and redo keep that store-selected visibility.
-`sase bob claim` (including the writer's enforcement-enabled `#bob(...)` claims)
-always mirrors images as private attachments.
+The destination bead store selects attachment visibility for dispatch, redo, and
+claim. `public_ok` is the owner's standing approval for importing task attachments
+into that public destination. Attachments for a private bead store stay private,
+even when its project also appears in `public_ok`. All three paths use the store's
+visibility and confirm every imported attachment before attaching the agent.
 
 ## `sase_block` dispatch
 
@@ -303,8 +302,8 @@ sase-bob's one adapter for sase's Python surface (`bob_sase.sase_api`):
      between the bead commit and the ledger write converges on one bead).
    - Anything else (two matches, another type, other fields, another request's bead)
      holds the request as `ID collision` and creates nothing.
-3. **Prepare and create.** For an image task, Bob exports each indexed image through
-   the targeted `--image-index` read. sase-bob validates the complete image set,
+3. **Prepare and create.** For a task with attachments, Bob exports every indexed
+   item through the targeted `--attachment-index` read. sase-bob validates the complete set,
    prepares a cleaned note projection and attachment manifest, then uploads the
    bytes to the destination's attachment store and confirms each digest there. It
    re-reads the task and destination before upload and again before creating the bead.
@@ -327,9 +326,9 @@ bead's stored description carries everything it needs (nothing relies on a
   Read-only `bob query` is fine.";
 - the cleaned snapshot, as quoted data inside one text fence: the title and at most 12
   **open** requirement lines, each at most 240 characters, plus cleaned note context
-  in source order. Links are stripped whole, target and alias alike. Image embeds are
-  represented by generated `image-N.<ext>` names; the initial note links to the mirrored
-  attachment. Source paths and raw image bytes never enter bead text or the manifest.
+  in source order. Links are stripped whole, target and alias alike. Media embeds are
+  represented by generated kind-and-index names; the initial note links to each mirrored
+  attachment. Source paths and raw attachment bytes never enter bead text or the manifest.
   Met, dropped, or carried requirements, mail, and sibling or child tasks never cross;
 - the return contract. With `enforcement.enabled` off, that is a fenced
   `bob-return` block (`outcome`, `summary` ≤ 160, `verify` ≤ 240, `evidence` or
@@ -337,11 +336,12 @@ bead's stored description carries everything it needs (nothing relies on a
   to run `sase bead return <bead> -o … -s … -v … -e …` (or `-n '<reason>'`) before
   closing.
 
-**Image recovery and holds.** A preflight lookup happens before image export or upload.
+**Attachment recovery and holds.** A preflight lookup happens before attachment export or upload.
 An exact existing generation is adopted only after its note, manifest, and stored bytes
-match the frozen snapshot. A conflict never rewrites an existing generation. An image
-task on an older Bob without `--image-index` is held as `image_capability`; text-only
-tasks still work. Invalid or policy-refused images hold as `image_refused`, an unknown
+match the frozen snapshot. A conflict never rewrites an existing generation. A task
+with attachments on a Bob without `--attachment-index` is held as
+`attachment_capability`; text-only tasks still work. Invalid or policy-refused media
+hold as `image_refused`, an unknown
 destination store as `store_unknown`, and changed bytes or descriptors as
 `manifest_mismatch`. If uploaded bytes cannot be confirmed remotely, the request is
 held as `unpublished_bytes` and is not claimed. Transient store failures retry the same

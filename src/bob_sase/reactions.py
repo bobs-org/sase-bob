@@ -43,7 +43,7 @@ from bob_sase.launch import read_agent_meta
 from bob_sase.launch_gate import journal_rows, lookup_owned_grant, read_admission_status
 from bob_sase.ledger import Ledger, LedgerState, Request
 from bob_sase.ledger.store import BudgetExhaustedError, DigestCollisionError
-from bob_sase.models import AgentList, AgentNote, AgentRequest, RequestImage
+from bob_sase.models import AgentList, AgentNote, AgentRequest, RequestAttachment
 from bob_sase.sase_api import Admission, Beads, Gates, NamedAgentRecord, SaseApiError
 from bob_sase.sase_api import Agents as SaseAgents
 from bob_sase.sase_client import SaseProject
@@ -77,11 +77,11 @@ DROP_LANE_TRIP: Final = "unintended settlement"
 class ReactionBob(Protocol):
     """The ``bob`` verbs reactions call."""
 
-    def image_export_available(self) -> bool: ...
+    def attachment_export_available(self) -> bool: ...
 
-    def request_image(
+    def request_attachment(
         self, locator: str, *, expect: str, index: int
-    ) -> RequestImage: ...
+    ) -> RequestAttachment: ...
 
     def list_agents(self) -> AgentList: ...
 
@@ -673,7 +673,7 @@ class Reactor:
                     upload_all(prepared, uploader=uploader)
             found = self.beads.draft(made.destination.key, made.external_ref, draft)
         except BobImageUnavailableError:
-            self._hold_redo(made, "image_capability")
+            self._hold_redo(made, "attachment_capability")
             return False
         except StoreError as exc:
             if exc.transient:

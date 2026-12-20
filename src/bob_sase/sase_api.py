@@ -303,14 +303,13 @@ def draft_manifest_matches(draft: BeadDraft, record: BeadRecord) -> bool:
     """True when ``record`` carries exactly the draft's frozen attachment set.
 
     Compared by name, digest, size, and audience: a file that changed under
-    the same path, or a visibility change, never counts as a recovery. An
-    empty draft manifest matches only an empty roster.
+    the same path, or a visibility change, never counts as a recovery. When
+    attachments exist, only the generated initial mirror note is compared;
+    later bead notes do not take part in recovery matching.
     """
     expected = tuple(dict(item) for item in draft.attachments)
-    if not expected and not record.attachments:
-        if draft.initial_note:
-            return record.initial_note == draft.initial_note
-        return True
+    if not expected:
+        return not record.attachments and not draft.initial_note
     if len(expected) != len(record.attachments):
         return False
     stored_by_name = {item.name: item for item in record.attachments}
@@ -319,7 +318,7 @@ def draft_manifest_matches(draft: BeadDraft, record: BeadRecord) -> bool:
         stored = stored_by_name.get(name)
         if stored is None or not stored.matches(wire):
             return False
-    return not (draft.initial_note and record.initial_note != draft.initial_note)
+    return bool(draft.initial_note) and record.initial_note == draft.initial_note
 
 
 def _provenance(value: object) -> Mapping[str, str] | None:
@@ -366,9 +365,8 @@ class BeadDraft:
     #: Empty for text-only tasks; the store phase sets it from the shared
     #: projection together with ``attachments`` below.
     initial_note: str | None = None
-    #: One wire descriptor per distinct image, as the host
-    #: ``initial_attachments`` manifest expects (name, sha256, size_bytes,
-    #: mime_type, image dimensions, visibility). Empty for text-only tasks.
+    #: One wire descriptor per distinct mirrored attachment, as the host
+    #: ``initial_attachments`` manifest expects. Empty for text-only tasks.
     attachments: tuple[Mapping[str, Any], ...] = ()
 
 
@@ -2188,6 +2186,13 @@ def task_image_source_provenance(**kwargs: Any) -> Any:
     return TaskImageSourceProvenance(**kwargs)
 
 
+def task_attachment_source_provenance(**kwargs: Any) -> Any:
+    """Construct SASE's generalized task attachment provenance lazily."""
+    from sase.bead.attachments.task_import import TaskAttachmentSourceProvenance
+
+    return TaskAttachmentSourceProvenance(**kwargs)
+
+
 def machine_name() -> str:
     """The SASE machine name, or ``""`` when unset."""
     from sase.config import get_machine_name
@@ -2217,6 +2222,54 @@ def prepare_agent_task_image_import(
     return impl(destination_context, provenance, stream)
 
 
+def prepare_task_attachment_import(
+    destination_context: Any,
+    provenance: Any,
+    stream: Any,
+    *,
+    expected_kind: str,
+) -> Any:
+    """Prepare one verified task mirror attachment for the requested media kind."""
+    from sase.bead.attachments.task_import import (
+        prepare_task_attachment_import as impl,
+    )
+
+    return impl(destination_context, provenance, stream, expected_kind=expected_kind)
+
+
+def prepare_agent_task_attachment_import(
+    destination_context: Any,
+    provenance: Any,
+    stream: Any,
+    *,
+    expected_kind: str,
+) -> Any:
+    """Prepare one verified attachment from an agent claim."""
+    from sase.bead.attachments.task_import import (
+        prepare_agent_task_attachment_import as impl,
+    )
+
+    return impl(destination_context, provenance, stream, expected_kind=expected_kind)
+
+
+def agent_task_attachment_import_available() -> bool:
+    """True when the installed SASE exposes generalized agent imports."""
+    try:
+        from sase.bead.attachments import task_import
+    except ImportError:
+        return False
+    return callable(getattr(task_import, "prepare_agent_task_attachment_import", None))
+
+
+def task_attachment_import_available() -> bool:
+    """True when the installed SASE exposes generalized host imports."""
+    try:
+        from sase.bead.attachments import task_import
+    except ImportError:
+        return False
+    return callable(getattr(task_import, "prepare_task_attachment_import", None))
+
+
 def agent_task_image_import_available() -> bool:
     """True when the installed sase exposes the agent-private import entrypoint."""
     try:
@@ -2235,10 +2288,28 @@ def upload_prepared_task_image(prepared: Any) -> Any:
     return impl(prepared)
 
 
+def upload_prepared_task_attachment(prepared: Any) -> Any:
+    """Upload one prepared generalized task attachment."""
+    from sase.bead.attachments.task_import import (
+        upload_prepared_task_attachment as impl,
+    )
+
+    return impl(prepared)
+
+
 def confirm_prepared_task_image(prepared: Any) -> None:
     """Confirm one prepared task image landed in its destination store."""
     from sase.bead.attachments.task_import import (
         confirm_prepared_task_image as impl,
+    )
+
+    impl(prepared)
+
+
+def confirm_prepared_task_attachment(prepared: Any) -> None:
+    """Confirm one generalized task attachment landed in its destination."""
+    from sase.bead.attachments.task_import import (
+        confirm_prepared_task_attachment as impl,
     )
 
     impl(prepared)
@@ -2672,6 +2743,7 @@ __all__ = [
     "StoredAttachment",
     "TaskImageErrors",
     "TurnBeadConflictError",
+    "agent_task_attachment_import_available",
     "agent_task_image_import_available",
     "assign_in_progress_in_store",
     "bead_in_store",
@@ -2679,6 +2751,7 @@ __all__ = [
     "bob_field_problems",
     "close_in_store",
     "complete_verified_research_in_store",
+    "confirm_prepared_task_attachment",
     "confirm_prepared_task_image",
     "detect_sase_block_support",
     "draft_bead",
@@ -2689,11 +2762,16 @@ __all__ = [
     "issues_in_store",
     "machine_name",
     "machine_store",
+    "prepare_agent_task_attachment_import",
     "prepare_agent_task_image_import",
+    "prepare_task_attachment_import",
     "prepare_task_image_import",
     "ready_in_store",
+    "task_attachment_import_available",
+    "task_attachment_source_provenance",
     "task_image_errors",
     "task_image_source_provenance",
+    "upload_prepared_task_attachment",
     "upload_prepared_task_image",
     "validate_gate_spec",
 ]

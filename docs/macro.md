@@ -41,7 +41,7 @@ checks these forms against the installed sase's own parser.
 1. **`bind` (pre-step, hidden).** When `bob_sase.enforcement.enabled` is true,
    `bind_step` routes through `claim_for_running_agent(..., source="macro", mode=mode)`:
    - On the writer host, the engine verifies caller identity, same-project routing, and
-     privacy, mirrors task notes and validated images onto one `bob` bead assigned
+     privacy, mirrors the complete task snapshot and verified attachments onto one `bob` bead assigned
      `in_progress`, writes an `origin: dispatch` Agent Note in state `running`, stamps
      `agent_meta.json["bead_id"]` for the owning worker, and returns
      `origin: "dispatch"` plus enforced delivery instructions. In a `#research_swarm`,

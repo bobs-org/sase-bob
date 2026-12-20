@@ -113,17 +113,17 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
    verifies `route.project.key == LaunchFacts.project_key` (never comparing display
    names), and enforces `store_unknown`, `private_source`, and `public_store` while
    bypassing `dispatch_ok`, `dispatch.enabled`, `daily_cap`, and `unreviewed_hold`.
-3. **Writer-pin, notes/image mirroring & atomic attach:** verifies `agents.writer` via
+3. **Writer-pin, task mirroring & atomic attach:** verifies `agents.writer` via
    `bob agents anchor` before mutating the ledger or bead store (`not_writer` returns
    `status: "skipped"`, exit 0 with `--if-writer` and exit 2 otherwise), mirrors
-   cleaned task notes and validated task images onto the drafted `bob` bead, binds
+   the complete cleaned task mirror and validated attachments onto the drafted `bob` bead, binds
    without blind digest-refresh retries (exit 3 on `digest_mismatch`), and replays
    idempotently (`status: "already_attached"`) from the same live worker. Claim runs as
-   the agent, so it mirrors task images as 🔒 private attachments and confirms them in
-   the private store before attaching, even on a public store in `public_ok`. Later
-   human publication uses `sase bead attachment publish` and still runs the existing
-   policy checks. A sase without the agent task-image import entrypoint refuses
-   `image_capability`.
+   the agent. Attachment visibility follows the destination bead store: public stores
+   in `public_ok` receive public mirrors, and private stores receive private mirrors.
+   Both paths confirm uploaded bytes before attaching. No claim publish gate is needed
+   for mirror attachments. A sase without the generalized agent import entrypoint
+   refuses `attachment_capability`.
 4. **`--dry-run`:** read-only preview that never calls `bob agents anchor`, acquires no
    ledger writer lock, and writes nothing.
 

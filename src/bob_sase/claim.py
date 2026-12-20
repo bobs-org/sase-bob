@@ -69,7 +69,7 @@ from bob_sase.models import (
     AgentRequest,
     AnchorResult,
     BindResult,
-    RequestImage,
+    RequestAttachment,
     UpdateResult,
     normalize_locator,
 )
@@ -149,11 +149,11 @@ _PROJECT_KEY_RE: Final = re.compile(r"\bgh_[A-Za-z0-9_.-]+(?:__[A-Za-z0-9_.-]+)+
 class ClaimBob(Protocol):
     """The ``bob`` verbs :func:`claim_for_running_agent` calls."""
 
-    def image_export_available(self) -> bool: ...
+    def attachment_export_available(self) -> bool: ...
 
-    def request_image(
+    def request_attachment(
         self, locator: str, *, expect: str, index: int
-    ) -> RequestImage: ...
+    ) -> RequestAttachment: ...
 
     def request_for_task(self, locator: str) -> AgentRequest: ...
 
@@ -1322,9 +1322,12 @@ def _prepare_claim_mirror(
     except BobImageUnavailableError:
         return ClaimResult(
             status="refused",
-            reason="image_capability",
-            message="this bob cannot export task images",
-            hint="update bob-cli so `bob agents requests --help` lists --image-index",
+            reason="attachment_capability",
+            message="this bob cannot export task attachments",
+            hint=(
+                "update bob-cli so `bob agents requests --help` lists "
+                "--attachment-index"
+            ),
             bead_id=bead_id,
             request_id=request_id,
             mode=target.mode,
@@ -1353,8 +1356,8 @@ def _prepare_claim_mirror(
             status="refused",
             reason=reason,
             message=str(exc),
-            hint="update sase so agent task-image import is available"
-            if reason == "image_capability"
+            hint="update sase so agent task-attachment import is available"
+            if reason == "attachment_capability"
             else None,
             bead_id=bead_id,
             request_id=request_id,
@@ -1668,17 +1671,6 @@ def _drive_attach_pipeline(
             research_linker=config.research.linker,
             is_owner=target.caller_owns_bead,
             is_linker=caller.facts.agent == caller.linker_agent,
-            publish_image_names=_publishable_private_attachment_names(
-                bead_id=req.bead_id,
-                project=target.route.project,
-                destination_key=req.destination.key,
-                directory=directory,
-                beads=beads,
-                config=config,
-                is_owner=target.caller_owns_bead,
-                caller_agent=caller.facts.agent,
-                worker_agent=target.worker_agent,
-            ),
         ),
         locator=req.anchor,
     )
@@ -1755,17 +1747,6 @@ def _replay_launched(
             research_linker=config.research.linker,
             is_owner=target.caller_owns_bead,
             is_linker=caller.facts.agent == caller.linker_agent,
-            publish_image_names=_publishable_private_attachment_names(
-                bead_id=req.bead_id,
-                project=target.route.project,
-                destination_key=req.destination.key,
-                directory=directory,
-                beads=beads,
-                config=config,
-                is_owner=target.caller_owns_bead,
-                caller_agent=caller.facts.agent,
-                worker_agent=target.worker_agent,
-            ),
         ),
         locator=req.anchor,
     )
@@ -1796,123 +1777,6 @@ def _prior_bead_for_generation(ledger: Ledger, req: Request) -> str | None:
     return None
 
 
-_GENERATED_IMAGE_RE: Final = re.compile(
-    r"^image-(\d+)\.(png|jpg|gif|webp|bmp|tiff|heic|heif|avif)$"
-)
-_ATTACHMENT_TOKEN_RE: Final = re.compile(r"@attachment:([^\s]+)")
-
-
-def _generated_image_names(initial_note: str) -> tuple[str, ...]:
-    """Generated ``image-N.<ext>`` names quoted in the stored initial note.
-
-    Only the ``@attachment:`` tokens from ``draft._initial_bead_note`` with
-    canonical extensions qualify. Arbitrary note prose, later additions, and
-    unrelated filenames never become publish commands.
-    """
-    seen: list[str] = []
-    for match in _ATTACHMENT_TOKEN_RE.finditer(initial_note or ""):
-        name = match.group(1).strip().strip(",;")
-        if not name or name in seen:
-            continue
-        if _GENERATED_IMAGE_RE.match(name):
-            seen.append(name)
-    return tuple(seen)
-
-
-def _publishable_private_attachment_names(
-    *,
-    bead_id: str,
-    project: Any,
-    destination_key: str,
-    directory: Directory,
-    beads: Beads,
-    config: BobSaseConfig,
-    is_owner: bool,
-    caller_agent: str | None = None,
-    worker_agent: str | None = None,
-) -> tuple[str, ...]:
-    """Private mirrored image names on a public ``public_ok`` bead store.
-
-    Only the actual owning worker sees an offer, only for the task images the
-    claim mirrored (the generated initial note and its descriptors), and only
-    while the request's destination beads store is public with owner
-    authorization. Replay reads stored evidence without reupload; claim never
-    publishes. Suppress offers on any uncertainty.
-    """
-    if not is_owner:
-        return ()
-    if (
-        caller_agent is not None
-        and worker_agent is not None
-        and caller_agent != worker_agent
-    ):
-        return ()
-    from bob_sase.store import beads_store_fresh, owner_authorizes_public
-
-    try:
-        projects = directory.projects()
-    except Exception:
-        return ()
-    fresh_project = next(
-        (item for item in projects if getattr(item, "key", None) == destination_key),
-        project,
-    )
-    try:
-        store = beads_store_fresh(directory, fresh_project)
-    except Exception:
-        return ()
-    if str(getattr(store, "visibility", "unknown")) != "public":
-        return ()
-    if not owner_authorizes_public(config, fresh_project):
-        return ()
-    try:
-        record = beads.bead(destination_key, bead_id)
-    except Exception:
-        return ()
-    if record is None:
-        return ()
-    initial_note = getattr(record, "initial_note", "") or ""
-    names = _generated_image_names(initial_note)
-    if not names:
-        return ()
-    initial_by_name = {
-        item.name: item for item in getattr(record, "initial_attachments", ()) or ()
-    }
-    current_by_name = {item.name: item for item in record.attachments}
-    qualified: list[str] = []
-    for name in names:
-        initial = initial_by_name.get(name)
-        current = current_by_name.get(name)
-        if initial is None or current is None:
-            continue
-        if initial.sha256 != current.sha256:
-            continue
-        if initial.visibility != "private":
-            continue
-        if current.visibility != "private":
-            continue
-        qualified.append(name)
-    return tuple(qualified)
-
-
-def _image_publish_instruction_lines(bead_id: str, names: Sequence[str]) -> list[str]:
-    if not names:
-        return []
-    lines = [
-        "Task images were mirrored as private bead attachments.",
-        (
-            "Offer publication through /sase_gate (the gate has no TTY); "
-            "claim never publishes."
-        ),
-    ]
-    for name in names:
-        lines.append(
-            f"Human approval option: sase bead attachment publish {bead_id} "
-            f"{name} --yes"
-        )
-    return lines
-
-
 def _delivery_instructions(
     bead_id: str,
     *,
@@ -1921,11 +1785,9 @@ def _delivery_instructions(
     research_linker: bool,
     is_owner: bool,
     is_linker: bool,
-    publish_image_names: Sequence[str] = (),
 ) -> str | None:
     if not is_owner:
         return None
-    publish_lines = _image_publish_instruction_lines(bead_id, publish_image_names)
     if mode == "plan":
         lines = [
             f"Attached bead: {bead_id} (mode: plan).",
@@ -1935,7 +1797,6 @@ def _delivery_instructions(
             ),
             *_plan_delivery_instructions(),
             *return_instructions(enforced=enforced, bead=bead_id),
-            *publish_lines,
         ]
         return "\n".join(lines)
     if mode == "research":
@@ -1958,7 +1819,6 @@ def _delivery_instructions(
         else:
             lines.extend(_research_delivery_instructions(research_linker=False))
         lines.extend(return_instructions(enforced=enforced, bead=bead_id))
-        lines.extend(publish_lines)
         return "\n".join(lines)
     lines = [
         f"Attached bead: {bead_id} (mode: direct).",
@@ -1970,7 +1830,6 @@ def _delivery_instructions(
         f'`sase bead close {bead_id} --note "<summary>"`. '
         f"If escalating to `/sase_plan`, keep {bead_id} open "
         '(`bead_action: "keep"`).',
-        *publish_lines,
     ]
     return "\n".join(lines)
 

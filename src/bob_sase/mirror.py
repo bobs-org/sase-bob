@@ -29,6 +29,7 @@ LinkRenderer = Callable[[InlinePart, MirrorPolicy], str]
 Disposition = Literal["rendered", "placeholdered", "held"]
 HOLD_MESSAGES: Final = {
     "media_capability": "update bob-cli and sase-bob to read the full task snapshot",
+    "attachment_capability": "update bob-cli and sase-bob to mirror task attachments",
     "attachment_not_found": "resolve the missing or ambiguous task attachment",
     "attachment_too_large": "reduce the task attachment below the export limit",
     "attachment_unsupported": "this bridge cannot mirror that attachment type",
@@ -39,7 +40,8 @@ HOLD_MESSAGES: Final = {
 class MirrorAttachment:
     source: TaskAttachment
     label: str
-    image_index: int | None = None  # Legacy --image-index, never the embed ordinal.
+    attachment_index: int | None = None
+    image_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -89,7 +91,13 @@ def _attachment_hold(item: TaskAttachment, policy: MirrorPolicy) -> str | None:
         return "attachment_too_large"
     if item.kind == "file" or item.status != "resolved":
         return "attachment_unsupported"
-    if policy == MirrorPolicy.bead and item.kind != "image":
+    if policy == MirrorPolicy.bead and item.kind not in {
+        "image",
+        "video",
+        "audio",
+        "pdf",
+        "text",
+    }:
         return "attachment_unsupported"
     if (
         not item.path
@@ -168,7 +176,7 @@ class _Renderer:
         request: AgentRequest,
         policy: MirrorPolicy,
         links: LinkRenderer,
-        image_labels: Mapping[int, str],
+        attachment_labels: Mapping[int, str],
     ):
         self.policy = policy
         self.links = links
@@ -189,13 +197,13 @@ class _Renderer:
             )
         paths.update(path.rsplit("/", 1)[-1] for path in snap.images)
         self.paths = sorted(filter(None, paths), key=len, reverse=True)
-        self._plan_attachments(request, image_labels)
+        self._plan_attachments(request, attachment_labels)
 
     def _plan_attachments(
-        self, request: AgentRequest, image_labels: Mapping[int, str]
+        self, request: AgentRequest, attachment_labels: Mapping[int, str]
     ) -> None:
         snap = request.snapshot
-        images = {path: n for n, path in enumerate(snap.images, 1)}
+        image_indexes = {path: n for n, path in enumerate(snap.images, 1)}
         counts: Counter[str] = Counter()
         for item in snap.attachments or ():
             counts[item.kind] += 1
@@ -208,22 +216,30 @@ class _Renderer:
                 self.attachment_states[item.n] = "placeholdered"
                 continue
             reason = _attachment_hold(item, self.policy)
-            index = images.get(item.path or "") if item.kind == "image" else None
-            if not reason and self.policy == MirrorPolicy.bead and index is None:
-                reason = "media_capability"
+            index = item.n
             if not re.fullmatch("[a-zA-Z0-9]+", item.ext):
                 label = "[attachment withheld]"
                 reason = reason or "media_capability"
             else:
                 label = f"{item.kind}-{counts[item.kind]}.{item.ext}"
-            if index is not None:
-                label = image_labels.get(index, label)
+            label = attachment_labels.get(index, label)
             self.labels[item.n] = label
             if reason:
                 self.holds.append(reason)
                 self.attachment_states[item.n] = "held"
             else:
-                self.attachments.append(MirrorAttachment(item, label, index))
+                self.attachments.append(
+                    MirrorAttachment(
+                        item,
+                        label,
+                        attachment_index=index,
+                        image_index=(
+                            image_indexes.get(item.path or "")
+                            if item.kind == "image"
+                            else None
+                        ),
+                    )
+                )
                 self.attachment_states[item.n] = "rendered"
 
     def protect(self, text: str) -> str:
@@ -341,8 +357,9 @@ def render_task_mirror(
     *,
     links: LinkRenderer = _link,
     image_labels: Mapping[int, str] | None = None,
+    attachment_labels: Mapping[int, str] | None = None,
 ) -> MirrorRender:
-    """Render without IO. Holds veto the entire bead before any image export."""
+    """Render without IO. Holds veto the entire bead before attachment export."""
     if policy not in (MirrorPolicy.bead, MirrorPolicy.local_prompt):
         raise ValueError("unknown task mirror policy")
     if not request.mirror_capable or not _valid_structure(request):
@@ -354,7 +371,8 @@ def render_task_mirror(
                 {item.n: "held" for item in request.snapshot.attachments or ()},
             ),
         )
-    return _Renderer(request, policy, links, image_labels or {}).render(request)
+    labels = attachment_labels if attachment_labels is not None else image_labels
+    return _Renderer(request, policy, links, labels or {}).render(request)
 
 
 #: Link and image syntax, stripped whole (target, alias, label, and URL), so

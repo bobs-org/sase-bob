@@ -69,6 +69,7 @@ from bob_sase.mirror import (
 from bob_sase.models import (
     AgentRequest,
     BindResult,
+    RequestAttachment,
     RequestImage,
     TaskSnapshot,
 )
@@ -128,11 +129,11 @@ DRAFT_COUNT_KEYS: Final = (
 class DispatchBob(IntakeBob, Protocol):
     """The ``bob`` verbs the tick calls (:class:`~bob_sase.bob_client.BobClient`)."""
 
-    def image_export_available(self) -> bool: ...
+    def attachment_export_available(self) -> bool: ...
 
-    def request_image(
+    def request_attachment(
         self, locator: str, *, expect: str, index: int
-    ) -> RequestImage: ...
+    ) -> RequestAttachment: ...
 
     def claim(
         self,
@@ -159,146 +160,98 @@ def _cap(text: str, limit: int) -> str:
 
 
 @dataclass(frozen=True)
-class ProjectedImage:
-    """One distinct image the projection would attach, named ``image-N.<ext>``."""
+class ProjectedAttachment:
+    """One distinct verified task attachment selected for the bead mirror."""
 
     name: str
     sha256: str
     size: int
-    mime_type: str
+    kind: str
+    ext: str
     data: bytes = field(repr=False)
     indexes: tuple[int, ...]
     source_paths: tuple[str, ...] = field(default=(), repr=False)
 
     def __repr__(self) -> str:
         return (
-            f"ProjectedImage(name={self.name!r}, sha256={self.sha256!r}, "
-            f"size={self.size}, mime_type={self.mime_type!r}, "
+            f"ProjectedAttachment(name={self.name!r}, sha256={self.sha256!r}, "
+            f"size={self.size}, kind={self.kind!r}, ext={self.ext!r}, "
             f"indexes={self.indexes!r})"
         )
 
 
+ProjectedImage = ProjectedAttachment
+
+
 @dataclass(frozen=True)
 class TaskProjection:
-    """Shared snapshot for :func:`bead_draft` and :func:`bead_redo_draft`.
+    """Shared snapshot for bead draft and redo.
 
-    ``worker`` is the quoted description. ``initial_note`` and ``manifest``
-    are the generated bead note and one entry per distinct image; they stay
-    off :class:`~bob_sase.sase_api.BeadDraft` until the store phase.
+    The worker description, generated bead note, and one manifest entry per
+    distinct attachment stay separate until the store phase.
     """
 
     worker: MirrorRender
     initial_note: str | None = None
-    manifest: tuple[ProjectedImage, ...] = ()
+    manifest: tuple[ProjectedAttachment, ...] = ()
 
 
-class ImageBob(Protocol):
-    """The image-export verbs :func:`load_task_images` calls."""
+class AttachmentBob(Protocol):
+    """Attachment-export verbs used by the task mirror."""
 
-    def image_export_available(self) -> bool: ...
+    def attachment_export_available(self) -> bool: ...
 
-    def request_image(
+    def request_attachment(
         self, locator: str, *, expect: str, index: int
-    ) -> RequestImage: ...
+    ) -> RequestAttachment: ...
 
 
-def image_label(index: int, ext: str = "png") -> str:
-    """Stable generated attachment name for 1-based snapshot image ``index``."""
-    suffix = ext.lstrip(".") or "png"
-    return f"image-{index}.{suffix}"
-
-
-#: Canonical MIME → extension map matching sase-core ``CANONICAL_EXTENSIONS``.
-_CANONICAL_EXTENSIONS: Final[dict[str, str]] = {
-    "image/png": "png",
-    "image/jpeg": "jpg",
-    "image/gif": "gif",
-    "image/webp": "webp",
-    "image/bmp": "bmp",
-    "image/tiff": "tiff",
-    "image/heic": "heic",
-    "image/heif": "heif",
-    "image/avif": "avif",
-}
-
-_HEIC_BRANDS: Final = frozenset({b"heic", b"heix", b"hevc", b"hevx"})
-_HEIF_BRANDS: Final = frozenset({b"mif1", b"msf1", b"heif", b"heim", b"heis"})
-_AVIF_BRANDS: Final = frozenset({b"avif", b"avis"})
-
-
-def _isobmff_image_mime(data: bytes) -> str | None:
-    if len(data) < 12 or data[4:8] != b"ftyp":
-        return None
-    size = int.from_bytes(data[:4], "big")
-    end = len(data) if size < 16 else min(len(data), size)
-    brands = {data[8:12]}
-    for offset in range(16, end - 3, 4):
-        brands.add(data[offset : offset + 4])
-    if brands & _HEIC_BRANDS:
-        return "image/heic"
-    if brands & _HEIF_BRANDS:
-        return "image/heif"
-    if brands & _AVIF_BRANDS:
-        return "image/avif"
-    return None
-
-
-def _image_mime(data: bytes) -> str:
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    if data.startswith(b"BM"):
-        return "image/bmp"
-    if data.startswith((b"II*\x00", b"MM\x00*")):
-        return "image/tiff"
-    isobmff = _isobmff_image_mime(data)
-    if isobmff is not None:
-        return isobmff
-    return "image/png"
-
-
-def _canonical_ext(mime: str) -> str:
-    return _CANONICAL_EXTENSIONS.get(mime, "png")
-
-
-def _name_images(
-    snapshot: TaskSnapshot, images: Sequence[RequestImage]
-) -> tuple[dict[int, str], tuple[ProjectedImage, ...]]:
+def _name_attachments(
+    snapshot: TaskSnapshot, attachments: Sequence[RequestAttachment]
+) -> tuple[dict[int, str], tuple[ProjectedAttachment, ...]]:
     names: dict[int, str] = {}
     digest_name: dict[str, str] = {}
     digest_indexes: dict[str, list[int]] = {}
-    next_n = 1
+    payloads: dict[str, RequestAttachment] = {}
     order: list[str] = []
-    payloads: dict[str, RequestImage] = {}
-    for image in images:
-        digest_indexes.setdefault(image.sha256, []).append(image.index)
-        if image.sha256 in digest_name:
-            names[image.index] = digest_name[image.sha256]
+    for attachment in attachments:
+        digest_indexes.setdefault(attachment.sha256, []).append(attachment.index)
+        existing_name = digest_name.get(attachment.sha256)
+        if existing_name is not None:
+            names[attachment.index] = existing_name
             continue
-        name = image_label(next_n, _canonical_ext(_image_mime(image.data)))
-        next_n += 1
-        digest_name[image.sha256] = name
-        names[image.index] = name
-        order.append(image.sha256)
-        payloads[image.sha256] = image
+        if snapshot.attachments is None or not 1 <= attachment.index <= len(
+            snapshot.attachments
+        ):
+            from bob_sase.store import StoreError
+
+            raise StoreError("manifest_mismatch", "attachment order changed")
+        source = snapshot.attachments[attachment.index - 1]
+        if source.n != attachment.index or source.kind != attachment.kind:
+            from bob_sase.store import StoreError
+
+            raise StoreError("manifest_mismatch", "attachment identity changed")
+        name = f"{attachment.kind}-{attachment.index}.{attachment.ext}"
+        digest_name[attachment.sha256] = name
+        names[attachment.index] = name
+        payloads[attachment.sha256] = attachment
+        order.append(attachment.sha256)
     manifest = tuple(
-        ProjectedImage(
+        ProjectedAttachment(
             name=digest_name[digest],
             sha256=digest,
             size=payloads[digest].size,
-            mime_type=_image_mime(payloads[digest].data),
+            kind=payloads[digest].kind,
+            ext=payloads[digest].ext,
             data=payloads[digest].data,
             indexes=tuple(digest_indexes[digest]),
             source_paths=tuple(
                 dict.fromkeys(
-                    snapshot.images[index - 1]
+                    source.path
                     for index in digest_indexes[digest]
-                    if 0 < index <= len(snapshot.images)
+                    if snapshot.attachments
+                    and 0 < index <= len(snapshot.attachments)
+                    and (source := snapshot.attachments[index - 1]).path
                 )
             ),
         )
@@ -307,13 +260,11 @@ def _name_images(
     return names, manifest
 
 
-def _initial_bead_note(manifest: Sequence[ProjectedImage]) -> str | None:
+def _initial_bead_note(manifest: Sequence[ProjectedAttachment]) -> str | None:
     if not manifest:
         return None
-    lines = ["Images mirrored from the Bob task.", ""]
+    lines = ["Attachments mirrored from the Bob task.", ""]
     lines.extend(f"@attachment:{item.name}" for item in manifest)
-    # SASE stores note text trimmed at the boundary. Construct the same
-    # canonical text here so a create result can pass exact recovery checks.
     return "\n".join(lines)
 
 
@@ -328,55 +279,110 @@ def _require_complete(render: MirrorRender) -> MirrorRender:
 
 def prepare_bead_projection(
     line: AgentRequest,
-    images: Sequence[RequestImage] = (),
+    attachments: Sequence[RequestAttachment] = (),
     *,
     render: MirrorRender | None = None,
 ) -> TaskProjection:
-    """Keep the legacy image note, including byte deduplication on recovery."""
+    """Build the stable attachment note, deduplicating identical bytes."""
     worker = _require_complete(render or render_task_mirror(line, MirrorPolicy.bead))
-    if images and [image.index for image in images] != [
-        item.image_index for item in worker.attachments
+    if attachments and [item.index for item in attachments] != [
+        item.attachment_index for item in worker.attachments
     ]:
         from bob_sase.store import StoreError
 
-        raise StoreError("manifest_mismatch", "image set differs from task mirror")
-    names, manifest = _name_images(line.snapshot, images)
-    # Distinct vault paths can resolve to identical bytes. Re-render by
-    # reference so aliases share one token without rewriting authored prose.
-    if images and any(
-        item.image_index is None or names.get(item.image_index) != item.label
+        raise StoreError("manifest_mismatch", "attachment set differs from task mirror")
+    names, manifest = _name_attachments(line.snapshot, attachments)
+    if attachments and any(
+        item.attachment_index is None or names.get(item.attachment_index) != item.label
         for item in worker.attachments
     ):
         worker = _require_complete(
-            render_task_mirror(line, MirrorPolicy.bead, image_labels=names)
+            render_task_mirror(line, MirrorPolicy.bead, attachment_labels=names)
         )
     return TaskProjection(worker, _initial_bead_note(manifest), manifest)
 
 
-def load_task_images(
-    bob: ImageBob, request: AgentRequest, *, render: MirrorRender | None = None
-) -> tuple[RequestImage, ...]:
-    """Read legacy image indexes in attachment order, after all holds pass."""
+def load_task_attachments(
+    bob: AttachmentBob,
+    request: AgentRequest,
+    *,
+    render: MirrorRender | None = None,
+) -> tuple[RequestAttachment, ...]:
+    """Read each selected attachment in mirror order, after holds pass."""
     from bob_sase.store import StoreError
 
     mirror = _require_complete(render or render_task_mirror(request, MirrorPolicy.bead))
     if not mirror.attachments:
         return ()
-    if not bob.image_export_available():
+    read_attachment: Any = None
+    read_image: Any = None
+    attachment_available = getattr(bob, "attachment_export_available", None)
+    request_attachment = getattr(bob, "request_attachment", None)
+    if callable(attachment_available) and callable(request_attachment):
+        if not attachment_available():
+            raise BobImageUnavailableError(
+                "this bob cannot export task attachments",
+                hint=(
+                    "update bob-cli so bob agents requests help lists "
+                    "--attachment-index"
+                ),
+            )
+        read_attachment = request_attachment
+    elif all(item.source.kind == "image" for item in mirror.attachments):
+        # Older injected Bob clients can still serve the unchanged strict image
+        # verb. The production BobClient always takes the attachment path above.
+        image_available = getattr(bob, "image_export_available", None)
+        read_image = getattr(bob, "request_image", None)
+        if (
+            not callable(image_available)
+            or not callable(read_image)
+            or not image_available()
+        ):
+            raise BobImageUnavailableError(
+                "this bob cannot export task attachments",
+                hint=(
+                    "update bob-cli so bob agents requests help lists "
+                    "--attachment-index"
+                ),
+            )
+        read_attachment = None
+    else:
         raise BobImageUnavailableError(
-            "this bob cannot export task images",
-            hint=("update bob-cli so `bob agents requests --help` lists --image-index"),
+            "this bob cannot export task attachments",
+            hint=(
+                "update bob-cli so bob agents requests help lists --attachment-index"
+            ),
         )
-    exported: list[RequestImage] = []
+    exported: list[RequestAttachment] = []
     for item in mirror.attachments:
-        index = item.image_index
+        index = item.attachment_index
         assert index is not None
         try:
-            image = bob.request_image(
-                request.locator, expect=request.digest, index=index
-            )
+            if read_attachment is not None:
+                attachment = read_attachment(
+                    request.locator, expect=request.digest, index=index
+                )
+            else:
+                source_path = item.source.path
+                image_index = (
+                    request.snapshot.images.index(source_path) + 1
+                    if source_path in request.snapshot.images
+                    else index
+                )
+                image: RequestImage = read_image(
+                    request.locator, expect=request.digest, index=image_index
+                )
+                attachment = RequestAttachment(
+                    index=index,
+                    kind="image",
+                    ext=item.source.ext,
+                    size=image.size,
+                    sha256=image.sha256,
+                    data=image.data,
+                    positions=image.positions,
+                    note=image.note,
+                )
         except BobCommandError as exc:
-            # The file can disappear or change size between discovery and read.
             reason = {
                 "image_not_found": "attachment_not_found",
                 "image_ambiguous": "attachment_not_found",
@@ -384,19 +390,28 @@ def load_task_images(
                 "image_not_regular": "attachment_unsupported",
                 "image_not_local": "attachment_unsupported",
                 "image_path_invalid": "attachment_unsupported",
+                "attachment_not_found": "attachment_not_found",
+                "attachment_index_invalid": "attachment_not_found",
+                "attachment_too_large": "attachment_too_large",
+                "attachment_changed": "attachment_not_found",
+                "attachment_not_regular": "attachment_unsupported",
+                "attachment_not_local": "attachment_unsupported",
+                "attachment_path_invalid": "attachment_unsupported",
             }.get(exc.error_code or "")
             if reason is None:
                 raise
             raise StoreError(reason, HOLD_MESSAGES[reason]) from None
-        if image.index != index:
-            raise StoreError("manifest_mismatch", "unexpected image export index")
-        exported.append(image)
+        if attachment.index != index:
+            raise StoreError("manifest_mismatch", "unexpected attachment export index")
+        if attachment.kind != item.source.kind or attachment.ext != item.source.ext:
+            raise StoreError("manifest_mismatch", "attachment kind changed")
+        exported.append(attachment)
     return tuple(exported)
 
 
 def prepare_task_mirror(
     *,
-    bob: ImageBob,
+    bob: AttachmentBob,
     destination_key: str,
     line: AgentRequest,
     directory: Directory,
@@ -424,16 +439,22 @@ def prepare_task_mirror(
     )
 
     render = _require_complete(render_task_mirror(line, MirrorPolicy.bead))
-    if caller == "agent" and render.attachments and image_uploader is None:
+    if render.attachments and image_uploader is None:
         from bob_sase import sase_api
 
-        if not sase_api.agent_task_image_import_available():
+        available = (
+            sase_api.agent_task_attachment_import_available()
+            if caller == "agent"
+            else sase_api.task_attachment_import_available()
+        )
+        if not available:
             raise StoreError(
-                "image_capability", "this sase cannot import task images for agents"
+                "attachment_capability",
+                "this sase cannot import task attachments",
             )
-    images = load_task_images(bob, line, render=render)
-    projection = prepare_bead_projection(line, images, render=render)
-    if not images:
+    attachments = load_task_attachments(bob, line, render=render)
+    projection = prepare_bead_projection(line, attachments, render=render)
+    if not attachments:
         uploader = image_uploader or MemoryUploader()
         prepared = manifest_from_projection(
             projection, visibility="private", uploader=uploader
@@ -460,10 +481,12 @@ def prepare_task_mirror(
                     "destination visibility changed",
                     transient=True,
                 )
-        uploader = image_uploader or agent_uploader_for(project)
+        uploader = image_uploader or agent_uploader_for(
+            project, store_visibility, config
+        )
         prepared = manifest_from_projection(
             projection,
-            visibility="private",
+            visibility=store_visibility,
             uploader=uploader,
             store_visibility=store_visibility,
         )
@@ -478,7 +501,7 @@ def prepare_task_mirror(
 
 def prepare_dispatch_mirror(
     *,
-    bob: ImageBob,
+    bob: AttachmentBob,
     request: Request,
     line: AgentRequest,
     directory: Directory,
@@ -823,7 +846,7 @@ class Drafter:
                 draft, prepared, uploader = self._prepare_dispatch_draft(
                     request, line, enforced=enforced
                 )
-                # Prepare and validate the whole image set first. Re-read the
+                # Prepare and validate the whole attachment set first. Re-read the
                 # anchored task and destination before publishing any bytes.
                 current, changed = self._check(request)
                 if prepared.wires:
@@ -850,7 +873,7 @@ class Drafter:
                     ):
                         return self._hold(request, "manifest_mismatch")
         except BobImageUnavailableError:
-            return self._hold(request, "image_capability")
+            return self._hold(request, "attachment_capability")
         except StoreError as exc:
             if exc.transient:
                 self.counts["deferred"] += 1
@@ -1242,9 +1265,10 @@ __all__ = [
     "TITLE_CHARS",
     "UNPUBLISHED",
     "VAULT_INSTRUCTIONS",
+    "AttachmentBob",
     "DispatchBob",
     "Drafter",
-    "ImageBob",
+    "ProjectedAttachment",
     "ProjectedImage",
     "TaskProjection",
     "bead_description",
@@ -1252,9 +1276,8 @@ __all__ = [
     "bead_redo_description",
     "bead_redo_draft",
     "clean_line",
-    "image_label",
     "leaks_links",
-    "load_task_images",
+    "load_task_attachments",
     "prepare_bead_projection",
     "prepare_dispatch_mirror",
     "prepare_task_mirror",

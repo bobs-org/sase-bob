@@ -69,7 +69,7 @@ class BobContractError(BobSaseError):
 
 
 class BobImageUnavailableError(BobSaseError):
-    """This bob cannot export a task-owned image."""
+    """This bob cannot export a task-owned attachment."""
 
 
 class BobSchemaVersionError(BobContractError):
