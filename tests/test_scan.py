@@ -22,6 +22,11 @@ from bob_sase.enforcement import (
 )
 from bob_sase.journal import state_dir
 from bob_sase.models import AgentRequest
+from bob_sase.sase_api import (
+    FakeSaseBlockAnalyzer,
+    SaseBlockAnalysisFacts,
+    SaseBlockMacroFacts,
+)
 from bob_sase.sase_client import SaseProject, SaseRepo
 from bob_sase.scan import (
     Destination,
@@ -38,8 +43,10 @@ from bob_sase.visibility import (
     StoreVisibility,
     VisibilityResolver,
     github_slug,
+    resolve_store_visibility,
 )
 from fakes.fake_bob import FakeBob, FakeCli, fixture_json
+from fakes.fake_vault import invalid_block, present_block
 from fakes.sase_data import PROJECTS, REPOS, project_row, repo_row
 
 pytestmark = pytest.mark.usefixtures("use_config")
@@ -688,6 +695,7 @@ def test_scan_json(
         "digest": "234ada6d5833",
         "lane": "ready",
         "mode": "agent",
+        "effective_mode": "direct",
         "size": "medium",
         "title": "Fix images from Google Keep!",
         "residence": "bob.md",
@@ -704,6 +712,9 @@ def test_scan_json(
             "source": "gh",
             "detail": None,
         },
+        "sase_block_digest": None,
+        "output_stores": ["beads", "agents", "primary"],
+        "requires_cmdsub_gate": False,
         "launchable": True,
         "refusal": None,
         "refusals": [],
@@ -1265,3 +1276,205 @@ def test_scan_resolves_enabled_capabilities_once_and_skips_disabled_probes(
     assert [refusal.code for refusal in held.items[0].refusals] == [
         "plan_enforcement_required"
     ]
+
+
+# --------------------------------------------------------------------------- #
+# Dynamic output stores (sase_block routing)
+# --------------------------------------------------------------------------- #
+
+
+def _block_request(text: str, **changes: Any) -> AgentRequest:
+    """The gkeep-images request carrying a present ``sase`` block."""
+    data = copy.deepcopy(fixture_json("agents_requests.json")["requests"][0])
+    chain = changes.pop("chain", None)
+    if chain is not None:
+        data["parent_chain"] = [
+            {
+                "stem": entry[0],
+                "kind": "project",
+                "project_name_aliases": list(entry[1]) if len(entry) > 1 else [],
+                "sase_project": entry[2] if len(entry) > 2 else None,
+            }
+            for entry in chain
+        ]
+    data.update(changes)
+    data["sase_block"] = present_block(text)
+    return AgentRequest.from_json(data)
+
+
+def test_for_stores_aggregates_explicit_tuples_and_memoizes() -> None:
+    project = _sidecar_project()
+    resolver = VisibilityResolver(
+        [
+            _sidecar_repo("life-area", kind="primary", visibility="public"),
+            _sidecar_repo("beads", visibility="private"),
+            _sidecar_repo("research", visibility="private"),
+            _sidecar_repo("agents", visibility="private"),
+        ]
+    )
+    pair = resolver.for_stores(project, ("beads", "research"))
+    assert pair.visibility == "private"
+    assert pair.detail is None
+    assert resolver.for_stores(project, ("beads", "research")) is pair
+    # A mode-wide aggregate still delegates to the same per-store answers.
+    assert resolver.for_project_mode(project, "research").visibility == "private"
+    with_primary = resolver.for_stores(project, ("beads", "primary"))
+    assert with_primary.visibility == "public"
+    assert with_primary.detail == "public store: primary"
+    assert resolver.for_stores(project, ()).visibility == "unknown"
+
+
+def test_resolve_store_visibility_prefers_stores_over_mode() -> None:
+    project = _sidecar_project()
+    resolver = VisibilityResolver(
+        [
+            _sidecar_repo("life-area", kind="primary", visibility="public"),
+            _sidecar_repo("beads", visibility="private"),
+            _sidecar_repo("research", visibility="private"),
+            _sidecar_repo("agents", visibility="private"),
+        ]
+    )
+    assert (
+        resolve_store_visibility(
+            resolver, project, "direct", stores=("beads", "research")
+        ).visibility
+        == "private"
+    )
+    assert resolve_store_visibility(resolver, project, "direct").visibility == "public"
+
+
+def test_classify_direct_block_reports_digest_stores_and_cmdsub() -> None:
+    text = "$(echo hi)\n"
+    analyzer = FakeSaseBlockAnalyzer(
+        discovery={text: SaseBlockAnalysisFacts()},
+        results={text: SaseBlockAnalysisFacts(has_command_substitution=True)},
+    )
+    item = classify(
+        _block_request(text),
+        projects=_projects(),
+        config=_config(),
+        visibility=lambda project: PRIVATE,
+        analyzer=analyzer,
+    )
+    assert item.launchable is True
+    assert item.effective_mode == "direct"
+    assert item.size == "medium"
+    assert item.output_stores == ("beads", "agents", "primary")
+    assert item.requires_cmdsub_gate is True
+    assert item.research_linker is False
+    assert item.sase_block_digest is not None
+
+
+def test_classify_derived_plan_uses_derived_stores() -> None:
+    text = "#plan\n"
+    analyzer = FakeSaseBlockAnalyzer(
+        discovery={text: SaseBlockAnalysisFacts()},
+        results={
+            text: SaseBlockAnalysisFacts(
+                macros=(SaseBlockMacroFacts(name="#plan", is_planning_marker=True),),
+                plan_requested=True,
+                output_stores=("beads", "plans", "agents", "primary"),
+            )
+        },
+    )
+    seen: list[tuple[str, ...] | None] = []
+
+    def _visibility(
+        project: SaseProject, mode: str = "direct", *, stores: Any = None
+    ) -> StoreVisibility:
+        seen.append(tuple(stores) if stores is not None else None)
+        return PRIVATE
+
+    item = classify(
+        _block_request(text),
+        projects=_projects(),
+        config=_config(
+            {"enforcement": {"enabled": True}, "modes": {"plan": True}},
+        ),
+        visibility=_visibility,
+        capabilities=ModeCapabilities(
+            enforcement=EnforcementSupport(True, True),
+            plan=PlanSupport(True),
+        ),
+        analyzer=analyzer,
+    )
+    assert item.launchable is True
+    assert item.effective_mode == "plan"
+    assert item.size == "large"
+    assert item.output_stores == ("beads", "plans", "agents", "primary")
+    assert ("beads", "plans", "agents", "primary") in seen
+
+
+def test_classify_private_source_uses_derived_stores() -> None:
+    text = "#plan\n"
+    analyzer = FakeSaseBlockAnalyzer(
+        discovery={text: SaseBlockAnalysisFacts()},
+        results={
+            text: SaseBlockAnalysisFacts(
+                macros=(SaseBlockMacroFacts(name="#plan", is_planning_marker=True),),
+                plan_requested=True,
+                output_stores=("beads", "plans", "agents", "primary"),
+            )
+        },
+    )
+    request = _block_request(text, chain=[("priv", ["bob-cli"])])
+    config = _config(
+        {
+            "private_sources": ["priv"],
+            "public_ok": ["bob-cli"],
+            "enforcement": {"enabled": True},
+            "modes": {"plan": True},
+        }
+    )
+    refused = classify(
+        request,
+        projects=_projects(),
+        config=config,
+        visibility=lambda project: PUBLIC,
+        capabilities=ModeCapabilities(
+            enforcement=EnforcementSupport(True, True),
+            plan=PlanSupport(True),
+        ),
+        analyzer=analyzer,
+    )
+    assert [r.code for r in refused.refusals] == ["private_source"]
+    allowed = classify(
+        request,
+        projects=_projects(),
+        config=config,
+        visibility=lambda project: PRIVATE,
+        capabilities=ModeCapabilities(
+            enforcement=EnforcementSupport(True, True),
+            plan=PlanSupport(True),
+        ),
+        analyzer=analyzer,
+    )
+    assert allowed.launchable is True
+
+
+def test_classify_invalid_block_never_consults_the_analyzer() -> None:
+    analyzer = FakeSaseBlockAnalyzer()
+    data = copy.deepcopy(fixture_json("agents_requests.json")["requests"][0])
+    data["sase_block"] = invalid_block("duplicate_sase_block")
+    item = classify(
+        AgentRequest.from_json(data),
+        projects=_projects(),
+        config=_config(),
+        visibility=lambda project: PRIVATE,
+        analyzer=analyzer,
+    )
+    assert [r.code for r in item.refusals] == ["duplicate_sase_block"]
+    assert analyzer.calls == []
+
+
+def test_classify_dual_read_never_consults_the_analyzer() -> None:
+    analyzer = FakeSaseBlockAnalyzer()
+    item = classify(
+        _block_request("#plan\n", mode="agent_plan"),
+        projects=_projects(),
+        config=_config(),
+        visibility=lambda project: PRIVATE,
+        analyzer=analyzer,
+    )
+    assert "legacy_tag_with_sase_block" in [r.code for r in item.refusals]
+    assert analyzer.calls == []

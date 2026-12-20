@@ -18,8 +18,10 @@ from bob_sase.enforcement import (
 from bob_sase.errors import BobContractError
 from bob_sase.intake import (
     CHANGED,
+    Intake,
     IntakeReport,
     NotWriterError,
+    Qualified,
     SaseDirectory,
     daily_cap_refusal,
     refusal_row,
@@ -33,7 +35,15 @@ from bob_sase.models import AgentRequest
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import Destination, Refusal
 from bob_sase.visibility import StoreVisibility
-from fakes.fake_vault import FakeVault, Task, calls_of, strip_tag, tagged
+from fakes.fake_vault import (
+    FakeVault,
+    Task,
+    calls_of,
+    invalid_block,
+    present_block,
+    strip_tag,
+    tagged,
+)
 from fakes.sase_data import PROJECTS
 
 S = LedgerState
@@ -83,6 +93,7 @@ class Harness:
             "dispatch_ok": ["bob-cli"],
             "dispatch": {"enabled": True, "settle_seconds": 60},
         }
+        self.analyzer: Any | None = None
         self.ledger = self.open()
         self.baselined = False
 
@@ -105,6 +116,7 @@ class Harness:
             bob=self.vault,
             directory=self.directory,
             config=self.config,
+            analyzer=self.analyzer,
         )
 
     def start(self) -> IntakeReport:
@@ -850,3 +862,164 @@ def test_sase_directory_reads_each_source_once() -> None:
     assert directory.visibility(project) is PRIVATE
     assert directory.visibility(project) is PRIVATE
     assert loads == ["projects", "visibility"]
+
+
+# --------------------------------------------------------------------------- #
+# sase_block intake: analyzer hold, refusal rows, and derived qualification
+# --------------------------------------------------------------------------- #
+
+
+def test_unavailable_analyzer_defers_without_anchor_or_row(
+    h: Harness,
+) -> None:
+    from bob_sase.sase_api import FakeSaseBlockAnalyzer
+
+    h.analyzer = FakeSaseBlockAnalyzer(unavailable=True)
+    h.start()
+    (task,) = h.vault.add(
+        "bob.md", tagged("Planned", sase_block=present_block("#plan\n"))
+    )
+    report = h.settle()
+    assert report.as_counts()["deferred"] == 1
+    assert task.row is None
+    assert calls_of(h.vault, "anchor") == []
+    assert h.ledger.requests() == ()
+
+
+def test_invalid_block_writes_an_actionable_row(h: Harness) -> None:
+    h.start()
+    (task,) = h.vault.add(
+        "bob.md", tagged("Broken", sase_block=invalid_block("unclosed_sase_block"))
+    )
+    report = h.settle()
+    assert report.as_counts()["rows_written"] == 1
+    assert task.row == (
+        "⚠️ AGENT: its sase block is not closed "
+        "· close the sase fence, or remove the sase block"
+    )
+    assert h.ledger.requests() == ()
+
+
+def test_dual_read_writes_an_actionable_row(h: Harness) -> None:
+    h.block["enforcement"] = {"enabled": True}
+    h.block["modes"] = {"plan": True}
+    h.start()
+    (task,) = h.vault.add(
+        "bob.md",
+        tagged(
+            "Doubled",
+            mode="agent_plan",
+            sase_block=present_block("#plan\n"),
+        ),
+    )
+    report = h.settle()
+    assert report.as_counts()["rows_written"] == 1
+    assert task.row is not None and task.row.startswith(
+        "⚠️ AGENT: a sase block cannot be combined with #agent_plan/#agent_research"
+    )
+
+
+def test_plan_block_reserves_in_plan_mode(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bob_sase.enforcement as enforcement
+    from bob_sase.sase_api import (
+        FakeSaseBlockAnalyzer,
+        SaseBlockAnalysisFacts,
+        SaseBlockMacroFacts,
+    )
+
+    text = "#plan\n"
+    h.analyzer = FakeSaseBlockAnalyzer(
+        discovery={text: SaseBlockAnalysisFacts()},
+        results={
+            text: SaseBlockAnalysisFacts(
+                macros=(SaseBlockMacroFacts(name="#plan", is_planning_marker=True),),
+                plan_requested=True,
+                output_stores=("beads", "plans", "agents", "primary"),
+            )
+        },
+    )
+    h.block["enforcement"] = {"enabled": True}
+    h.block["modes"] = {"plan": True}
+    monkeypatch.setattr(
+        enforcement,
+        "detect_mode_capabilities",
+        lambda **_kwargs: ModeCapabilities(
+            EnforcementSupport(True, True), PlanSupport(True)
+        ),
+    )
+    h.start()
+    h.vault.add("bob.md", tagged("Planned", sase_block=present_block(text)))
+    report = h.settle()
+    assert report.as_counts()["reserved"] == 1
+    (request,) = h.ledger.requests()
+    assert request.mode == "plan"
+
+
+def test_qualify_carries_derived_flags(h: Harness) -> None:
+    from bob_sase.models import sase_block_digest
+    from bob_sase.sase_api import (
+        FakeSaseBlockAnalyzer,
+        SaseBlockAnalysisFacts,
+        SaseBlockMacroFacts,
+    )
+
+    text = "#plan $(echo hi)\n"
+    analyzer = FakeSaseBlockAnalyzer(
+        discovery={text: SaseBlockAnalysisFacts()},
+        results={
+            text: SaseBlockAnalysisFacts(
+                macros=(SaseBlockMacroFacts(name="#plan", is_planning_marker=True),),
+                plan_requested=True,
+                linker_requested=True,
+                has_command_substitution=True,
+                output_stores=("beads", "plans", "agents", "primary"),
+            )
+        },
+    )
+    h.block["enforcement"] = {"enabled": True}
+    h.block["modes"] = {"plan": True}
+    intake = Intake(
+        ledger=h.ledger,
+        bob=h.vault,
+        directory=h.directory,
+        config=h.config,
+        analyzer=analyzer,
+    )
+    intake._capabilities = ModeCapabilities(
+        EnforcementSupport(True, True), PlanSupport(True)
+    )
+    (task,) = h.vault.add("bob.md", tagged("Planned", sase_block=present_block(text)))
+    line = h.vault.request_for_task(h.vault.locator("bob.md", task))
+    decision = intake._qualify(line, None)
+    assert isinstance(decision, Qualified)
+    assert decision.mode == "plan"
+    assert decision.size == "large"
+    assert decision.sase_block_digest == sase_block_digest(text)
+    assert decision.requires_cmdsub_gate is True
+    assert decision.research_linker is True
+    assert decision.output_stores == ("beads", "plans", "agents", "primary")
+
+
+def test_present_block_probes_plan_and_research_without_legacy_tags(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bob_sase.enforcement as enforcement
+    from bob_sase.sase_api import FakeSaseBlockAnalyzer
+
+    h.block["enforcement"] = {"enabled": True}
+    h.block["modes"] = {"plan": True, "research": True}
+    calls: list[dict[str, Any]] = []
+    real = enforcement.detect_mode_capabilities
+    monkeypatch.setattr(
+        enforcement,
+        "detect_mode_capabilities",
+        lambda **kwargs: (calls.append(kwargs), real(**kwargs))[1],
+    )
+    h.analyzer = FakeSaseBlockAnalyzer(unavailable=True)
+    h.start()
+    h.vault.add("bob.md", tagged("Planned", sase_block=present_block("#plan\n")))
+    h.settle()
+    assert calls
+    assert calls[-1] == {"plan_enabled": True, "research_enabled": True}

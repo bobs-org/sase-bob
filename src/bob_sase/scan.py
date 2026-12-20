@@ -58,7 +58,7 @@ DEFAULT_SIZE: Final = "medium"
 #: Request modes that launch in a later epic.
 LATER_MODES: Final = {"agent_plan": "#agent_plan", "agent_research": "#agent_research"}
 
-RouteVia = Literal["override", "sase_project", "stem", "alias"]
+RouteVia = Literal["override", "sase_project", "stem", "alias", "sase_block"]
 
 
 @dataclass(frozen=True)
@@ -122,6 +122,11 @@ class ScanItem:
     store: StoreVisibility | None
     refusals: tuple[Refusal, ...]
     size: str = DEFAULT_SIZE
+    effective_mode: str | None = None
+    sase_block_digest: str | None = None
+    output_stores: tuple[str, ...] = ()
+    requires_cmdsub_gate: bool = False
+    research_linker: bool = False
 
     @property
     def launchable(self) -> bool:
@@ -135,11 +140,15 @@ class ScanItem:
             "digest": request.digest,
             "lane": request.lane,
             "mode": request.mode,
+            "effective_mode": self.effective_mode,
             "size": self.size,
             "title": request.snapshot.title,
             "residence": request.residence,
             "route": self.route.to_json() if self.route else None,
             "store": self.store.to_json() if self.store else None,
+            "sase_block_digest": self.sase_block_digest,
+            "output_stores": list(self.output_stores),
+            "requires_cmdsub_gate": self.requires_cmdsub_gate,
             "launchable": self.launchable,
             "refusal": self.refusals[0].to_json() if self.refusals else None,
             "refusals": [refusal.to_json() for refusal in self.refusals],
@@ -385,6 +394,7 @@ def qualify_exposure(
     config: BobSaseConfig,
     *,
     mode: str | None = None,
+    stores: Sequence[str] | None = None,
 ) -> tuple[Refusal, ...]:
     """Every exposure refusal for ``request`` routed to ``route`` (fail closed).
 
@@ -396,15 +406,20 @@ def qualify_exposure(
        ``bob_sase.private_sources``, even when the route came from a farther
        ancestor (``private_source``). ``public_ok`` cannot lift this.
     4. A 🌐 store must also be in ``bob_sase.public_ok`` (``public_store``).
+
+    When ``stores`` is given, a ``VisibilityResolver`` aggregates exactly those
+    output stores instead of the mode-wide set.
     """
-    resolved = (
-        store.for_project_mode(
-            route.project,
-            dispatch_mode(request.mode if mode is None else mode),
-        )
-        if isinstance(store, VisibilityResolver)
-        else store
-    )
+    if isinstance(store, VisibilityResolver):
+        if stores is not None:
+            resolved = store.for_stores(route.project, stores)
+        else:
+            resolved = store.for_project_mode(
+                route.project,
+                dispatch_mode(request.mode if mode is None else mode),
+            )
+    else:
+        resolved = store
     refusals: list[Refusal] = []
     project = route.project
     if not any(project.answers_to(name) for name in config.dispatch_ok):
@@ -458,28 +473,83 @@ def classify(
     visibility: VisibilityLookup,
     mode: str | None = None,
     capabilities: Any | None = None,
+    analyzer: Any | None = None,
 ) -> ScanItem:
     effective_mode = request.mode if mode is None else mode
     refusals = task_refusals(
         request, config, mode=effective_mode, capabilities=capabilities
     )
-    routed = route_request(request, projects, config.routes)
-    route: Route | None = None
+    from bob_sase.sase_block import analyze_request_sase_block
+
+    route, resolved, block_refusals = analyze_request_sase_block(
+        request,
+        projects=projects,
+        config=config,
+        analyzer=analyzer,
+        capabilities=capabilities,
+        mode=mode,
+    )
+    refusals.extend(block_refusals)
     store: StoreVisibility | None = None
-    if isinstance(routed, Refusal):
-        refusals.append(routed)
-    else:
-        route = routed
-        store = resolve_store_visibility(visibility, route.project, effective_mode)
-        refusals.extend(
-            qualify_exposure(request, route, store, config, mode=effective_mode)
+    if resolved is not None and route is not None:
+        derived = resolved.mode
+        derived_stores = resolved.output_stores
+        store = resolve_store_visibility(
+            visibility, route.project, derived, stores=derived_stores
         )
+        refusals.extend(
+            qualify_exposure(
+                request, route, store, config, mode=derived, stores=derived_stores
+            )
+        )
+        return ScanItem(
+            request,
+            route,
+            store,
+            tuple(refusals),
+            size=resolved.size,
+            effective_mode=derived,
+            sase_block_digest=resolved.digest,
+            output_stores=derived_stores,
+            requires_cmdsub_gate=resolved.has_command_substitution,
+            research_linker=resolved.linker_requested,
+        )
+    if route is not None:
+        store = resolve_store_visibility(visibility, route.project, effective_mode)
     return ScanItem(
         request,
         route,
         store,
         tuple(refusals),
         size=mode_size(dispatch_mode(effective_mode)),
+        effective_mode=dispatch_mode(effective_mode),
+        sase_block_digest=None,
+        output_stores=(),
+        requires_cmdsub_gate=False,
+        research_linker=False,
+    )
+
+
+def _scan_capabilities(
+    requests: Sequence[AgentRequest],
+    config: BobSaseConfig,
+) -> Any:
+    """Mode capabilities for legacy tags plus ``sase``-block-derived modes."""
+    from bob_sase.enforcement import detect_mode_capabilities
+
+    modes = {dispatch_mode(request.mode) for request in requests}
+    has_block = any(request.sase_block.is_present for request in requests)
+    return detect_mode_capabilities(
+        plan_enabled=(
+            config.enforcement.enabled
+            and config.modes.plan
+            and ("plan" in modes or has_block)
+        ),
+        research_enabled=(
+            config.enforcement.enabled
+            and config.modes.research
+            and ("research" in modes or has_block)
+        ),
     )
 
 
@@ -492,6 +562,7 @@ def recheck_destination(
     visibility: VisibilityLookup,
     mode: str | None = None,
     capabilities: Any | None = None,
+    analyzer: Any | None = None,
 ) -> tuple[Refusal, ...]:
     """Re-route ``request`` and re-qualify it against a persisted destination.
 
@@ -507,6 +578,7 @@ def recheck_destination(
         visibility=visibility,
         mode=mode,
         capabilities=capabilities,
+        analyzer=analyzer,
     )
     if item.route is not None and item.route.project.key != destination.key:
         moved = Refusal(
@@ -525,20 +597,11 @@ def scan(
     config: BobSaseConfig,
     visibility: VisibilityLookup,
     warnings: Iterable[str] = (),
+    analyzer: Any | None = None,
 ) -> ScanReport:
     """Classify every request; pure apart from ``visibility`` lookups."""
-    from bob_sase.enforcement import detect_mode_capabilities
-
     requests = tuple(requests)
-    modes = {dispatch_mode(request.mode) for request in requests}
-    capabilities = detect_mode_capabilities(
-        plan_enabled=(
-            config.enforcement.enabled and config.modes.plan and "plan" in modes
-        ),
-        research_enabled=(
-            config.enforcement.enabled and config.modes.research and "research" in modes
-        ),
-    )
+    capabilities = _scan_capabilities(requests, config)
     items = tuple(
         classify(
             request,
@@ -546,6 +609,7 @@ def scan(
             config=config,
             visibility=visibility,
             capabilities=capabilities,
+            analyzer=analyzer,
         )
         for request in requests
     )

@@ -26,7 +26,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
@@ -136,6 +136,7 @@ class VisibilityResolver:
         self._resolved: dict[str, StoreVisibility] = {}
         self._resolved_stores: dict[tuple[str, str], StoreVisibility] = {}
         self._resolved_modes: dict[tuple[str, str], StoreVisibility] = {}
+        self._resolved_tuples: dict[tuple[str, tuple[str, ...]], StoreVisibility] = {}
 
     def for_project(self, project: SaseProject) -> StoreVisibility:
         if project.key not in self._resolved:
@@ -153,10 +154,10 @@ class VisibilityResolver:
         self._resolved_stores[key] = resolved
         return resolved
 
-    def for_project_mode(
-        self, project: SaseProject, mode: str = "direct"
+    def for_stores(
+        self, project: SaseProject, stores: Sequence[str]
     ) -> StoreVisibility:
-        """Fail-closed visibility across every output store required by ``mode``.
+        """Fail-closed visibility across an explicit tuple of output stores.
 
         - ``private`` ONLY when every required store is proven ``private``.
         - ``unknown`` when ANY required store is ``unknown`` (naming which store
@@ -164,14 +165,13 @@ class VisibilityResolver:
         - ``public`` when none is ``unknown`` and at least one is ``public``
           (naming every public store in ``detail``).
         """
-        canonical = dispatch_mode(mode)
-        stores = MODE_STORES.get(canonical)
-        if stores is None:
-            return StoreVisibility(None, "unknown", "none", f"unknown mode {mode!r}")
-        key = (project.key, canonical)
-        if key in self._resolved_modes:
-            return self._resolved_modes[key]
-        resolved = [(name, self.for_store(project, name)) for name in stores]
+        names = tuple(stores)
+        if not names:
+            return StoreVisibility(None, "unknown", "none", "no output stores to check")
+        key = (project.key, names)
+        if key in self._resolved_tuples:
+            return self._resolved_tuples[key]
+        resolved = [(name, self.for_store(project, name)) for name in names]
         unknowns = [
             (name, vis) for name, vis in resolved if vis.visibility == "unknown"
         ]
@@ -188,15 +188,33 @@ class VisibilityResolver:
                 (name, vis) for name, vis in resolved if vis.visibility == "public"
             ]
             if publics:
-                names = ", ".join(name for name, _ in publics)
+                public_names = ", ".join(name for name, _ in publics)
                 prefix = "public store" if len(publics) == 1 else "public stores"
                 source = _aggregate_source(vis.source for _, vis in publics)
                 result = StoreVisibility(
-                    publics[0][1].repo, "public", source, f"{prefix}: {names}"
+                    publics[0][1].repo,
+                    "public",
+                    source,
+                    f"{prefix}: {public_names}",
                 )
             else:
                 source = _aggregate_source(vis.source for _, vis in resolved)
                 result = StoreVisibility(resolved[0][1].repo, "private", source, None)
+        self._resolved_tuples[key] = result
+        return result
+
+    def for_project_mode(
+        self, project: SaseProject, mode: str = "direct"
+    ) -> StoreVisibility:
+        """Fail-closed visibility across every output store required by ``mode``."""
+        canonical = dispatch_mode(mode)
+        stores = MODE_STORES.get(canonical)
+        if stores is None:
+            return StoreVisibility(None, "unknown", "none", f"unknown mode {mode!r}")
+        key = (project.key, canonical)
+        if key in self._resolved_modes:
+            return self._resolved_modes[key]
+        result = self.for_stores(project, stores)
         self._resolved_modes[key] = result
         return result
 
@@ -425,6 +443,19 @@ def _accepts_mode(fn: Callable[..., StoreVisibility]) -> bool:
     return positional >= 2
 
 
+def _accepts_stores(fn: Callable[..., StoreVisibility]) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "stores":
+            return True
+    return False
+
+
 type VisibilityLookup = (
     Callable[[SaseProject], StoreVisibility]
     | Callable[[SaseProject, str], StoreVisibility]
@@ -436,11 +467,20 @@ def resolve_store_visibility(
     visibility: VisibilityLookup,
     project: SaseProject,
     mode: str | None = None,
+    *,
+    stores: Sequence[str] | None = None,
 ) -> StoreVisibility:
-    """Call a resolver or callable with ``mode`` when supported, else ``(project,)``."""
+    """Call a resolver or callable with ``stores``/``mode`` when supported."""
     canonical = dispatch_mode(mode)
     if isinstance(visibility, VisibilityResolver):
+        if stores is not None:
+            return visibility.for_stores(project, stores)
         return visibility.for_project_mode(project, canonical)
+    if stores is not None and _accepts_stores(visibility):
+        resolved_with_stores: StoreVisibility = cast(Any, visibility)(
+            project, canonical, stores=stores
+        )
+        return resolved_with_stores
     if _accepts_mode(visibility):
         return cast(Callable[[SaseProject, str], StoreVisibility], visibility)(
             project, canonical

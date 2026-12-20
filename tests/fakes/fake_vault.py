@@ -76,6 +76,9 @@ class Task:
     reqs: list[dict[str, Any]] = field(default_factory=list)
     notes: list[dict[str, Any]] = field(default_factory=list)
     images: list[str] = field(default_factory=list)
+    #: Raw ``sase_block`` wire dict (``state``/``text``/``revision``/...); when
+    #: None the record omits ``sase_block`` and the request parses as absent.
+    sase_block: dict[str, Any] | None = None
 
     @property
     def intent(self) -> str:
@@ -162,7 +165,7 @@ class FakeVault:
             if not (task.block_id or task.links or task.row)
             else _hex(task.full, 12)
         )
-        return {
+        wire: dict[str, Any] = {
             "locator": self.locator(path, task),
             "block_id": task.block_id,
             "residence": path,
@@ -188,6 +191,9 @@ class FakeVault:
             | task.flags,
             "agent_links": [{"target": link} for link in task.links],
         }
+        if task.sase_block is not None:
+            wire["sase_block"] = task.sase_block
+        return wire
 
     # ------------------------------------------------------------------ #
     # The bob verbs
@@ -657,6 +663,30 @@ class FakeVault:
 
 def tagged(title: str, **changes: Any) -> Task:
     return Task(title=title, **changes)
+
+
+def present_block(text: str, *, line: int = 1) -> dict[str, Any]:
+    """A valid ``sase_block`` wire dict over ``text`` with its exact digest."""
+    from bob_sase.models import sase_block_digest
+
+    return {
+        "state": "present",
+        "text": text,
+        "line": line,
+        "revision": sase_block_digest(text),
+        "diagnostics": [],
+    }
+
+
+def invalid_block(code: str, *, line: int = 1) -> dict[str, Any]:
+    """An ``invalid`` ``sase_block`` wire dict carrying one bob diagnostic."""
+    return {
+        "state": "invalid",
+        "text": None,
+        "line": line,
+        "revision": None,
+        "diagnostics": [{"code": code, "line": line, "message": f"{code} here"}],
+    }
 
 
 def strip_tag(task: Task, *, link: str | None = None) -> None:

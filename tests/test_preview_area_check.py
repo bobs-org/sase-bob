@@ -364,3 +364,129 @@ def test_unknown_area_does_not_echo_a_project_key(
     assert code == 1
     assert "gh_private__secret-area" not in output
     assert "Area 1" in output
+
+
+# --------------------------------------------------------------------------- #
+# sase_block preview: derived routing, stores, and the $(...) indicator
+# --------------------------------------------------------------------------- #
+
+
+def _block_request(text: str) -> Any:
+    import copy
+
+    from bob_sase.models import AgentRequest
+    from fakes.fake_vault import present_block
+
+    data = copy.deepcopy(fixture_json("agents_requests.json")["requests"][0])
+    data["sase_block"] = present_block(text)
+    return AgentRequest.from_json(data)
+
+
+def test_preview_reports_an_absent_block_without_changing_the_route(
+    use_config,
+) -> None:
+    from bob_sase.models import AgentRequest
+    from bob_sase.sase_client import SaseProject, SaseRepo
+    from bob_sase.visibility import VisibilityResolver
+
+    key = "gh_bobs-org__bob-cli"
+    projects = [SaseProject.from_json(project_row(key, "bob-cli"), "p[0]")]
+    resolver = VisibilityResolver(
+        [
+            SaseRepo.from_json(row, f"r[{i}]")
+            for i, row in enumerate(_repos("bob-cli", key))
+        ]
+    )
+    use_config({"dispatch_ok": ["bob-cli"]})
+    from bob_sase.config import load_config
+
+    item = fixture_json("agents_requests.json")["requests"][0]
+    request = AgentRequest.from_json(item)
+    report = commands._preview_request(
+        request, projects, resolver, load_config(), analyzer=None
+    )
+    assert report["route"] == {
+        "project": "bob-cli",
+        "via": "sase_project",
+        "note": "bob",
+    }
+    assert report["sase_block"] == {
+        "present": False,
+        "digest": None,
+        "mode": "direct",
+        "size": "medium",
+        "output_stores": ["beads", "agents", "primary"],
+        "requires_cmdsub_gate": False,
+    }
+
+
+def test_preview_derived_plan_reports_block_and_gate(
+    use_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    import bob_sase.enforcement as enforcement
+    from bob_sase.sase_api import FakeSaseBlockAnalyzer, SaseBlockAnalysisFacts
+    from bob_sase.sase_api import SaseBlockMacroFacts as MacroFacts
+    from bob_sase.sase_client import SaseProject, SaseRepo
+    from bob_sase.visibility import VisibilityResolver
+
+    key = "gh_bobs-org__bob-cli"
+    projects = [SaseProject.from_json(project_row(key, "bob-cli"), "p[0]")]
+    resolver = VisibilityResolver(
+        [
+            SaseRepo.from_json(row, f"r[{i}]")
+            for i, row in enumerate(_repos("bob-cli", key))
+        ]
+    )
+    use_config(
+        {
+            "dispatch_ok": ["bob-cli"],
+            "enforcement": {"enabled": True},
+            "modes": {"plan": True},
+        }
+    )
+    monkeypatch.setattr(
+        enforcement,
+        "detect_mode_capabilities",
+        lambda **_kwargs: ModeCapabilities(
+            enforcement=EnforcementSupport(True, True),
+            plan=PlanSupport(True),
+        ),
+    )
+    text = "#plan $(echo hi)\n"
+    analyzer = FakeSaseBlockAnalyzer(
+        discovery={text: SaseBlockAnalysisFacts()},
+        results={
+            text: SaseBlockAnalysisFacts(
+                macros=(MacroFacts(name="#plan", is_planning_marker=True),),
+                plan_requested=True,
+                has_command_substitution=True,
+                output_stores=("beads", "plans", "agents", "primary"),
+            )
+        },
+    )
+    from bob_sase.config import load_config
+
+    report = commands._preview_request(
+        _block_request(text), projects, resolver, load_config(), analyzer=analyzer
+    )
+    assert report["sase_block"] == {
+        "present": True,
+        "digest": report["sase_block"]["digest"],
+        "mode": "plan",
+        "size": "large",
+        "output_stores": ["beads", "plans", "agents", "primary"],
+        "requires_cmdsub_gate": True,
+    }
+    assert report["sase_block"]["digest"] is not None
+    assert report["visibility"] == "private"
+    assert report["modes"]["plan"]["allowed"] is True
+    out = io.StringIO()
+    commands._print_preview(report, out)
+    body = out.getvalue()
+    assert "sase block · plan · large" in body
+    assert "stores beads,plans,agents,primary" in body
+    assert "$(...) gate" in body
+    assert "$(echo hi)" not in body
+    assert key not in body

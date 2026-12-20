@@ -377,7 +377,7 @@ def run_scan(
         requests.requests,
         projects=projects,
         config=config,
-        visibility=resolver.for_project_mode,
+        visibility=resolver,
         warnings=(*config.issues, *requests.warnings),
     )
     if fmt == "json":
@@ -396,10 +396,19 @@ def _route_cell(item: ScanItem) -> str:
 
 def _reason_cell(item: ScanItem) -> str:
     if not item.refusals:
+        if item.requires_cmdsub_gate:
+            return "✓ would launch · $(...) gate"
         return "✓ would launch"
     first = item.refusals[0].message
     more = len(item.refusals) - 1
     return f"{first} (+{more} more)" if more else first
+
+
+def _mode_cell(item: ScanItem) -> str:
+    """The derived dispatch mode for ``sase``-block tasks, else the Bob tag."""
+    if item.sase_block_digest is not None and item.effective_mode is not None:
+        return item.effective_mode
+    return item.request.mode or "—"
 
 
 def _print_scan(report: ScanReport, out: TextIO) -> None:
@@ -407,7 +416,7 @@ def _print_scan(report: ScanReport, out: TextIO) -> None:
     rows = [
         (
             _route_cell(item),
-            item.request.mode or "—",
+            _mode_cell(item),
             item.size,
             _truncate(item.request.snapshot.title, TITLE_WIDTH),
             _reason_cell(item),
@@ -473,31 +482,85 @@ def run_preview(
     return 0
 
 
+#: ``sase``-block refusal codes about the derived mode's prerequisites: they
+#: only belong on the derived mode's preview row, while block-level breakage
+#: (dual-read, invalid blocks, bad overrides, bad composition) marks every row.
+_MODE_PREREQUISITE_CODES: Final = frozenset(
+    {
+        "later_epic",
+        "plan_enforcement_required",
+        "enforcement_required",
+        "enforcement_support_unavailable",
+        "delegated_close_unavailable",
+        "research_lookup_unavailable",
+        "research_swarm_unavailable",
+    }
+)
+
+
 def _preview_request(
     request: AgentRequest,
     projects: Sequence[Any],
     resolver: VisibilityResolver,
     config: BobSaseConfig,
+    analyzer: Any | None = None,
 ) -> dict[str, Any]:
     from bob_sase.enforcement import detect_mode_capabilities
+    from bob_sase.sase_block import analyze_request_sase_block
 
     capabilities = detect_mode_capabilities(
         plan_enabled=config.enforcement.enabled and config.modes.plan,
         research_enabled=config.enforcement.enabled and config.modes.research,
     )
-    routed = route_request(request, projects, config.routes)
-    route = routed if isinstance(routed, Route) else None
+    block_route, resolved, block_refusals = analyze_request_sase_block(
+        request,
+        projects=projects,
+        config=config,
+        analyzer=analyzer,
+        capabilities=capabilities,
+    )
+    route = block_route
+    derived = resolved.mode if resolved is not None else None
+    derived_stores = tuple(resolved.output_stores) if resolved is not None else None
+    route_refusal = block_refusals[0] if block_refusals and route is None else None
     mode_rows: dict[str, dict[str, Any]] = {}
     for mode in _PREVIEW_MODES:
         refusals = task_refusals(request, config, mode=mode, capabilities=capabilities)
         visibility: str | None = None
         if route is None:
-            assert isinstance(routed, Refusal)
-            refusals.append(routed)
+            assert route_refusal is not None
+            refusals.append(route_refusal)
         else:
-            store = resolver.for_project_mode(route.project, mode)
-            visibility = store.visibility
-            refusals.extend(qualify_exposure(request, route, store, config, mode=mode))
+            if resolved is not None and mode == derived and derived_stores is not None:
+                store = resolver.for_stores(route.project, derived_stores)
+                visibility = store.visibility
+                refusals.extend(
+                    qualify_exposure(
+                        request,
+                        route,
+                        store,
+                        config,
+                        mode=mode,
+                        stores=derived_stores,
+                    )
+                )
+            else:
+                store = resolver.for_project_mode(route.project, mode)
+                visibility = store.visibility
+                refusals.extend(
+                    qualify_exposure(request, route, store, config, mode=mode)
+                )
+        if route is not None and block_refusals:
+            seen = {refusal.code for refusal in refusals}
+            if mode == derived:
+                extra = [r for r in block_refusals if r.code not in seen]
+            else:
+                extra = [
+                    r
+                    for r in block_refusals
+                    if r.code not in seen and r.code not in _MODE_PREREQUISITE_CODES
+                ]
+            refusals.extend(extra)
         mode_rows[mode] = {
             "allowed": not refusals,
             "tag": f"#{request_tag_mode(mode)}",
@@ -506,11 +569,29 @@ def _preview_request(
             "refusal": _safe_refusal(refusals[0]) if refusals else None,
         }
 
-    requested_mode = dispatch_mode(request.mode or "direct")
-    selected = mode_rows.get(requested_mode, mode_rows["direct"])
+    selected_mode = derived or dispatch_mode(request.mode or "direct")
+    selected = mode_rows.get(selected_mode, mode_rows["direct"])
     visibility = selected["visibility"]
     glyph = _VISIBILITY_GLYPHS.get(visibility, "?")
     project_name = route.project.name if route is not None else None
+    if resolved is not None:
+        sase_block: dict[str, Any] = {
+            "present": resolved.present,
+            "digest": resolved.digest,
+            "mode": resolved.mode,
+            "size": resolved.size,
+            "output_stores": list(resolved.output_stores),
+            "requires_cmdsub_gate": resolved.has_command_substitution,
+        }
+    else:
+        sase_block = {
+            "present": not request.sase_block.is_absent,
+            "digest": request.sase_block.revision,
+            "mode": None,
+            "size": None,
+            "output_stores": [],
+            "requires_cmdsub_gate": False,
+        }
     return {
         "schema_version": COMMANDS_SCHEMA_VERSION,
         "command": "preview",
@@ -523,6 +604,7 @@ def _preview_request(
         "destination_label": (
             f"→ {project_name} {glyph}" if project_name is not None else None
         ),
+        "sase_block": sase_block,
         "modes": mode_rows,
     }
 
@@ -533,6 +615,16 @@ def _print_preview(report: Mapping[str, Any], out: TextIO) -> None:
     route = report.get("route")
     if isinstance(route, Mapping):
         out.write(f"  via {route['via']} from {route['note']}\n")
+    block = report.get("sase_block")
+    if isinstance(block, Mapping) and block.get("present"):
+        stores = block.get("output_stores") or []
+        line = (
+            f"  sase block · {block.get('mode')} · {block.get('size')} · "
+            f"stores {','.join(str(store) for store in stores)}"
+        )
+        if block.get("requires_cmdsub_gate"):
+            line += " · $(...) gate"
+        out.write(line + "\n")
     for mode in _PREVIEW_MODES:
         item = report["modes"][mode]
         status = "✓ allowed" if item["allowed"] else "✗ refused"

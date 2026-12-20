@@ -62,9 +62,7 @@ from bob_sase.scan import (
     Destination,
     Refusal,
     Route,
-    qualify_exposure,
-    route_request,
-    task_refusals,
+    classify,
 )
 from bob_sase.visibility import (
     StoreVisibility,
@@ -78,6 +76,8 @@ S = LedgerState
 
 #: The bead ``mode`` field for an ``#agent`` request.
 DIRECT_MODE: Final = "direct"
+#: The bead ``size`` for a ``#agent`` request (``large`` for plan, else medium).
+DIRECT_SIZE: Final = "medium"
 #: The reason a request is held when its line no longer matches it.
 CHANGED: Final = "changed"
 #: Agent-note states that count as returns awaiting Bryan's review.
@@ -127,6 +127,82 @@ _ROW_COPY: Final[Mapping[str, tuple[str, str]]] = {
         "its sase_project is not an enabled SASE project",
         "fix sase_project in the note, or remove the tag",
     ),
+    "legacy_tag_with_sase_block": (
+        "a sase block cannot be combined with #agent_plan/#agent_research",
+        "use #agent instead, or remove the sase block",
+    ),
+    "unclosed_sase_block": (
+        "its sase block is not closed",
+        "close the sase fence, or remove the sase block",
+    ),
+    "duplicate_sase_block": (
+        "it has more than one sase block",
+        "keep one sase block, or remove the sase block",
+    ),
+    "ambiguous_sase_block_indent": (
+        "its sase block indent is ambiguous",
+        "fix the sase fence indent, or remove the sase block",
+    ),
+    "invalid_sase_block": (
+        "its sase block cannot be read",
+        "fix the sase block, or remove the sase block",
+    ),
+    "sase_block_diagnostic": (
+        "its sase block failed static analysis",
+        "fix the sase block, or remove the sase block",
+    ),
+    "multiple_projects_in_sase_block": (
+        "its sase block names more than one +project",
+        "keep one +project override, or remove the sase block",
+    ),
+    "multiple_leading_overrides": (
+        "its sase block has more than one leading +project override",
+        "keep one leading +project override, or remove the sase block",
+    ),
+    "misplaced_project_override": (
+        "its sase block +project override is misplaced",
+        "move the +project override to the top, or remove the sase block",
+    ),
+    "ambiguous_project_override": (
+        "its sase block +project override is ambiguous",
+        "name one enabled project, or remove the sase block",
+    ),
+    "disabled_project_override": (
+        "its sase block +project override names a disabled project",
+        "name an enabled project, or remove the sase block",
+    ),
+    "unresolved_project_override": (
+        "its sase block +project override names no project",
+        "name an enabled project, or remove the sase block",
+    ),
+    "sase_block_unknown_project": (
+        "its sase block +project override is not an enabled SASE project",
+        "fix the +project override, or remove the sase block",
+    ),
+    "ambiguous_route": (
+        "its route matches more than one enabled SASE project",
+        "pick one with sase_project: or bob_sase.routes",
+    ),
+    "sase_block_unresolved_controls": (
+        "its sase block controls cannot be resolved",
+        "fix the sase block controls, or remove the sase block",
+    ),
+    "sase_block_multiple_swarms": (
+        "its sase block declares more than one swarm",
+        "keep one swarm macro, or remove the sase block",
+    ),
+    "sase_block_invalid_composition": (
+        "its sase block mixes a swarm with other workers",
+        "keep only the swarm macro, or remove the sase block",
+    ),
+    "sase_block_competing_workers": (
+        "its sase block declares more than one worker",
+        "keep one worker macro, or remove the sase block",
+    ),
+    "sase_block_forbidden_directive": (
+        "its sase block uses a forbidden directive",
+        "remove the identity or repeat directive, or remove the sase block",
+    ),
 }
 _CAPABILITY_REFUSALS: Final = frozenset(
     {
@@ -134,6 +210,7 @@ _CAPABILITY_REFUSALS: Final = frozenset(
         "delegated_close_unavailable",
         "research_lookup_unavailable",
         "research_swarm_unavailable",
+        "sase_block_analyzer_unavailable",
     }
 )
 
@@ -184,6 +261,11 @@ class Qualified:
     #: The terminal generation an explicit re-tag supersedes, if any.
     supersedes: str | None = None
     mode: str = DIRECT_MODE
+    size: str = DIRECT_SIZE
+    sase_block_digest: str | None = None
+    requires_cmdsub_gate: bool = False
+    research_linker: bool = False
+    output_stores: tuple[str, ...] = ()
 
 
 Decision = Qualified | Refusal
@@ -280,11 +362,13 @@ class Intake:
         bob: IntakeBob,
         directory: Directory,
         config: BobSaseConfig,
+        analyzer: Any | None = None,
     ) -> None:
         self.ledger = ledger
         self.bob = bob
         self.directory = directory
         self.config = config
+        self.analyzer = analyzer
         self.report = IntakeReport()
         self._counts = self.report.counts
         self._unreviewed: int | None = None
@@ -309,16 +393,20 @@ class Intake:
         from bob_sase.enforcement import detect_mode_capabilities
 
         modes = {dispatch_mode(line.mode) for line in live}
+        # A task with `#agent` plus a `sase` block can derive plan/research
+        # modes (`#plan`, `#research_swarm`) without any legacy tag present,
+        # so a present block probes both capability sets.
+        has_sase_block = any(line.sase_block.is_present for line in live)
         self._capabilities = detect_mode_capabilities(
             plan_enabled=(
                 self.config.enforcement.enabled
                 and self.config.modes.plan
-                and "plan" in modes
+                and ("plan" in modes or has_sase_block)
             ),
             research_enabled=(
                 self.config.enforcement.enabled
                 and self.config.modes.research
-                and "research" in modes
+                and ("research" in modes or has_sase_block)
             ),
         )
         # Forget lines that went away first, so a line anchored this tick can
@@ -418,21 +506,22 @@ class Intake:
 
         ``current`` is the block's terminal generation, if it has one: only
         Bryan's explicit re-tag (the line still links that generation's
-        agent) supersedes it.
+        agent) supersedes it. Routing, ``sase``-block analysis, and exposure
+        share :func:`bob_sase.scan.classify` with the scan preview.
         """
-        refusals = task_refusals(line, self.config, capabilities=self._capabilities)
-        if refusals:
-            return refusals[0]
-        routed = route_request(line, self.directory.projects(), self.config.routes)
-        if isinstance(routed, Refusal):
-            return routed
-        mode = dispatch_mode(line.mode)
-        store = resolve_store_visibility(
-            self.directory.visibility, routed.project, mode
+        item = classify(
+            line,
+            projects=self.directory.projects(),
+            config=self.config,
+            visibility=self.directory.visibility,
+            capabilities=self._capabilities,
+            analyzer=self.analyzer,
         )
-        exposure = qualify_exposure(line, routed, store, self.config, mode=mode)
-        if exposure:
-            return exposure[0]
+        if item.refusals:
+            return item.refusals[0]
+        assert item.route is not None
+        assert item.store is not None
+        assert item.effective_mode is not None
         supersedes: str | None = None
         if current is not None:
             if current.bead_id is None or current.bead_id not in line.link_stems:
@@ -444,7 +533,17 @@ class Intake:
         waiting = self._unreviewed_count()
         if waiting >= self.config.dispatch.unreviewed_hold:
             return unreviewed_refusal(waiting)
-        return Qualified(routed, store, supersedes, mode=mode)
+        return Qualified(
+            item.route,
+            item.store,
+            supersedes,
+            mode=item.effective_mode,
+            size=item.size,
+            sase_block_digest=item.sase_block_digest,
+            requires_cmdsub_gate=item.requires_cmdsub_gate,
+            research_linker=item.research_linker,
+            output_stores=item.output_stores,
+        )
 
     def _anchor(self, obs: Observation, line: AgentRequest) -> Observation | None:
         assert line.intent_digest and line.note_revision
@@ -687,11 +786,15 @@ class SaseDirectory:
         return self._projects
 
     def visibility(
-        self, project: SaseProject, mode: str = DIRECT_MODE
+        self,
+        project: SaseProject,
+        mode: str = DIRECT_MODE,
+        *,
+        stores: Sequence[str] | None = None,
     ) -> StoreVisibility:
         if self._visibility is None:
             self._visibility = self._load_visibility()
-        return resolve_store_visibility(self._visibility, project, mode)
+        return resolve_store_visibility(self._visibility, project, mode, stores=stores)
 
     def beads_store(
         self, project: SaseProject, *, fresh: bool = True
@@ -723,15 +826,19 @@ def run_intake(
     bob: IntakeBob,
     directory: Directory,
     config: BobSaseConfig,
+    analyzer: Any | None = None,
 ) -> IntakeReport:
     """One intake pass; raises :class:`NotWriterError` on bob's writer pin."""
-    return Intake(ledger=ledger, bob=bob, directory=directory, config=config).run()
+    return Intake(
+        ledger=ledger, bob=bob, directory=directory, config=config, analyzer=analyzer
+    ).run()
 
 
 __all__ = [
     "CHANGED",
     "COUNT_KEYS",
     "DIRECT_MODE",
+    "DIRECT_SIZE",
     "UNREVIEWED_STATES",
     "Directory",
     "Intake",

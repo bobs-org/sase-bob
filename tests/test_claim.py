@@ -27,7 +27,7 @@ from bob_sase.scan import Destination
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_agents import FakeAgents
 from fakes.fake_beads import FakeBeads, StoredBead
-from fakes.fake_vault import FakeVault, tagged
+from fakes.fake_vault import FakeVault, invalid_block, present_block, tagged
 from fakes.sase_data import PROJECTS
 
 S = LedgerState
@@ -133,6 +133,7 @@ class ClaimHarness:
         env: dict[str, str] | None = None,
         bind_bead: Any = None,
         image_uploader: Any = None,
+        analyzer: Any | None = None,
     ) -> ClaimResult:
         return claim_for_running_agent(
             locator,
@@ -150,6 +151,7 @@ class ClaimHarness:
             clock=self.clock,
             new_request_id=self.next_request_id,
             wait_seconds=0.0,
+            analyzer=analyzer,
         )
 
     def setup_swarm(
@@ -1303,3 +1305,145 @@ def test_claim_image_refusals_leave_zero_mutations(h: ClaimHarness) -> None:
     mm_res = h.claim("bob.md#^ic2", env=env2, image_uploader=uploader2)
     assert mm_res.status == "refused" and mm_res.reason == "manifest_mismatch"
     assert "bob-cli-1" not in h.vault.claims
+
+
+# --------------------------------------------------------------------------- #
+# sase_block claims: invalid blocks, +project overrides, derived stores
+# --------------------------------------------------------------------------- #
+
+
+def test_invalid_sase_block_refuses_without_mutation(h: ClaimHarness) -> None:
+    h.vault.add(
+        "bob.md",
+        tagged(
+            "Broken", block_id="bad", sase_block=invalid_block("unclosed_sase_block")
+        ),
+    )
+    res = h.claim("bob.md#^bad")
+    assert res.status == "refused"
+    assert res.reason == "unclosed_sase_block"
+    h.assert_zero_mutations()
+
+
+def test_project_override_mismatch_refuses(h: ClaimHarness) -> None:
+    from bob_sase.sase_api import (
+        FakeSaseBlockAnalyzer,
+        SaseBlockAnalysisFacts,
+        SaseBlockProjectRefFacts,
+    )
+
+    text = "+sase\n"
+    analyzer = FakeSaseBlockAnalyzer(
+        discovery={
+            text: SaseBlockAnalysisFacts(
+                project_refs=(
+                    SaseBlockProjectRefFacts(
+                        form="plus_tag",
+                        name="sase",
+                        target="sase",
+                        workflow=None,
+                        leading=True,
+                        nested=False,
+                        identity="gh_sase-org__sase",
+                        resolved=True,
+                        disabled=False,
+                        ambiguous=False,
+                    ),
+                )
+            )
+        },
+        results={text: SaseBlockAnalysisFacts()},
+    )
+    h.vault.add(
+        "bob.md", tagged("Other", block_id="o1", sase_block=present_block(text))
+    )
+    res = h.claim("bob.md#^o1", analyzer=analyzer)
+    assert res.status == "refused"
+    assert res.reason == "project_mismatch"
+    assert "sase" in (res.message or "")
+    assert "gh_" not in (res.message or "")
+    h.assert_zero_mutations()
+
+
+def test_matching_override_claims_in_derived_mode(h: ClaimHarness) -> None:
+    from bob_sase.sase_api import (
+        FakeSaseBlockAnalyzer,
+        SaseBlockAnalysisFacts,
+        SaseBlockProjectRefFacts,
+    )
+
+    text = "+bob-cli\n"
+    analyzer = FakeSaseBlockAnalyzer(
+        discovery={
+            text: SaseBlockAnalysisFacts(
+                project_refs=(
+                    SaseBlockProjectRefFacts(
+                        form="plus_tag",
+                        name="bob-cli",
+                        target="bob-cli",
+                        workflow=None,
+                        leading=True,
+                        nested=False,
+                        identity="gh_bobs-org__bob-cli",
+                        resolved=True,
+                        disabled=False,
+                        ambiguous=False,
+                    ),
+                )
+            )
+        },
+        results={text: SaseBlockAnalysisFacts()},
+    )
+    h.vault.add("bob.md", tagged("Mine", block_id="m1", sase_block=present_block(text)))
+    preview = h.claim("bob.md#^m1", dry_run=True, analyzer=analyzer)
+    assert preview.status == "dry_run"
+    assert preview.reason == "would_attach"
+    assert preview.mode == "direct"
+    assert preview.project == "bob-cli"
+    h.assert_zero_mutations()
+
+
+def test_derived_stores_drive_claim_exposure(h: ClaimHarness) -> None:
+    from bob_sase.sase_api import (
+        FakeSaseBlockAnalyzer,
+        SaseBlockAnalysisFacts,
+        SaseBlockMacroFacts,
+    )
+    from bob_sase.visibility import StoreVisibility
+
+    text = "#research_swarm\n"
+    swarm = SaseBlockMacroFacts(
+        name="#research_swarm",
+        is_dispatch=True,
+        plan_requested=False,
+        linker_requested=False,
+        resolved_name="#research_swarm",
+        task_dispatch=None,
+    )
+    research_facts = SaseBlockAnalysisFacts(
+        macros=(swarm,),
+        output_stores=("beads", "research", "agents"),
+    )
+    direct_facts = SaseBlockAnalysisFacts()
+    analyzer = FakeSaseBlockAnalyzer(
+        discovery={text: direct_facts}, results={text: research_facts}
+    )
+    h.vault.add(
+        "bob.md", tagged("Swarmed", block_id="s1", sase_block=present_block(text))
+    )
+    seen: list[tuple[str, ...] | None] = []
+    inner = h.directory
+
+    def recording(project: Any, mode: str = "direct", **kwargs: Any) -> StoreVisibility:
+        stores = kwargs.get("stores")
+        seen.append(tuple(stores) if stores is not None else None)
+        if stores is not None and "research" in stores:
+            return StoreVisibility("o/r", "public", "gh")
+        return StoreVisibility("o/r", "private", "gh")
+
+    inner.visibility = recording  # type: ignore[method-assign]
+    res = h.claim("bob.md#^s1", analyzer=analyzer)
+    assert res.status == "refused"
+    assert res.reason == "public_store"
+    assert ("beads", "research", "agents") in seen
+    h.assert_zero_mutations()

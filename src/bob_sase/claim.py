@@ -85,7 +85,7 @@ from bob_sase.sase_api import (
     TurnBeadConflictError,
     bind_turn_bead,
 )
-from bob_sase.scan import Refusal, Route, qualify_exposure, route_request
+from bob_sase.scan import Route, qualify_exposure
 from bob_sase.task_types import BOB_MODES, BOB_TASK_TYPE, mode_size
 from bob_sase.tick import default_directory
 from bob_sase.visibility import StoreVisibility, resolve_store_visibility
@@ -308,6 +308,7 @@ def claim_for_running_agent(
     clock: Clock | None = None,
     new_request_id: Callable[[], str] | None = None,
     wait_seconds: float = DEFAULT_LOCK_WAIT_SECONDS,
+    analyzer: Any | None = None,
 ) -> ClaimResult:
     """Validate and attach an already-running root SASE worker to a Bob task."""
     if source not in CLAIM_SOURCES:
@@ -339,6 +340,7 @@ def claim_for_running_agent(
         caller=caller,
         config=cfg,
         directory=dir_client,
+        analyzer=analyzer,
     )
     if isinstance(target, ClaimResult):
         return target
@@ -584,6 +586,18 @@ def _read_and_check_task(locator: str, bob: ClaimBob) -> AgentRequest | ClaimRes
             reason="blocked",
             message=f"task is blocked or ineligible ({why})",
         )
+    if line.sase_block.is_invalid:
+        code: str | None = None
+        for item in line.sase_block.diagnostics:
+            if isinstance(item.code, str) and item.code.strip():
+                code = item.code.strip()
+                break
+        return ClaimResult(
+            status="refused",
+            reason=code or "invalid_sase_block",
+            message="task carries a sase block bob could not read "
+            "(fix the block, or remove the sase block)",
+        )
     return line
 
 
@@ -599,6 +613,7 @@ def _resolve_route_and_privacy(
     caller: _CallerContext,
     config: BobSaseConfig,
     directory: Directory,
+    analyzer: Any | None = None,
 ) -> _ResolvedTarget | ClaimResult:
     resolved_mode = (
         ("research" if caller.is_fanout else "direct")
@@ -643,13 +658,41 @@ def _resolve_route_and_privacy(
                 mode=resolved_mode,
             )
 
-    routed = route_request(line, directory.projects(), config.routes)
-    if isinstance(routed, Refusal):
+    from bob_sase.sase_block import analyze_request_sase_block
+
+    block_route, resolved, block_refusals = analyze_request_sase_block(
+        line,
+        projects=directory.projects(),
+        config=config,
+        analyzer=analyzer,
+        capabilities=None,
+    )
+    if block_refusals:
+        first_block = block_refusals[0]
         return ClaimResult(
             status="refused",
-            reason=routed.code,
-            message=_sanitize_project_keys(routed.message),
+            reason=first_block.code,
+            message=_sanitize_project_keys(first_block.message),
             mode=resolved_mode,
+        )
+    assert block_route is not None
+    assert resolved is not None
+    routed = block_route
+    effective_mode = resolved.mode if resolved.present else resolved_mode
+    effective_stores: Sequence[str] | None = (
+        resolved.output_stores if resolved.present else None
+    )
+    if (
+        resolved.present
+        and effective_mode != resolved_mode
+        and effective_mode == "research"
+        and (not caller.is_fanout or caller.lead_agent is None)
+    ):
+        return ClaimResult(
+            status="refused",
+            reason="research_requires_swarm",
+            message="research mode requires a research fan-out swarm",
+            mode=effective_mode,
         )
 
     if caller.facts.project_key is None:
@@ -660,7 +703,7 @@ def _resolve_route_and_privacy(
                 f"running agent has no SASE project context; task routes to "
                 f"{routed.project.name}"
             ),
-            mode=resolved_mode,
+            mode=effective_mode,
             project=routed.project.name,
         )
     if routed.project.key != caller.facts.project_key:
@@ -672,18 +715,20 @@ def _resolve_route_and_privacy(
                 f"task routes to {routed.project.name}, which does not match "
                 f"running agent project {running}"
             ),
-            mode=resolved_mode,
+            mode=effective_mode,
             project=routed.project.name,
         )
 
     store = resolve_store_visibility(
-        directory.visibility, routed.project, resolved_mode
+        directory.visibility, routed.project, effective_mode, stores=effective_stores
     )
     # require_dispatch_ok = route_and_privacy: enforce store_unknown,
     # private_source, and public_store while bypassing dispatch_ok.
     exposure = [
         refusal
-        for refusal in qualify_exposure(line, routed, store, config, mode=resolved_mode)
+        for refusal in qualify_exposure(
+            line, routed, store, config, mode=effective_mode, stores=effective_stores
+        )
         if refusal.code != "not_dispatchable"
     ]
     if exposure:
@@ -692,13 +737,13 @@ def _resolve_route_and_privacy(
             status="refused",
             reason=first.code,
             message=_sanitize_project_keys(first.message),
-            mode=resolved_mode,
+            mode=effective_mode,
             project=routed.project.name,
             visibility=store.visibility,
         )
 
     assert caller.facts.agent is not None
-    if resolved_mode == "research":
+    if effective_mode == "research":
         assert caller.lead_agent is not None
         worker_agent = caller.lead_agent
         assignee = caller.lead_agent
@@ -712,7 +757,7 @@ def _resolve_route_and_privacy(
         caller_owns_bead = True
 
     return _ResolvedTarget(
-        mode=resolved_mode,
+        mode=effective_mode,
         route=routed,
         store=store,
         worker_agent=worker_agent,
