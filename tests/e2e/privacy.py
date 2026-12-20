@@ -10,6 +10,12 @@ The mixed-project privacy proof also uses ``scan_strict_blobs``. It scans
 public stores and shared output with no implicit title, description, or note
 allowances; any private destination must be named by an exact field path.
 
+``BobRequestExpectation`` also accepts an optional expected ``sase_block`` text
+fragment on matched v2 ``agents requests`` records (``sase_block.text``). A
+matched fragment is allowed only on that record's exact
+``sase_block.text`` leaf; every other surface still fails on any private
+marker, so ``sase`` block envelopes never smuggle vault text elsewhere.
+
 Failure messages name only the surface and marker ID.
 """
 
@@ -90,6 +96,7 @@ class BobRequestExpectation:
     requirement: str | None = None
     note: str | None = None
     image: str | None = None
+    sase_block: str | None = None
 
 
 def bob_request_kind(argv: object) -> str | None:
@@ -315,6 +322,15 @@ def collect_bob_request_blobs(
                 "note": expectation.note,
                 "image": expectation.image,
             }
+            if expectation.sase_block is not None:
+                block = record.get("sase_block")
+                block_text = block.get("text") if isinstance(block, Mapping) else None
+                if isinstance(block_text, str) and expectation.sase_block in block_text:
+                    surface = f"{record_prefix}.sase_block.text"
+                    remember(surface, (expectation.sase_block,))
+                    field_id = f"{expectation.label}.sase_block"
+                    seen_fields.add(field_id)
+                    seen_fields_by_kind[kind].add(field_id)
             expected_marker_values = tuple(
                 marker for marker in expected_markers.values() if marker is not None
             )
@@ -348,6 +364,7 @@ def collect_bob_request_blobs(
             ("requirement", expectation.requirement),
             ("note", expectation.note),
             ("image", expectation.image),
+            ("sase_block", expectation.sase_block),
         )
         if marker is not None
     )

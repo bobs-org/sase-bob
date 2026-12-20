@@ -90,6 +90,72 @@ For image tasks, the destination's bead store selects attachment visibility too.
 destination. An image for a private bead store stays private, even when its project
 also appears in `public_ok`.
 
+## `sase_block` dispatch
+
+A task may carry one direct-child ````sase` fence. Bob reports it as a structured
+`sase_block` on every v2 `agents requests` record
+([contracts](bob-contracts.md#requests-schema_version-2-and-sase_block)); sase-bob
+reads it fail-closed and never stores its text in the ledger.
+
+**Two-pass static analysis** (`bob_sase.sase_block`, before `qualify_exposure`):
+
+1. **Dual-read guard.** `#agent_plan` or `#agent_research` combined with a
+   non-absent block refuses (`legacy_tag_with_sase_block`). Legacy tags keep
+   working on their own; the fence is the only way to combine plan/research
+   semantics with a block.
+2. **Invalid guard.** An `invalid` block refuses immediately under bob's own
+   diagnostic code (`unclosed_sase_block`, `duplicate_sase_block`,
+   `ambiguous_sase_block_indent`, else `invalid_sase_block`), never falling back
+   to a bare `#agent`.
+3. **Pass 1 (`include_macros=False`).** Resolves `+project` overrides against
+   the enabled project catalog (never `~/.sase/projects/`). Unknown, disabled,
+   ambiguous, misplaced, or multi-project overrides refuse fail-closed
+   (`sase_block_unknown_project`, `multiple_projects_in_sase_block`, …). With no
+   override, routing falls back to the normal scan route.
+4. **Pass 2 (`include_macros=True`, effective project).** Refuses syntax errors,
+   unresolved controls, competing workers/swarms, forbidden directives
+   (`%id`, `%clan`, `%repeat`), and unmet mode prerequisites (plan/research
+   needs `modes`, `enforcement`, and the ready SASE capabilities).
+
+**Derived execution metadata.** `effective_mode` is `research` for a pure
+research dispatch, `plan` when planning is requested, else `direct`. `size` is
+`large` for plan, `medium` otherwise. `output_stores` always contains `beads`
+and `agents`, plus `research` for research dispatches, `plans` when planning,
+and `primary` unless purely research. Exposure is checked against those
+derived stores (`VisibilityResolver.for_stores`): `unknown` if any store is
+unknown, `public` if any is public, `private` only when all are private. A
+`+project` override that moves a `private_sources` note to a public store
+refuses as `private_source` with zero leakage to any public store, ledger row,
+log, or notification.
+
+**The ledger (schema v10)** carries `sase_block_digest` (`sha256:…`), the
+`requires_cmdsub_gate` flag, `bead_size`, and `research_linker`. The request
+fingerprint mixes in the digest and gate flag, so a block change is a new
+request. Drafted `bob` beads persist the exact `sase_block` text plus
+`sase_block_digest` (paired and digest-verified), the derived size, and the
+linker flag; creation reason reads `Bob #agent request (sase block)`.
+
+**Exact digest admission.** Every draft re-check, claim, gate launch, and
+approved-grant admission re-reads the live vault line and the bead and requires
+`line.sase_block.revision == request.sase_block_digest` (or absent on both
+sides when the request has none). Adding a block after reserve is drift
+(`changed`); nothing launches.
+
+**`command_substitution_policy = gate_confirm`.** A block with `$(...)` sets
+`requires_cmdsub_gate` and is never granted unattended — not even under
+`approved` authority. It receives its own individual confirmation gate titled
+`Confirm $(...) launch <bead>?`, whose notes name the destination, warn that the
+block needs manual review, and print both exact digests, plus a `preview:`
+resource with the raw block fenced inside. Batch gates never include such a
+request, and `approved` answers only gates whose members all require
+confirmation.
+
+Real-binary coverage lives in `tests/e2e/test_real_sase_blocks.py` (mode
+`sase_blocks`): modifier/plan/research-swarm dispatch with exact beads and a
+real `compile_sase_block_task_prompt`, private-to-public refusal with privacy
+proofs, malformed blocks, `$(...)` gate confirmation, digest race holds, and
+dual-read fallbacks.
+
 ## The tick
 
 The `bob_dispatch` axe routine runs one **tick** every 60 seconds, through the
@@ -865,11 +931,13 @@ request generation.
 
 Its fields hold only values the bridge sets:
 
-| Field            | Type                | Value                                              |
-| ---------------- | ------------------- | -------------------------------------------------- |
-| `request_digest` | string, `^[0-9a-f]{12}$` | the request's `digest12`                      |
-| `mode`           | enum                | `direct` (for `#agent`)                            |
-| `generation`     | integer             | the request generation                             |
+| Field               | Type                     | Value                                              |
+| ------------------- | ------------------------ | -------------------------------------------------- |
+| `request_digest`    | string, `^[0-9a-f]{12}$` | the request's `digest12`                           |
+| `mode`              | enum                     | `direct`, `plan`, or `research` (derived for blocks) |
+| `generation`        | integer                  | the request generation                             |
+| `sase_block`        | string                   | the exact vault block text (only when reserved with one) |
+| `sase_block_digest` | string, `^sha256:[0-9a-f]{64}$` | SHA-256 of the block text (paired with `sase_block`) |
 
 The note path, the block ID, and every other piece of vault text stay out of the
 fields. The worker reads its task from the bead's stored description instead (see

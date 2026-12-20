@@ -57,6 +57,11 @@ versions (`CONTRACTS["agents requests"].supported == (1, 2)`) and fails closed:
 `sase` blocks) and reports whether the installed sase has
 `sase.macro.sase_block.analyze_sase_block`.
 
+Real-binary coverage for the v2 envelope lives in
+`tests/e2e/test_real_sase_blocks.py` (driver mode `sase_blocks`), which dispatches
+modifier/plan/research-swarm blocks against debug bob and the real source sase and
+asserts exact digests, fail-closed refusals, and privacy-sentinel silence.
+
 `anchor`, `refuse`, and `bind` in [claim mode](#claims) are the dispatch writes.
 sase-bob always passes `--origin dispatch`, so bob checks its `agents.writer` pin first
 and refuses with `not_writer` (exit 2) on any other host, or while the pin is unset.

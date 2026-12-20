@@ -259,20 +259,32 @@ JSON lists them all.
 | `store_unknown`         | `bead store visibility unknown: <why> · retry once its visibility can be read` |
 | `private_source`        | `<note> is a private source · route it to a 🔒 project, or remove the tag` |
 | `public_store`          | `public bead store <repo> · add <project> to bob_sase.public_ok` |
+| `legacy_tag_with_sase_block` | `cannot combine #agent_plan/#agent_research with a sase block · use #agent instead, or remove the sase block` |
+| `unclosed_sase_block` / `duplicate_sase_block` / `ambiguous_sase_block_indent` / `invalid_sase_block` | the vault block itself is malformed (bob's diagnostic code) |
+| `sase_block_unknown_project` | a `+project` override names no enabled project |
+| `multiple_projects_in_sase_block` | more than one `+project` override in one block |
+| `sase_block_unresolved_controls` / `sase_block_invalid_composition` / `sase_block_competing_workers` / `sase_block_forbidden_directive` / `sase_block_diagnostic` | the block fails Pass 2 semantic checks |
+| `sase_block_analyzer_unavailable` | the installed sase cannot analyze blocks (host readiness hold) |
 
-The last four are the exposure checks. They run only for a routed task, and
-[docs/dispatch.md](dispatch.md#routing-and-exposure) explains each.
+The last four rows of the first group are the exposure checks. They run only for a
+routed task, and [docs/dispatch.md](dispatch.md#routing-and-exposure) explains each.
+`sase_block` refusals run before exposure; see
+[docs/dispatch.md](dispatch.md#sase_block-dispatch). A `$(...)` block never refuses
+at scan time — it dispatches with a `requires_cmdsub_gate` indicator and a
+confirmation gate later.
 
-**Size** is `large` for `#agent_plan` and `medium` for `#agent` and
-`#agent_research`.
+**Size** is `large` for plan (legacy `#agent_plan` or a block requesting it) and
+`medium` otherwise. **Mode** for a block task is the derived
+`direct | plan | research`, not the literal tag.
 
 **JSON:** `dry_run: true`, `counts` (`tagged`, `launchable`, `refused`), `warnings[]`
 (config problems and bob's warnings), and `tasks[]`. Each task has `locator`,
 `block_id`, `digest`, `lane`, `mode`, `size`, `title`, `residence`, `route`
-(`project`, `project_key`, `via`: `override | sase_project | stem | alias`, `note`,
-`value`, or `null`), `store` (`repo`, `visibility`: `public | private | unknown`,
-`source`: `metadata | cache | gh | none`, `detail`, or `null`), `launchable`,
-`refusal` (the first, or `null`), and `refusals[]` (`code`, `message`).
+(`project`, `project_key`, `via`: `sase_block | override | sase_project | stem | alias`,
+`note`, `value`, or `null`), `store` (`repo`, `visibility`: `public | private | unknown`,
+`source`: `metadata | cache | gh | none`, `detail`, or `null`),
+`sase_block_digest` (or `null`), `requires_cmdsub_gate`, `output_stores[]`,
+`launchable`, `refusal` (the first, or `null`), and `refusals[]` (`code`, `message`).
 
 ## `sase bob preview --task LOCATOR | --note PATH --line N [-f text|json]`
 
@@ -289,9 +301,17 @@ sase bob preview --note inbox.md --line 14
 The schema-1 JSON reports `route` (`project`, `via`, `note`) or `null`, the selected
 mode's `visibility`, `visibility_glyph`, and `destination_label`, plus `modes.direct`,
 `modes.plan`, and `modes.research`. Each mode has `allowed`, its tag and dispatch
-`size`, effective output-store visibility, and the first `refusal` or `null`. Project
+`size`, effective output-store visibility, and the first `refusal` or `null`. For a
+task with a `sase_block`, preview reports the block's derived mode/size/stores, the
+`sase_block_digest`, and the `requires_cmdsub_gate` indicator instead of the literal
+tag mode — without exposing project keys or raw block text. Project
 labels use display names; project keys are omitted. A failure returns a generic
 `preview_unavailable` error so subprocess diagnostics cannot echo task text.
+
+`sase bob doctor` warns while bob still answers `agents requests` schema 1 (it
+cannot report blocks) and reports whether the installed sase provides
+`sase.macro.sase_block.analyze_sase_block`, since block tasks hold as
+`sase_block_analyzer_unavailable` without it.
 
 ## `sase bob area-check <area> [<area> ...] [-f text|json]`
 
