@@ -1405,3 +1405,381 @@ def test_fake_beads_replays_assignment_and_preserves_partial_linker_evidence() -
     assert closed.return_record == sase_api.BeadReturnFacts(
         "done", "summary", "checks", ("abc1234", report, label)
     )
+
+
+# --------------------------------------------------------------------------- #
+# sase block analysis
+# --------------------------------------------------------------------------- #
+
+_TARGETS = [
+    {
+        "key": "gh_acme__widget",
+        "name": "widget",
+        "aliases": ["wid"],
+        "workflow_type": "github",
+        "state": "enabled",
+        "workspace_dir": None,
+    }
+]
+
+
+def _fake_sase_analysis(**changes: Any) -> SimpleNamespace:
+    """A ``SaseBlockAnalysis`` look-alike so no sase type leaks into the tests."""
+    span = SimpleNamespace(start=SimpleNamespace(line=3, character=0))
+    dispatch = SimpleNamespace(delivery_kind="research", output_stores=("research",))
+    values: dict[str, Any] = {
+        "project_refs": (
+            SimpleNamespace(
+                form="plus_tag",
+                name="widget",
+                workflow=None,
+                target="widget",
+                leading=True,
+                nested=False,
+                identity="gh_acme__widget",
+                resolved=True,
+                disabled=False,
+                ambiguous=False,
+            ),
+        ),
+        "macros": (
+            SimpleNamespace(
+                name="research_swarm",
+                nested=False,
+                is_open=False,
+                is_worker=False,
+                is_planning_marker=False,
+                is_dispatch=True,
+                plan_requested=False,
+                linker_requested=True,
+                sets_model=False,
+                prompt_omitted=False,
+                resolved_name="research_swarm",
+                tags=("research",),
+                task_dispatch=dispatch,
+            ),
+            SimpleNamespace(
+                name="plan",
+                nested=True,
+                is_open=True,
+                is_worker=False,
+                is_planning_marker=True,
+                is_dispatch=False,
+                plan_requested=True,
+                linker_requested=None,
+                sets_model=False,
+                prompt_omitted=True,
+                resolved_name=None,
+                tags=(),
+                task_dispatch=None,
+            ),
+        ),
+        "directives": (
+            SimpleNamespace(
+                raw_name="m",
+                canonical_name="model",
+                nested=False,
+                is_open=False,
+                is_identity=False,
+                sets_model=True,
+            ),
+            SimpleNamespace(
+                raw_name="id",
+                canonical_name="id",
+                nested=False,
+                is_open=False,
+                is_identity=True,
+                sets_model=False,
+            ),
+        ),
+        "has_command_substitution": True,
+        "diagnostics": (
+            SimpleNamespace(
+                code="unknown_macro", severity="warning", message="m1", range=span
+            ),
+            SimpleNamespace(
+                code="syntax_error", severity="error", message="m2", range=span
+            ),
+        ),
+        "sets_model": True,
+        "plan_requested": True,
+        "linker_requested": None,
+        "output_stores": ("beads", "agents", "research", "plans"),
+        "explicit_project_identity": "gh_acme__widget",
+    }
+    values.update(changes)
+    return SimpleNamespace(**values)
+
+
+def test_copy_analysis_flattens_every_sase_type() -> None:
+    facts = sase_api._copy_analysis(_fake_sase_analysis())
+    assert facts.has_command_substitution is True
+    assert facts.sets_model is True
+    assert facts.output_stores == ("beads", "agents", "research", "plans")
+    assert facts.plan_requested is True and facts.linker_requested is None
+    assert facts.has_unresolved_controls is True
+    assert facts.explicit_project_identity == "gh_acme__widget"
+    (ref,) = facts.project_refs
+    assert (ref.form, ref.name, ref.target, ref.workflow) == (
+        "plus_tag",
+        "widget",
+        "widget",
+        None,
+    )
+    assert ref.leading and not ref.nested and ref.resolved
+    assert not ref.disabled and not ref.ambiguous
+    swarm, plan = facts.macros
+    assert swarm.is_dispatch and swarm.linker_requested is True
+    assert swarm.task_dispatch == sase_api.SaseBlockTaskDispatchFacts(
+        delivery_kind="research", output_stores=("research",)
+    )
+    assert swarm.tags == ("research",) and swarm.resolved_name == "research_swarm"
+    assert plan.is_planning_marker and plan.nested and plan.is_open
+    assert plan.prompt_omitted and plan.task_dispatch is None
+    assert facts.dispatch_macros == (swarm,)
+    assert facts.planning_markers == (plan,)
+    assert facts.worker_macros == ()
+    model, ident = facts.directives
+    assert model.sets_model and not model.is_identity
+    assert facts.identity_directives == (ident,)
+    warning, error = facts.diagnostics
+    assert (warning.is_error, error.is_error) == (False, True)
+    assert error.line == 3 and error.code == "syntax_error"
+    assert facts.errors == (error,)
+    assert facts.has_errors is True
+    assert facts.top_level_project_refs == (ref,)
+
+
+def test_facts_never_repr_keys_or_diagnostic_text() -> None:
+    facts = sase_api._copy_analysis(_fake_sase_analysis())
+    shown = repr(facts)
+    assert "gh_acme__widget" not in shown
+    assert "m1" not in shown and "m2" not in shown
+    assert "gh_acme__widget" not in repr(facts.project_refs[0])
+
+
+def test_default_facts_describe_a_plain_direct_block() -> None:
+    facts = sase_api.SaseBlockAnalysisFacts()
+    assert facts.output_stores == ("beads", "agents", "primary")
+    assert facts.plan_requested is False and facts.linker_requested is False
+    assert not facts.has_unresolved_controls and not facts.has_errors
+    assert facts.explicit_project_identity is None
+
+
+def test_impl_calls_the_analyzer_with_every_argument(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sase.macro.sase_block as module
+
+    seen: dict[str, Any] = {}
+
+    def fake(text: str, **kwargs: Any) -> SimpleNamespace:
+        seen.update(kwargs, text=text)
+        return _fake_sase_analysis()
+
+    monkeypatch.setattr(module, "analyze_sase_block", fake)
+    facts = sase_api.SaseBlockAnalyzerImpl().analyze(
+        "+widget\n",
+        project="gh_acme__widget",
+        include_macros=False,
+        project_targets=_TARGETS,
+        macros=[],
+    )
+    assert facts.macros
+    assert seen == {
+        "text": "+widget\n",
+        "project": "gh_acme__widget",
+        "include_macros": False,
+        "project_targets": _TARGETS,
+        "macros": [],
+    }
+
+
+def test_impl_without_the_module_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "sase.macro.sase_block", None)
+    with pytest.raises(sase_api.SaseBlockAnalyzerUnavailableError) as excinfo:
+        sase_api.SaseBlockAnalyzerImpl().analyze("#plan\n")
+    assert excinfo.value.code == "analyze_sase_block:ModuleNotFoundError"
+    assert isinstance(excinfo.value, SaseApiError)
+
+
+def test_impl_with_a_failing_import_inside_the_call_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sase.macro.sase_block as module
+
+    def boom(text: str, **kwargs: Any) -> None:
+        raise ImportError("sase_core_rs is gone")
+
+    monkeypatch.setattr(module, "analyze_sase_block", boom)
+    with pytest.raises(sase_api.SaseBlockAnalyzerUnavailableError):
+        sase_api.SaseBlockAnalyzerImpl().analyze("#plan\n")
+
+
+def test_impl_with_a_stale_core_binding_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sase.macro.sase_block as module
+
+    def stale(text: str, **kwargs: Any) -> None:
+        raise AttributeError("does not expose binding 'analyze_sase_block'")
+
+    monkeypatch.setattr(module, "analyze_sase_block", stale)
+    monkeypatch.setattr(sase_api, "_sase_block_binding_present", lambda: False)
+    with pytest.raises(sase_api.SaseBlockAnalyzerUnavailableError) as excinfo:
+        sase_api.SaseBlockAnalyzerImpl().analyze("#plan\n")
+    assert excinfo.value.code == "analyze_sase_block:AttributeError"
+
+
+def test_impl_wraps_an_unexpected_failure_without_block_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sase.macro.sase_block as module
+
+    def boom(text: str, **kwargs: Any) -> None:
+        raise RuntimeError(f"cannot analyze {text}")
+
+    monkeypatch.setattr(module, "analyze_sase_block", boom)
+    with pytest.raises(SaseApiError) as excinfo:
+        sase_api.SaseBlockAnalyzerImpl().analyze("PRIVATE-MARKER $(echo hi)\n")
+    assert not isinstance(excinfo.value, sase_api.SaseBlockAnalyzerUnavailableError)
+    assert excinfo.value.code == "analyze_sase_block:RuntimeError"
+    assert "PRIVATE-MARKER" not in str(excinfo.value)
+
+
+def test_impl_wraps_an_attribute_error_when_the_binding_is_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sase.macro.sase_block as module
+
+    def bug(text: str, **kwargs: Any) -> None:
+        raise AttributeError("a real bug")
+
+    monkeypatch.setattr(module, "analyze_sase_block", bug)
+    monkeypatch.setattr(sase_api, "_sase_block_binding_present", lambda: True)
+    with pytest.raises(SaseApiError) as excinfo:
+        sase_api.SaseBlockAnalyzerImpl().analyze("#plan\n")
+    assert not isinstance(excinfo.value, sase_api.SaseBlockAnalyzerUnavailableError)
+    assert excinfo.value.code == "analyze_sase_block:AttributeError"
+
+
+def test_impl_wraps_a_result_it_cannot_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sase.macro.sase_block as module
+
+    monkeypatch.setattr(
+        module, "analyze_sase_block", lambda text, **kwargs: SimpleNamespace()
+    )
+    with pytest.raises(SaseApiError, match="analyze_sase_block failed"):
+        sase_api.SaseBlockAnalyzerImpl().analyze("#plan\n")
+
+
+def test_fake_analyzer_answers_by_text_and_records_calls() -> None:
+    plan = sase_api.SaseBlockAnalysisFacts(plan_requested=True)
+    found = sase_api.SaseBlockAnalysisFacts(
+        project_refs=(
+            sase_api.SaseBlockProjectRefFacts(
+                form="plus_tag", name="widget", target="widget"
+            ),
+        )
+    )
+    fake = sase_api.FakeSaseBlockAnalyzer(
+        results={"#plan\n": plan}, discovery={"+widget\n": found}
+    )
+    assert fake.analyze("#plan\n", project="p") is plan
+    assert (
+        fake.analyze("+widget\n", include_macros=False, project_targets=_TARGETS)
+        is found
+    )
+    # A discovery answer is not served to the effective-project pass.
+    assert fake.analyze("+widget\n") is fake.default
+    assert fake.analyze("other\n", include_macros=False) is fake.default
+    assert [(c.project, c.include_macros) for c in fake.calls] == [
+        ("p", True),
+        (None, False),
+        (None, True),
+        (None, False),
+    ]
+    assert fake.calls[1].project_targets == tuple(_TARGETS)
+    assert fake.calls[0].project_targets is None
+    assert "#plan" not in repr(fake.calls[0])
+
+
+def test_fake_analyzer_can_be_unavailable_or_failing() -> None:
+    down = sase_api.FakeSaseBlockAnalyzer(unavailable=True)
+    with pytest.raises(sase_api.SaseBlockAnalyzerUnavailableError):
+        down.analyze("#plan\n")
+    broken = sase_api.FakeSaseBlockAnalyzer(failure=RuntimeError("x"))
+    with pytest.raises(SaseApiError) as excinfo:
+        broken.analyze("#plan\n")
+    assert not isinstance(excinfo.value, sase_api.SaseBlockAnalyzerUnavailableError)
+    assert len(down.calls) == len(broken.calls) == 1
+
+
+def test_detect_sase_block_support_uses_the_injected_probe() -> None:
+    assert sase_api.detect_sase_block_support(has_analyzer=lambda: True).ready
+    support = sase_api.detect_sase_block_support(has_analyzer=lambda: False)
+    assert support == sase_api.SaseBlockSupport(available=False)
+    assert not support.ready
+
+
+def test_detect_sase_block_support_without_the_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "sase.macro.sase_block", None)
+    assert not sase_api.detect_sase_block_support().ready
+
+
+@pytest.mark.contract
+def test_installed_sase_exposes_the_sase_block_analyzer() -> None:
+    assert sase_api.detect_sase_block_support().ready
+    import sase.macro.sase_block as module
+
+    params = inspect.signature(module.analyze_sase_block).parameters
+    for name in ("text", "project", "include_macros", "project_targets", "macros"):
+        assert name in params, name
+
+
+@pytest.mark.contract
+def test_installed_sase_discovery_pass_resolves_a_project_override() -> None:
+    facts = sase_api.SaseBlockAnalyzerImpl().analyze(
+        "+widget %m:@xlarge\n#plan\n",
+        include_macros=False,
+        project_targets=_TARGETS,
+    )
+    assert not facts.has_errors
+    (ref,) = facts.top_level_project_refs
+    assert (ref.target, ref.leading, ref.resolved) == ("widget", True, True)
+    assert facts.explicit_project_identity == "gh_acme__widget"
+    # The discovery pass loads no macro catalog, so nothing resolves.
+    assert [m.resolved_name for m in facts.macros] == [None]
+    assert [d.canonical_name for d in facts.directives] == ["model"]
+    assert facts.sets_model is True
+
+
+@pytest.mark.contract
+def test_installed_sase_refuses_an_unknown_project_override() -> None:
+    facts = sase_api.SaseBlockAnalyzerImpl().analyze(
+        "+nope\n", include_macros=False, project_targets=_TARGETS
+    )
+    assert [d.code for d in facts.errors] == ["unresolved_project_override"]
+    assert facts.explicit_project_identity is None
+    (ref,) = facts.project_refs
+    assert not ref.resolved
+
+
+@pytest.mark.contract
+def test_installed_sase_plan_and_command_substitution_flags() -> None:
+    facts = sase_api.SaseBlockAnalyzerImpl().analyze(
+        "#plan\n$(echo hi)\n", include_macros=True, project_targets=_TARGETS, macros=[]
+    )
+    assert facts.has_command_substitution is True
+    plain = sase_api.SaseBlockAnalyzerImpl().analyze(
+        "%m:@xlarge\n", include_macros=True, project_targets=_TARGETS, macros=[]
+    )
+    assert plain.has_command_substitution is False
+    assert plain.output_stores == ("beads", "agents", "primary")
+    assert plain.plan_requested is False and plain.linker_requested is False

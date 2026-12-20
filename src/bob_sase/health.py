@@ -36,8 +36,9 @@ from bob_sase.enforcement import (
 )
 from bob_sase.errors import BobSaseError
 from bob_sase.gateway import GatewaySupport, detect_gateway_support
-from bob_sase.models import AGENT_STATES, AgentList
+from bob_sase.models import AGENT_STATES, SASE_BLOCK_SCHEMA_VERSION, AgentList
 from bob_sase.paths import vault_dir
+from bob_sase.sase_api import SaseBlockSupport, detect_sase_block_support
 
 CheckStatus = Literal["ok", "warn", "error"]
 REPORT_SCHEMA_VERSION = 1
@@ -158,6 +159,7 @@ def collect(
     plan_support: PlanSupport | None = None,
     research_swarm_macro: bool | None = None,
     gateway_support: GatewaySupport | None = None,
+    sase_block_support: SaseBlockSupport | None = None,
 ) -> HealthReport:
     """Run every check. ``deep`` adds the ``bob agents requests`` probe."""
     client = client or BobClient(config.bob_bin, env=env)
@@ -202,6 +204,8 @@ def collect(
     if config.gateway.gate_id and gateway_found is None:
         gateway_found = detect_gateway_support(client)
     checks.append(_gateway_check(config, support=gateway_found))
+    if deep:
+        checks.append(_sase_block_analyzer_check(sase_block_support))
 
     bob_path = bob_version = None
     agents_available: bool | None = None
@@ -256,6 +260,7 @@ def collect(
                         f"{eligible} eligible)",
                     )
                 )
+                checks.append(_sase_block_requests_check(report.schema_version))
 
     contracts = tuple(
         ContractFacts(
@@ -280,6 +285,43 @@ def collect(
         macro_problems=macro_problems,
         checks=tuple(checks),
         dispatch=dispatch_snapshot,
+    )
+
+
+def _sase_block_requests_check(schema_version: int) -> Check:
+    """Note whether this bob reports task-owned ``sase`` blocks (requests v2)."""
+    if schema_version >= SASE_BLOCK_SCHEMA_VERSION:
+        return Check(
+            "sase_block.requests",
+            "ok",
+            "`bob agents requests` reports task-owned sase blocks "
+            f"(schema_version {schema_version})",
+        )
+    return Check(
+        "sase_block.requests",
+        "warn",
+        f"`bob agents requests` still speaks schema_version {schema_version}: "
+        "it cannot report task-owned sase blocks",
+        hint="update bob-cli so `bob agents requests` answers schema_version "
+        f"{SASE_BLOCK_SCHEMA_VERSION}",
+    )
+
+
+def _sase_block_analyzer_check(support: SaseBlockSupport | None) -> Check:
+    """Report whether this sase can statically analyze ``sase`` blocks."""
+    found = support if support is not None else detect_sase_block_support()
+    if found.ready:
+        return Check(
+            "sase_block.analyzer",
+            "ok",
+            "`sase.macro.sase_block.analyze_sase_block` is available",
+        )
+    return Check(
+        "sase_block.analyzer",
+        "warn",
+        "this sase lacks `sase.macro.sase_block.analyze_sase_block`: tasks "
+        "with a sase block cannot be dispatched",
+        hint="upgrade sase (and sase-core)",
     )
 
 

@@ -18,6 +18,8 @@ from typing import Any, Final
 
 import pluggy
 
+from bob_sase.models import sase_block_digest as _sase_block_digest
+
 #: The hook project sase's task-type discovery registers plugins under
 #: (``sase.task_types.hookimpl`` is this same marker).
 hookimpl = pluggy.HookimplMarker("sase_task_type")
@@ -36,6 +38,8 @@ BOB_MODES: Final = ("direct", "plan", "research")
 RESEARCH_LINKER_VALUES: Final = ("false", "true")
 #: ``request_digest`` is ``digest12``: 12 hex of SHA-256 over the request ID.
 REQUEST_DIGEST_PATTERN: Final = "^[0-9a-f]{12}$"
+#: ``sase_block_digest`` is ``sha256:`` plus 64 hex over the exact block text.
+SASE_BLOCK_DIGEST_PATTERN: Final = "^sha256:[0-9a-f]{64}$"
 
 _DISPATCH_TO_TAG_MODE: Final[Mapping[str, str]] = {
     "direct": "agent",
@@ -124,6 +128,21 @@ def task_type_spec(
                 label="Research linker",
                 help="Whether a research swarm runs a linker after the lead",
             ),
+            _field(
+                "sase_block",
+                required=False,
+                type="string",
+                label="SASE block",
+                help="Task-owned SASE launch recipe stored as exact UTF-8",
+            ),
+            _field(
+                "sase_block_digest",
+                required=False,
+                type="string",
+                pattern=SASE_BLOCK_DIGEST_PATTERN,
+                label="SASE block digest",
+                help="SHA-256 digest of the exact sase_block payload (sha256:<64-hex>)",
+            ),
         ],
     }
     if enforcement is None:
@@ -151,10 +170,25 @@ def bob_task_fields(
     generation: int,
     mode: str = BOB_MODES[0],
     research_linker: bool = False,
+    sase_block: str | None = None,
+    sase_block_digest: str | None = None,
 ) -> dict[str, str]:
-    """The ``task_type_fields`` the bridge stores on a drafted ``bob`` bead."""
+    """The ``task_type_fields`` the bridge stores on a drafted ``bob`` bead.
+
+    ``sase_block`` and ``sase_block_digest`` travel together: the digest must
+    be the exact :func:`~bob_sase.models.sase_block_digest` of the block, so a
+    bead can never carry a block its digest does not vouch for. Errors never
+    quote the block text.
+    """
     if mode not in BOB_MODES:
         raise ValueError(f"unknown bob dispatch mode {mode!r}")
+    if (sase_block is None) != (sase_block_digest is None):
+        raise ValueError("sase_block and sase_block_digest must be given together")
+    if sase_block is not None and sase_block_digest is not None:
+        if not sase_block:
+            raise ValueError("sase_block must not be empty")
+        if _sase_block_digest(sase_block) != sase_block_digest:
+            raise ValueError("sase_block_digest does not match sase_block")
     fields = {
         "request_digest": request_digest,
         "mode": mode,
@@ -162,6 +196,9 @@ def bob_task_fields(
     }
     if mode == "research" and research_linker:
         fields["research_linker"] = "true"
+    if sase_block is not None and sase_block_digest is not None:
+        fields["sase_block"] = sase_block
+        fields["sase_block_digest"] = sase_block_digest
     return fields
 
 
@@ -184,6 +221,7 @@ __all__ = [
     "BOB_TASK_TYPES",
     "REQUEST_DIGEST_PATTERN",
     "RESEARCH_LINKER_VALUES",
+    "SASE_BLOCK_DIGEST_PATTERN",
     "BobTaskTypes",
     "bob_task_fields",
     "hookimpl",

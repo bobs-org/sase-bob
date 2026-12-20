@@ -280,6 +280,10 @@ class FakeBob(FakeCli):
         self.respond(["agents", "update"], fixture="agents_update.json")
         return self
 
+    def requests_v2(self) -> FakeBob:
+        """Answer ``agents requests`` at ``schema_version: 2`` (with ``sase_block``)."""
+        return self.respond(["agents", "requests"], fixture="agents_requests_v2.json")
+
     def dev_build(self, *, missing: Sequence[str] = ()) -> FakeBob:
         """A pre-0.10.0 dev build whose ``bob agents --help`` lacks ``missing``."""
         self.modern()

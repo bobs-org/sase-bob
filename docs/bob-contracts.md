@@ -26,15 +26,36 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 
 | Verb                   | Version | Writes | Envelope keys sase-bob reads           | Model            |
 | ---------------------- | ------- | ------ | -------------------------------------- | ---------------- |
-| `bob agents requests`  | 1       | no     | `requests[]`, `warnings[]`             | `RequestsReport` |
-| `… requests --task L`  | 1       | no     | `request`, `warnings[]`                | `AgentRequest`   |
-| `… requests --task L --image-index N --expect D` | 1 | no | `request`, `image`, `warnings[]` | `RequestImage` |
+| `bob agents requests`  | 1, 2    | no     | `requests[]`, `warnings[]`             | `RequestsReport` |
+| `… requests --task L`  | 1, 2    | no     | `request`, `warnings[]`                | `AgentRequest`   |
+| `… requests --task L --image-index N --expect D` | 1, 2 | no | `request`, `image`, `warnings[]` | `RequestImage` |
 | `bob agents list`      | 1       | no     | `agents[]`, `warnings[]`               | `AgentList`      |
 | `bob agents show`      | 1       | no     | `agent_note`                           | `AgentNote`      |
 | `bob agents bind`      | 1       | yes    | top level + `agent_note`               | `BindResult`     |
 | `bob agents update`    | 1       | yes    | top level + `agent_note`               | `UpdateResult`   |
 | `bob agents anchor`    | 1       | yes    | top level                              | `AnchorResult`   |
 | `bob agents refuse`    | 1       | yes    | top level                              | `RefuseResult`   |
+
+### Requests `schema_version` 2 and `sase_block`
+
+`bob agents requests` answers `schema_version: 2` once bob reports each task's direct
+`sase` fence as a structured `sase_block` on every request. sase-bob reads both
+versions (`CONTRACTS["agents requests"].supported == (1, 2)`) and fails closed:
+
+- At version 2 every request must carry `sase_block`; a missing or `null` one raises
+  `BobContractError`, as does any version other than 1 or 2 (`BobSchemaVersionError`).
+  A version 1 request may omit it, and then reads as `SaseBlock.absent()`.
+- `sase_block.state` is `absent`, `present`, or `invalid`. `present` carries non-empty
+  exact `text`, a one-based `line`, and `revision: "sha256:<64 hex>"`; sase-bob
+  recomputes the SHA-256 over the UTF-8 text (`models.sase_block_digest`) and refuses a
+  mismatch. `invalid` carries no text or revision and at least one
+  `{code, line, message}` diagnostic (`unclosed_sase_block`, `duplicate_sase_block`,
+  `ambiguous_sase_block_indent`). `absent` carries nothing.
+- The block text is vault text: it stays out of `repr` and out of every error message.
+
+`sase bob doctor` warns while bob still answers `schema_version: 1` (it cannot report
+`sase` blocks) and reports whether the installed sase has
+`sase.macro.sase_block.analyze_sase_block`.
 
 `anchor`, `refuse`, and `bind` in [claim mode](#claims) are the dispatch writes.
 sase-bob always passes `--origin dispatch`, so bob checks its `agents.writer` pin first

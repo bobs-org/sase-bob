@@ -9,15 +9,20 @@ import pytest
 
 from bob_sase.errors import BobContractError
 from bob_sase.models import (
+    SASE_BLOCK_DIAGNOSTIC_CODES,
+    SASE_BLOCK_STATES,
     AgentList,
     AgentNote,
     AgentRequest,
     BindResult,
     RequestImage,
     RequestsReport,
+    SaseBlock,
+    SaseBlockDiagnostic,
     TaskNote,
     TaskReq,
     UpdateResult,
+    sase_block_digest,
 )
 from fakes.fake_bob import fixture_json
 
@@ -296,3 +301,220 @@ def test_bind_and_update_results() -> None:
         )
     with pytest.raises(BobContractError, match="agent_note: expected a JSON object"):
         UpdateResult.from_json({"changed": True}, 1)
+
+
+# --------------------------------------------------------------------------- #
+# sase_block (bob agents requests schema_version 2)
+# --------------------------------------------------------------------------- #
+
+_TEXT = "%m:@xlarge\n#plan\n"
+
+
+def _present(body: str = _TEXT, **overrides: Any) -> dict[str, Any]:
+    block: dict[str, Any] = {
+        "state": "present",
+        "text": body,
+        "line": 11,
+        "revision": sase_block_digest(body),
+        "diagnostics": [],
+    }
+    block.update(overrides)
+    return block
+
+
+def _invalid(**overrides: Any) -> dict[str, Any]:
+    block: dict[str, Any] = {
+        "state": "invalid",
+        "text": None,
+        "line": 14,
+        "revision": None,
+        "diagnostics": [
+            {"code": "unclosed_sase_block", "line": 14, "message": "Close it."}
+        ],
+    }
+    block.update(overrides)
+    return block
+
+
+_ABSENT: dict[str, Any] = {
+    "state": "absent",
+    "text": None,
+    "line": None,
+    "revision": None,
+    "diagnostics": [],
+}
+
+
+def test_sase_block_constants() -> None:
+    assert sorted(SASE_BLOCK_STATES) == ["absent", "invalid", "present"]
+    assert sorted(SASE_BLOCK_DIAGNOSTIC_CODES) == [
+        "ambiguous_sase_block_indent",
+        "duplicate_sase_block",
+        "unclosed_sase_block",
+    ]
+
+
+def test_sase_block_digest_is_sha256_over_the_exact_utf8_text() -> None:
+    import hashlib
+
+    digest = sase_block_digest("héllo\n")
+    assert digest == "sha256:" + hashlib.sha256("héllo\n".encode()).hexdigest()
+    assert sase_block_digest("a") != sase_block_digest("a\n")  # no normalization
+    assert sase_block_digest("") == (
+        "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    )
+
+
+def test_absent_block_parses_and_is_the_default() -> None:
+    block = SaseBlock.from_json(_ABSENT)
+    assert block == SaseBlock.absent()
+    assert (block.is_absent, block.is_present, block.is_invalid) == (True, False, False)
+    assert AgentRequest.from_json(_request()).sase_block == SaseBlock.absent()
+
+
+def test_present_block_keeps_exact_text_and_verifies_the_digest() -> None:
+    block = SaseBlock.from_json(_present("  indented\n\ntrail  \n"))
+    assert block.is_present
+    assert block.text == "  indented\n\ntrail  \n"
+    assert block.line == 11
+    assert block.revision == sase_block_digest("  indented\n\ntrail  \n")
+    assert block == SaseBlock.for_text("  indented\n\ntrail  \n", line=11)
+    assert block.diagnostics == ()
+
+
+def test_invalid_block_keeps_every_diagnostic() -> None:
+    block = SaseBlock.from_json(
+        _invalid(
+            diagnostics=[
+                {"code": "duplicate_sase_block", "line": 16, "message": "Keep one."},
+                {"code": "a_future_code", "line": None, "message": "New."},
+            ]
+        )
+    )
+    assert block.is_invalid
+    assert block.text is None and block.revision is None
+    assert block.line == 14
+    assert block.diagnostics == (
+        SaseBlockDiagnostic("duplicate_sase_block", 16, "Keep one."),
+        SaseBlockDiagnostic("a_future_code", None, "New."),
+    )
+
+
+def test_a_sase_block_never_leaks_its_text_into_repr_or_errors() -> None:
+    secret = "#plan PRIVATE-MARKER-4242\n"
+    block = SaseBlock.from_json(_present(secret))
+    assert "PRIVATE-MARKER" not in repr(block)
+    request = AgentRequest.from_json(
+        {**_request(), "sase_block": _present(secret)}, schema_version=2
+    )
+    assert "PRIVATE-MARKER" not in repr(request)
+    for bad in (
+        _present(secret, revision=sase_block_digest("other\n")),
+        _present(secret, revision="sha256:" + "0" * 63),
+        _present(secret, diagnostics=[{"code": "x", "line": 1, "message": "m"}]),
+        {**_present(secret), "state": "absent"},
+    ):
+        with pytest.raises(BobContractError) as excinfo:
+            SaseBlock.from_json(bad)
+        assert "PRIVATE-MARKER" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("block", "message"),
+    [
+        ("present", "sase_block: expected a JSON object"),
+        ({"state": "bogus"}, r"sase_block\.state: expected one of"),
+        ({"state": 3}, r"sase_block\.state: expected one of"),
+        ({}, r"sase_block\.state: expected one of"),
+        (_present(line=0), "positive 1-based line"),
+        (_present(line="11"), "expected a whole number"),
+        (_present(""), "needs non-empty text"),
+        (_present(text=None), "needs non-empty text"),
+        (_present(text=7), "needs non-empty text"),
+        (_present(revision=None), "expected sha256:<64 lowercase hex>"),
+        (_present(revision="sha256:" + "A" * 64), "expected sha256:<64 lowercase hex>"),
+        (_present(revision=sase_block_digest("zzz")), "does not match the SHA-256"),
+        (
+            _present(diagnostics=[{"code": "x", "line": 1, "message": "m"}]),
+            "a present block has none",
+        ),
+        (_invalid(text="leaked"), "an invalid block carries no text or revision"),
+        (_invalid(revision=sase_block_digest("x")), "carries no text or revision"),
+        (_invalid(diagnostics=[]), "needs at least one diagnostic"),
+        (_invalid(diagnostics=None), "needs at least one diagnostic"),
+        (
+            _invalid(diagnostics=[{"code": "", "line": 1, "message": "m"}]),
+            r"diagnostics\[0\]\.code: expected a non-empty string",
+        ),
+        (
+            _invalid(diagnostics=[{"code": "x", "line": 1}]),
+            r"diagnostics\[0\]\.message: expected a non-empty string",
+        ),
+        (
+            _invalid(diagnostics=[{"code": "x", "line": True, "message": "m"}]),
+            r"diagnostics\[0\]\.line: expected a whole number",
+        ),
+        (_invalid(diagnostics="x"), "diagnostics: expected a list"),
+        ({**_ABSENT, "text": "x"}, "an absent block carries no text or revision"),
+        ({**_ABSENT, "revision": sase_block_digest("x")}, "carries no text"),
+        ({**_ABSENT, "line": 3}, "carries no line or diagnostics"),
+        (
+            {**_ABSENT, "diagnostics": [{"code": "x", "line": 1, "message": "m"}]},
+            "carries no line or diagnostics",
+        ),
+    ],
+)
+def test_sase_block_contract_violations_fail_closed(block: Any, message: str) -> None:
+    with pytest.raises(BobContractError, match=message):
+        SaseBlock.from_json(block)
+
+
+def test_a_v2_request_requires_its_sase_block() -> None:
+    data = _request()
+    with pytest.raises(
+        BobContractError, match=r"request\.sase_block: schema_version 2"
+    ):
+        AgentRequest.from_json(data, schema_version=2)
+    data["sase_block"] = None
+    with pytest.raises(BobContractError, match="must report sase_block"):
+        AgentRequest.from_json(data, schema_version=2)
+    data["sase_block"] = dict(_ABSENT)
+    request = AgentRequest.from_json(data, schema_version=2)
+    assert request.schema_version == 2
+    assert request.sase_block.is_absent
+
+
+def test_a_v1_request_may_omit_or_carry_a_sase_block() -> None:
+    data = _request()
+    assert AgentRequest.from_json(data).sase_block.is_absent
+    assert AgentRequest.from_json(data).schema_version == 1
+    data["sase_block"] = None
+    assert AgentRequest.from_json(data, schema_version=1).sase_block.is_absent
+    data["sase_block"] = _present()
+    assert AgentRequest.from_json(data, schema_version=1).sase_block.is_present
+    data["sase_block"] = _present(revision="sha256:" + "0" * 64)
+    with pytest.raises(BobContractError, match="does not match"):
+        AgentRequest.from_json(data, schema_version=1)
+
+
+def test_the_v2_fixture_matches_bobs_wire_format() -> None:
+    report = RequestsReport.from_json(fixture_json("agents_requests_v2.json"), 2)
+    assert report.schema_version == 2
+    assert [r.sase_block.state for r in report.requests] == [
+        "present",
+        "absent",
+        "invalid",
+        "absent",
+    ]
+    assert {r.sase_block.state for r in report.requests} == SASE_BLOCK_STATES
+    invalid = report.requests[2].sase_block
+    assert {d.code for d in invalid.diagnostics} <= SASE_BLOCK_DIAGNOSTIC_CODES
+    # The v1 fields parse exactly as before.
+    v1 = RequestsReport.from_json(fixture_json("agents_requests.json"), 1)
+    assert [r.locator for r in report.requests] == [r.locator for r in v1.requests]
+    assert [r.digest for r in report.requests] == [r.digest for r in v1.requests]
+
+
+def test_a_v2_report_without_blocks_fails_closed() -> None:
+    with pytest.raises(BobContractError, match=r"requests\[0\]\.sase_block"):
+        RequestsReport.from_json(fixture_json("agents_requests.json"), 2)

@@ -26,6 +26,7 @@ from bob_sase.errors import (
     BobNotFoundError,
     BobSchemaVersionError,
 )
+from bob_sase.models import SaseBlock, sase_block_digest
 from fakes.fake_bob import FakeBob, agents_help, fixture_json
 
 
@@ -134,6 +135,94 @@ def test_requests(fake_bob: FakeBob) -> None:
         "bob.md#^apps",
     ]
     assert fake_bob.argvs() == [["agents", "requests", "-f", "json"]]
+
+
+def test_requests_v2_reads_every_sase_block_state(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "requests"], fixture="agents_requests_v2.json")
+    report = _client().requests()
+    assert report.schema_version == 2
+    present, absent_one, invalid, absent_two = (r.sase_block for r in report.requests)
+    assert present.is_present
+    assert present.text == "%m:@xlarge\n#plan\n"
+    assert present.line == 11
+    assert present.revision == sase_block_digest("%m:@xlarge\n#plan\n")
+    assert absent_one.is_absent and absent_two.is_absent
+    assert invalid.is_invalid
+    assert [d.code for d in invalid.diagnostics] == [
+        "duplicate_sase_block",
+        "unclosed_sase_block",
+    ]
+    assert {r.schema_version for r in report.requests} == {2}
+
+
+def test_requests_v1_leaves_sase_blocks_absent(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    report = _client().requests()
+    assert all(r.sase_block.is_absent for r in report.requests)
+    assert {r.schema_version for r in report.requests} == {1}
+
+
+def test_requests_v2_without_a_sase_block_fails_closed(fake_bob: FakeBob) -> None:
+    data = fixture_json("agents_requests_v2.json")
+    del data["requests"][1]["sase_block"]
+    fake_bob.respond(["agents", "requests"], json_data=data)
+    with pytest.raises(BobContractError, match=r"requests\[1\]\.sase_block"):
+        _client().requests()
+
+
+def test_requests_v2_with_a_null_sase_block_fails_closed(fake_bob: FakeBob) -> None:
+    data = fixture_json("agents_requests_v2.json")
+    data["requests"][0]["sase_block"] = None
+    fake_bob.respond(["agents", "requests"], json_data=data)
+    with pytest.raises(BobContractError, match="must report sase_block"):
+        _client().requests()
+
+
+def test_requests_v2_with_a_tampered_digest_fails_closed(fake_bob: FakeBob) -> None:
+    data = fixture_json("agents_requests_v2.json")
+    data["requests"][0]["sase_block"]["text"] = "%m:@xlarge\n#plan\n#extra\n"
+    fake_bob.respond(["agents", "requests"], json_data=data)
+    with pytest.raises(BobContractError, match="does not match the SHA-256") as excinfo:
+        _client().requests()
+    assert "#extra" not in str(excinfo.value)
+
+
+def _single_v2(**block: object) -> dict[str, object]:
+    single = fixture_json("agents_requests_task.json")
+    single["schema_version"] = 2
+    single["request"]["sase_block"] = block
+    return single
+
+
+@pytest.mark.parametrize("verb", ["task", "note_line"])
+def test_single_request_reads_follow_the_answer_version(
+    fake_bob: FakeBob, verb: str
+) -> None:
+    text = "%m:@xlarge\n"
+    single = _single_v2(
+        state="present", text=text, line=11, revision=sase_block_digest(text)
+    )
+    fake_bob.respond(["agents", "requests"], json_data=single)
+    if verb == "task":
+        request = _client().request_for_task("x")
+    else:
+        request = _client().request_for_note_line("bob.md", 10)
+    assert request.schema_version == 2
+    assert request.sase_block == SaseBlock.for_text(text, line=11)
+
+
+@pytest.mark.parametrize("verb", ["task", "note_line"])
+def test_single_request_reads_fail_closed_on_a_v2_answer_without_a_block(
+    fake_bob: FakeBob, verb: str
+) -> None:
+    single = fixture_json("agents_requests_task.json")
+    single["schema_version"] = 2
+    fake_bob.respond(["agents", "requests"], json_data=single)
+    with pytest.raises(BobContractError, match="must report sase_block"):
+        if verb == "task":
+            _client().request_for_task("x")
+        else:
+            _client().request_for_note_line("bob.md", 10)
 
 
 def test_request_for_task(fake_bob: FakeBob) -> None:
@@ -493,13 +582,34 @@ def test_update_passes_evidence_through_a_temp_file(fake_bob: FakeBob) -> None:
 
 
 def test_newer_schema_version_teaches_to_update_bob_sase(fake_bob: FakeBob) -> None:
-    fake_bob.respond(["agents", "requests"], fixture="agents_requests_v2.json")
+    fake_bob.respond(["agents", "requests"], fixture="agents_requests_v3.json")
     with pytest.raises(BobSchemaVersionError) as excinfo:
         _client().requests()
     error = excinfo.value
-    assert (error.verb, error.got, error.supported) == ("agents requests", 2, (1,))
-    assert "understands only 1" in error.message
+    assert (error.verb, error.got, error.supported) == ("agents requests", 3, (1, 2))
+    assert "understands only 1, 2" in error.message
     assert "update sase-bob" in (error.hint or "")
+    assert "still emits schema_version 2" in (error.hint or "")
+
+
+@pytest.mark.parametrize("version", [0, 3, 4])
+def test_requests_refuse_unsupported_schema_versions(
+    fake_bob: FakeBob, version: int
+) -> None:
+    data = fixture_json("agents_requests.json")
+    data["schema_version"] = version
+    fake_bob.respond(["agents", "requests"], json_data=data)
+    with pytest.raises(BobSchemaVersionError) as excinfo:
+        _client().requests()
+    assert excinfo.value.got == version
+
+
+def test_the_requests_contract_accepts_v1_and_v2() -> None:
+    assert CONTRACTS["agents requests"].supported == (1, 2)
+    # Every other verb stays at v1 until bob-cli moves it.
+    for verb, contract in CONTRACTS.items():
+        if verb != "agents requests":
+            assert contract.supported == (1,)
 
 
 def test_older_schema_version_teaches_to_update_bob() -> None:

@@ -16,9 +16,10 @@ The dispatch verbs (``anchor``, ``refuse``, ``bind`` in claim mode, and
 ``update --origin dispatch``) need bob's ``agents.writer`` pin: the recorder's Bob config names
 ``athena``, and ``error_not_writer`` runs as ``apollo``.
 
-``agents_list_unknown_state.json`` and ``agents_requests_v2.json`` are
-hand-derived variants (an unknown state, a future schema_version) and are not
-written here.
+``agents_list_unknown_state.json``, ``agents_requests_v2.json``, and
+``agents_requests_v3.json`` are hand-derived variants (an unknown state, the
+schema_version 2 answer with a ``sase_block`` on every request, and a future
+schema_version) and are not written here.
 """
 
 from __future__ import annotations

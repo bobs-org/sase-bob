@@ -2197,6 +2197,370 @@ def confirm_prepared_task_image(prepared: Any) -> None:
     impl(prepared)
 
 
+# --------------------------------------------------------------------------- #
+# ``sase`` block analysis
+# --------------------------------------------------------------------------- #
+
+
+class SaseBlockAnalyzerUnavailableError(SaseApiError):
+    """The installed sase has no ``sase.macro.sase_block`` analyzer.
+
+    Callers hold the request (a host readiness hold) and never fall back to
+    treating a task's ``sase`` block as absent or re-parsing it themselves.
+    """
+
+
+@dataclass(frozen=True)
+class SaseBlockAnalysisDiagnostic:
+    """One analyzer diagnostic. ``message`` may quote block text: never log it."""
+
+    code: str
+    severity: str
+    #: Zero-based line within the block interior where the diagnostic starts.
+    line: int
+    message: str = field(default="", repr=False)
+
+    @property
+    def is_error(self) -> bool:
+        return self.severity == "error"
+
+
+@dataclass(frozen=True)
+class SaseBlockProjectRefFacts:
+    """One ``+project`` / workspace reference in a block.
+
+    ``target`` is the display-safe token the author typed. ``identity`` is the
+    resolved SASE project key: it stays out of ``repr`` and out of anything the
+    bridge prints.
+    """
+
+    form: str
+    name: str
+    target: str
+    workflow: str | None = None
+    leading: bool = True
+    nested: bool = False
+    identity: str | None = field(default=None, repr=False)
+    resolved: bool = True
+    disabled: bool = False
+    ambiguous: bool = False
+
+
+@dataclass(frozen=True)
+class SaseBlockTaskDispatchFacts:
+    """The ``task_dispatch`` contract of a dispatch macro (``#research_swarm``)."""
+
+    delivery_kind: str = "research"
+    output_stores: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SaseBlockMacroFacts:
+    """One macro call in a block, with the dispatch facts the bridge acts on."""
+
+    name: str
+    nested: bool = False
+    is_open: bool = False
+    is_worker: bool = False
+    is_planning_marker: bool = False
+    is_dispatch: bool = False
+    plan_requested: bool | None = None
+    linker_requested: bool | None = None
+    sets_model: bool = False
+    prompt_omitted: bool = False
+    resolved_name: str | None = None
+    tags: tuple[str, ...] = ()
+    task_dispatch: SaseBlockTaskDispatchFacts | None = None
+
+
+@dataclass(frozen=True)
+class SaseBlockDirectiveFacts:
+    """One ``%`` directive in a block."""
+
+    raw_name: str
+    canonical_name: str
+    nested: bool = False
+    is_open: bool = False
+    is_identity: bool = False
+    sets_model: bool = False
+
+
+@dataclass(frozen=True)
+class SaseBlockAnalysisFacts:
+    """``sase.macro.sase_block.SaseBlockAnalysis`` without any sase type.
+
+    Every derived value (``plan_requested``, ``linker_requested``,
+    ``output_stores``, ``explicit_project_identity``) is read from sase's own
+    analysis, so no Python re-derives block semantics. The defaults describe
+    a plain direct block, so fakes only set what a test cares about.
+    """
+
+    project_refs: tuple[SaseBlockProjectRefFacts, ...] = ()
+    macros: tuple[SaseBlockMacroFacts, ...] = ()
+    directives: tuple[SaseBlockDirectiveFacts, ...] = ()
+    has_command_substitution: bool = False
+    diagnostics: tuple[SaseBlockAnalysisDiagnostic, ...] = ()
+    sets_model: bool = False
+    plan_requested: bool | None = False
+    linker_requested: bool | None = False
+    output_stores: tuple[str, ...] = ("beads", "agents", "primary")
+    explicit_project_identity: str | None = field(default=None, repr=False)
+
+    @property
+    def errors(self) -> tuple[SaseBlockAnalysisDiagnostic, ...]:
+        return tuple(item for item in self.diagnostics if item.is_error)
+
+    @property
+    def has_errors(self) -> bool:
+        return any(item.is_error for item in self.diagnostics)
+
+    @property
+    def top_level_project_refs(self) -> tuple[SaseBlockProjectRefFacts, ...]:
+        return tuple(ref for ref in self.project_refs if not ref.nested)
+
+    @property
+    def worker_macros(self) -> tuple[SaseBlockMacroFacts, ...]:
+        return tuple(macro for macro in self.macros if macro.is_worker)
+
+    @property
+    def dispatch_macros(self) -> tuple[SaseBlockMacroFacts, ...]:
+        return tuple(macro for macro in self.macros if macro.is_dispatch)
+
+    @property
+    def planning_markers(self) -> tuple[SaseBlockMacroFacts, ...]:
+        return tuple(macro for macro in self.macros if macro.is_planning_marker)
+
+    @property
+    def identity_directives(self) -> tuple[SaseBlockDirectiveFacts, ...]:
+        return tuple(item for item in self.directives if item.is_identity)
+
+    @property
+    def has_unresolved_controls(self) -> bool:
+        return self.plan_requested is None or self.linker_requested is None
+
+
+class SaseBlockAnalyzer(Protocol):
+    """Static analysis of one ``sase`` block interior (never executes it)."""
+
+    def analyze(
+        self,
+        text: str,
+        *,
+        project: str | None = None,
+        include_macros: bool = True,
+        project_targets: Sequence[Mapping[str, Any]] | None = None,
+        macros: Any | None = None,
+    ) -> SaseBlockAnalysisFacts: ...
+
+
+def _copy_diagnostic(item: Any) -> SaseBlockAnalysisDiagnostic:
+    return SaseBlockAnalysisDiagnostic(
+        code=str(item.code),
+        severity=str(item.severity),
+        line=int(item.range.start.line),
+        message=str(item.message),
+    )
+
+
+def _copy_project_ref(ref: Any) -> SaseBlockProjectRefFacts:
+    return SaseBlockProjectRefFacts(
+        form=str(ref.form),
+        name=str(ref.name),
+        target=str(ref.target),
+        workflow=_optional_text(ref.workflow),
+        leading=bool(ref.leading),
+        nested=bool(ref.nested),
+        identity=_optional_text(ref.identity),
+        resolved=bool(ref.resolved),
+        disabled=bool(ref.disabled),
+        ambiguous=bool(ref.ambiguous),
+    )
+
+
+def _copy_macro(macro: Any) -> SaseBlockMacroFacts:
+    dispatch = macro.task_dispatch
+    return SaseBlockMacroFacts(
+        name=str(macro.name),
+        nested=bool(macro.nested),
+        is_open=bool(macro.is_open),
+        is_worker=bool(macro.is_worker),
+        is_planning_marker=bool(macro.is_planning_marker),
+        is_dispatch=bool(macro.is_dispatch),
+        plan_requested=macro.plan_requested,
+        linker_requested=macro.linker_requested,
+        sets_model=bool(macro.sets_model),
+        prompt_omitted=bool(macro.prompt_omitted),
+        resolved_name=_optional_text(macro.resolved_name),
+        tags=tuple(str(tag) for tag in macro.tags),
+        task_dispatch=(
+            SaseBlockTaskDispatchFacts(
+                delivery_kind=str(dispatch.delivery_kind),
+                output_stores=tuple(str(store) for store in dispatch.output_stores),
+            )
+            if dispatch is not None
+            else None
+        ),
+    )
+
+
+def _copy_directive(item: Any) -> SaseBlockDirectiveFacts:
+    return SaseBlockDirectiveFacts(
+        raw_name=str(item.raw_name),
+        canonical_name=str(item.canonical_name),
+        nested=bool(item.nested),
+        is_open=bool(item.is_open),
+        is_identity=bool(item.is_identity),
+        sets_model=bool(item.sets_model),
+    )
+
+
+def _copy_analysis(analysis: Any) -> SaseBlockAnalysisFacts:
+    """Copy sase's ``SaseBlockAnalysis`` into sase-free facts."""
+    return SaseBlockAnalysisFacts(
+        project_refs=tuple(_copy_project_ref(ref) for ref in analysis.project_refs),
+        macros=tuple(_copy_macro(macro) for macro in analysis.macros),
+        directives=tuple(_copy_directive(item) for item in analysis.directives),
+        has_command_substitution=bool(analysis.has_command_substitution),
+        diagnostics=tuple(_copy_diagnostic(item) for item in analysis.diagnostics),
+        sets_model=bool(analysis.sets_model),
+        plan_requested=analysis.plan_requested,
+        linker_requested=analysis.linker_requested,
+        output_stores=tuple(str(store) for store in analysis.output_stores),
+        explicit_project_identity=_optional_text(analysis.explicit_project_identity),
+    )
+
+
+def _sase_block_binding_present() -> bool:
+    """True when the installed sase and its Rust core both expose the analyzer."""
+    try:
+        from sase.core.rust import optional_rust_binding
+        from sase.macro.sase_block import analyze_sase_block  # noqa: F401
+    except ImportError:
+        return False
+    return optional_rust_binding("analyze_sase_block") is not None
+
+
+class SaseBlockAnalyzerImpl:
+    """:class:`SaseBlockAnalyzer` over ``sase.macro.sase_block.analyze_sase_block``.
+
+    sase is imported on the first call, never at module import. A sase without
+    the analyzer raises :class:`SaseBlockAnalyzerUnavailableError`; any other
+    failure is a :class:`SaseApiError` that never echoes block text.
+    """
+
+    def analyze(
+        self,
+        text: str,
+        *,
+        project: str | None = None,
+        include_macros: bool = True,
+        project_targets: Sequence[Mapping[str, Any]] | None = None,
+        macros: Any | None = None,
+    ) -> SaseBlockAnalysisFacts:
+        try:
+            from sase.macro.sase_block import analyze_sase_block
+        except ImportError as exc:
+            raise SaseBlockAnalyzerUnavailableError("analyze_sase_block", exc) from exc
+        try:
+            analysis = analyze_sase_block(
+                text,
+                project=project,
+                include_macros=include_macros,
+                project_targets=project_targets,
+                macros=macros,
+            )
+        except ImportError as exc:
+            raise SaseBlockAnalyzerUnavailableError("analyze_sase_block", exc) from exc
+        except AttributeError as exc:
+            if not _sase_block_binding_present():
+                raise SaseBlockAnalyzerUnavailableError(
+                    "analyze_sase_block", exc
+                ) from exc
+            raise SaseApiError("analyze_sase_block", exc) from exc
+        except Exception as exc:
+            raise SaseApiError("analyze_sase_block", exc) from exc
+        try:
+            return _copy_analysis(analysis)
+        except Exception as exc:
+            raise SaseApiError("analyze_sase_block", exc) from exc
+
+
+@dataclass(frozen=True)
+class SaseBlockCall:
+    """One :meth:`FakeSaseBlockAnalyzer.analyze` call, as a test sees it."""
+
+    text: str = field(repr=False)
+    project: str | None
+    include_macros: bool
+    project_targets: tuple[Mapping[str, Any], ...] | None
+
+
+@dataclass
+class FakeSaseBlockAnalyzer:
+    """In-memory :class:`SaseBlockAnalyzer` for unit tests.
+
+    ``results`` answers an effective-project pass by exact block text and
+    ``discovery`` a ``include_macros=False`` pass (falling back to
+    ``results``); any other text gets ``default``. ``unavailable`` raises
+    :class:`SaseBlockAnalyzerUnavailableError`, ``failure`` a :class:`SaseApiError`.
+    """
+
+    default: SaseBlockAnalysisFacts = field(default_factory=SaseBlockAnalysisFacts)
+    results: dict[str, SaseBlockAnalysisFacts] = field(default_factory=dict)
+    discovery: dict[str, SaseBlockAnalysisFacts] = field(default_factory=dict)
+    unavailable: bool = False
+    failure: BaseException | None = None
+    calls: list[SaseBlockCall] = field(default_factory=list)
+
+    def analyze(
+        self,
+        text: str,
+        *,
+        project: str | None = None,
+        include_macros: bool = True,
+        project_targets: Sequence[Mapping[str, Any]] | None = None,
+        macros: Any | None = None,
+    ) -> SaseBlockAnalysisFacts:
+        self.calls.append(
+            SaseBlockCall(
+                text=text,
+                project=project,
+                include_macros=include_macros,
+                project_targets=(
+                    tuple(project_targets) if project_targets is not None else None
+                ),
+            )
+        )
+        if self.unavailable:
+            raise SaseBlockAnalyzerUnavailableError("analyze_sase_block")
+        if self.failure is not None:
+            raise SaseApiError("analyze_sase_block", self.failure)
+        if not include_macros and text in self.discovery:
+            return self.discovery[text]
+        return self.results.get(text, self.default)
+
+
+@dataclass(frozen=True)
+class SaseBlockSupport:
+    """Whether the installed sase can statically analyze ``sase`` blocks."""
+
+    available: bool
+
+    @property
+    def ready(self) -> bool:
+        return self.available
+
+
+def detect_sase_block_support(
+    *, has_analyzer: Callable[[], bool] | None = None
+) -> SaseBlockSupport:
+    """Feature-detect ``sase.macro.sase_block.analyze_sase_block``.
+
+    Probes the import and the Rust core binding without running an analysis.
+    """
+    return SaseBlockSupport(available=(has_analyzer or _sase_block_binding_present)())
+
+
 __all__ = [
     "ADMISSION_INTAKES",
     "ADMISSION_VIA",
@@ -2222,6 +2586,7 @@ __all__ = [
     "DraftResult",
     "FakeAdmission",
     "FakeResearchClan",
+    "FakeSaseBlockAnalyzer",
     "FieldProblemError",
     "GateRef",
     "GateState",
@@ -2240,6 +2605,17 @@ __all__ = [
     "SaseAgents",
     "SaseApiError",
     "SaseBeads",
+    "SaseBlockAnalysisDiagnostic",
+    "SaseBlockAnalysisFacts",
+    "SaseBlockAnalyzer",
+    "SaseBlockAnalyzerImpl",
+    "SaseBlockAnalyzerUnavailableError",
+    "SaseBlockCall",
+    "SaseBlockDirectiveFacts",
+    "SaseBlockMacroFacts",
+    "SaseBlockProjectRefFacts",
+    "SaseBlockSupport",
+    "SaseBlockTaskDispatchFacts",
     "SaseGates",
     "SaseHostCompletion",
     "SaseLauncher",
@@ -2256,6 +2632,7 @@ __all__ = [
     "close_in_store",
     "complete_verified_research_in_store",
     "confirm_prepared_task_image",
+    "detect_sase_block_support",
     "draft_bead",
     "draft_in_store",
     "draft_manifest_matches",

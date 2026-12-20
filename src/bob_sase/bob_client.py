@@ -77,7 +77,7 @@ class Contract:
 CONTRACTS: Final[Mapping[str, Contract]] = {
     contract.verb: contract
     for contract in (
-        Contract("agents requests", (1,), writes=False),
+        Contract("agents requests", (1, 2), writes=False),
         Contract("agents list", (1,), writes=False),
         Contract("agents show", (1,), writes=False),
         Contract("agents bind", (1,), writes=True),
@@ -263,19 +263,21 @@ class BobClient:
 
     def request_for_task(self, locator: str) -> AgentRequest:
         """``bob agents requests --task <locator>``: one task, tagged or not."""
-        data, _ = self._run_json("agents requests", ("--task", locator))
+        data, version = self._run_json("agents requests", ("--task", locator))
         if "request" not in data:
             raise BobContractError(
                 "`bob agents requests --task -f json` has no `request` object",
                 hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
             )
-        return AgentRequest.from_json(data["request"], "request")
+        return AgentRequest.from_json(
+            data["request"], "request", schema_version=version
+        )
 
     def request_for_note_line(self, note: str, line: int) -> AgentRequest:
         """``bob agents requests --note <note> --line <line>``: one task by line."""
         if isinstance(line, bool) or line < 1:
             raise ValueError("line must be a positive 1-based line number")
-        data, _ = self._run_json(
+        data, version = self._run_json(
             "agents requests", ("--note", note, "--line", str(line))
         )
         if "request" not in data:
@@ -283,7 +285,9 @@ class BobClient:
                 "`bob agents requests --note --line -f json` has no `request` object",
                 hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
             )
-        return AgentRequest.from_json(data["request"], "request")
+        return AgentRequest.from_json(
+            data["request"], "request", schema_version=version
+        )
 
     def request_image(self, locator: str, *, expect: str, index: int) -> RequestImage:
         """``bob agents requests --task --image-index --expect``: one image.
@@ -306,7 +310,7 @@ class BobClient:
             expect,
         )
         try:
-            data, _ = self._run_json("agents requests", extra)
+            data, version = self._run_json("agents requests", extra)
         except BobCommandError as exc:
             if _image_capability_missing(exc):
                 raise BobImageUnavailableError(
@@ -327,7 +331,9 @@ class BobClient:
                 "`bob agents requests --image-index -f json` has no `request` object",
                 hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
             )
-        request = AgentRequest.from_json(data["request"], "request")
+        request = AgentRequest.from_json(
+            data["request"], "request", schema_version=version
+        )
         image = RequestImage.from_json(data["image"], "image")
         _verify_exported_image(request, image, expect=expect, index=index)
         return image

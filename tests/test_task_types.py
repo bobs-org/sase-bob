@@ -7,6 +7,7 @@ from importlib.metadata import entry_points
 import pytest
 
 from bob_sase.ledger import request_digest
+from bob_sase.models import SASE_BLOCK_REVISION_PATTERN, sase_block_digest
 from bob_sase.task_types import (
     BOB_DEFAULT_SIZE,
     BOB_MODES,
@@ -14,6 +15,7 @@ from bob_sase.task_types import (
     BOB_TASK_TYPE,
     BOB_TASK_TYPES,
     RESEARCH_LINKER_VALUES,
+    SASE_BLOCK_DIGEST_PATTERN,
     bob_task_fields,
     mode_size,
     request_tag_mode,
@@ -35,10 +37,23 @@ def test_fields_hold_only_bridge_set_data() -> None:
     fields = {
         field["name"]: field for field in task_type_spec(enforcement=False)["fields"]
     }
-    assert set(fields) == {"request_digest", "mode", "generation", "research_linker"}
+    assert set(fields) == {
+        "request_digest",
+        "mode",
+        "generation",
+        "research_linker",
+        "sase_block",
+        "sase_block_digest",
+    }
     for name in ("request_digest", "mode", "generation"):
         assert fields[name]["required"] is True
-    assert fields["research_linker"]["required"] is False
+    for name in ("research_linker", "sase_block", "sase_block_digest"):
+        assert fields[name]["required"] is False
+    assert fields["sase_block"]["type"] == "string"
+    assert fields["sase_block_digest"]["type"] == "string"
+    assert fields["sase_block_digest"]["pattern"] == SASE_BLOCK_DIGEST_PATTERN
+    assert fields["sase_block"]["label"] == "SASE block"
+    assert fields["sase_block_digest"]["label"] == "SASE block digest"
     assert fields["research_linker"]["values"] == list(RESEARCH_LINKER_VALUES)
     assert all(field["role"] == ["data"] for field in fields.values())
     assert fields["mode"]["values"] == list(BOB_MODES) == ["direct", "plan", "research"]
@@ -50,7 +65,7 @@ def test_fields_hold_only_bridge_set_data() -> None:
 def test_each_call_returns_a_fresh_copy() -> None:
     spec = task_type_spec(enforcement=False)
     spec["fields"].clear()
-    assert len(task_type_spec(enforcement=False)["fields"]) == 4
+    assert len(task_type_spec(enforcement=False)["fields"]) == 6
 
 
 def test_the_hook_returns_the_spec() -> None:
@@ -77,6 +92,64 @@ def test_enforcement_on_requires_evidence_and_otherwise_matches_epic_2() -> None
     }
     # Enforcement off omits close even if delegated_parent_close is requested.
     assert "close" not in task_type_spec(enforcement=False, delegated_parent_close=True)
+
+
+def test_the_digest_patterns_agree() -> None:
+    assert SASE_BLOCK_REVISION_PATTERN.pattern == SASE_BLOCK_DIGEST_PATTERN
+
+
+def test_bob_task_fields_stamp_a_paired_sase_block() -> None:
+    digest = request_digest("00000000-0000-4000-8000-000000000000")
+    text = "%m:@xlarge\n#plan\n"
+    fields = bob_task_fields(
+        request_digest=digest,
+        generation=1,
+        mode="plan",
+        sase_block=text,
+        sase_block_digest=sase_block_digest(text),
+    )
+    assert fields == {
+        "request_digest": digest,
+        "mode": "plan",
+        "generation": "1",
+        "sase_block": text,
+        "sase_block_digest": sase_block_digest(text),
+    }
+    # Without a block the legacy field set is unchanged.
+    plain = bob_task_fields(request_digest=digest, generation=1)
+    assert "sase_block" not in plain
+    assert "sase_block_digest" not in plain
+
+
+@pytest.mark.parametrize("which", ["block", "digest"])
+def test_bob_task_fields_refuse_an_unpaired_sase_block(which: str) -> None:
+    text = "#plan\n"
+    kwargs = (
+        {"sase_block": text}
+        if which == "block"
+        else {"sase_block_digest": sase_block_digest(text)}
+    )
+    with pytest.raises(ValueError, match="must be given together"):
+        bob_task_fields(request_digest="0123456789ab", generation=1, **kwargs)
+
+
+def test_bob_task_fields_refuse_an_empty_or_mismatched_sase_block() -> None:
+    with pytest.raises(ValueError, match="must not be empty"):
+        bob_task_fields(
+            request_digest="0123456789ab",
+            generation=1,
+            sase_block="",
+            sase_block_digest=sase_block_digest(""),
+        )
+    secret = "#plan PRIVATE-MARKER\n"
+    with pytest.raises(ValueError, match="does not match") as excinfo:
+        bob_task_fields(
+            request_digest="0123456789ab",
+            generation=1,
+            sase_block=secret,
+            sase_block_digest=sase_block_digest("#plan\n"),
+        )
+    assert "PRIVATE-MARKER" not in str(excinfo.value)
 
 
 def test_bob_task_fields() -> None:
@@ -180,6 +253,26 @@ def test_installed_sase_validates_the_bridge_fields() -> None:
     ]
     extra = {**good, "path": "notes/x.md"}
     assert [name for name, _ in task_type_field_problems(spec, extra)] == ["path"]
+
+    text = "%m:@xlarge\n#plan\n"
+    good_block = bob_task_fields(
+        request_digest="0123456789ab",
+        generation=1,
+        mode="plan",
+        sase_block=text,
+        sase_block_digest=sase_block_digest(text),
+    )
+    assert task_type_field_problems(spec, good_block) == []
+    multiline = {**good_block, "sase_block": "a\n\n  b\n"}
+    assert task_type_field_problems(spec, multiline) == []
+    bad_digest = {**good_block, "sase_block_digest": "sha256:XYZ"}
+    assert [name for name, _ in task_type_field_problems(spec, bad_digest)] == [
+        "sase_block_digest"
+    ]
+    upper = {**good_block, "sase_block_digest": "sha256:" + "A" * 64}
+    assert [name for name, _ in task_type_field_problems(spec, upper)] == [
+        "sase_block_digest"
+    ]
 
 
 @pytest.mark.contract

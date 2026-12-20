@@ -53,6 +53,12 @@ whenever bob-cli changes a `bob agents` contract, then reconcile
 Hand-derived variants (edit by hand, keep the real envelope):
 
 - `agents_list_unknown_state.json`: one note in a state this sase-bob does not know.
-- `agents_requests_v2.json`: a future `schema_version: 2` answer.
+- `agents_requests_v2.json`: `agents_requests.json` at `schema_version: 2`. Every
+  request gains bob-cli's `sase_block` wire object, one of each state (`present`
+  with exact text and its real `sha256:` revision, `absent`, `invalid` with
+  diagnostics, `absent`). The request `digest` fields are carried over from v1
+  unchanged, since bob mixes the block into them and these tests never recompute them.
+- `agents_requests_v3.json`: a future `schema_version: 3` answer, for the
+  "update sase-bob" teaching error.
 - `agents_requests_image.json`: `requests -t … -f json --image-index 1 --expect …`
   with a synthetic 1×1 PNG (never a vault screenshot).

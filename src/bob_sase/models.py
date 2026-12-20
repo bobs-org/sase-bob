@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -50,6 +51,22 @@ AGENT_STATES: Final[frozenset[str]] = frozenset(
 ACTIVE_AGENT_STATES: Final[frozenset[str]] = frozenset(
     {"claimed", "queued", "held", "running", "needs_you"}
 )
+
+#: ``bob agents requests`` first reports a structured ``sase_block`` at
+#: ``schema_version: 2``.
+SASE_BLOCK_SCHEMA_VERSION: Final = 2
+
+#: The states of a task's direct ``sase`` fence (``bob agents requests`` v2).
+SaseBlockState = Literal["absent", "present", "invalid"]
+SASE_BLOCK_STATES: Final[frozenset[str]] = frozenset({"absent", "present", "invalid"})
+#: The diagnostic codes bob reports for an ``invalid`` block. A newer bob may
+#: add codes within ``schema_version: 2``; parsing keeps any non-empty code and
+#: callers match on this set only to pick actionable copy.
+SASE_BLOCK_DIAGNOSTIC_CODES: Final[frozenset[str]] = frozenset(
+    {"unclosed_sase_block", "duplicate_sase_block", "ambiguous_sase_block_indent"}
+)
+#: ``revision``: ``sha256:`` plus 64 lowercase hex over the exact UTF-8 payload.
+SASE_BLOCK_REVISION_PATTERN: Final = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 # --------------------------------------------------------------------------- #
@@ -351,6 +368,135 @@ class RequestImage:
         )
 
 
+def sase_block_digest(text: str) -> str:
+    """The ``sha256:<64-hex>`` digest of an exact ``sase`` block payload.
+
+    Matches ``bob-cli``'s ``note_tasks/sase_blocks.rs``: SHA-256 over the
+    UTF-8 bytes of the dedented block interior, with no normalization.
+    """
+    return f"sha256:{hashlib.sha256(text.encode('utf-8')).hexdigest()}"
+
+
+@dataclass(frozen=True)
+class SaseBlockDiagnostic:
+    """One reason bob could not read a task's ``sase`` fence."""
+
+    code: str
+    line: int | None
+    message: str
+
+    @classmethod
+    def from_json(
+        cls, value: object, context: str = "diagnostic"
+    ) -> SaseBlockDiagnostic:
+        data = require_mapping(value, context)
+        return cls(
+            code=_req_str(data, "code", context),
+            line=_opt_int(data, "line", context),
+            message=_req_str(data, "message", context),
+        )
+
+
+@dataclass(frozen=True)
+class SaseBlock:
+    """A task's direct ``sase`` fence as ``bob agents requests`` v2 reports it.
+
+    ``text`` is exact vault text, so it stays out of ``repr`` and out of every
+    error this module raises.
+    """
+
+    state: SaseBlockState
+    text: str | None = field(default=None, repr=False)
+    line: int | None = None
+    revision: str | None = None
+    diagnostics: tuple[SaseBlockDiagnostic, ...] = ()
+
+    @classmethod
+    def absent(cls) -> SaseBlock:
+        return cls(state="absent")
+
+    @classmethod
+    def for_text(cls, text: str, *, line: int | None = None) -> SaseBlock:
+        """A ``present`` block over ``text`` with its exact digest."""
+        return cls(
+            state="present",
+            text=text,
+            line=line,
+            revision=sase_block_digest(text),
+        )
+
+    @property
+    def is_absent(self) -> bool:
+        return self.state == "absent"
+
+    @property
+    def is_present(self) -> bool:
+        return self.state == "present"
+
+    @property
+    def is_invalid(self) -> bool:
+        return self.state == "invalid"
+
+    @classmethod
+    def from_json(cls, value: object, context: str = "sase_block") -> SaseBlock:
+        data = require_mapping(value, context)
+        state = data.get("state")
+        if not isinstance(state, str) or state not in SASE_BLOCK_STATES:
+            raise BobContractError(
+                f"{_where(context, 'state')}: expected one of "
+                f"{sorted(SASE_BLOCK_STATES)}"
+            )
+        line = _opt_int(data, "line", context)
+        if line is not None and line < 1:
+            raise BobContractError(
+                f"{_where(context, 'line')}: expected a positive 1-based line"
+            )
+        raw_text = data.get("text")
+        raw_revision = data.get("revision")
+        diagnostics = tuple(
+            SaseBlockDiagnostic.from_json(item, f"{context}.diagnostics[{i}]")
+            for i, item in enumerate(_list(data, "diagnostics", context))
+        )
+        if state == "present":
+            if not isinstance(raw_text, str) or not raw_text:
+                raise BobContractError(
+                    f"{_where(context, 'text')}: a present block needs non-empty text"
+                )
+            if (
+                not isinstance(raw_revision, str)
+                or SASE_BLOCK_REVISION_PATTERN.fullmatch(raw_revision) is None
+            ):
+                raise BobContractError(
+                    f"{_where(context, 'revision')}: expected sha256:<64 lowercase hex>"
+                )
+            if sase_block_digest(raw_text) != raw_revision:
+                raise BobContractError(
+                    f"{_where(context, 'revision')}: does not match the SHA-256 of "
+                    f"{_where(context, 'text')}"
+                )
+            if diagnostics:
+                raise BobContractError(
+                    f"{_where(context, 'diagnostics')}: a present block has none"
+                )
+            return cls(state="present", text=raw_text, line=line, revision=raw_revision)
+        if raw_text is not None or raw_revision is not None:
+            raise BobContractError(
+                f"{context}: an {state} block carries no text or revision"
+            )
+        if state == "invalid":
+            if not diagnostics:
+                raise BobContractError(
+                    f"{_where(context, 'diagnostics')}: an invalid block needs "
+                    "at least one diagnostic"
+                )
+            return cls(state="invalid", line=line, diagnostics=diagnostics)
+        if diagnostics or line is not None:
+            raise BobContractError(
+                f"{context}: an absent block carries no line or diagnostics"
+            )
+        return cls.absent()
+
+
 @dataclass(frozen=True)
 class RequestFlags:
     """Facts that make a request ineligible for automatic dispatch."""
@@ -395,6 +541,10 @@ class AgentRequest:
     note_revision: str | None = None
     #: ``digest`` without managed refusal rows, the block ID, and agent links.
     intent_digest: str | None = None
+    #: The task's direct ``sase`` fence (``schema_version: 2``; absent in v1).
+    sase_block: SaseBlock = field(default_factory=SaseBlock.absent)
+    #: The ``bob agents requests`` ``schema_version`` this record was read at.
+    schema_version: int = 1
 
     @property
     def dispatch_ready(self) -> bool:
@@ -412,8 +562,15 @@ class AgentRequest:
         return tuple(stem.removesuffix(".md") for stem in stems)
 
     @classmethod
-    def from_json(cls, value: object, context: str = "request") -> AgentRequest:
+    def from_json(
+        cls,
+        value: object,
+        context: str = "request",
+        *,
+        schema_version: int = 1,
+    ) -> AgentRequest:
         data = require_mapping(value, context)
+        sase_block = _request_sase_block(data, context, schema_version)
         mode = _opt_str(data, "mode", context)
         if mode is not None and mode not in REQUEST_MODES:
             raise BobContractError(
@@ -451,7 +608,22 @@ class AgentRequest:
             occurrence=_opt_int(data, "occurrence", context),
             note_revision=_opt_str(data, "note_revision", context),
             intent_digest=_opt_str(data, "intent_digest", context),
+            sase_block=sase_block,
+            schema_version=schema_version,
         )
+
+
+def _request_sase_block(data: Json, context: str, schema_version: int) -> SaseBlock:
+    """The request's ``sase_block``: required from v2, optional (absent) at v1."""
+    value = data.get("sase_block")
+    if value is None:
+        if schema_version >= SASE_BLOCK_SCHEMA_VERSION:
+            raise BobContractError(
+                f"{_where(context, 'sase_block')}: schema_version {schema_version} "
+                "requests must report sase_block",
+            )
+        return SaseBlock.absent()
+    return SaseBlock.from_json(value, _where(context, "sase_block"))
 
 
 @dataclass(frozen=True)
@@ -469,7 +641,9 @@ class RequestsReport:
         return cls(
             schema_version=schema_version,
             requests=tuple(
-                AgentRequest.from_json(item, f"requests[{i}]")
+                AgentRequest.from_json(
+                    item, f"requests[{i}]", schema_version=schema_version
+                )
                 for i, item in enumerate(items)
             ),
             warnings=_str_list(data, "warnings", ""),
@@ -813,6 +987,10 @@ __all__ = [
     "IMAGE_OWNER_KINDS",
     "REFUSE_ACTIONS",
     "REQUEST_MODES",
+    "SASE_BLOCK_DIAGNOSTIC_CODES",
+    "SASE_BLOCK_REVISION_PATTERN",
+    "SASE_BLOCK_SCHEMA_VERSION",
+    "SASE_BLOCK_STATES",
     "AgentList",
     "AgentNote",
     "AgentRequest",
@@ -825,10 +1003,14 @@ __all__ = [
     "RequestImage",
     "RequestMode",
     "RequestsReport",
+    "SaseBlock",
+    "SaseBlockDiagnostic",
+    "SaseBlockState",
     "TaskNote",
     "TaskReq",
     "TaskSnapshot",
     "UpdateResult",
     "normalize_locator",
     "require_mapping",
+    "sase_block_digest",
 ]
