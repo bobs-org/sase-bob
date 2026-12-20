@@ -22,12 +22,12 @@ _VIDEO_PAYLOAD = bytes(range(256)) * 4
 
 
 def _mp4_bytes(payload: bytes = _VIDEO_PAYLOAD) -> bytes:
-    ftyp = struct.pack(">I4s", 24, b"ftyp") + b"isom" + struct.pack(">I", 0) + b"isom"
+    ftyp = struct.pack(">I4s", 20, b"ftyp") + b"isom" + struct.pack(">I", 0) + b"isom"
     return ftyp + struct.pack(">I4s", 8 + len(payload), b"mdat") + payload
 
 
 def _m4a_bytes(payload: bytes = _VIDEO_PAYLOAD) -> bytes:
-    ftyp = struct.pack(">I4s", 24, b"ftyp") + b"M4A " + struct.pack(">I", 0) + b"M4A "
+    ftyp = struct.pack(">I4s", 20, b"ftyp") + b"M4A " + struct.pack(">I", 0) + b"M4A "
     return ftyp + struct.pack(">I4s", 8 + len(payload), b"mdat") + payload
 
 
@@ -253,7 +253,9 @@ def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
     # 1. The sase-21q reproduction: an embed-only video task mirrors publicly.
     flicker_req = _row_for(mixed, seeds["flicker"])
     if flicker_req.bead_id is None:
-        raise AssertionError("flicker task was not drafted")
+        raise AssertionError(
+            f"flicker task was not drafted: {flicker_req.state} {flicker_req.reason}"
+        )
     flicker_bead = _bead_for(mixed, SASE_KEY, flicker_req)
     if (
         len(flicker_bead.attachments) != 1

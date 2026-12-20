@@ -23,6 +23,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "redo",
         "privacy",
         "privacy_mirror",
+        "mirror_proofs",
         "sandbox",
         "sandbox-reopen",
         "research",
