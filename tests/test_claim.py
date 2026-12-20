@@ -63,6 +63,9 @@ class Directory:
     def visibility(self, project: SaseProject) -> StoreVisibility:
         return self.stores.get(project.name, PRIVATE)
 
+    def beads_store(self, project: SaseProject) -> StoreVisibility:
+        return self.visibility(project)
+
 
 class ClaimHarness:
     def __init__(self, root: Path, clock: Clock) -> None:
@@ -1305,6 +1308,243 @@ def test_claim_image_refusals_leave_zero_mutations(h: ClaimHarness) -> None:
     mm_res = h.claim("bob.md#^ic2", env=env2, image_uploader=uploader2)
     assert mm_res.status == "refused" and mm_res.reason == "manifest_mismatch"
     assert "bob-cli-1" not in h.vault.claims
+
+
+def _image_task(title: str, block_id: str, *paths: str) -> Any:
+    task = tagged(title, block_id=block_id)
+    task.images = list(paths)
+    return task
+
+
+class _FlipStore:
+    def __init__(self, first: StoreVisibility, then: StoreVisibility) -> None:
+        self._n = 0
+        self._first = first
+        self._then = then
+
+    def __call__(self, project: object | None = None) -> StoreVisibility:
+        self._n += 1
+        return self._first if self._n == 1 else self._then
+
+
+@pytest.mark.parametrize("source", ["cli", "skill", "macro"])
+def test_public_ok_claim_attaches_private_images_and_offers_publish_gate(
+    h: ClaimHarness, source: str
+) -> None:
+    from bob_sase.store import MemoryUploader
+
+    h.block["public_ok"] = ["bob-cli"]
+    h.directory.stores["bob-cli"] = PUBLIC
+    uploader = MemoryUploader()
+    h.vault.add("bob.md", _image_task("Public store shot", "pub1", "img/a.png"))
+
+    h.beads.crash_after_create = True
+    with pytest.raises(SaseApiError):
+        h.claim("bob.md#^pub1", source=source, image_uploader=uploader)
+    assert uploader.uploads == 1
+
+    res = h.claim("bob.md#^pub1", source=source, image_uploader=uploader)
+    assert res.status == "attached" and res.bead_id == "bob-cli-1"
+    assert res.visibility == "public"
+    assert uploader.uploads == 1
+    bead = h.beads.get("bob-cli-1")
+    assert bead.attachments[0]["visibility"] == "private"
+    assert bead.attachments[0]["name"] == "image-1.png"
+    instructions = res.delivery_instructions or ""
+    assert "/sase_gate" in instructions
+    assert "sase bead attachment publish bob-cli-1 image-1.png --yes" in instructions
+
+    replay = h.claim("bob.md#^pub1", source=source, image_uploader=uploader)
+    assert replay.status == "already_attached"
+    assert uploader.uploads == 1
+    replay_instructions = replay.delivery_instructions or ""
+    assert "/sase_gate" in replay_instructions
+    assert (
+        "sase bead attachment publish bob-cli-1 image-1.png --yes"
+        in replay_instructions
+    )
+
+
+def test_public_mode_private_beads_attaches_without_publish_reminder(
+    h: ClaimHarness,
+) -> None:
+    from bob_sase.store import MemoryUploader
+
+    h.block["public_ok"] = ["bob-cli"]
+    h.directory.stores["bob-cli"] = PUBLIC
+    h.directory.beads_store = lambda _project: PRIVATE  # type: ignore[method-assign]
+    uploader = MemoryUploader()
+    h.vault.add("bob.md", _image_task("Private beads shot", "privb", "img/a.png"))
+    res = h.claim("bob.md#^privb", image_uploader=uploader)
+    assert res.status == "attached" and res.visibility == "public"
+    assert h.beads.get("bob-cli-1").attachments[0]["visibility"] == "private"
+    instructions = res.delivery_instructions or ""
+    assert "/sase_gate" not in instructions
+    assert "attachment publish" not in instructions
+
+
+def test_claim_without_injected_uploader_uses_agent_uploader(
+    h: ClaimHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bob_sase import sase_api
+    from bob_sase.store import MemoryUploader
+
+    monkeypatch.setattr(sase_api, "agent_task_image_import_available", lambda: True)
+
+    def fail_host(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("claim must not call host_uploader_for")
+
+    monkeypatch.setattr("bob_sase.store.host_uploader_for", fail_host)
+    uploader = MemoryUploader()
+    monkeypatch.setattr("bob_sase.store.agent_uploader_for", lambda _project: uploader)
+    h.vault.add("bob.md", _image_task("Agent path", "ag1", "img/a.png"))
+    res = h.claim("bob.md#^ag1")
+    assert res.status == "attached" and res.bead_id == "bob-cli-1"
+    assert uploader.uploads == 1
+    assert h.beads.get("bob-cli-1").attachments[0]["visibility"] == "private"
+
+
+def test_missing_sase_agent_import_is_image_capability_with_sase_hint(
+    h: ClaimHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bob_sase import sase_api
+
+    monkeypatch.setattr(sase_api, "agent_task_image_import_available", lambda: False)
+
+    def fail_host(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("missing sase support must not call host_uploader_for")
+
+    def fail_agent(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("missing sase support must not call agent_uploader_for")
+
+    monkeypatch.setattr("bob_sase.store.host_uploader_for", fail_host)
+    monkeypatch.setattr("bob_sase.store.agent_uploader_for", fail_agent)
+    h.vault.add("bob.md", _image_task("Needs sase import", "cap1", "img/a.png"))
+    res = h.claim("bob.md#^cap1")
+    assert res.status == "refused" and res.reason == "image_capability"
+    assert res.message == "this sase cannot import task images for agents"
+    assert res.hint == "update sase so agent task-image import is available"
+    assert h.beads.creates() == 0
+    assert not ledger_path(h.env).exists()
+    assert h.vault.claims == {}
+
+    h.vault.add("bob.md", tagged("Text only", block_id="txt1"))
+    text = h.claim("bob.md#^txt1")
+    assert text.status == "attached" and text.bead_id == "bob-cli-1"
+
+
+def test_two_images_second_verify_failure_then_retry_attaches_both(
+    h: ClaimHarness,
+) -> None:
+    from bob_sase.store import MemoryUploader
+
+    png_a = b"\x89PNG\r\n\x1a\n" + b"A" * 32
+    png_b = b"\x89PNG\r\n\x1a\n" + b"B" * 32
+    h.vault.image_payloads = {1: png_a, 2: png_b}
+    h.vault.add("bob.md", _image_task("Two shots", "two1", "img/a.png", "img/b.png"))
+    uploader = MemoryUploader(fail_verify_names={"image-2.png"})
+    res = h.claim("bob.md#^two1", image_uploader=uploader)
+    assert res.status == "refused" and res.reason == "unpublished_bytes"
+    assert h.beads.creates() == 0
+    assert h.vault.claims == {}
+    assert ledger_path(h.env).exists()
+
+    uploader.fail_verify_names.clear()
+    retry = h.claim("bob.md#^two1", image_uploader=uploader)
+    assert retry.status == "attached" and retry.bead_id == "bob-cli-1"
+    names = [item["name"] for item in h.beads.get("bob-cli-1").attachments]
+    assert names == ["image-1.png", "image-2.png"]
+    assert all(
+        item["visibility"] == "private" for item in h.beads.get("bob-cli-1").attachments
+    )
+
+
+def test_unknown_beads_store_at_prepare_refuses_even_with_injected_uploader(
+    h: ClaimHarness,
+) -> None:
+    from bob_sase.store import MemoryUploader
+
+    h.directory.beads_store = lambda _project: UNKNOWN  # type: ignore[method-assign]
+    h.vault.add("bob.md", _image_task("Unknown store", "unk1", "img/a.png"))
+    res = h.claim("bob.md#^unk1", image_uploader=MemoryUploader())
+    assert res.status == "refused" and res.reason == "store_unknown"
+    assert h.beads.creates() == 0
+    assert not ledger_path(h.env).exists()
+    assert h.vault.claims == {}
+
+
+def test_private_mode_public_beads_at_prepare_is_destination_changed(
+    h: ClaimHarness,
+) -> None:
+    from bob_sase.store import MemoryUploader
+
+    h.block["public_ok"] = ["bob-cli"]
+    h.directory.beads_store = lambda _project: PUBLIC  # type: ignore[method-assign]
+    h.vault.add("bob.md", _image_task("Mode private beads public", "chg1", "img/a.png"))
+    res = h.claim("bob.md#^chg1", image_uploader=MemoryUploader())
+    assert res.status == "refused" and res.reason == "destination_changed"
+    assert h.beads.creates() == 0
+    assert not ledger_path(h.env).exists()
+    assert h.vault.claims == {}
+
+
+def test_beads_store_flip_on_recheck_refuses_after_reservation(
+    h: ClaimHarness,
+) -> None:
+    from bob_sase.store import MemoryUploader
+
+    h.block["public_ok"] = ["bob-cli"]
+    h.directory.stores["bob-cli"] = PUBLIC
+    h.directory.beads_store = _FlipStore(PRIVATE, PUBLIC)  # type: ignore[method-assign]
+    h.vault.add("bob.md", _image_task("Flip on recheck", "flip1", "img/a.png"))
+    res = h.claim("bob.md#^flip1", image_uploader=MemoryUploader())
+    assert res.status == "refused" and res.reason == "destination_changed"
+    assert h.beads.creates() == 0
+    assert h.vault.claims == {}
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        req = ledger.current_request("bob.md#^flip1")
+        assert req is not None and req.state is S.RESERVED
+
+
+def test_unknown_beads_store_on_recheck_refuses_after_reservation(
+    h: ClaimHarness,
+) -> None:
+    from bob_sase.store import MemoryUploader
+
+    h.block["public_ok"] = ["bob-cli"]
+    h.directory.stores["bob-cli"] = PUBLIC
+    h.directory.beads_store = _FlipStore(PRIVATE, UNKNOWN)  # type: ignore[method-assign]
+    h.vault.add("bob.md", _image_task("Unknown on recheck", "flipu", "img/a.png"))
+    res = h.claim("bob.md#^flipu", image_uploader=MemoryUploader())
+    assert res.status == "refused" and res.reason == "store_unknown"
+    assert h.beads.creates() == 0
+    assert h.vault.claims == {}
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        req = ledger.current_request("bob.md#^flipu")
+        assert req is not None and req.state is S.RESERVED
+
+
+def test_crash_after_create_then_public_beads_does_not_adopt(
+    h: ClaimHarness,
+) -> None:
+    from bob_sase.store import MemoryUploader
+
+    uploader = MemoryUploader()
+    h.directory.beads_store = lambda _project: PRIVATE  # type: ignore[method-assign]
+    h.vault.add("bob.md", _image_task("Crash then flip", "cr1", "img/a.png"))
+    h.beads.crash_after_create = True
+    with pytest.raises(SaseApiError):
+        h.claim("bob.md#^cr1", image_uploader=uploader)
+    assert len(h.beads.all()) == 1
+    h.block["public_ok"] = ["bob-cli"]
+    h.directory.beads_store = lambda _project: PUBLIC  # type: ignore[method-assign]
+    res = h.claim("bob.md#^cr1", image_uploader=uploader)
+    assert res.status == "refused" and res.reason == "destination_changed"
+    assert h.vault.claims == {}
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        req = ledger.current_request("bob.md#^cr1")
+        assert req is not None and req.state is S.RESERVED
+        assert req.bead_id is None
 
 
 # --------------------------------------------------------------------------- #

@@ -101,6 +101,8 @@ class FakeVault:
         self.fail_next: dict[str, str] = {}
         self.project = project
         self.image_bytes = _IMAGE_BYTES
+        #: Per-index payloads so two-image tests can use distinct bytes.
+        self.image_payloads: dict[int, bytes] = {}
         self.image_export = True
         #: Claimed agent notes by agent (bead) name: request, bead, and task.
         self.claims: dict[str, dict[str, Any]] = {}
@@ -235,11 +237,12 @@ class FakeVault:
         path, task = self.resolve(locator)
         if index < 1 or index > len(task.images):
             raise self._error("requests", "invalid_image_index", "invalid image index")
+        payload = self.image_payloads.get(index, self.image_bytes)
         return RequestImage(
             index=index,
-            size=len(self.image_bytes),
-            sha256=hashlib.sha256(self.image_bytes).hexdigest(),
-            data=self.image_bytes,
+            size=len(payload),
+            sha256=hashlib.sha256(payload).hexdigest(),
+            data=payload,
             positions=(ImagePosition("title", 1, 1),),
             note=path,
         )

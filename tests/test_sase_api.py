@@ -140,9 +140,11 @@ def _opener_for(store: Path) -> Iterator[Any]:
 @pytest.mark.contract
 def test_sase_api_exposes_task_image_helpers() -> None:
     assert callable(sase_api.prepare_task_image_import)
+    assert callable(sase_api.prepare_agent_task_image_import)
     assert callable(sase_api.upload_prepared_task_image)
     assert callable(sase_api.confirm_prepared_task_image)
     assert callable(sase_api.task_image_source_provenance)
+    assert sase_api.agent_task_image_import_available() is True
     errors = sase_api.task_image_errors()
     assert errors.validation is not errors.store
     assert errors.policy is not errors.upload

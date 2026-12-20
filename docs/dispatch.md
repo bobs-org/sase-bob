@@ -88,7 +88,9 @@ ledger stores it at reserve, and every later write and launch re-checks it
 For image tasks, the destination's bead store selects attachment visibility too.
 `public_ok` is the owner's standing approval for importing images into that public
 destination. An image for a private bead store stays private, even when its project
-also appears in `public_ok`.
+also appears in `public_ok`. Tick and redo keep that store-selected visibility.
+`sase bob claim` (including the writer's enforcement-enabled `#bob(...)` claims)
+always mirrors images as private attachments.
 
 ## `sase_block` dispatch
 

@@ -50,7 +50,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobCommandError, BobImageUnavailableError
@@ -577,11 +577,13 @@ def prepare_task_mirror(
     directory: Directory,
     config: BobSaseConfig,
     image_uploader: Any = None,
+    caller: Literal["host", "agent"] = "host",
 ) -> tuple[TaskProjection, PreparedMirror, Uploader]:
     """Export and validate the current snapshot without uploading bytes."""
     from bob_sase.store import (
         MemoryUploader,
         StoreError,
+        agent_uploader_for,
         beads_store_fresh,
         host_uploader_for,
         manifest_from_projection,
@@ -589,21 +591,45 @@ def prepare_task_mirror(
 
     images = load_task_images(bob, line)
     projection = prepare_bead_projection(line.snapshot, images)
-    if images:
-        project = next(
-            (item for item in directory.projects() if item.key == destination_key),
-            None,
-        )
-        if project is None:
-            raise StoreError("store_unknown", "destination project is unknown")
-        store = beads_store_fresh(directory, project)
-        visibility = getattr(store, "visibility", "unknown")
-        uploader = image_uploader or host_uploader_for(project, config, visibility)
-    else:
-        visibility = "private"
+    if not images:
         uploader = image_uploader or MemoryUploader()
+        prepared = manifest_from_projection(
+            projection, visibility="private", uploader=uploader
+        )
+        return projection, prepared, uploader
+
+    project = next(
+        (item for item in directory.projects() if item.key == destination_key),
+        None,
+    )
+    if project is None:
+        raise StoreError("store_unknown", "destination project is unknown")
+    store = beads_store_fresh(directory, project)
+    store_visibility = str(getattr(store, "visibility", "unknown"))
+    if caller == "agent":
+        if store_visibility not in ("public", "private"):
+            raise StoreError("store_unknown", "destination visibility is unknown")
+        vis_fn = getattr(directory, "visibility", None)
+        if callable(vis_fn):
+            mode_visibility = str(getattr(vis_fn(project), "visibility", "unknown"))
+            if mode_visibility == "private" and store_visibility == "public":
+                raise StoreError(
+                    "destination_changed",
+                    "destination visibility changed",
+                    transient=True,
+                )
+        uploader = image_uploader or agent_uploader_for(project)
+        prepared = manifest_from_projection(
+            projection,
+            visibility="private",
+            uploader=uploader,
+            store_visibility=store_visibility,
+        )
+        return projection, prepared, uploader
+
+    uploader = image_uploader or host_uploader_for(project, config, store_visibility)
     prepared = manifest_from_projection(
-        projection, visibility=visibility, uploader=uploader
+        projection, visibility=store_visibility, uploader=uploader
     )
     return projection, prepared, uploader
 
@@ -945,7 +971,7 @@ class Drafter:
                     if prepared.wires:
                         current, changed = self._check(request)
                         self._check_image_destination(
-                            request, current, prepared.visibility
+                            request, current, prepared.store_visibility
                         )
                         if changed or current is None or current.digest != line.digest:
                             return self._hold(request, CHANGED)
@@ -964,7 +990,9 @@ class Drafter:
                 # anchored task and destination before publishing any bytes.
                 current, changed = self._check(request)
                 if prepared.wires:
-                    self._check_image_destination(request, current, prepared.visibility)
+                    self._check_image_destination(
+                        request, current, prepared.store_visibility
+                    )
                 if changed or current is None or current.digest != line.digest:
                     return self._hold(request, CHANGED)
                 from bob_sase.store import upload_all

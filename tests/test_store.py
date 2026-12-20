@@ -24,9 +24,11 @@ from bob_sase.sase_api import (
     draft_manifest_matches,
 )
 from bob_sase.store import (
+    AgentUploader,
     HostUploader,
     MemoryUploader,
     StoreError,
+    agent_uploader_for,
     beads_store_fresh,
     host_uploader_for,
     manifest_from_projection,
@@ -179,6 +181,29 @@ def test_repeated_bytes_reuse_one_name() -> None:
         projection, visibility="private", uploader=MemoryUploader()
     )
     assert [str(w.get("name")) for w in prepared.wires] == ["image-1.png"]
+
+
+def test_prepared_mirror_keeps_audience_and_store_visibility_separate() -> None:
+    prepared = manifest_from_projection(
+        _projection(1),
+        visibility="private",
+        uploader=MemoryUploader(),
+        store_visibility="public",
+    )
+    assert prepared.visibility == "private"
+    assert prepared.store_visibility == "public"
+    assert prepared.wires[0]["visibility"] == "private"
+
+
+def test_unknown_captured_store_visibility_refuses() -> None:
+    with pytest.raises(StoreError) as excinfo:
+        manifest_from_projection(
+            _projection(1),
+            visibility="private",
+            uploader=MemoryUploader(),
+            store_visibility="unknown",
+        )
+    assert excinfo.value.reason == "store_unknown"
 
 
 def test_projection_refuses_an_unknown_audience_before_export() -> None:
@@ -765,6 +790,194 @@ def test_host_uploader_refuses_unprepared_or_failed_uploads_and_verification(
     assert uploader.verify(wire) is False
 
 
+def test_agent_uploader_is_private_only_and_never_calls_host_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sase.bead.attachments.task_import import TaskImageSourceProvenance
+
+    from bob_sase import sase_api
+
+    def fail_host(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("agent uploader must not call host import")
+
+    monkeypatch.setattr(sase_api, "prepare_task_image_import", fail_host)
+    provenance = TaskImageSourceProvenance(
+        caller="agent", writer="athena", owner_authorized=False, destination="private"
+    )
+    uploader = AgentUploader("destination", provenance)
+    with pytest.raises(StoreError) as excinfo:
+        uploader.prepare(
+            data=b"private-fixture",
+            candidate_name="image-1.png",
+            visibility="public",
+        )
+    assert excinfo.value.reason == "image_refused"
+
+    wire = _wire()
+    imported = SimpleNamespace(
+        visibility="private",
+        wire=wire,
+        stores={"git": object()},
+        tier_name="git",
+        sha256=wire["sha256"],
+        mime_type="image/png",
+    )
+    calls: dict[str, Any] = {}
+
+    def prepare(context: Any, provenance: Any, stream: Any) -> Any:
+        calls["context"] = context
+        calls["provenance"] = provenance
+        calls["bytes"] = stream.read()
+        return imported
+
+    monkeypatch.setattr(sase_api, "prepare_agent_task_image_import", prepare)
+    monkeypatch.setattr(sase_api, "upload_prepared_task_image", lambda prepared: None)
+    monkeypatch.setattr(sase_api, "confirm_prepared_task_image", lambda prepared: None)
+    made = uploader.prepare(
+        data=b"private-fixture",
+        candidate_name="image-1.png",
+        visibility="private",
+        source_path="local/source.png",
+    )
+    assert made == wire
+    assert calls["context"] == "destination"
+    assert calls["bytes"] == b"private-fixture"
+    assert calls["provenance"].caller == "agent"
+    assert calls["provenance"].destination == "private"
+    assert calls["provenance"].source_path == "local/source.png"
+    uploader.upload(made)
+    assert uploader.verify(made) is True
+
+    public_prepared = SimpleNamespace(
+        visibility="public",
+        wire=_wire(visibility="public"),
+        stores={"git": object()},
+        tier_name="git",
+        sha256=wire["sha256"],
+        mime_type="image/png",
+    )
+    monkeypatch.setattr(
+        sase_api, "prepare_agent_task_image_import", lambda *_a, **_k: public_prepared
+    )
+    with pytest.raises(StoreError) as excinfo:
+        uploader.prepare(
+            data=b"private-fixture",
+            candidate_name="image-1.png",
+            visibility="private",
+        )
+    assert excinfo.value.reason == "image_refused"
+
+    mixed = SimpleNamespace(
+        visibility="private",
+        wire=_wire(visibility="public"),
+        stores={"git": object()},
+        tier_name="git",
+        sha256=wire["sha256"],
+        mime_type="image/png",
+    )
+    monkeypatch.setattr(
+        sase_api, "prepare_agent_task_image_import", lambda *_a, **_k: mixed
+    )
+    with pytest.raises(StoreError) as excinfo:
+        uploader.prepare(
+            data=b"private-fixture",
+            candidate_name="image-1.png",
+            visibility="private",
+        )
+    assert excinfo.value.reason == "image_refused"
+
+
+def test_agent_uploader_for_builds_private_agent_provenance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sase.config
+    from sase.bead.attachments.task_import import TaskImageSourceProvenance
+
+    monkeypatch.setattr(sase.config, "get_machine_name", lambda: "athena")
+    project = SimpleNamespace(key="gh_o__sase", name="Sase Lab")
+    uploader = agent_uploader_for(project)
+    assert isinstance(uploader, AgentUploader)
+    assert isinstance(uploader.provenance, TaskImageSourceProvenance)
+    assert uploader.provenance.caller == "agent"
+    assert uploader.provenance.destination == "private"
+    assert uploader.provenance.owner_authorized is False
+    assert uploader.provenance.writer == "athena"
+    assert uploader.destination_context == "gh_o__sase"
+
+
+@pytest.mark.parametrize(
+    ("factory", "reason", "transient"),
+    [
+        (
+            lambda: _task_image_exc(
+                "TaskImageValidationError", "empty stream at /vault/secret.png"
+            ),
+            "image_refused",
+            False,
+        ),
+        (
+            lambda: _task_image_exc(
+                "TaskImagePolicyError",
+                "refused /vault/secret.png",
+                outcome="refuse",
+            ),
+            "image_refused",
+            False,
+        ),
+        (
+            lambda: _task_image_exc(
+                "TaskImageStoreError",
+                "attachments role disabled for /vault/secret.png",
+            ),
+            "image_refused",
+            False,
+        ),
+        (
+            lambda: _task_image_exc(
+                "TaskImageStoreError",
+                "destination public attachments store remote visibility "
+                "could not be verified as public",
+            ),
+            "store_unknown",
+            False,
+        ),
+        (
+            lambda: RuntimeError("disk path /vault/secret.png"),
+            "store_unavailable",
+            True,
+        ),
+    ],
+)
+def test_agent_uploader_maps_preparation_errors_without_exposing_details(
+    monkeypatch: pytest.MonkeyPatch,
+    factory: Any,
+    reason: str,
+    transient: bool,
+) -> None:
+    from sase.bead.attachments.task_import import TaskImageSourceProvenance
+
+    from bob_sase import sase_api
+
+    def fail(*args: Any) -> Any:
+        raise factory()
+
+    monkeypatch.setattr(sase_api, "prepare_agent_task_image_import", fail)
+    uploader = AgentUploader(
+        "destination",
+        TaskImageSourceProvenance(
+            caller="agent", writer="athena", destination="private"
+        ),
+    )
+    with pytest.raises(StoreError) as excinfo:
+        uploader.prepare(
+            data=b"private", candidate_name="image-1.png", visibility="private"
+        )
+    assert excinfo.value.reason == reason
+    assert excinfo.value.transient is transient
+    assert "secret.png" not in str(excinfo.value)
+    assert "/vault" not in str(excinfo.value)
+
+
 def test_store_module_has_no_sase_imports() -> None:
     import bob_sase.store as store_mod
 
@@ -825,6 +1038,8 @@ def _private_image_destination(
     _git(remotes, "init", "--bare", "-b", "main", private_remote.name)
     _git(private_remote, "config", "uploadpack.allowFilter", "true")
     _git(private_remote, "config", "uploadpack.allowAnySHA1InWant", "true")
+    plans_remote = remotes / f"{project_name}-plans.git"
+    _git(remotes, "init", "--bare", "-b", "main", plans_remote.name)
     beads_remote = remotes / f"{project_name}-beads.git"
     _git(remotes, "init", "--bare", "-b", "main", beads_remote.name)
     (project_root / "sase").mkdir()
@@ -835,6 +1050,8 @@ def _private_image_destination(
                 "repos:",
                 "  sidecar:",
                 "    builtin:",
+                "      plans:",
+                f"        remote_url: file://{plans_remote}",
                 "      beads:",
                 f"        remote_url: file://{beads_remote}",
                 "    custom:",
@@ -860,6 +1077,10 @@ def _private_image_destination(
                 "schema_version": 3,
                 "storage": "sidecar_repos",
                 "sidecars": {
+                    "plans": {
+                        "repo": f"{project_name}-plans",
+                        "remote_url": f"file://{plans_remote}",
+                    },
                     "beads": {
                         "repo": f"{project_name}-beads",
                         "remote_url": f"file://{beads_remote}",
@@ -915,6 +1136,81 @@ def test_host_uploader_round_trips_jpeg_bytes(
     assert wire["mime_type"] == "image/jpeg"
     uploader.upload(wire)
     assert uploader.verify(wire) is True
+
+
+def _git_ls_tree(remote: Path, branch: str = "main") -> list[str]:
+    result = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", branch],
+        cwd=remote,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if result.returncode != 0:
+        return []
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def test_agent_prepare_task_mirror_round_trips_png_under_agent_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    from bob_sase.config import parse_config
+    from bob_sase.draft import prepare_task_mirror
+    from bob_sase.sase_client import SaseProject
+    from fakes.fake_vault import FakeVault, tagged
+
+    setup = _private_image_destination(tmp_path, monkeypatch)
+    monkeypatch.setenv("SASE_AGENT_NAME", "worker")
+    buf = BytesIO()
+    Image.new("RGB", (4, 3), color=(20, 120, 220)).save(buf, format="PNG")
+    png = buf.getvalue()
+    vault = FakeVault(project="jpegdest")
+    vault.image_bytes = png
+    vault.add("sase.md", tagged("Shot", block_id="img1", images=["img/shot.png"]))
+    line = vault.request_for_task("sase.md#^img1")
+    project = SaseProject(key="jpegdest", name="jpegdest", aliases=())
+
+    class _Directory:
+        def projects(self) -> list[SaseProject]:
+            return [project]
+
+        def visibility(self, _project: SaseProject) -> StoreVisibility:
+            return StoreVisibility("jpegdest-beads", "private", "gh")
+
+    config = parse_config({}, source="test")
+    _projection, prepared, uploader = prepare_task_mirror(
+        bob=vault,
+        destination_key="jpegdest",
+        line=line,
+        directory=_Directory(),
+        config=config,
+        caller="agent",
+    )
+    assert isinstance(uploader, AgentUploader)
+    assert prepared.visibility == "private"
+    assert prepared.store_visibility == "private"
+    assert prepared.wires[0]["visibility"] == "private"
+    upload_all(prepared, uploader=uploader)
+    sha = str(prepared.wires[0]["sha256"])
+    private_files = _git_ls_tree(setup["private_remote"])
+    object_path = f"files/objects/sha256/{sha[:2]}/{sha}"
+    assert object_path in private_files or f"{object_path}.png" in private_files
+
+    with pytest.raises(StoreError) as excinfo:
+        prepare_task_mirror(
+            bob=vault,
+            destination_key="jpegdest",
+            line=line,
+            directory=_Directory(),
+            config=config,
+            caller="host",
+        )
+    assert excinfo.value.reason == "image_refused"
 
 
 # --------------------------------------------------------------------------- #

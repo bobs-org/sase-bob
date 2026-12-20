@@ -118,7 +118,12 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
    `status: "skipped"`, exit 0 with `--if-writer` and exit 2 otherwise), mirrors
    cleaned task notes and validated task images onto the drafted `bob` bead, binds
    without blind digest-refresh retries (exit 3 on `digest_mismatch`), and replays
-   idempotently (`status: "already_attached"`) from the same live worker.
+   idempotently (`status: "already_attached"`) from the same live worker. Claim runs as
+   the agent, so it mirrors task images as 🔒 private attachments and confirms them in
+   the private store before attaching, even on a public store in `public_ok`. Later
+   human publication uses `sase bead attachment publish` and still runs the existing
+   policy checks. A sase without the agent task-image import entrypoint refuses
+   `image_capability`.
 4. **`--dry-run`:** read-only preview that never calls `bob agents anchor`, acquires no
    ledger writer lock, and writes nothing.
 

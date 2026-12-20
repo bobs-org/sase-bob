@@ -660,7 +660,10 @@ class Reactor:
                 if project is None:
                     raise StoreError("store_unknown", "destination project is unknown")
                 actual = beads_store_fresh(self.directory, project)
-                if getattr(actual, "visibility", "unknown") != prepared.visibility:
+                if (
+                    getattr(actual, "visibility", "unknown")
+                    != prepared.store_visibility
+                ):
                     raise StoreError(
                         "destination_changed",
                         "destination visibility changed",

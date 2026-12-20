@@ -1061,6 +1061,8 @@ def _attach_with_lock(
                 config=config,
                 env=env,
                 binder=binder,
+                directory=directory,
+                beads=beads,
             )
         anchored = pre_anchored or _anchor_and_verify(
             bob=bob,
@@ -1132,6 +1134,8 @@ def _attach_with_lock(
                     config=config,
                     env=env,
                     binder=binder,
+                    directory=directory,
+                    beads=beads,
                 )
             return _drive_attach_pipeline(
                 ledger=ledger,
@@ -1304,6 +1308,24 @@ def _prepare_claim_mirror(
 ) -> tuple[TaskProjection, PreparedMirror, Uploader] | ClaimResult:
     from bob_sase.store import PERMANENT_REASONS, TRANSIENT_REASONS, StoreError
 
+    images = tuple(getattr(getattr(line, "snapshot", None), "images", ()) or ())
+    if images and image_uploader is None:
+        from bob_sase import sase_api
+
+        if not sase_api.agent_task_image_import_available():
+            return ClaimResult(
+                status="refused",
+                reason="image_capability",
+                message="this sase cannot import task images for agents",
+                hint="update sase so agent task-image import is available",
+                bead_id=bead_id,
+                request_id=request_id,
+                mode=target.mode,
+                project=target.route.project.name,
+                visibility=target.store.visibility,
+                worker_agent=worker_agent,
+                lead_agent=lead_agent,
+            )
     try:
         return prepare_task_mirror(
             bob=bob,
@@ -1312,6 +1334,7 @@ def _prepare_claim_mirror(
             directory=directory,
             config=config,
             image_uploader=image_uploader,
+            caller="agent",
         )
     except BobImageUnavailableError:
         return ClaimResult(
@@ -1406,6 +1429,17 @@ def _draft_or_recover_claim_bead(
 
     try:
         matches = preflight_lookup(beads, req.destination.key, req.external_ref)
+        if prepared.wires:
+            actual = beads_store_fresh(directory, target.route.project)
+            actual_vis = getattr(actual, "visibility", "unknown")
+            if actual_vis not in ("public", "private"):
+                raise StoreError("store_unknown", "destination visibility is unknown")
+            if actual_vis != prepared.store_visibility:
+                raise StoreError(
+                    "destination_changed",
+                    "destination visibility changed",
+                    transient=True,
+                )
         if matches:
             if len(matches) != 1 or not _matches_generation(matches[0]):
                 return ClaimResult(
@@ -1433,16 +1467,6 @@ def _draft_or_recover_claim_bead(
             return str(adopted.id)
 
         if prepared.wires:
-            actual = beads_store_fresh(directory, target.route.project)
-            actual_vis = getattr(actual, "visibility", "unknown")
-            if actual_vis not in ("public", "private"):
-                raise StoreError("store_unknown", "destination visibility is unknown")
-            if actual_vis != prepared.visibility:
-                raise StoreError(
-                    "destination_changed",
-                    "destination visibility changed",
-                    transient=True,
-                )
             upload_all(prepared, uploader=uploader)
 
         found = beads.draft(req.destination.key, req.external_ref, draft)
@@ -1639,6 +1663,15 @@ def _drive_attach_pipeline(
             research_linker=config.research.linker,
             is_owner=target.caller_owns_bead,
             is_linker=caller.facts.agent == caller.linker_agent,
+            publish_image_names=_publishable_private_attachment_names(
+                bead_id=req.bead_id,
+                project=target.route.project,
+                destination_key=req.destination.key,
+                directory=directory,
+                beads=beads,
+                config=config,
+                is_owner=target.caller_owns_bead,
+            ),
         ),
         locator=req.anchor,
     )
@@ -1683,6 +1716,8 @@ def _replay_launched(
     config: BobSaseConfig,
     env: Mapping[str, str],
     binder: TurnBeadBinder,
+    directory: Directory,
+    beads: Beads,
 ) -> ClaimResult:
     assert req.bead_id is not None
     bind_conflict = _bind_turn_or_conflict(
@@ -1713,6 +1748,15 @@ def _replay_launched(
             research_linker=config.research.linker,
             is_owner=target.caller_owns_bead,
             is_linker=caller.facts.agent == caller.linker_agent,
+            publish_image_names=_publishable_private_attachment_names(
+                bead_id=req.bead_id,
+                project=target.route.project,
+                destination_key=req.destination.key,
+                directory=directory,
+                beads=beads,
+                config=config,
+                is_owner=target.caller_owns_bead,
+            ),
         ),
         locator=req.anchor,
     )
@@ -1743,6 +1787,63 @@ def _prior_bead_for_generation(ledger: Ledger, req: Request) -> str | None:
     return None
 
 
+def _publishable_private_attachment_names(
+    *,
+    bead_id: str,
+    project: Any,
+    destination_key: str,
+    directory: Directory,
+    beads: Beads,
+    config: BobSaseConfig,
+    is_owner: bool,
+) -> tuple[str, ...]:
+    """Private image names on a public ``public_ok`` bead store, else empty.
+
+    Replay reads the stored roster and never reuploads. Claim never publishes.
+    """
+    if not is_owner:
+        return ()
+    from bob_sase.store import beads_store_fresh, owner_authorizes_public
+
+    try:
+        store = beads_store_fresh(directory, project)
+    except Exception:
+        return ()
+    if str(getattr(store, "visibility", "unknown")) != "public":
+        return ()
+    if not owner_authorizes_public(config, project):
+        return ()
+    try:
+        record = beads.bead(destination_key, bead_id)
+    except Exception:
+        return ()
+    if record is None:
+        return ()
+    return tuple(
+        item.name
+        for item in record.attachments
+        if item.visibility == "private" and item.name
+    )
+
+
+def _image_publish_instruction_lines(bead_id: str, names: Sequence[str]) -> list[str]:
+    if not names:
+        return []
+    lines = [
+        "Task images were mirrored as private bead attachments.",
+        (
+            "Offer publication through /sase_gate (the gate has no TTY); "
+            "claim never publishes."
+        ),
+    ]
+    for name in names:
+        lines.append(
+            f"Human approval option: sase bead attachment publish {bead_id} "
+            f"{name} --yes"
+        )
+    return lines
+
+
 def _delivery_instructions(
     bead_id: str,
     *,
@@ -1751,9 +1852,11 @@ def _delivery_instructions(
     research_linker: bool,
     is_owner: bool,
     is_linker: bool,
+    publish_image_names: Sequence[str] = (),
 ) -> str | None:
     if not is_owner:
         return None
+    publish_lines = _image_publish_instruction_lines(bead_id, publish_image_names)
     if mode == "plan":
         lines = [
             f"Attached bead: {bead_id} (mode: plan).",
@@ -1763,6 +1866,7 @@ def _delivery_instructions(
             ),
             *_plan_delivery_instructions(),
             *return_instructions(enforced=enforced, bead=bead_id),
+            *publish_lines,
         ]
         return "\n".join(lines)
     if mode == "research":
@@ -1785,6 +1889,7 @@ def _delivery_instructions(
         else:
             lines.extend(_research_delivery_instructions(research_linker=False))
         lines.extend(return_instructions(enforced=enforced, bead=bead_id))
+        lines.extend(publish_lines)
         return "\n".join(lines)
     lines = [
         f"Attached bead: {bead_id} (mode: direct).",
@@ -1796,6 +1901,7 @@ def _delivery_instructions(
         f'`sase bead close {bead_id} --note "<summary>"`. '
         f"If escalating to `/sase_plan`, keep {bead_id} open "
         '(`bead_action: "keep"`).',
+        *publish_lines,
     ]
     return "\n".join(lines)
 

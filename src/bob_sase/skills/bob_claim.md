@@ -30,6 +30,12 @@ Claim ONLY when every item holds:
 - The prompt assigns that task as this run's deliverable: implement it, plan
   it, or deliver a requested research report for it.
 
+Convert prose or a bare `^id` into a note-qualified locator when the note is
+known. Never pass a bare ID, and never guess an ambiguous note. Examples:
+`the ^x task in the ~/bob/sase.md file` → `sase:x`; a nested note becomes
+`[[<vault-relative path without .md>#^x]]`. The claim command's `"<locator>"`
+must be one of `note:id`, `[[note#^id]]`, or `path#^id`.
+
 Never claim for background references, examples, dependency links, vault
 searches, meta-prompts asking whether or how to build a task without
 delivering it, native subagent helpers, or non-lead `#research_swarm`

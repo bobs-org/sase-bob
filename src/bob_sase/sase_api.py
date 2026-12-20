@@ -2179,6 +2179,26 @@ def prepare_task_image_import(
     return impl(destination_context, provenance, stream)
 
 
+def prepare_agent_task_image_import(
+    destination_context: Any, provenance: Any, stream: Any
+) -> Any:
+    """Prepare one verified task image for an agent; always private."""
+    from sase.bead.attachments.task_import import (
+        prepare_agent_task_image_import as impl,
+    )
+
+    return impl(destination_context, provenance, stream)
+
+
+def agent_task_image_import_available() -> bool:
+    """True when the installed sase exposes the agent-private import entrypoint."""
+    try:
+        from sase.bead.attachments import task_import
+    except ImportError:
+        return False
+    return callable(getattr(task_import, "prepare_agent_task_image_import", None))
+
+
 def upload_prepared_task_image(prepared: Any) -> Any:
     """Upload one prepared task image; SASE errors propagate for HostUploader."""
     from sase.bead.attachments.task_import import (
@@ -2625,6 +2645,7 @@ __all__ = [
     "StoredAttachment",
     "TaskImageErrors",
     "TurnBeadConflictError",
+    "agent_task_image_import_available",
     "assign_in_progress_in_store",
     "bead_in_store",
     "bind_turn_bead",
@@ -2641,6 +2662,7 @@ __all__ = [
     "issues_in_store",
     "machine_name",
     "machine_store",
+    "prepare_agent_task_image_import",
     "prepare_task_image_import",
     "ready_in_store",
     "task_image_errors",
