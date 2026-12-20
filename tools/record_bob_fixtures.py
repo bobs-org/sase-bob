@@ -4,6 +4,7 @@
 Usage::
 
     python3 tools/record_bob_fixtures.py --bob /path/to/bob
+    python3 tools/record_bob_fixtures.py --bob /path/to/bob --only agents_requests_v2
 
 The script builds a throwaway fixture vault in a temp dir (never the live
 vault: ``BOB_DIR``, ``HOME``, and every bob state path point into the temp
@@ -13,13 +14,21 @@ answer, pretty-printed, into ``tests/fixtures/bob/``. Clocks are pinned with
 against the same bob produce identical files.
 
 The dispatch verbs (``anchor``, ``refuse``, ``bind`` in claim mode, and
-``update --origin dispatch``) need bob's ``agents.writer`` pin: the recorder's Bob config names
-``athena``, and ``error_not_writer`` runs as ``apollo``.
+``update --origin dispatch``) need bob's ``agents.writer`` pin: the recorder's
+Bob config names ``athena``, and ``error_not_writer`` runs as ``apollo``.
 
-``agents_list_unknown_state.json``, ``agents_requests_v2.json``, and
-``agents_requests_v3.json`` are hand-derived variants (an unknown state, the
-schema_version 2 answer with a ``sase_block`` on every request, and a future
-schema_version) and are not written here.
+``agents_requests_v2.json`` is the ``schema_version: 2`` answer for a second
+throwaway vault whose four open agent tasks each own one ``sase`` block state
+(present with a multi-line recipe, absent, invalid, absent). Bob frames the
+block bytes into ``digest`` and ``intent_digest``, so those values are
+recorded, never copied from the v1 files. Record only that file with
+``--only agents_requests_v2``: a current bob answers every ``requests`` call at
+``schema_version: 2``, while the v1 files pin the pre-v2 wire and must stay
+byte-identical.
+
+``agents_list_unknown_state.json`` and ``agents_requests_v3.json`` are
+hand-derived variants (an unknown state and a future schema_version) and are
+not written here.
 """
 
 from __future__ import annotations
@@ -77,6 +86,47 @@ sase_project: bob-cli
 - [ ] #task Water the plants #agent
 """
 
+#: The ``schema_version: 2`` vault: ``BOB_NOTE``'s open agent tasks, each with one
+#: direct-child ``sase`` fence state. The present recipe keeps a deeper-indented
+#: line, which Bob preserves after its structural dedent; the lease task owns a
+#: closed and an unclosed fence (``duplicate_sase_block`` plus
+#: ``unclosed_sase_block``); the bridge and research tasks have none.
+BOB_V2_NOTE = """---
+type: "[[project]]"
+parent: "[[dev]]"
+project_name_aliases: [bob-cli]
+sase_project: bob-cli
+---
+
+## Tasks
+
+- [ ] #task Fix images from Google Keep! #agent ^gkeep-images
+  - The image should be rendered (like `%c` does)! ![[img/gkeep-20261214-1.png]]
+  - *2026-12-14 18:20* — Seen on the Mac too
+  - [ ] render the image inline
+  - [ ] make `Z` work on that line
+  ```sase
+  %m:@xlarge
+  #plan Render Keep images inline
+    keep the indented detail
+  ```
+- [ ] #task Bump sase-core first ^core-bump
+- [?] #task Ship the bridge #agent_plan [dependsOn:: core-bump] ^bridge
+- [ ] #task Reply to the landlord #agent [[mail/2026/lease]] [[agents/2026/sase-x7|🤖 sase-x7]]
+  - Due Friday
+  - [ ] Attach the lease
+  ```sase
+  %m:@xlarge
+  ```
+  ```sase
+  #plan
+- [ ] #task Compare note-taking apps #agent_research ^apps
+- [x] #task Already done #agent ^finished
+"""  # noqa: E501
+
+#: Fixtures recorded from the ``schema_version: 2`` vault (see ``record_v2``).
+V2_FIXTURES = frozenset({"agents_requests_v2"})
+
 #: The dispatch claim's synthetic bead (the agent name) and request IDs.
 CLAIM_BEAD = "sase-q1"
 CLAIM_REQUEST = "00000000-0000-4000-8000-000000000001"
@@ -89,21 +139,29 @@ BOB_CONFIG = """agents:
 
 
 class Recorder:
-    def __init__(self, bob: str, root: Path, out: Path) -> None:
+    def __init__(
+        self,
+        bob: str,
+        root: Path,
+        out: Path,
+        *,
+        only: frozenset[str] | None = None,
+    ) -> None:
         self.bob = bob
         self.root = root
         self.vault = root / "vault"
         self.out = out
+        self.only = only
         self.exits: dict[str, int] = {}
 
-    def setup(self) -> None:
+    def setup(self, bob_note: str = BOB_NOTE) -> None:
         (self.vault / "img").mkdir(parents=True)
         (self.vault / "mail" / "2026").mkdir(parents=True)
         (self.root / "home").mkdir()
         (self.vault / "img" / "gkeep-20261214-1.png").write_bytes(b"png")
         (self.vault / "mail" / "2026" / "lease.md").write_text("# lease thread\n")
         (self.vault / "dev.md").write_text(DEV_NOTE)
-        (self.vault / "bob.md").write_text(BOB_NOTE)
+        (self.vault / "bob.md").write_text(bob_note)
         (self.root / "bob-config.yml").write_text(BOB_CONFIG)
 
     def run(
@@ -139,12 +197,23 @@ class Recorder:
             payload: dict[str, object] = json.loads(proc.stdout)
         except json.JSONDecodeError:
             sys.exit(f"bob agents {' '.join(args)}: no JSON\n{proc.stderr}")
-        if name is not None:
+        if name is not None and (self.only is None or name in self.only):
             self.exits[name] = proc.returncode
             if keep:
                 text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
                 (self.out / f"{name}.json").write_text(text, encoding="utf-8")
         return payload
+
+    def record_v2(self) -> None:
+        """The ``schema_version: 2`` answer with every ``sase_block`` state."""
+        report = self.run("agents_requests_v2", "2026-12-14 18:33", ["requests"])
+        if report.get("schema_version") != 2:
+            sys.exit("agents_requests_v2: bob did not answer schema_version 2")
+        items = report.get("requests")
+        assert isinstance(items, list)
+        states = [item["sase_block"]["state"] for item in items]
+        if states != ["present", "absent", "invalid", "absent"]:
+            sys.exit(f"agents_requests_v2: unexpected sase_block states {states}")
 
     def record(self) -> None:
         t0 = "2026-12-14 18:33"
@@ -317,18 +386,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--out", type=Path, default=FIXTURES, help=f"output dir (default: {FIXTURES})"
     )
+    parser.add_argument(
+        "--only",
+        action="append",
+        metavar="NAME",
+        help="write only this fixture stem (repeatable), e.g. agents_requests_v2",
+    )
     args = parser.parse_args(argv)
     bob = os.path.abspath(args.bob)
+    only = frozenset(args.only) if args.only else None
     args.out.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="sase-bob-fixture-vault-") as tmp:
-        recorder = Recorder(bob, Path(tmp), args.out)
-        recorder.setup()
-        recorder.record()
+    exits: dict[str, int] = {}
+    if only is None or only - V2_FIXTURES:
+        with tempfile.TemporaryDirectory(prefix="sase-bob-fixture-vault-") as tmp:
+            recorder = Recorder(bob, Path(tmp), args.out, only=only)
+            recorder.setup()
+            recorder.record()
+            exits.update(recorder.exits)
+    if only is None or only & V2_FIXTURES:
+        with tempfile.TemporaryDirectory(prefix="sase-bob-fixture-vault-v2-") as tmp:
+            recorder = Recorder(bob, Path(tmp), args.out, only=only)
+            recorder.setup(BOB_V2_NOTE)
+            recorder.record_v2()
+            exits.update(recorder.exits)
+    if only is not None and only - set(exits):
+        sys.exit(f"unknown fixture names: {sorted(only - set(exits))}")
     version = subprocess.run(
         [bob, "--version"], capture_output=True, text=True, check=False
     ).stdout.strip()
     print(f"recorded with {version}:")
-    for name, code in recorder.exits.items():
+    for name, code in exits.items():
         print(f"  {name}.json (exit {code})")
     return 0
 

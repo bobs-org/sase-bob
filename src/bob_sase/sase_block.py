@@ -30,7 +30,7 @@ from bob_sase.scan import (
     residence_stem,
     route_request,
 )
-from bob_sase.task_types import mode_size
+from bob_sase.task_types import BOB_DEFAULT_SIZE, BOB_PLAN_SIZE, mode_size
 from bob_sase.visibility import MODE_STORES, dispatch_mode
 
 SaseBlockMode = Literal["direct", "plan", "research"]
@@ -62,6 +62,32 @@ class ResolvedSaseBlock:
     has_command_substitution: bool
     explicit_project: SaseProject | None
     explicit_project_raw: str | None
+
+
+@dataclass(frozen=True)
+class SaseBlockDecision:
+    """One request's full ``sase``-block decision.
+
+    ``resolved`` is set only when every check passed. ``derived`` carries the
+    metadata Pass 2 derived for a present block even when a later mode
+    prerequisite refused it, so previews and scans can show the decision
+    for the authored recipe instead of falling back to the bare tag.
+    """
+
+    route: Route | None
+    resolved: ResolvedSaseBlock | None
+    refusals: tuple[Refusal, ...]
+    derived: ResolvedSaseBlock | None = None
+
+    @property
+    def facts(self) -> ResolvedSaseBlock | None:
+        """The resolved metadata, else what Pass 2 derived before refusing."""
+        return self.resolved if self.resolved is not None else self.derived
+
+
+def block_size(*, plan_requested: bool) -> str:
+    """The bead size for a present block: ``large`` exactly when it plans."""
+    return BOB_PLAN_SIZE if plan_requested else BOB_DEFAULT_SIZE
 
 
 def project_target_wires(
@@ -112,7 +138,12 @@ def _mode_prerequisite_refusals(
     config: BobSaseConfig,
     capabilities: Any | None,
 ) -> list[Refusal]:
-    """Capability refusals for a ``sase``-block-derived mode (vault-text-free)."""
+    """Capability refusals for a ``sase``-block-derived mode (vault-text-free).
+
+    Planning and research are checked independently: a planning swarm
+    (``#research_swarm(plan=true)``) keeps research delivery but needs both
+    modes, enforcement, research support, and delegated parent close.
+    """
     refusals: list[Refusal] = []
     need_plan = plan_requested or effective_mode == "plan"
     need_research = is_research_swarm or effective_mode == "research"
@@ -133,7 +164,7 @@ def _mode_prerequisite_refusals(
                     "research mode needs enforcement enabled",
                 )
             )
-    if need_plan and not need_research:
+    if need_plan:
         if not config.modes.plan:
             refusals.append(
                 Refusal(
@@ -141,7 +172,10 @@ def _mode_prerequisite_refusals(
                     "#agent_plan is supported in a later epic",
                 )
             )
-        elif not config.enforcement.enabled:
+        elif not config.enforcement.enabled and not any(
+            refusal.code == "enforcement_required" for refusal in refusals
+        ):
+            # A planning swarm already carries research's enforcement refusal.
             refusals.append(
                 Refusal(
                     "plan_enforcement_required",
@@ -250,24 +284,43 @@ def analyze_request_sase_block(
     and ``resolved`` carries the derived mode/size/stores/cmdsub flags; on
     failure ``resolved`` is ``None`` and ``refusals`` holds at least one
     vault-text-free refusal. ``route`` is set whenever routing succeeded,
-    even when a later Pass 2 check refused.
+    even when a later Pass 2 check refused. :func:`decide_sase_block` also
+    reports what Pass 2 derived for a refused block.
     """
+    decision = decide_sase_block(
+        request,
+        projects=projects,
+        config=config,
+        analyzer=analyzer,
+        capabilities=capabilities,
+        mode=mode,
+    )
+    return (decision.route, decision.resolved, list(decision.refusals))
+
+
+def decide_sase_block(
+    request: AgentRequest,
+    *,
+    projects: Sequence[SaseProject],
+    config: BobSaseConfig,
+    analyzer: Any | None = None,
+    capabilities: Any | None = None,
+    mode: str | None = None,
+) -> SaseBlockDecision:
+    """The full :class:`SaseBlockDecision` for ``request`` (fail closed)."""
     from bob_sase.sase_api import SaseApiError, SaseBlockAnalyzerUnavailableError
 
     # Dual-read guard: legacy tags never combine with a non-absent block.
     if request.mode in ("agent_plan", "agent_research") and (
         not request.sase_block.is_absent
     ):
-        return (
+        return _refused(
             None,
-            None,
-            [
-                Refusal(
-                    "legacy_tag_with_sase_block",
-                    "cannot combine #agent_plan/#agent_research with a sase "
-                    "block · use #agent instead, or remove the sase block",
-                )
-            ],
+            Refusal(
+                "legacy_tag_with_sase_block",
+                "cannot combine #agent_plan/#agent_research with a sase "
+                "block · use #agent instead, or remove the sase block",
+            ),
         )
     # Invalid block guard: never fall back to bare ``#agent``.
     if request.sase_block.is_invalid:
@@ -278,14 +331,14 @@ def analyze_request_sase_block(
                 break
         if code is None:
             code = "invalid_sase_block"
-        return (None, None, [_diagnostic_refusal(code)])
+        return _refused(None, _diagnostic_refusal(code))
 
     # Absent block: legacy routing and mode-derived stores.
     if request.sase_block.is_absent:
         absent_mode = dispatch_mode(request.mode if mode is None else mode)
         routed = route_request(request, projects, config.routes)
         if isinstance(routed, Refusal):
-            return (None, None, [routed])
+            return _refused(None, routed)
         stores = MODE_STORES.get(absent_mode, ("beads", "agents", "primary"))
         resolved = ResolvedSaseBlock(
             present=False,
@@ -299,7 +352,7 @@ def analyze_request_sase_block(
             explicit_project=None,
             explicit_project_raw=None,
         )
-        return (routed, resolved, [])
+        return SaseBlockDecision(routed, resolved, ())
 
     # Present block: two-pass static analysis.
     text = request.sase_block.text
@@ -312,12 +365,12 @@ def analyze_request_sase_block(
     try:
         discovery = analyzer.analyze(text, include_macros=False, project_targets=wires)
     except SaseBlockAnalyzerUnavailableError:
-        return (None, None, [_analyzer_unavailable_refusal()])
+        return _refused(None, _analyzer_unavailable_refusal())
     except SaseApiError:
-        return (None, None, [_diagnostic_refusal("sase_block_diagnostic")])
+        return _refused(None, _diagnostic_refusal("sase_block_diagnostic"))
     if discovery.has_errors:
         first = discovery.errors[0]
-        return (None, None, [_diagnostic_refusal(first.code)])
+        return _refused(None, _diagnostic_refusal(first.code))
     top = discovery.top_level_project_refs
     explicit_project: SaseProject | None = None
     explicit_raw: str | None = None
@@ -325,10 +378,8 @@ def analyze_request_sase_block(
     if top:
         targets = {ref.target for ref in top}
         if len(targets) != 1:
-            return (
-                None,
-                None,
-                [_diagnostic_refusal("multiple_projects_in_sase_block")],
+            return _refused(
+                None, _diagnostic_refusal("multiple_projects_in_sase_block")
             )
         token = next(iter(targets))
         identity: str | None = None
@@ -342,22 +393,17 @@ def analyze_request_sase_block(
         if not found and key != token:
             found = find_projects(projects, token)
         if not found:
-            return (
+            return _refused(
                 None,
-                None,
-                [
-                    Refusal(
-                        "sase_block_unknown_project",
-                        f"unknown +project {token} in sase block · fix the "
-                        "+project override, or remove the sase block",
-                    )
-                ],
+                Refusal(
+                    "sase_block_unknown_project",
+                    f"unknown +project {token} in sase block · fix the "
+                    "+project override, or remove the sase block",
+                ),
             )
         if len(found) > 1:
-            return (
-                None,
-                None,
-                [ambiguous_route(token, residence_stem(request), found)],
+            return _refused(
+                None, ambiguous_route(token, residence_stem(request), found)
             )
         explicit_project = found[0]
         explicit_raw = token
@@ -365,7 +411,7 @@ def analyze_request_sase_block(
     else:
         routed = route_request(request, projects, config.routes)
         if isinstance(routed, Refusal):
-            return (None, None, [routed])
+            return _refused(None, routed)
         route = routed
     assert route is not None
     try:
@@ -376,48 +422,28 @@ def analyze_request_sase_block(
             project_targets=wires,
         )
     except SaseBlockAnalyzerUnavailableError:
-        return (route, None, [_analyzer_unavailable_refusal()])
+        return _refused(route, _analyzer_unavailable_refusal())
     except SaseApiError:
-        return (route, None, [_diagnostic_refusal("sase_block_diagnostic")])
+        return _refused(route, _diagnostic_refusal("sase_block_diagnostic"))
     if analysis.has_errors:
         first = analysis.errors[0]
-        return (route, None, [_diagnostic_refusal(first.code)])
+        return _refused(route, _diagnostic_refusal(first.code))
     if analysis.has_unresolved_controls:
-        return (
-            route,
-            None,
-            [_diagnostic_refusal("sase_block_unresolved_controls")],
-        )
+        return _refused(route, _diagnostic_refusal("sase_block_unresolved_controls"))
     dispatch_macros = analysis.dispatch_macros
     worker_macros = analysis.worker_macros
     planning_markers = analysis.planning_markers
     if len(dispatch_macros) > 1:
-        return (
-            route,
-            None,
-            [_diagnostic_refusal("sase_block_multiple_swarms")],
-        )
+        return _refused(route, _diagnostic_refusal("sase_block_multiple_swarms"))
     if dispatch_macros and (worker_macros or planning_markers):
-        return (
-            route,
-            None,
-            [_diagnostic_refusal("sase_block_invalid_composition")],
-        )
+        return _refused(route, _diagnostic_refusal("sase_block_invalid_composition"))
     if len(worker_macros) > 1:
-        return (
-            route,
-            None,
-            [_diagnostic_refusal("sase_block_competing_workers")],
-        )
+        return _refused(route, _diagnostic_refusal("sase_block_competing_workers"))
     forbidden = any(item.is_identity for item in analysis.directives) or any(
         item.canonical_name == "repeat" for item in analysis.directives
     )
     if forbidden:
-        return (
-            route,
-            None,
-            [_diagnostic_refusal("sase_block_forbidden_directive")],
-        )
+        return _refused(route, _diagnostic_refusal("sase_block_forbidden_directive"))
     is_research_swarm = bool(dispatch_macros) and all(
         macro.task_dispatch is not None
         and macro.task_dispatch.delivery_kind == "research"
@@ -433,7 +459,19 @@ def analyze_request_sase_block(
         effective_mode = "direct"
     stores = tuple(analysis.output_stores)
     if not stores:
-        return (route, None, [_diagnostic_refusal("sase_block_diagnostic")])
+        return _refused(route, _diagnostic_refusal("sase_block_diagnostic"))
+    derived = ResolvedSaseBlock(
+        present=True,
+        digest=sase_block_digest(text),
+        mode=effective_mode,
+        size=block_size(plan_requested=plan_requested),
+        output_stores=stores,
+        plan_requested=plan_requested,
+        linker_requested=linker_requested,
+        has_command_substitution=bool(analysis.has_command_substitution),
+        explicit_project=explicit_project,
+        explicit_project_raw=explicit_raw,
+    )
     dispatch_resolved = bool(dispatch_macros) and all(
         macro.resolved_name is not None for macro in dispatch_macros
     )
@@ -446,25 +484,20 @@ def analyze_request_sase_block(
         capabilities=capabilities,
     )
     if mode_refusals:
-        return (route, None, mode_refusals)
-    resolved_block = ResolvedSaseBlock(
-        present=True,
-        digest=sase_block_digest(text),
-        mode=effective_mode,
-        size=mode_size(effective_mode),
-        output_stores=stores,
-        plan_requested=plan_requested,
-        linker_requested=linker_requested,
-        has_command_substitution=bool(analysis.has_command_substitution),
-        explicit_project=explicit_project,
-        explicit_project_raw=explicit_raw,
-    )
-    return (route, resolved_block, [])
+        return SaseBlockDecision(route, None, tuple(mode_refusals), derived)
+    return SaseBlockDecision(route, derived, (), derived)
+
+
+def _refused(route: Route | None, refusal: Refusal) -> SaseBlockDecision:
+    return SaseBlockDecision(route, None, (refusal,))
 
 
 __all__ = [
     "PROJECT_OVERRIDE_CODES",
     "ResolvedSaseBlock",
+    "SaseBlockDecision",
     "analyze_request_sase_block",
+    "block_size",
+    "decide_sase_block",
     "project_target_wires",
 ]

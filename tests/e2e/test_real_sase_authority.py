@@ -139,8 +139,10 @@ def test_approved_path_grants_once_and_admission_submits_each_request_once(
     assert after_admit["state"] in {"submitted", "launched", "reserved"}
     reservation = report["reservation"]
     assert reservation is not None
-    # Worker proof plus the replay passes consumed the launch.
-    assert reservation["state"] == "released"
+    # Worker proof plus the replay passes consumed the launch. SASE core marks a
+    # host-proven reservation ``launched`` (terminal: a proven launch can never
+    # be released); ``released`` is only a human release of an unproven one.
+    assert reservation["state"] == "launched"
     assert report["submits_by_bead"][report["first_request"]["bead_id"]] == 1
     assert report["submits_by_bead"][second["bead_id"]] == 1
 

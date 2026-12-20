@@ -143,6 +143,7 @@ class Harness:
             "directory": self.directory,
             "config": self.config,
             "beads": self.beads,
+            "analyzer": self.analyzer,
         }
         run_draft(**kw)
         run_claim(**kw)
@@ -459,6 +460,116 @@ def test_cmdsub_digest_drift_holds_gate_launch(h: Harness, drift: str) -> None:
     assert outcome.status == "refused"
     assert outcome.detail == "nothing launched: bob-cli-1 held (changed)"
     assert h.launcher.submits == []
+
+
+@pytest.mark.parametrize("authority", ["gate", "approved"])
+def test_a_paused_cmdsub_request_keeps_its_reason_and_regates_individually(
+    h: Harness, authority: str
+) -> None:
+    _claim_cmdsub_tasks(h, "echo $(hi)\n")
+    h.ledger._set_launch_authority(authority)
+    h.block["dispatch"]["enabled"] = False
+
+    paused = h.gates_stage()
+
+    request = h.request()
+    assert paused["held"] == 1
+    assert request.state is S.HELD and request.reason == PAUSED
+    assert h.gates.pending() == []
+
+    h.block["dispatch"]["enabled"] = True
+    resumed = h.gates_stage()
+
+    request = h.request()
+    assert resumed["gated"] == 1
+    assert request.state is S.GATED
+    assert h.gates.pending() == [GATE]
+    assert h.gates.specs[GATE]["payload"]["requires_cmdsub_gate"] is True
+    assert h.admission.grants == {}
+    h.gates_stage()
+    assert h.admission.grants == {}
+    assert h.launcher.submits == []
+
+
+def test_a_cmdsub_request_whose_task_closed_holds_with_that_reason(
+    h: Harness,
+) -> None:
+    (task,) = _claim_cmdsub_tasks(h, "echo $(hi)\n")
+    task.closed = True
+    assert h.gates_stage()["held"] == 1
+    assert h.request().reason == TASK_CLOSED
+    assert h.gates.pending() == []
+
+
+def _claim_block_task(h: Harness, text: str = "echo hi\n") -> Task:
+    h.analyzer = FakeSaseBlockAnalyzer(default=SaseBlockAnalysisFacts())
+    h.intake(advance=0)
+    (task,) = h.vault.add(
+        "bob.md", tagged("Block task", sase_block=present_block(text))
+    )
+    h.intake()
+    h.intake()
+    h.draft_and_claim()
+    assert [request.state for request in h.ledger.requests()] == [S.CLAIMED]
+    return task
+
+
+def _drift_block(h: Harness, task: Task, drift: str) -> None:
+    if drift == "vault":
+        task.sase_block = present_block("echo changed\n")
+    elif drift == "removed":
+        task.sase_block = None
+    elif drift == "bead":
+        h.beads.stores[BOB_CLI][0].fields["sase_block"] = "echo changed\n"
+    elif drift == "bead_digest":
+        h.beads.stores[BOB_CLI][0].fields["sase_block_digest"] = "sha256:" + "0" * 64
+    elif drift == "bead_size":
+        h.beads.stores[BOB_CLI][0].size = "large"
+    elif drift == "facts":
+        # Same text, but the live analysis now derives a $(...) gate flag.
+        h.analyzer = FakeSaseBlockAnalyzer(
+            default=SaseBlockAnalysisFacts(has_command_substitution=True)
+        )
+
+
+@pytest.mark.parametrize(
+    "drift", ["none", "vault", "removed", "bead", "bead_digest", "bead_size", "facts"]
+)
+def test_block_drift_prevents_gate_submission(h: Harness, drift: str) -> None:
+    task = _claim_block_task(h)
+    assert h.gates_stage()["gated"] == 1
+    _drift_block(h, task, drift)
+
+    outcome = h.answer("launch")
+
+    if drift == "none":
+        assert outcome == GateOutcome("ok", "launched 1")
+        assert h.launcher.submits == [(BOB_CLI, "bob-cli-1")]
+        return
+    assert outcome.status == "refused"
+    assert outcome.detail == "nothing launched: bob-cli-1 held (changed)"
+    assert h.launcher.submits == []
+    assert h.request().reason == CHANGED
+
+
+@pytest.mark.parametrize(
+    "drift", ["none", "vault", "removed", "bead", "bead_digest", "bead_size", "facts"]
+)
+def test_block_drift_prevents_an_approved_grant(h: Harness, drift: str) -> None:
+    task = _claim_block_task(h)
+    h.ledger._set_launch_authority("approved")
+    _drift_block(h, task, drift)
+
+    counts = h.gates_stage()
+
+    request = h.request()
+    assert h.gates.creates == []
+    if drift == "none":
+        assert counts["granted"] == 1
+        assert (BOB_CLI, request.request_id) in h.admission.grants
+        return
+    assert h.admission.grants == {}
+    assert request.state is S.HELD and request.reason == CHANGED
 
 
 def test_launch_rechecks_then_submits_and_queues_the_note(h: Harness) -> None:

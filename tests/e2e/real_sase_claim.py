@@ -15,7 +15,7 @@ from e2e.real_sase_plans import (
     _sase_project_file,
     _sync_sase_beads,
 )
-from e2e.real_sase_research import _research_trips
+from e2e.real_sase_research import _research_trips, setup_research_sidecars
 from e2e.real_sase_sandbox import SASE_KEY, MixedSaseWorld
 
 
@@ -36,6 +36,11 @@ def run_claim_driver(
 
     mixed = MixedSaseWorld(world_root, bob_bin)
     mixed.setup_mixed(enforcement=True)
+    # The real claim CLI drafts through a machine operational workspace lease,
+    # which needs a writable clone of the project's beads sidecar. Primary-only
+    # stores leave that lease with no writable bead store, so provision the
+    # same disposable sidecars the other real SASE suites use.
+    setup_research_sidecars(mixed)
     assert mixed.vault is not None and mixed.sase_root is not None
 
     task_note = mixed.vault / "areas" / "claim-e2e.md"
@@ -85,8 +90,11 @@ def run_claim_driver(
     )
     upsert_agent_index_row(artifacts, context="claim e2e running worker index")
 
+    # A launched worker carries its run timestamp; the finalizer's turn
+    # identity (``sase final context`` / ``submit``) requires it.
     worker_env = {
         "SASE_AGENT_NAME": agent_name,
+        "SASE_AGENT_TIMESTAMP": timestamp,
         "SASE_ARTIFACTS_DIR": str(artifacts),
         "SASE_AGENT_PROJECT_FILE": str(_sase_project_file(mixed)),
         "HOSTNAME": "athena",
@@ -123,6 +131,11 @@ def run_claim_driver(
         raise AssertionError(f"real Bob claim did not draft bead {bead_id}")
     agent_after_claim = mixed.bob().show_agent(bead_id)
 
+    # ``sase bead return`` evidence must be a commit SHA, a SASE reference, or
+    # an https URL: cite the fixture checkout's real HEAD commit.
+    evidence = mixed._run(
+        ["git", "rev-parse", "HEAD"], cwd=mixed.sase_root
+    ).stdout.strip()
     returned = mixed.cli(
         "bead",
         "return",
@@ -134,7 +147,7 @@ def run_claim_driver(
         "-v",
         "Run the real claim and Review test",
         "-e",
-        "claim-e2e-proof",
+        evidence,
         cwd=mixed.sase_root,
     )
     if returned.returncode != 0:
@@ -222,6 +235,7 @@ def run_claim_driver(
             "assignee": bead_after_claim.assignee,
         },
         "agent_after_claim": {"state": agent_after_claim.state},
+        "return_evidence": evidence,
         "return": {
             "outcome": stored.return_record.outcome,
             "summary": stored.return_record.summary,

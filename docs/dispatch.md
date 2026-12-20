@@ -115,14 +115,20 @@ reads it fail-closed and never stores its text in the ledger.
    override, routing falls back to the normal scan route.
 4. **Pass 2 (`include_macros=True`, effective project).** Refuses syntax errors,
    unresolved controls, competing workers/swarms, forbidden directives
-   (`%id`, `%clan`, `%repeat`), and unmet mode prerequisites (plan/research
-   needs `modes`, `enforcement`, and the ready SASE capabilities).
+   (`%id`, `%clan`, `%repeat`), and unmet mode prerequisites. Planning and
+   research are checked independently: research delivery needs
+   `modes.research`, `enforcement`, research lookup, and the `#research_swarm`
+   macro; planning needs `modes.plan`, `enforcement`, and delegated parent
+   close. A planning swarm (`#research_swarm(plan=true)`) needs both sets, so
+   disabling plan mode refuses it even while research mode stays enabled.
 
-**Derived execution metadata.** `effective_mode` is `research` for a pure
-research dispatch, `plan` when planning is requested, else `direct`. `size` is
-`large` for plan, `medium` otherwise. `output_stores` always contains `beads`
-and `agents`, plus `research` for research dispatches, `plans` when planning,
-and `primary` unless purely research. Exposure is checked against those
+**Derived execution metadata.** `effective_mode` is `research` for a research
+dispatch (a planning swarm keeps research delivery), `plan` when a non-swarm
+block requests planning, else `direct`. `size` is `large` whenever the block
+requests planning (`#plan` or `#research_swarm(plan=true)`) and `medium`
+otherwise; legacy tags keep their mode-derived sizes. `output_stores` always
+contains `beads` and `agents`, plus `research` for research dispatches, `plans`
+when planning, and `primary` unless purely research. Exposure is checked against those
 derived stores (`VisibilityResolver.for_stores`): `unknown` if any store is
 unknown, `public` if any is public, `private` only when all are private. A
 `+project` override that moves a `private_sources` note to a public store
@@ -142,6 +148,20 @@ approved-grant admission re-reads the live vault line and the bead and requires
 sides when the request has none). Adding a block after reserve is drift
 (`changed`); nothing launches.
 
+**Recovery keeps the reservation.** A reserved block is the recipe of record.
+Before redo or claim recovery reuses a draft, adopts a recovered bead, or binds
+a pending generation, sase-bob re-analyzes the live block and compares it with
+the reservation: a present recipe must match the reserved revision and the exact
+hash of the bead's stored `sase_block` text, an absent recipe must stay absent
+on both sides, and the derived mode, size, linker, gate flag, destination, and
+exposure must all agree. A new redo captures the current recipe once at
+reservation and checks later passes against that capture. Any drift — an edited,
+removed, or added block, or a tampered bead text or digest — holds the request
+as `changed` with no duplicate bead and no budget debit; an interrupted claim
+returns a safe conflict instead of a raw error. Claim delivery uses the
+reserved linker flag for block requests (legacy claims keep the configured
+default), so a linker-disabled swarm never asks its lead for a linker report.
+
 **`command_substitution_policy = gate_confirm`.** A block with `$(...)` sets
 `requires_cmdsub_gate` and is never granted unattended — not even under
 `approved` authority. It receives its own individual confirmation gate titled
@@ -149,13 +169,23 @@ sides when the request has none). Adding a block after reserve is drift
 block needs manual review, and print both exact digests, plus a `preview:`
 resource with the raw block fenced inside. Batch gates never include such a
 request, and `approved` answers only gates whose members all require
-confirmation.
+confirmation. When the gate's recheck defers (for example, dispatch is paused),
+the request keeps that real reason and stays retryable instead of holding as
+`changed`; after any recovery it still needs its own individual gate.
 
 Real-binary coverage lives in `tests/e2e/test_real_sase_blocks.py` (mode
-`sase_blocks`): modifier/plan/research-swarm dispatch with exact beads and a
-real `compile_sase_block_task_prompt`, private-to-public refusal with privacy
-proofs, malformed blocks, `$(...)` gate confirmation, digest race holds, and
-dual-read fallbacks.
+`sase_blocks`): modifier, plan, research-swarm, and planning-swarm dispatch
+whose beads carry Bob's exact payload (structural dedent, framing newline
+removed, meaningful whitespace kept) with size and linker facts that survive
+binding and launch, scan and preview agreement, and a real dry-run
+`compile_sase_block_task_prompt` for every case; a private-to-public override
+whose private marker lives only in the recipe, scanned strictly across the
+public project's stores and the shared ledger, gates, logs, and notifications
+with the exact v2 Bob `sase_block.text` leaf as the only allowance and zero
+drafts on refusal and retick; unknown, disabled, and multi-project overrides;
+malformed blocks; `$(...)` gate confirmation with both digests; digest race
+holds; both legacy-tag conflicts and standalone dual-read fallbacks; and a
+planning swarm refused while plan mode is disabled.
 
 ## The tick
 

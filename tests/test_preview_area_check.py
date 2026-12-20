@@ -490,3 +490,333 @@ def test_preview_derived_plan_reports_block_and_gate(
     assert "$(...) gate" in body
     assert "$(echo hi)" not in body
     assert key not in body
+
+
+# --------------------------------------------------------------------------- #
+# sase_block preview: the authored recipe's own decision
+# --------------------------------------------------------------------------- #
+
+PREVIEW_KEY = "gh_bobs-org__bob-cli"
+PLANNING_SWARM = "#research_swarm(plan=true) Check docs\n"
+PLANNING_STORES = ["beads", "research", "agents", "plans", "primary"]
+READY_ALL = ModeCapabilities(
+    enforcement=EnforcementSupport(True, True),
+    plan=PlanSupport(True),
+    research=ResearchSupport(True, True),
+    research_swarm_macro=True,
+)
+
+
+def _store_rows(
+    *, public: tuple[str, ...] = (), unknown: tuple[str, ...] = ()
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for name in ("primary", "beads", "plans", "research", "agents"):
+        extra: dict[str, Any] = {}
+        if name not in unknown:
+            extra["visibility"] = "public" if name in public else "private"
+        rows.append(
+            repo_row(
+                "bob-cli",
+                PREVIEW_KEY,
+                name=name,
+                kind="primary" if name == "primary" else "sidecar",
+                **extra,
+            )
+        )
+    return rows
+
+
+def _swarm_analyzer(text: str = PLANNING_SWARM, *, plan: bool = True) -> Any:
+    from bob_sase.sase_api import (
+        FakeSaseBlockAnalyzer,
+        SaseBlockAnalysisFacts,
+        SaseBlockMacroFacts,
+        SaseBlockTaskDispatchFacts,
+    )
+
+    stores = tuple(PLANNING_STORES) if plan else ("beads", "research", "agents")
+    macro = SaseBlockMacroFacts(
+        name="#research_swarm",
+        is_dispatch=True,
+        plan_requested=plan,
+        linker_requested=False,
+        resolved_name="#research_swarm",
+        task_dispatch=SaseBlockTaskDispatchFacts(
+            delivery_kind="research",
+            output_stores=("beads", "research", "agents"),
+        ),
+    )
+    return FakeSaseBlockAnalyzer(
+        discovery={text: SaseBlockAnalysisFacts()},
+        results={
+            text: SaseBlockAnalysisFacts(
+                macros=(macro,),
+                plan_requested=plan,
+                linker_requested=False,
+                output_stores=stores,
+            )
+        },
+    )
+
+
+def _plan_analyzer(text: str) -> Any:
+    from bob_sase.sase_api import (
+        FakeSaseBlockAnalyzer,
+        SaseBlockAnalysisFacts,
+        SaseBlockMacroFacts,
+    )
+
+    return FakeSaseBlockAnalyzer(
+        discovery={text: SaseBlockAnalysisFacts()},
+        results={
+            text: SaseBlockAnalysisFacts(
+                macros=(SaseBlockMacroFacts(name="#plan", is_planning_marker=True),),
+                plan_requested=True,
+                output_stores=("beads", "plans", "agents", "primary"),
+            )
+        },
+    )
+
+
+def _block_preview(
+    use_config: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    analyzer: Any,
+    *,
+    block: dict[str, Any] | None = None,
+    capabilities: ModeCapabilities = READY_ALL,
+    public: tuple[str, ...] = (),
+    unknown: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    import bob_sase.config as config_module
+    import bob_sase.enforcement as enforcement
+    from bob_sase.sase_client import SaseProject, SaseRepo
+    from bob_sase.visibility import VisibilityResolver
+
+    projects = [SaseProject.from_json(project_row(PREVIEW_KEY, "bob-cli"), "p[0]")]
+    resolver = VisibilityResolver(
+        [
+            SaseRepo.from_json(row, f"r[{i}]")
+            for i, row in enumerate(_store_rows(public=public, unknown=unknown))
+        ],
+        # Never ask a real `gh`: an undeclared store must stay unknown.
+        gh_bin="bob-sase-test-no-gh",
+    )
+    use_config(
+        block
+        or {
+            "dispatch_ok": ["bob-cli"],
+            "enforcement": {"enabled": True},
+            "modes": {"plan": True, "research": True},
+        }
+    )
+    monkeypatch.setattr(
+        enforcement, "detect_mode_capabilities", lambda **_kwargs: capabilities
+    )
+    report: dict[str, Any] = commands._preview_request(
+        _block_request(text),
+        projects,
+        resolver,
+        config_module.load_config(),
+        analyzer=analyzer,
+    )
+    return report
+
+
+def _preview_text(report: dict[str, Any]) -> str:
+    import io
+
+    out = io.StringIO()
+    commands._print_preview(report, out)
+    return out.getvalue()
+
+
+def test_preview_planning_swarm_uses_derived_size_and_stores(
+    use_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = _block_preview(use_config, monkeypatch, PLANNING_SWARM, _swarm_analyzer())
+    block = report["sase_block"]
+    assert block["mode"] == "research"
+    assert block["size"] == "large"
+    assert block["output_stores"] == PLANNING_STORES
+    research = report["modes"]["research"]
+    assert research["allowed"] is True
+    assert research["size"] == "large"
+    assert research["visibility"] == "private"
+    # Rows other than the block's own decision keep their legacy sizes.
+    assert report["modes"]["direct"]["size"] == "medium"
+    assert report["modes"]["plan"]["size"] == "large"
+    body = _preview_text(report)
+    assert "sase block · research · large" in body
+    assert "stores beads,research,agents,plans,primary" in body
+    assert "· ✓ allowed" in body
+    assert "Check docs" not in body
+    assert PREVIEW_KEY not in body
+
+
+def test_preview_planning_swarm_refuses_when_plan_mode_is_disabled(
+    use_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = _block_preview(
+        use_config,
+        monkeypatch,
+        PLANNING_SWARM,
+        _swarm_analyzer(),
+        block={
+            "dispatch_ok": ["bob-cli"],
+            "enforcement": {"enabled": True},
+            "modes": {"plan": False, "research": True},
+        },
+    )
+    block = report["sase_block"]
+    assert block["mode"] == "research"
+    assert block["size"] == "large"
+    assert block["output_stores"] == PLANNING_STORES
+    research = report["modes"]["research"]
+    assert research["allowed"] is False
+    assert research["refusal"]["code"] == "later_epic"
+    assert research["size"] == "large"
+    body = _preview_text(report)
+    block_line = next(line for line in body.splitlines() if "sase block" in line)
+    assert block_line.startswith("  sase block · research · large")
+    assert block_line.endswith("· ✗ refused · #agent_plan is supported in a later epic")
+
+
+def test_preview_non_planning_swarm_ignores_disabled_plan_mode(
+    use_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = _block_preview(
+        use_config,
+        monkeypatch,
+        PLANNING_SWARM,
+        _swarm_analyzer(plan=False),
+        block={
+            "dispatch_ok": ["bob-cli"],
+            "enforcement": {"enabled": True},
+            "modes": {"plan": False, "research": True},
+        },
+    )
+    assert report["sase_block"]["size"] == "medium"
+    assert report["sase_block"]["output_stores"] == ["beads", "research", "agents"]
+    assert report["modes"]["research"]["allowed"] is True
+    assert report["modes"]["research"]["size"] == "medium"
+
+
+def test_preview_disabled_plan_block_never_reads_as_plain_agent(
+    use_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = "#plan Draft it\n"
+    report = _block_preview(
+        use_config,
+        monkeypatch,
+        text,
+        _plan_analyzer(text),
+        block={"dispatch_ok": ["bob-cli"]},
+    )
+    block = report["sase_block"]
+    assert block["present"] is True
+    assert block["mode"] == "plan"
+    assert block["size"] == "large"
+    plan = report["modes"]["plan"]
+    assert plan["allowed"] is False
+    assert plan["refusal"]["code"] == "later_epic"
+    body = _preview_text(report)
+    block_line = next(line for line in body.splitlines() if "sase block" in line)
+    assert "✗ refused" in block_line
+    assert "Draft it" not in body
+
+
+def test_preview_planning_swarm_without_delegated_close_refuses(
+    use_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = _block_preview(
+        use_config,
+        monkeypatch,
+        PLANNING_SWARM,
+        _swarm_analyzer(),
+        capabilities=ModeCapabilities(
+            enforcement=EnforcementSupport(True, True),
+            plan=PlanSupport(False),
+            research=ResearchSupport(True, True),
+            research_swarm_macro=True,
+        ),
+    )
+    research = report["modes"]["research"]
+    assert research["allowed"] is False
+    assert research["refusal"]["code"] == "delegated_close_unavailable"
+    assert report["sase_block"]["mode"] == "research"
+
+
+@pytest.mark.parametrize(
+    ("public", "unknown", "code"),
+    [
+        (("plans",), (), "public_store"),
+        (("primary",), (), "public_store"),
+        ((), ("plans",), "store_unknown"),
+        ((), ("primary",), "store_unknown"),
+    ],
+)
+def test_preview_planning_swarm_checks_every_derived_store(
+    use_config,
+    monkeypatch: pytest.MonkeyPatch,
+    public: tuple[str, ...],
+    unknown: tuple[str, ...],
+    code: str,
+) -> None:
+    planning = _block_preview(
+        use_config,
+        monkeypatch,
+        PLANNING_SWARM,
+        _swarm_analyzer(),
+        public=public,
+        unknown=unknown,
+    )
+    research = planning["modes"]["research"]
+    assert research["allowed"] is False
+    assert research["refusal"]["code"] == code
+    assert planning["visibility"] == ("public" if public else "unknown")
+    assert PREVIEW_KEY not in _preview_text(planning)
+    # Without planning, the swarm never writes plans or primary.
+    plain = _block_preview(
+        use_config,
+        monkeypatch,
+        PLANNING_SWARM,
+        _swarm_analyzer(plan=False),
+        public=public,
+        unknown=unknown,
+    )
+    assert plain["modes"]["research"]["allowed"] is True
+    assert plain["visibility"] == "private"
+
+
+def test_preview_block_refused_before_derivation_marks_every_row(
+    use_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bob_sase.sase_api import (
+        FakeSaseBlockAnalyzer,
+        SaseBlockAnalysisDiagnostic,
+        SaseBlockAnalysisFacts,
+    )
+
+    text = "#research_swarm\n#research_swarm\n"
+    analyzer = FakeSaseBlockAnalyzer(
+        discovery={text: SaseBlockAnalysisFacts()},
+        results={
+            text: SaseBlockAnalysisFacts(
+                diagnostics=(
+                    SaseBlockAnalysisDiagnostic(
+                        code="unknown_macro", severity="error", line=0, message="x"
+                    ),
+                )
+            )
+        },
+    )
+    report = _block_preview(use_config, monkeypatch, text, analyzer)
+    assert report["sase_block"]["mode"] is None
+    assert all(not row["allowed"] for row in report["modes"].values())
+    body = _preview_text(report)
+    block_line = next(line for line in body.splitlines() if "sase block" in line)
+    assert block_line.startswith("  sase block · ✗ refused · unknown_macro")
+    assert "None" not in block_line

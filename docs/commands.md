@@ -124,6 +124,11 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
    Both paths confirm uploaded bytes before attaching. No claim publish gate is needed
    for mirror attachments. A sase without the generalized agent import entrypoint
    refuses `attachment_capability`.
+   Resuming an interrupted claim whose task `sase` block (or its derived mode, size,
+   linker, `$(...)` gate flag, or destination) no longer matches the reservation, or
+   whose recovered bead's stored block drifted, returns `status: "conflict"` with
+   reason `reservation_changed` and creates or binds nothing; restoring the reserved
+   block lets the same generation attach.
 4. **`--dry-run`:** read-only preview that never calls `bob agents anchor`, acquires no
    ledger writer lock, and writes nothing.
 
@@ -278,9 +283,11 @@ routed task, and [docs/dispatch.md](dispatch.md#routing-and-exposure) explains e
 at scan time — it dispatches with a `requires_cmdsub_gate` indicator and a
 confirmation gate later.
 
-**Size** is `large` for plan (legacy `#agent_plan` or a block requesting it) and
-`medium` otherwise. **Mode** for a block task is the derived
-`direct | plan | research`, not the literal tag.
+**Size** is `large` for plan (legacy `#agent_plan`, or any block requesting
+planning, including a planning swarm `#research_swarm(plan=true)`) and `medium`
+otherwise. **Mode** for a block task is the derived `direct | plan | research`, not
+the literal tag; a planning swarm stays `research` and needs both plan and research
+modes.
 
 **JSON:** `dry_run: true`, `counts` (`tagged`, `launchable`, `refused`), `warnings[]`
 (config problems and bob's warnings), and `tasks[]`. Each task has `locator`,
@@ -309,7 +316,12 @@ mode's `visibility`, `visibility_glyph`, and `destination_label`, plus `modes.di
 `size`, effective output-store visibility, and the first `refusal` or `null`. For a
 task with a `sase_block`, preview reports the block's derived mode/size/stores, the
 `sase_block_digest`, and the `requires_cmdsub_gate` indicator instead of the literal
-tag mode — without exposing project keys or raw block text. Project
+tag mode — without exposing project keys or raw block text. Preview reaches the same
+decision dispatch would: a block that refuses (an invalid block, a bad `+project`
+override, or an unmet plan or research prerequisite such as a planning swarm with
+plan mode disabled) shows that refusal and is never marked allowed, and an allowed
+block's visibility uses its derived output stores. A task without a block keeps the
+per-mode preview. Project
 labels use display names; project keys are omitted. A failure returns a generic
 `preview_unavailable` error so subprocess diagnostics cannot echo task text.
 

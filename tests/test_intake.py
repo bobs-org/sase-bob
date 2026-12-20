@@ -1023,3 +1023,136 @@ def test_present_block_probes_plan_and_research_without_legacy_tags(
     h.settle()
     assert calls
     assert calls[-1] == {"plan_enabled": True, "research_enabled": True}
+
+
+# --------------------------------------------------------------------------- #
+# Planning swarms: scan, intake, and the reservation agree
+# --------------------------------------------------------------------------- #
+
+PLANNING_SWARM = "#research_swarm(plan=true) Check docs\n"
+PLANNING_STORES = ("beads", "research", "agents", "plans", "primary")
+
+
+def _planning_swarm_analyzer() -> Any:
+    from bob_sase.sase_api import (
+        FakeSaseBlockAnalyzer,
+        SaseBlockAnalysisFacts,
+        SaseBlockMacroFacts,
+        SaseBlockTaskDispatchFacts,
+    )
+
+    macro = SaseBlockMacroFacts(
+        name="#research_swarm",
+        is_dispatch=True,
+        plan_requested=True,
+        linker_requested=False,
+        resolved_name="#research_swarm",
+        task_dispatch=SaseBlockTaskDispatchFacts(
+            delivery_kind="research",
+            output_stores=("beads", "research", "agents"),
+        ),
+    )
+    return FakeSaseBlockAnalyzer(
+        discovery={PLANNING_SWARM: SaseBlockAnalysisFacts()},
+        results={
+            PLANNING_SWARM: SaseBlockAnalysisFacts(
+                macros=(macro,),
+                plan_requested=True,
+                linker_requested=False,
+                output_stores=PLANNING_STORES,
+            )
+        },
+    )
+
+
+def _planning_capabilities(
+    monkeypatch: pytest.MonkeyPatch, *, delegated_close: bool = True
+) -> None:
+    import bob_sase.enforcement as enforcement
+    from bob_sase.enforcement import ResearchSupport
+
+    monkeypatch.setattr(
+        enforcement,
+        "detect_mode_capabilities",
+        lambda **_kwargs: ModeCapabilities(
+            EnforcementSupport(True, True),
+            PlanSupport(delegated_close),
+            ResearchSupport(True, True),
+            True,
+        ),
+    )
+
+
+def test_planning_swarm_reserves_large_research_matching_scan(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bob_sase.models import sase_block_digest
+    from bob_sase.scan import scan
+
+    h.analyzer = _planning_swarm_analyzer()
+    h.block["enforcement"] = {"enabled": True}
+    h.block["modes"] = {"plan": True, "research": True}
+    _planning_capabilities(monkeypatch)
+    h.start()
+    (task,) = h.vault.add(
+        "bob.md", tagged("Swarm", sase_block=present_block(PLANNING_SWARM))
+    )
+    line = h.vault.request_for_task(h.vault.locator("bob.md", task))
+    (item,) = scan(
+        [line],
+        projects=h.directory.projects(),
+        config=h.config,
+        visibility=h.directory.visibility,
+        analyzer=h.analyzer,
+    ).items
+    report = h.settle()
+    assert report.as_counts()["reserved"] == 1
+    (request,) = h.ledger.requests()
+    assert item.launchable is True
+    assert (item.effective_mode, item.size) == ("research", "large")
+    assert item.output_stores == PLANNING_STORES
+    assert request.mode == item.effective_mode
+    assert request.bead_size == item.size
+    assert request.effective_size == "large"
+    assert request.sase_block_digest == item.sase_block_digest
+    assert request.sase_block_digest == sase_block_digest(PLANNING_SWARM)
+    assert request.research_linker is False
+
+
+def test_planning_swarm_with_plan_mode_disabled_writes_a_row(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h.analyzer = _planning_swarm_analyzer()
+    h.block["enforcement"] = {"enabled": True}
+    h.block["modes"] = {"plan": False, "research": True}
+    _planning_capabilities(monkeypatch)
+    h.start()
+    (task,) = h.vault.add(
+        "bob.md", tagged("Swarm", sase_block=present_block(PLANNING_SWARM))
+    )
+    report = h.settle()
+    assert report.as_counts()["rows_written"] == 1
+    assert task.row is not None and "later epic" in task.row
+    # A block task already uses the plain tag: the fix names the block step.
+    assert "plain agent tag" not in task.row
+    assert "drop the plan or research step from the sase block" in task.row
+    assert "Check docs" not in task.row
+    assert h.ledger.requests() == ()
+
+
+def test_planning_swarm_without_delegated_close_defers(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h.analyzer = _planning_swarm_analyzer()
+    h.block["enforcement"] = {"enabled": True}
+    h.block["modes"] = {"plan": True, "research": True}
+    _planning_capabilities(monkeypatch, delegated_close=False)
+    h.start()
+    (task,) = h.vault.add(
+        "bob.md", tagged("Swarm", sase_block=present_block(PLANNING_SWARM))
+    )
+    report = h.settle()
+    assert report.as_counts()["deferred"] == 1
+    assert task.row is None
+    assert calls_of(h.vault, "anchor") == []
+    assert h.ledger.requests() == ()

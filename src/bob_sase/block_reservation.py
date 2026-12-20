@@ -1,0 +1,126 @@
+"""Keep a reserved ``sase`` recipe intact across recovery, binding, and launch.
+
+A reservation pins one generation's exact ``sase`` block digest (or the
+block's absence), its derived mode, bead size, research linker, ``$(...)``
+gate flag, destination, and exposure. Every later step that reuses a draft,
+adopts a recovered bead, binds a pending generation, or launches compares the
+live task and the stored bead against that reservation through these shared
+checks, so drift holds as ``changed`` instead of raising or silently shipping
+a different recipe.
+
+These checks only hash block text; nothing here returns, logs, or quotes it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Final
+
+from bob_sase.intake import CHANGED
+from bob_sase.models import AgentRequest, sase_block_digest
+
+if TYPE_CHECKING:
+    from bob_sase.ledger import Request
+    from bob_sase.sase_api import BeadRecord
+    from bob_sase.scan import ScanItem
+
+#: Hold reasons for a live re-check that no longer qualifies the reservation.
+NOT_DISPATCHABLE: Final = "destination not dispatchable"
+DESTINATION_CHANGED: Final = "destination changed"
+VISIBILITY_CHANGED: Final = "visibility changed"
+
+
+def recheck_mode(request: Request) -> str | None:
+    """The ``mode`` a live re-classification of ``request`` should pin.
+
+    A legacy request keeps its reserved mode, since its claim consumed the
+    tag. A reserved recipe re-derives everything from the live task, exactly
+    as intake classified it, so an edited or removed block cannot inherit the
+    reserved mode.
+    """
+    return None if request.sase_block_digest is not None else request.mode
+
+
+def live_block_matches(request: Request, line: AgentRequest) -> bool:
+    """The live task carries exactly the reserved recipe (or none, as reserved)."""
+    block = line.sase_block
+    digest = request.sase_block_digest
+    if digest is None:
+        return block.is_absent
+    return (
+        block.is_present
+        and isinstance(block.text, str)
+        and block.revision == digest
+        and sase_block_digest(block.text) == digest
+    )
+
+
+def stored_block_matches(request: Request, fields: Mapping[str, Any]) -> bool:
+    """A bead's stored block and digest are exactly the reserved recipe.
+
+    A legacy reservation's bead must carry neither field.
+    """
+    digest = request.sase_block_digest
+    if digest is None:
+        return "sase_block" not in fields and "sase_block_digest" not in fields
+    text = fields.get("sase_block")
+    return (
+        fields.get("sase_block_digest") == digest
+        and isinstance(text, str)
+        and sase_block_digest(text) == digest
+    )
+
+
+def bead_recipe_matches(request: Request, bead: BeadRecord) -> bool:
+    """The stored bead still carries the reserved recipe and its derived facts.
+
+    For a reserved block this also checks the stored size and research linker
+    the recipe derived. Legacy beads keep their mode-derived facts unchecked.
+    """
+    if not stored_block_matches(request, bead.fields):
+        return False
+    if request.sase_block_digest is None:
+        return True
+    if bead.size and bead.size != request.effective_size:
+        return False
+    linker = bead.fields.get("research_linker") == "true"
+    return linker == (request.mode == "research" and request.research_linker)
+
+
+def reservation_drift(request: Request, item: ScanItem) -> str | None:
+    """Why the live classification ``item`` no longer matches ``request``.
+
+    ``None`` means the live task still qualifies for exactly the reserved
+    recipe, destination, and exposure. A changed recipe (edited, removed, or
+    added block, or any derived fact) is ``changed``; a route or exposure
+    change keeps its specific reason.
+    """
+    if not live_block_matches(request, item.request):
+        return CHANGED
+    if item.refusals or item.route is None or item.store is None:
+        return NOT_DISPATCHABLE
+    if item.route.project.key != request.destination.key:
+        return DESTINATION_CHANGED
+    if item.store.visibility != request.visibility:
+        return VISIBILITY_CHANGED
+    if (
+        item.sase_block_digest != request.sase_block_digest
+        or item.effective_mode != request.mode
+        or item.size != request.effective_size
+        or item.requires_cmdsub_gate != request.requires_cmdsub_gate
+        or item.research_linker != request.research_linker
+    ):
+        return CHANGED
+    return None
+
+
+__all__ = [
+    "DESTINATION_CHANGED",
+    "NOT_DISPATCHABLE",
+    "VISIBILITY_CHANGED",
+    "bead_recipe_matches",
+    "live_block_matches",
+    "recheck_mode",
+    "reservation_drift",
+    "stored_block_matches",
+]

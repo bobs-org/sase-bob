@@ -14,8 +14,14 @@ from bob_sase.harvest import run_harvest
 from bob_sase.intake import run_intake
 from bob_sase.launch_gate import run_gates
 from bob_sase.ledger import Ledger, LedgerState, Request
+from bob_sase.models import sase_block_digest
 from bob_sase.reactions import run_reactions
-from bob_sase.sase_api import FakeAdmission, SaseApiError
+from bob_sase.sase_api import (
+    FakeAdmission,
+    FakeSaseBlockAnalyzer,
+    SaseApiError,
+    SaseBlockAnalysisFacts,
+)
 from bob_sase.sase_client import SaseProject
 from bob_sase.store import MemoryUploader
 from bob_sase.visibility import StoreVisibility
@@ -23,7 +29,7 @@ from fakes.fake_agents import FakeAgents, FakeNotifier
 from fakes.fake_beads import FakeBeads
 from fakes.fake_gates import FakeGates, FakeLauncher
 from fakes.fake_host_completion import FakeHostCompletion
-from fakes.fake_vault import FakeVault, tagged
+from fakes.fake_vault import FakeVault, present_block, tagged
 from fakes.sase_data import PROJECTS
 
 S = LedgerState
@@ -68,6 +74,7 @@ class Harness:
         self.host_completion = FakeHostCompletion()
         self.admission = FakeAdmission()
         self.directory = Directory()
+        self.analyzer: Any | None = None
         self.block: dict[str, Any] = {
             "dispatch_ok": ["bob-cli", "sase"],
             "dispatch": {"enabled": True, "settle_seconds": 60},
@@ -85,6 +92,7 @@ class Harness:
             bob=self.vault,
             directory=self.directory,
             config=self.config,
+            analyzer=self.analyzer,
         )
 
     def draft_and_claim(self) -> None:
@@ -95,6 +103,7 @@ class Harness:
             "config": self.config,
             "beads": self.beads,
             "image_uploader": self.image_uploader,
+            "analyzer": self.analyzer,
         }
         run_draft(**kw)
         run_claim(**kw)
@@ -120,6 +129,7 @@ class Harness:
             agents=self.agents,
             admission=self.admission,
             image_uploader=self.image_uploader,
+            analyzer=self.analyzer,
         )
 
     def tick(self) -> None:
@@ -1180,3 +1190,157 @@ def test_redo_holds_the_new_generation_until_the_mirror_is_complete(h: Harness) 
     task.mirror = None
     assert h.react()["redo_claimed"] == 1
     assert len(h.beads.all()) == 2
+
+
+# --------------------------------------------------------------------------- #
+# Redo keeps its reserved sase recipe intact
+# --------------------------------------------------------------------------- #
+
+ONE = "echo one\n"
+TWO = "echo two\n"
+
+
+def _block_redo(h: Harness, change_id: str, *, block: str | None) -> Request:
+    """A reviewed generation whose redo will capture ``block`` (or none)."""
+    h.analyzer = FakeSaseBlockAnalyzer(default=SaseBlockAnalysisFacts())
+    prior = _prepare_redo(h, change_id)
+    _path, task = h.vault.resolve(prior.anchor)
+    task.sase_block = None if block is None else present_block(block)
+    return prior
+
+
+def _set_block(h: Harness, prior: Request, block: str | None) -> None:
+    _path, task = h.vault.resolve(prior.anchor)
+    task.sase_block = None if block is None else present_block(block)
+
+
+def _beads_for(h: Harness, made: Request) -> list[Any]:
+    return [bead for bead in h.beads.all() if bead.external_ref == made.external_ref]
+
+
+def _claimed_by(h: Harness, made: Request) -> bool:
+    return any(
+        claim.get("request") == made.request_id for claim in h.vault.claims.values()
+    )
+
+
+@pytest.mark.parametrize(
+    ("reserved", "drifted"),
+    [(ONE, TWO), (ONE, None), (None, TWO)],
+    ids=["edit", "remove", "add"],
+)
+def test_redo_holds_when_the_live_recipe_drifts_after_reservation(
+    h: Harness, reserved: str | None, drifted: str | None
+) -> None:
+    prior = _block_redo(h, "change-drift", block=reserved)
+    h.beads.fail_next = True
+    first = h.react()
+    assert first["redo_reserved"] == 1
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.state is S.RESERVED
+    assert made.sase_block_digest == (
+        None if reserved is None else sase_block_digest(reserved)
+    )
+    budget = h.ledger.budget_used(made.budget_day)
+    payloads = len(h.beads.payloads)
+
+    _set_block(h, prior, drifted)
+    for _ in range(2):
+        h.react()
+        made = h.ledger.current_request(prior.anchor)
+        assert made is not None and made.state is S.HELD
+        assert made.reason == "changed"
+        assert made.bead_id is None
+        assert len(h.beads.payloads) == payloads
+        assert _beads_for(h, made) == []
+        assert not _claimed_by(h, made)
+        assert h.ledger.budget_used(made.budget_day) == budget
+        assert h.ledger.current_request(prior.anchor).generation == 2
+
+    # Restoring the reserved recipe resumes the same generation once.
+    _set_block(h, prior, reserved)
+    resumed = h.react()
+    made = h.ledger.current_request(prior.anchor)
+    assert resumed["redo_claimed"] == 1
+    assert made is not None and made.state is S.CLAIMED and made.generation == 2
+    assert h.ledger.budget_used(made.budget_day) == budget
+    (bead,) = _beads_for(h, made)
+    if reserved is None:
+        assert "sase_block" not in bead.fields
+    else:
+        assert bead.fields["sase_block"] == reserved
+        assert bead.fields["sase_block_digest"] == sase_block_digest(reserved)
+
+
+def test_redo_with_an_unchanged_recipe_recovers_after_a_failed_draft(
+    h: Harness,
+) -> None:
+    prior = _block_redo(h, "change-steady", block=ONE)
+    h.beads.fail_next = True
+    h.react()
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.state is S.RESERVED
+    budget = h.ledger.budget_used(made.budget_day)
+
+    counts = h.react()
+
+    made = h.ledger.current_request(prior.anchor)
+    assert counts["redo_claimed"] == 1
+    assert made is not None and made.state is S.CLAIMED
+    assert made.sase_block_digest == sase_block_digest(ONE)
+    assert h.ledger.budget_used(made.budget_day) == budget
+    (bead,) = _beads_for(h, made)
+    assert bead.fields["sase_block"] == ONE
+    assert bead.derives_from == prior.bead_id
+
+
+@pytest.mark.parametrize("field", ["text", "digest", "none"])
+def test_redo_recovered_bead_must_carry_the_reserved_recipe(
+    h: Harness, field: str
+) -> None:
+    prior = _block_redo(h, f"change-crash-{field}", block=ONE)
+    h.beads.crash_after_create = True
+    h.react()
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.state is S.RESERVED
+    budget = h.ledger.budget_used(made.budget_day)
+    (stored,) = _beads_for(h, made)
+    if field == "text":
+        stored.fields["sase_block"] = "echo tampered\n"
+    elif field == "digest":
+        stored.fields["sase_block_digest"] = "sha256:" + "0" * 64
+
+    counts = h.react()
+
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None
+    assert len(_beads_for(h, made)) == 1
+    assert h.ledger.budget_used(made.budget_day) == budget
+    if field == "none":
+        # An untouched recovered bead is adopted once and bound.
+        assert counts["redo_claimed"] == 1
+        assert made.state is S.CLAIMED and made.bead_id == stored.id
+        return
+    assert made.state is S.HELD and made.reason == "changed"
+    assert made.bead_id is None
+    assert not _claimed_by(h, made)
+
+
+def test_redo_never_binds_a_drafted_bead_whose_recipe_was_tampered(
+    h: Harness,
+) -> None:
+    prior = _block_redo(h, "change-drafted", block=ONE)
+    h.vault.fail_next["claim"] = "lock_busy"
+    h.react()
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.state is S.DRAFTED
+    assert made.bead_id is not None
+    h.beads.get(made.bead_id).fields["sase_block"] = "echo tampered\n"
+
+    h.react()
+
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.state is S.HELD
+    assert made.reason == "changed"
+    assert not _claimed_by(h, made)
+    assert len(_beads_for(h, made)) == 1

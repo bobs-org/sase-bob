@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from bob_sase import fanout
+from bob_sase.block_reservation import bead_recipe_matches, live_block_matches
 from bob_sase.bob_client import BobClient
 from bob_sase.config import BobSaseConfig, load_config
 from bob_sase.draft import (
@@ -86,7 +87,7 @@ from bob_sase.sase_api import (
     bind_turn_bead,
 )
 from bob_sase.scan import Route, qualify_exposure
-from bob_sase.task_types import BOB_MODES, BOB_TASK_TYPE
+from bob_sase.task_types import BOB_MODES, BOB_TASK_TYPE, mode_size
 from bob_sase.tick import default_directory
 from bob_sase.visibility import StoreVisibility, resolve_store_visibility
 
@@ -1075,6 +1076,11 @@ def _attach_with_lock(
         )
         if isinstance(anchored, ClaimResult):
             return anchored
+        drift = _reservation_conflict(
+            req=req, line=anchored.claim_line, target=target, caller=caller
+        )
+        if drift is not None:
+            return drift
         supersedes_stem = _prior_bead_for_generation(ledger, req)
         return _drive_attach_pipeline(
             ledger=ledger,
@@ -1138,6 +1144,11 @@ def _attach_with_lock(
                     directory=directory,
                     beads=beads,
                 )
+            drift = _reservation_conflict(
+                req=req, line=anchored.claim_line, target=target, caller=caller
+            )
+            if drift is not None:
+                return drift
             return _drive_attach_pipeline(
                 ledger=ledger,
                 req=req,
@@ -1409,6 +1420,9 @@ def _draft_or_recover_claim_bead(
             lead_agent=caller.lead_agent,
         )
 
+    def _recipe_conflict() -> ClaimResult:
+        return _reservation_changed(req=req, target=target, caller=caller)
+
     def _matches_generation(record: BeadRecord) -> bool:
         if (
             record.task_type != BOB_TASK_TYPE
@@ -1466,6 +1480,8 @@ def _draft_or_recover_claim_bead(
                     lead_agent=caller.lead_agent,
                 )
             adopted = matches[0]
+            if not bead_recipe_matches(req, adopted):
+                return _recipe_conflict()
             if not recovered_draft_matches(draft, adopted):
                 return _refuse(
                     "manifest_mismatch",
@@ -1485,6 +1501,8 @@ def _draft_or_recover_claim_bead(
         bead_id = _drafted_bead_id(req, found)
         if found.matches:
             match = next((item for item in found.matches if item.id == bead_id), None)
+            if match is not None and not bead_recipe_matches(req, match):
+                return _recipe_conflict()
             if match is None or not recovered_draft_matches(draft, match):
                 return _refuse(
                     "manifest_mismatch",
@@ -1521,11 +1539,8 @@ def _drive_attach_pipeline(
     prepared_mirror: tuple[TaskProjection, PreparedMirror, Uploader] | None = None,
 ) -> ClaimResult:
     enforced = config.enforcement.enabled
-    use_linker = req.mode == "research" and (
-        req.research_linker
-        if req.sase_block_digest is not None
-        else config.research.linker
-    )
+    use_linker = req.mode == "research" and _reserved_linker(req, config)
+    resumed_drafted = req.state is S.DRAFTED
 
     if req.state is S.RESERVED:
         mirror = prepared_mirror
@@ -1546,14 +1561,18 @@ def _drive_attach_pipeline(
                 return checked_mirror
             mirror = checked_mirror
         projection, prepared, uploader = mirror
-        base_draft = bead_draft(
-            req,
-            claim_line,
-            enforced=enforced,
-            research_linker=use_linker,
-            derives_from=supersedes_stem,
-            projection=projection,
-        )
+        try:
+            base_draft = bead_draft(
+                req,
+                claim_line,
+                enforced=enforced,
+                research_linker=use_linker,
+                derives_from=supersedes_stem,
+                projection=projection,
+            )
+        except ValueError:
+            # The live recipe left the reservation: a safe conflict, no draft.
+            return _reservation_changed(req=req, target=target, caller=caller)
         draft = replace(
             base_draft,
             initial_note=prepared.draft.initial_note,
@@ -1584,6 +1603,12 @@ def _drive_attach_pipeline(
     if req.state is S.DRAFTED:
         assert req.bead_id is not None
         bead_id = req.bead_id
+        if resumed_drafted:
+            # An interrupted claim binds only a bead that still carries
+            # exactly the reserved recipe.
+            stored = beads.bead(req.destination.key, bead_id)
+            if stored is None or not bead_recipe_matches(req, stored):
+                return _reservation_changed(req=req, target=target, caller=caller)
         beads.assign_in_progress(req.destination.key, bead_id, assignee=target.assignee)
         try:
             bob.claim(
@@ -1673,7 +1698,7 @@ def _drive_attach_pipeline(
             req.bead_id,
             mode=req.mode,
             enforced=req.enforced,
-            research_linker=config.research.linker,
+            research_linker=_reserved_linker(req, config),
             is_owner=target.caller_owns_bead,
             is_linker=caller.facts.agent == caller.linker_agent,
         ),
@@ -1749,12 +1774,81 @@ def _replay_launched(
             req.bead_id,
             mode=req.mode,
             enforced=req.enforced,
-            research_linker=config.research.linker,
+            research_linker=_reserved_linker(req, config),
             is_owner=target.caller_owns_bead,
             is_linker=caller.facts.agent == caller.linker_agent,
         ),
         locator=req.anchor,
     )
+
+
+#: Claim conflict when an interrupted generation's recipe drifted.
+RESERVATION_CHANGED: Final = "reservation_changed"
+
+
+def _reserved_linker(req: Request, config: BobSaseConfig) -> bool:
+    """The research linker this generation runs with.
+
+    A reserved recipe keeps the linker it requested; a legacy claim keeps the
+    configured default.
+    """
+    if req.sase_block_digest is not None:
+        return req.research_linker
+    return config.research.linker
+
+
+def _reservation_changed(
+    *, req: Request, target: _ResolvedTarget, caller: _CallerContext
+) -> ClaimResult:
+    return ClaimResult(
+        status="conflict",
+        reason=RESERVATION_CHANGED,
+        message=(
+            "the task's sase block or its derived launch facts changed after "
+            "this claim was reserved; restore the reserved block, or finish "
+            "this generation first"
+        ),
+        bead_id=req.bead_id,
+        request_id=req.request_id,
+        mode=req.mode,
+        project=target.route.project.name,
+        visibility=req.visibility,
+        worker_agent=target.worker_agent,
+        lead_agent=caller.lead_agent,
+    )
+
+
+def _reservation_conflict(
+    *,
+    req: Request,
+    line: AgentRequest,
+    target: _ResolvedTarget,
+    caller: _CallerContext,
+) -> ClaimResult | None:
+    """A safe conflict when resuming ``req`` would ship a different recipe.
+
+    The live block must be exactly the reserved one (or absent on both
+    sides) at the reserved destination. A reserved block also pins its
+    derived mode, size, research linker, and ``$(...)`` gate flag. A legacy
+    claim keeps its existing mode handling.
+    """
+    if (
+        not live_block_matches(req, line)
+        or target.sase_block_digest != req.sase_block_digest
+        or target.route.destination.key != req.destination.key
+    ):
+        return _reservation_changed(req=req, target=target, caller=caller)
+    if req.sase_block_digest is None:
+        return None
+    size = target.bead_size if target.bead_size is not None else mode_size(target.mode)
+    if (
+        target.mode != req.mode
+        or size != req.effective_size
+        or target.research_linker != req.research_linker
+        or target.requires_cmdsub_gate != req.requires_cmdsub_gate
+    ):
+        return _reservation_changed(req=req, target=target, caller=caller)
+    return None
 
 
 def _drafted_bead_id(req: Request, found: Any) -> str:

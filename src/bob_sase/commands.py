@@ -506,20 +506,25 @@ def _preview_request(
     analyzer: Any | None = None,
 ) -> dict[str, Any]:
     from bob_sase.enforcement import detect_mode_capabilities
-    from bob_sase.sase_block import analyze_request_sase_block
+    from bob_sase.sase_block import decide_sase_block
 
     capabilities = detect_mode_capabilities(
         plan_enabled=config.enforcement.enabled and config.modes.plan,
         research_enabled=config.enforcement.enabled and config.modes.research,
     )
-    block_route, resolved, block_refusals = analyze_request_sase_block(
+    decision = decide_sase_block(
         request,
         projects=projects,
         config=config,
         analyzer=analyzer,
         capabilities=capabilities,
     )
-    route = block_route
+    route = decision.route
+    block_refusals = list(decision.refusals)
+    # The authored block's own decision: what Pass 2 derived, even when a
+    # mode prerequisite refused it, so its row carries that refusal instead
+    # of the bare tag's row reading as allowed.
+    resolved = decision.facts
     derived = resolved.mode if resolved is not None else None
     derived_stores = tuple(resolved.output_stores) if resolved is not None else None
     route_refusal = block_refusals[0] if block_refusals and route is None else None
@@ -561,10 +566,15 @@ def _preview_request(
                     if r.code not in seen and r.code not in _MODE_PREREQUISITE_CODES
                 ]
             refusals.extend(extra)
+        size = (
+            resolved.size
+            if resolved is not None and mode == derived
+            else mode_size(mode)
+        )
         mode_rows[mode] = {
             "allowed": not refusals,
             "tag": f"#{request_tag_mode(mode)}",
-            "size": mode_size(mode),
+            "size": size,
             "visibility": visibility,
             "refusal": _safe_refusal(refusals[0]) if refusals else None,
         }
@@ -617,13 +627,27 @@ def _print_preview(report: Mapping[str, Any], out: TextIO) -> None:
         out.write(f"  via {route['via']} from {route['note']}\n")
     block = report.get("sase_block")
     if isinstance(block, Mapping) and block.get("present"):
-        stores = block.get("output_stores") or []
-        line = (
-            f"  sase block · {block.get('mode')} · {block.get('size')} · "
-            f"stores {','.join(str(store) for store in stores)}"
-        )
-        if block.get("requires_cmdsub_gate"):
-            line += " · $(...) gate"
+        block_mode = block.get("mode")
+        decided = report["modes"].get(block_mode) if block_mode else None
+        if decided is None:
+            # Refused before any mode was derived: every row carries why.
+            decided = report["modes"]["direct"]
+            line = "  sase block"
+        else:
+            stores = block.get("output_stores") or []
+            line = (
+                f"  sase block · {block_mode} · {block.get('size')} · "
+                f"stores {','.join(str(store) for store in stores)}"
+            )
+            if block.get("requires_cmdsub_gate"):
+                line += " · $(...) gate"
+        if decided["allowed"]:
+            line += " · ✓ allowed"
+        else:
+            line += " · ✗ refused"
+            refusal = decided["refusal"]
+            if refusal:
+                line += f" · {refusal['message']}"
         out.write(line + "\n")
     for mode in _PREVIEW_MODES:
         item = report["modes"][mode]

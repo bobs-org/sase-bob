@@ -7,19 +7,19 @@
       "agent_links": [],
       "block_id": "gkeep-images",
       "blocked_reason": null,
-      "digest": "234ada6d5833",
+      "digest": "91e46dd4eeec",
       "eligible": true,
       "flags": {
         "gmail": false,
         "prj_line": false,
         "recurring": false
       },
-      "intent_digest": "c0271fa42141",
+      "intent_digest": "060c5011acb9",
       "lane": "ready",
       "line": 10,
       "locator": "bob.md#^gkeep-images",
       "mode": "agent",
-      "note_revision": "d1230be6d9f7fa4f",
+      "note_revision": "2fed4d1040064781",
       "occurrence": 0,
       "parent_chain": [
         {
@@ -41,11 +41,11 @@
       ],
       "residence": "bob.md",
       "sase_block": {
+        "diagnostics": [],
+        "line": 15,
+        "revision": "sha256:bd8cc7588058b9b8f851a7fd473c4b390c03bdb51d94e991da80a78e9459de2e",
         "state": "present",
-        "text": "%m:@xlarge\n#plan\n",
-        "line": 11,
-        "revision": "sha256:224e990a74c6a4941efe10e31bbbf281e2771597c1d0254a9cf305dd284c61f2",
-        "diagnostics": []
+        "text": "%m:@xlarge\n#plan Render Keep images inline\n  keep the indented detail"
       },
       "snapshot": {
         "images": [
@@ -98,10 +98,10 @@
       },
       "intent_digest": "7365047d61db",
       "lane": "blocked",
-      "line": 16,
+      "line": 21,
       "locator": "bob.md#^bridge",
       "mode": "agent_plan",
-      "note_revision": "d1230be6d9f7fa4f",
+      "note_revision": "2fed4d1040064781",
       "occurrence": 0,
       "parent_chain": [
         {
@@ -123,11 +123,11 @@
       ],
       "residence": "bob.md",
       "sase_block": {
-        "state": "absent",
-        "text": null,
+        "diagnostics": [],
         "line": null,
         "revision": null,
-        "diagnostics": []
+        "state": "absent",
+        "text": null
       },
       "snapshot": {
         "images": [],
@@ -147,19 +147,19 @@
       ],
       "block_id": null,
       "blocked_reason": null,
-      "digest": "881d5038556f",
+      "digest": "ce1f61047cce",
       "eligible": true,
       "flags": {
         "gmail": true,
         "prj_line": false,
         "recurring": false
       },
-      "intent_digest": "cbffafe191b8",
+      "intent_digest": "cd30072de2dd",
       "lane": "ready",
-      "line": 17,
+      "line": 22,
       "locator": "bob.md@370b9c67",
       "mode": "agent",
-      "note_revision": "d1230be6d9f7fa4f",
+      "note_revision": "2fed4d1040064781",
       "occurrence": 0,
       "parent_chain": [
         {
@@ -181,22 +181,22 @@
       ],
       "residence": "bob.md",
       "sase_block": {
-        "state": "invalid",
-        "text": null,
-        "line": 14,
-        "revision": null,
         "diagnostics": [
           {
             "code": "duplicate_sase_block",
-            "line": 16,
+            "line": 28,
             "message": "Keep only one direct SASE block per task."
           },
           {
             "code": "unclosed_sase_block",
-            "line": 16,
+            "line": 28,
             "message": "Close the SASE block at its opening marker column."
           }
-        ]
+        ],
+        "line": 25,
+        "revision": null,
+        "state": "invalid",
+        "text": null
       },
       "snapshot": {
         "images": [],
@@ -234,10 +234,10 @@
       },
       "intent_digest": "8772bc4f06a0",
       "lane": "ready",
-      "line": 20,
+      "line": 30,
       "locator": "bob.md#^apps",
       "mode": "agent_research",
-      "note_revision": "d1230be6d9f7fa4f",
+      "note_revision": "2fed4d1040064781",
       "occurrence": 0,
       "parent_chain": [
         {
@@ -259,11 +259,11 @@
       ],
       "residence": "bob.md",
       "sase_block": {
-        "state": "absent",
-        "text": null,
+        "diagnostics": [],
         "line": null,
         "revision": null,
-        "diagnostics": []
+        "state": "absent",
+        "text": null
       },
       "snapshot": {
         "images": [],

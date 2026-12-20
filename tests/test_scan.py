@@ -1478,3 +1478,183 @@ def test_classify_dual_read_never_consults_the_analyzer() -> None:
     )
     assert "legacy_tag_with_sase_block" in [r.code for r in item.refusals]
     assert analyzer.calls == []
+
+
+# --------------------------------------------------------------------------- #
+# Planning swarms through the real SaseDirectory.visibility forwarding
+# --------------------------------------------------------------------------- #
+
+PLANNING_SWARM = "#research_swarm(plan=true) Check docs\n"
+PLANNING_STORES = ("beads", "research", "agents", "plans", "primary")
+READY_ALL = ModeCapabilities(
+    enforcement=EnforcementSupport(True, True),
+    plan=PlanSupport(True),
+    research=ResearchSupport(True, True),
+    research_swarm_macro=True,
+)
+
+
+def _swarm_analyzer(*, plan: bool = True) -> FakeSaseBlockAnalyzer:
+    from bob_sase.sase_api import SaseBlockTaskDispatchFacts
+
+    stores = PLANNING_STORES if plan else ("beads", "research", "agents")
+    macro = SaseBlockMacroFacts(
+        name="#research_swarm",
+        is_dispatch=True,
+        plan_requested=plan,
+        linker_requested=False,
+        resolved_name="#research_swarm",
+        task_dispatch=SaseBlockTaskDispatchFacts(
+            delivery_kind="research",
+            output_stores=("beads", "research", "agents"),
+        ),
+    )
+    return FakeSaseBlockAnalyzer(
+        discovery={PLANNING_SWARM: SaseBlockAnalysisFacts()},
+        results={
+            PLANNING_SWARM: SaseBlockAnalysisFacts(
+                macros=(macro,),
+                plan_requested=plan,
+                linker_requested=False,
+                output_stores=stores,
+            )
+        },
+    )
+
+
+def _life_directory(
+    *, public: tuple[str, ...] = (), unknown: tuple[str, ...] = ()
+) -> tuple[SaseProject, Any]:
+    """The life-area project behind a real resolver in a real SaseDirectory."""
+    from bob_sase.intake import SaseDirectory
+
+    project = _sidecar_project()
+    repos = []
+    for name in ("life-area", "beads", "research", "agents", "plans"):
+        kind = "primary" if name == "life-area" else "sidecar"
+        store = "primary" if name == "life-area" else name
+        if store in unknown:
+            repos.append(_sidecar_repo(name, kind=kind))
+        else:
+            visibility = "public" if store in public else "private"
+            repos.append(_sidecar_repo(name, kind=kind, visibility=visibility))
+    # Never ask a real `gh`: an undeclared store must stay unknown.
+    resolver = VisibilityResolver(repos, gh_bin="bob-sase-test-no-gh")
+    return project, SaseDirectory(lambda: [project], lambda: resolver)
+
+
+def _life_config(**changes: Any) -> Any:
+    block: dict[str, Any] = {
+        "dispatch_ok": ["life-area"],
+        "enforcement": {"enabled": True},
+        "modes": {"plan": True, "research": True},
+    }
+    block.update(changes)
+    return parse_config(block, source="test")
+
+
+#: A task under the private ``journal`` note, routed to life-area by ``life``.
+PRIVATE_CHAIN = [("journal",), ("life", (), "life-area")]
+LIFE_CHAIN = [("life", (), "life-area")]
+
+
+def _swarm_item(
+    directory: Any,
+    project: SaseProject,
+    *,
+    chain: list[tuple[Any, ...]] = LIFE_CHAIN,
+    plan: bool = True,
+    config: Any | None = None,
+) -> Any:
+    return classify(
+        _block_request(PLANNING_SWARM, chain=chain),
+        projects=[project],
+        config=config or _life_config(),
+        visibility=directory.visibility,
+        capabilities=READY_ALL,
+        analyzer=_swarm_analyzer(plan=plan),
+    )
+
+
+def test_planning_swarm_classifies_as_large_research_with_all_stores() -> None:
+    project, directory = _life_directory()
+    item = _swarm_item(directory, project)
+    assert item.launchable is True
+    assert item.effective_mode == "research"
+    assert item.size == "large"
+    assert item.output_stores == PLANNING_STORES
+    assert item.store is not None and item.store.visibility == "private"
+
+
+@pytest.mark.parametrize("store", ["plans", "primary"])
+def test_planning_swarm_refuses_when_only_plans_or_primary_is_public(
+    store: str,
+) -> None:
+    project, directory = _life_directory(public=(store,))
+    item = _swarm_item(directory, project)
+    assert [r.code for r in item.refusals] == ["public_store"]
+    assert f"public store: {store}" in item.refusals[0].message
+    assert "gh_" not in item.refusals[0].message
+    # The same swarm without planning never writes plans or primary.
+    assert _swarm_item(directory, project, plan=False).launchable is True
+
+
+@pytest.mark.parametrize("store", ["plans", "primary"])
+def test_planning_swarm_holds_when_plans_or_primary_is_unknown(store: str) -> None:
+    project, directory = _life_directory(unknown=(store,))
+    item = _swarm_item(directory, project)
+    assert [r.code for r in item.refusals] == ["store_unknown"]
+    assert store in item.refusals[0].message
+    assert _swarm_item(directory, project, plan=False).launchable is True
+
+
+@pytest.mark.parametrize("store", ["plans", "primary"])
+def test_planning_swarm_protects_private_sources_on_classify_and_recheck(
+    store: str,
+) -> None:
+    project, directory = _life_directory(public=(store,))
+    config = _life_config(private_sources=["journal"], public_ok=["life-area"])
+    item = _swarm_item(directory, project, chain=PRIVATE_CHAIN, config=config)
+    assert [r.code for r in item.refusals] == ["private_source"]
+    assert "Check docs" not in item.refusals[0].message
+    rechecked = recheck_destination(
+        _block_request(PLANNING_SWARM, chain=PRIVATE_CHAIN),
+        Destination.of(project),
+        projects=[project],
+        config=config,
+        visibility=directory.visibility,
+        mode="research",
+        capabilities=READY_ALL,
+        analyzer=_swarm_analyzer(),
+    )
+    assert [r.code for r in rechecked] == ["private_source"]
+    # A private chain is fine once every derived store is proven private.
+    private_project, private_directory = _life_directory()
+    assert (
+        recheck_destination(
+            _block_request(PLANNING_SWARM, chain=PRIVATE_CHAIN),
+            Destination.of(private_project),
+            projects=[private_project],
+            config=config,
+            visibility=private_directory.visibility,
+            mode="research",
+            capabilities=READY_ALL,
+            analyzer=_swarm_analyzer(),
+        )
+        == ()
+    )
+
+
+def test_refused_planning_swarm_still_reports_its_derived_decision() -> None:
+    project, directory = _life_directory(public=("plans",))
+    item = _swarm_item(
+        directory,
+        project,
+        config=_life_config(modes={"plan": False, "research": True}),
+    )
+    assert [r.code for r in item.refusals] == ["later_epic", "public_store"]
+    assert item.effective_mode == "research"
+    assert item.size == "large"
+    assert item.output_stores == PLANNING_STORES
+    assert item.sase_block_digest is not None
+    assert item.store is not None and item.store.visibility == "public"

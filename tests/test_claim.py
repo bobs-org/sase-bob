@@ -2027,3 +2027,174 @@ def test_incomplete_claim_mirrors_refuse_before_reservation(
     assert "private.mp4" not in json.dumps(result.to_json())
     assert not ledger_path(h.env).exists()
     assert not h.vault.claims and h.beads.creates() == 0
+
+
+# --------------------------------------------------------------------------- #
+# Interrupted sase_block claims keep their reserved recipe
+# --------------------------------------------------------------------------- #
+
+ONE = "echo one\n"
+TWO = "echo two\n"
+
+
+def _block_analyzer() -> Any:
+    from bob_sase.sase_api import FakeSaseBlockAnalyzer, SaseBlockAnalysisFacts
+
+    return FakeSaseBlockAnalyzer(default=SaseBlockAnalysisFacts())
+
+
+def _set_block(h: ClaimHarness, block: str | None) -> None:
+    h.vault.task("bob.md").sase_block = None if block is None else present_block(block)
+
+
+def _current(h: ClaimHarness, locator: str) -> Any:
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        return ledger.current_request(locator)
+
+
+@pytest.mark.parametrize(
+    ("reserved", "drifted"),
+    [(ONE, TWO), (ONE, None), (None, TWO)],
+    ids=["edit", "remove", "add"],
+)
+def test_interrupted_claim_with_a_drifted_recipe_is_a_safe_conflict(
+    h: ClaimHarness, reserved: str | None, drifted: str | None
+) -> None:
+    from bob_sase.models import sase_block_digest
+
+    analyzer = _block_analyzer()
+    h.vault.add("bob.md", tagged("Recipe", block_id="b1"))
+    _set_block(h, reserved)
+    h.beads.fail_next = True
+    with pytest.raises(SaseApiError):
+        h.claim("bob.md#^b1", analyzer=analyzer)
+    req = _current(h, "bob.md#^b1")
+    assert req.state is S.RESERVED
+    assert req.sase_block_digest == (
+        None if reserved is None else sase_block_digest(reserved)
+    )
+
+    _set_block(h, drifted)
+    res = h.claim("bob.md#^b1", analyzer=analyzer)
+
+    assert res.status == "conflict" and res.reason == "reservation_changed"
+    assert res.request_id == req.request_id
+    assert "echo" not in res.message and "gh_" not in res.message
+    assert h.beads.creates() == 0
+    assert h.vault.claims == {}
+    assert _current(h, "bob.md#^b1").state is S.RESERVED
+
+    # Restoring the reserved recipe resumes the same generation.
+    _set_block(h, reserved)
+    retry = h.claim("bob.md#^b1", analyzer=analyzer)
+    assert retry.status == "attached" and retry.request_id == req.request_id
+    bead = h.beads.get("bob-cli-1")
+    if reserved is None:
+        assert "sase_block" not in bead.fields
+    else:
+        assert bead.fields["sase_block"] == reserved
+
+
+@pytest.mark.parametrize("field", ["text", "digest", "none"])
+def test_claim_adopts_a_recovered_bead_only_with_the_reserved_recipe(
+    h: ClaimHarness, field: str
+) -> None:
+    analyzer = _block_analyzer()
+    h.vault.add(
+        "bob.md", tagged("Recovered", block_id="r1", sase_block=present_block(ONE))
+    )
+    h.beads.crash_after_create = True
+    with pytest.raises(SaseApiError):
+        h.claim("bob.md#^r1", analyzer=analyzer)
+    stored = h.beads.get("bob-cli-1")
+    if field == "text":
+        stored.fields["sase_block"] = "echo tampered\n"
+    elif field == "digest":
+        stored.fields["sase_block_digest"] = "sha256:" + "0" * 64
+
+    res = h.claim("bob.md#^r1", analyzer=analyzer)
+
+    assert h.beads.creates() == 1
+    if field == "none":
+        assert res.status == "attached" and res.bead_id == "bob-cli-1"
+        return
+    assert res.status == "conflict" and res.reason == "reservation_changed"
+    assert "tampered" not in res.message
+    assert h.vault.claims == {}
+    assert _current(h, "bob.md#^r1").state is S.RESERVED
+
+
+def test_interrupted_drafted_claim_never_binds_a_tampered_bead(
+    h: ClaimHarness,
+) -> None:
+    analyzer = _block_analyzer()
+    h.vault.add(
+        "bob.md", tagged("Drafted", block_id="d1", sase_block=present_block(ONE))
+    )
+    h.vault.fail_next["claim"] = "lock_busy"
+    with pytest.raises(BobCommandError):
+        h.claim("bob.md#^d1", analyzer=analyzer)
+    assert _current(h, "bob.md#^d1").state is S.DRAFTED
+    h.beads.get("bob-cli-1").fields["sase_block"] = "echo tampered\n"
+
+    res = h.claim("bob.md#^d1", analyzer=analyzer)
+
+    assert res.status == "conflict" and res.reason == "reservation_changed"
+    assert h.vault.claims == {}
+    assert _current(h, "bob.md#^d1").state is S.DRAFTED
+
+
+def _linkerless_swarm_analyzer(text: str) -> Any:
+    from bob_sase.sase_api import (
+        FakeSaseBlockAnalyzer,
+        SaseBlockAnalysisFacts,
+        SaseBlockMacroFacts,
+        SaseBlockTaskDispatchFacts,
+    )
+
+    swarm = SaseBlockMacroFacts(
+        name="#research_swarm",
+        is_dispatch=True,
+        linker_requested=False,
+        resolved_name="#research_swarm",
+        task_dispatch=SaseBlockTaskDispatchFacts(delivery_kind="research"),
+    )
+    facts = SaseBlockAnalysisFacts(
+        macros=(swarm,),
+        linker_requested=False,
+        output_stores=("beads", "research", "agents"),
+    )
+    return FakeSaseBlockAnalyzer(results={text: facts})
+
+
+def test_block_swarm_delivery_uses_the_reserved_linker_not_config(
+    h: ClaimHarness,
+) -> None:
+    assert h.config.research.linker is True
+    text = "#research_swarm Compare editors\n"
+    analyzer = _linkerless_swarm_analyzer(text)
+    h.vault.add(
+        "bob.md", tagged("Swarm", block_id="sw1", sase_block=present_block(text))
+    )
+    h.setup_swarm(clan="research.s9", agent="research.s9.final")
+
+    first = h.claim("bob.md#^sw1", source="skill", analyzer=analyzer)
+
+    assert first.status == "attached" and first.mode == "research"
+    assert first.delivery_instructions is not None
+    assert "__final.md" not in first.delivery_instructions
+    assert "research_linker" not in h.beads.get("bob-cli-1").fields
+
+    replay = h.claim("bob.md#^sw1", source="skill", analyzer=analyzer)
+    assert replay.status == "already_attached"
+    assert replay.delivery_instructions is not None
+    assert "__final.md" not in replay.delivery_instructions
+    assert replay.delivery_instructions == first.delivery_instructions
+
+
+def test_legacy_research_claim_keeps_the_configured_linker(h: ClaimHarness) -> None:
+    h.vault.add("bob.md", tagged("Compare editors", block_id="lg1"))
+    h.setup_swarm(clan="research.s8", agent="research.s8.final")
+    res = h.claim("bob.md#^lg1", source="skill")
+    assert res.status == "attached" and res.mode == "research"
+    assert "__final.md" in (res.delivery_instructions or "")

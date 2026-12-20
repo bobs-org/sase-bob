@@ -36,6 +36,8 @@ def test_real_claim_returns_and_reaches_truthful_review_from_agent_meta(
     assert report["bead_after_claim"]["assignee"] == "claim-worker"
     assert report["agent_after_claim"]["state"] == "running"
     assert report["return"]["outcome"] == "done"
+    assert len(report["return_evidence"]) == 40
+    assert report["return"]["evidence"] == [report["return_evidence"]]
     assert report["final_context_bead_id"] == report["bead_id"]
     assert report["finalizer_submit_returncode"] == 0
     assert report["bead_after_close"]["status"] == "closed"
@@ -43,7 +45,7 @@ def test_real_claim_returns_and_reaches_truthful_review_from_agent_meta(
     assert report["review_note"]["state"] == "review"
     assert report["review_note"]["origin"] == "dispatch"
     assert report["review_note"]["outcome"] == "done"
-    assert report["review_note"]["evidence"] == ["claim-e2e-proof"]
+    assert report["review_note"]["evidence"] == [report["return_evidence"]]
     assert report["pending_launch_gates"] == []
     assert report["submit_attempts"] == []
     assert not any(report["trips"].values())

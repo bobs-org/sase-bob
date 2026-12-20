@@ -58,6 +58,8 @@ PRIVATE_IMAGE_MARKERS: Final = {
 PRIVATE_PLAN_MARKER: Final = "ZX9Q_PRIVATE_PLAN_CONTENT"
 PRIVATE_REPORT_MARKER: Final = "ZX9Q_PRIVATE_CANONICAL_REPORT"
 PRIVATE_SOURCE_MARKER: Final = "ZX9Q_PRIVATE_SOURCE_REFUSAL"
+#: Lives only inside a refused task-owned ``sase`` recipe, never its title.
+PRIVATE_BLOCK_MARKER: Final = "ZX9Q_PRIVATE_SASE_BLOCK_RECIPE"
 PUBLIC_CONTROL_MARKER: Final = "ZX9Q_PUBLIC_CONTROL"
 REQUESTED_CHANGES: Final = "Requested changes"
 # Exact feedback field and its Bob readback: change_request.feedback only.
@@ -391,6 +393,7 @@ def private_markers() -> tuple[str, ...]:
         PRIVATE_PLAN_MARKER,
         PRIVATE_REPORT_MARKER,
         PRIVATE_SOURCE_MARKER,
+        PRIVATE_BLOCK_MARKER,
     )
 
 
@@ -675,6 +678,7 @@ def blob(value: object) -> str:
 __all__ = [
     "FEEDBACK_MARKER",
     "PRIVACY_FEEDBACK",
+    "PRIVATE_BLOCK_MARKER",
     "PRIVATE_IMAGE_MARKERS",
     "PRIVATE_NOTE_MARKERS",
     "PRIVATE_PLAN_MARKER",

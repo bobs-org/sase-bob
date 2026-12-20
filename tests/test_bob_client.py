@@ -143,14 +143,18 @@ def test_requests_v2_reads_every_sase_block_state(fake_bob: FakeBob) -> None:
     assert report.schema_version == 2
     present, absent_one, invalid, absent_two = (r.sase_block for r in report.requests)
     assert present.is_present
-    assert present.text == "%m:@xlarge\n#plan\n"
-    assert present.line == 11
-    assert present.revision == sase_block_digest("%m:@xlarge\n#plan\n")
+    # Recorded from a real bob: the structural dedent keeps the deeper indent
+    # and the single framing newline before the closing fence is dropped.
+    recipe = "%m:@xlarge\n#plan Render Keep images inline\n  keep the indented detail"
+    assert present.text == recipe
+    assert present.line == 15
+    assert present.revision == sase_block_digest(recipe)
     assert absent_one.is_absent and absent_two.is_absent
     assert invalid.is_invalid
-    assert [d.code for d in invalid.diagnostics] == [
-        "duplicate_sase_block",
-        "unclosed_sase_block",
+    assert invalid.line == 25
+    assert [(d.code, d.line) for d in invalid.diagnostics] == [
+        ("duplicate_sase_block", 28),
+        ("unclosed_sase_block", 28),
     ]
     assert {r.schema_version for r in report.requests} == {2}
 
@@ -180,7 +184,7 @@ def test_requests_v2_with_a_null_sase_block_fails_closed(fake_bob: FakeBob) -> N
 
 def test_requests_v2_with_a_tampered_digest_fails_closed(fake_bob: FakeBob) -> None:
     data = fixture_json("agents_requests_v2.json")
-    data["requests"][0]["sase_block"]["text"] = "%m:@xlarge\n#plan\n#extra\n"
+    data["requests"][0]["sase_block"]["text"] += "\n#extra"
     fake_bob.respond(["agents", "requests"], json_data=data)
     with pytest.raises(BobContractError, match="does not match the SHA-256") as excinfo:
         _client().requests()

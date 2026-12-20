@@ -47,6 +47,12 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
+from bob_sase.block_reservation import (
+    bead_recipe_matches,
+    live_block_matches,
+    recheck_mode,
+    reservation_drift,
+)
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobCommandError, BobImageUnavailableError
 from bob_sase.intake import (
@@ -1058,18 +1064,7 @@ class Drafter:
             return None
         if match.fields.get("generation") != str(request.generation):
             return None
-        if match.fields.get("sase_block_digest") != request.sase_block_digest:
-            return None
-        if request.sase_block_digest is not None:
-            from bob_sase.models import sase_block_digest
-
-            block = match.fields.get("sase_block")
-            if (
-                not isinstance(block, str)
-                or sase_block_digest(block) != request.sase_block_digest
-            ):
-                return None
-        elif "sase_block" in match.fields or "sase_block_digest" in match.fields:
+        if not bead_recipe_matches(request, match):
             return None
         owner = self.ledger.request_for_bead(match.id)
         if owner is not None and owner.request_id != request.request_id:
@@ -1180,14 +1175,7 @@ class Drafter:
                 else request_tag_mode(request.mode)
             )
             or line.intent_digest != request.intent_digest
-            or (
-                request.sase_block_digest is not None
-                and (
-                    not line.sase_block.is_present
-                    or line.sase_block.revision != request.sase_block_digest
-                )
-            )
-            or (request.sase_block_digest is None and not line.sase_block.is_absent)
+            or not live_block_matches(request, line)
         ):
             return False
         if self._drifted(request, line):
@@ -1223,42 +1211,20 @@ class Drafter:
             or line.intent_digest != request.intent_digest
         ):
             return True
-        if request.sase_block_digest is not None:
-            if (
-                not line.sase_block.is_present
-                or line.sase_block.revision != request.sase_block_digest
-            ):
-                return True
-        elif not line.sase_block.is_absent:
+        if not live_block_matches(request, line):
             return True
-        projects = self.directory.projects()
         from bob_sase.scan import classify
 
         item = classify(
             line,
-            projects=projects,
+            projects=self.directory.projects(),
             config=self.config,
             visibility=self.directory.visibility,
-            mode=request.mode,
+            mode=recheck_mode(request),
             capabilities=getattr(self, "_mode_capabilities", None),
             analyzer=self.analyzer,
         )
-        if item.refusals or item.route is None or item.store is None:
-            return True
-        if (
-            item.route.project.key != request.destination.key
-            or item.effective_mode != request.mode
-            or item.size != request.effective_size
-            or item.sase_block_digest != request.sase_block_digest
-            or item.requires_cmdsub_gate != request.requires_cmdsub_gate
-            or item.research_linker != request.research_linker
-        ):
-            return True
-        key = request.destination.key
-        project = next((p for p in projects if p.key == key), None)
-        if project is None:  # pragma: no cover - recheck refuses a lost route
-            return True
-        return item.store.visibility != request.visibility
+        return reservation_drift(request, item) is not None
 
     def _hold(self, request: Request, reason: str) -> bool:
         """Hold a request in the ledger (only from a holdable state)."""

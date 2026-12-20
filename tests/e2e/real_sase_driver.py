@@ -58,20 +58,10 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         raise AssertionError("the isolated git shim is not a symlink")
     else:
         git_link.symlink_to(git_bin)
-    if mode in {
-        "privacy",
-        "privacy_mirror",
-        "sandbox",
-        "sandbox-reopen",
-        "research",
-        "capture",
-        "plans",
-        "routes",
-        "gateway",
-    }:
-        # A prior sandbox run in this world leaves its responder behind;
-        # drop it before the ambient check, then reinstall it per run.
-        (tools_bin / "gh").unlink(missing_ok=True)
+    # A prior run in this world (any mode: the source fixture's setup also
+    # installs one) leaves its sandbox ``gh`` responder behind. Drop it before
+    # the ambient check; every setup and reopen reinstalls its own.
+    (tools_bin / "gh").unlink(missing_ok=True)
     python_path = Path(os.path.abspath(sys.executable))
     private_path = os.pathsep.join((str(python_path.parent), str(tools_bin)))
     if shutil.which("gh", path=private_path) is not None:

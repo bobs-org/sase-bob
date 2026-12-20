@@ -37,9 +37,12 @@ source `sase project add`, initializes and reads its bead store through the
 source CLI, and keeps the Bob vault, SASE state, Git identity, XDG roots, and
 dispatch ledger inside that sandbox. The visibility cache is seeded with a
 synthetic private result. The child PATH exposes the venv and a sandbox-local
-`git` shim, with no `gh` client, so project probing cannot reach GitHub. The
-only mocked service is the worker submit boundary; each call is recorded
-durably and receives a unique proc acknowledgement without starting a worker.
+`git` shim, with no `gh` client, so project probing cannot reach GitHub. Before
+that ambient check the driver removes any sandbox-only `gh` responder a previous
+run left in a reused world (`record` then `reopen`, for example); every setup and
+reopen installs its own. The only mocked service is the worker submit boundary;
+each call is recorded durably and receives a unique proc acknowledgement without
+starting a worker.
 
 Authority cases reuse that isolated driver (`E2E_DRIVER_MODE=authority`) and
 the helpers in `real_sase_authority.py`. They answer a real Launch gate,
@@ -47,8 +50,20 @@ exercise mounted `sase bob dispatch handoff --check/--apply/--revert`,
 persist `approved_launch` only after machine identity and a stopped
 scheduler resolve under the sandbox home, then prove grant journal
 admission, one submit per request, interrupted applies, lost
-acknowledgements, and fenced rollback. Parent pytest never imports SASE;
+acknowledgements, and fenced rollback. A host-proven reservation ends
+`launched`, SASE core's terminal state for a proven launch; `released` is only
+a human release of an unproven one. Parent pytest never imports SASE;
 the child process is the only place those helpers load.
+
+The claim proof (`E2E_DRIVER_MODE=claim`) claims a plain task through the real
+`sase bob claim` CLI under a simulated running worker, then returns it without
+`SASE_BEAD_ID` (citing the fixture's real commit as evidence), submits the
+finalizer with the worker's run timestamp, and harvests Review. The claim drafts
+through a machine operational workspace lease, so the world provisions the same
+disposable beads sidecars as the other real suites.
+
+The sase-block proof (`E2E_DRIVER_MODE=sase_blocks`) is described in
+[docs/dispatch.md](../../docs/dispatch.md#sase_block-dispatch).
 
 The redo proof runs the debug `bob agents redo` command against a completed
 Review, retries the same change request, interrupts the real bead-link write

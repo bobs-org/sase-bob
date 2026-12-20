@@ -115,6 +115,9 @@ class RealSaseWorld(Suite):
         self._load_registered_project()
         self._open_store_context()
         self._seed_machine_identity()
+        # The driver drops every leftover sandbox responder before its
+        # ambient-PATH check, so a reopened world reinstalls its own.
+        self._install_private_gh_responder()
         self._open_adapters()
 
     def _apply_env(self) -> None:
@@ -256,9 +259,15 @@ class RealSaseWorld(Suite):
             },
         }
         cache.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
-        # Live ``beads_store(..., fresh=True)`` skips the cache and probes
-        # ``gh``. Without a responder the in-tree beads store is unknown and
-        # image drafts hold ``image_refused``.
+        self._install_private_gh_responder()
+
+    def _install_private_gh_responder(self) -> None:
+        """Sandbox-only ``gh`` that answers the fixture's visibility probe.
+
+        Live ``beads_store(..., fresh=True)`` skips the cache and probes
+        ``gh``. Without a responder the in-tree beads store is unknown and
+        image drafts hold ``image_refused``.
+        """
         tools_bin = self.root / "tools-bin"
         tools_bin.mkdir(exist_ok=True)
         gh_path = tools_bin / "gh"

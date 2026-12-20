@@ -60,6 +60,12 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, Protocol
 
+from bob_sase.block_reservation import (
+    bead_recipe_matches,
+    live_block_matches,
+    recheck_mode,
+    reservation_drift,
+)
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import GONE_CODES, DispatchBob
 from bob_sase.errors import BobCommandError
@@ -131,6 +137,10 @@ NOT_WRITER: Final = "not writer"
 GATE_CLOSED: Final = "gate closed"
 #: Hold reason when the ledger's launch authority names no real path.
 AUTHORITY: Final = "launch authority"
+#: Re-check holds that clear on their own: they resume without a new tag.
+TRANSIENT_HOLDS: Final = frozenset(
+    {PAUSED, REVIEW_BACKLOG, DAILY_CAP, AUTHORITY, NOT_WRITER}
+)
 #: Local grant intent recorded before the journal grant call.
 GRANT_INTENT: Final = "intent"
 #: Journal grant states a retry may return and the ledger may store.
@@ -456,6 +466,7 @@ class LaunchDesk:
             if self._note_states is None:
                 self.counts["deferred"] += 1
             else:
+                self._resume_cmdsub_holds()
                 self._stage_cmdsub_gates()
                 self._repair_gated()
                 self._launch_approved()
@@ -470,6 +481,7 @@ class LaunchDesk:
                 self.counts["deferred"] += 1
             else:
                 self._launch_approved()
+                self._resume_cmdsub_holds()
                 self._stage_new()
                 self._repair_gated()
         self._cleanup_gates()
@@ -584,16 +596,31 @@ class LaunchDesk:
 
     def _resume_grantable_holds(self) -> None:
         """Retry a pause or backlog hold without requiring a new tag."""
-        transient = {PAUSED, REVIEW_BACKLOG, DAILY_CAP, AUTHORITY, NOT_WRITER}
+        self._resume_transient_holds(cmdsub=False)
+
+    def _resume_cmdsub_holds(self) -> None:
+        """Retry a temporary ``$(...)`` hold; it then needs an individual gate.
+
+        Runs under both authorities. A resumed request is ``claimed`` again,
+        never grant-eligible, so only a fresh individual human gate (with the
+        exact block re-read) can launch it.
+        """
+        self._resume_transient_holds(cmdsub=True)
+
+    def _resume_transient_holds(self, *, cmdsub: bool) -> None:
         for request in self._intake_requests(S.HELD):
             if request.held_from is not S.CLAIMED:
                 continue
+            if request.requires_cmdsub_gate != cmdsub:
+                continue
             if request.grant_state in GRANT_STATES:
                 continue
-            if request.reason not in transient:
+            if request.reason not in TRANSIENT_HOLDS:
                 continue
             try:
-                reason = self.recheck(request, caps=False)
+                # A gate re-check keeps the gate-era caps; grants leave them
+                # to core evaluation.
+                reason = self.recheck(request, caps=cmdsub)
             except (BobCommandError, SaseApiError):
                 self.counts["deferred"] += 1
                 continue
@@ -761,16 +788,26 @@ class LaunchDesk:
         if not request.requires_cmdsub_gate:
             return member
         try:
-            if self.recheck(request) is not None:
-                self._hold(request, CHANGED)
-                return None
-            line = self.bob.request_for_task(request.anchor)
+            reason = self.recheck(request)
+            line = None
+            if reason is None:
+                line = self.bob.request_for_task(request.anchor)
         except (BobCommandError, SaseApiError):
             self.counts["deferred"] += 1
             return None
+        if reason is not None:
+            if reason in TRANSIENT_HOLDS and request.state is not S.CLAIMED:
+                # A gated request cannot resume at claimed: keep it gated and
+                # recreate its gate once the temporary condition clears.
+                self.counts["deferred"] += 1
+            else:
+                # Keep the real reason: a temporary hold resumes on its own
+                # and then needs a fresh individual gate.
+                self._hold(request, reason)
+            return None
+        assert line is not None
         if (
-            not line.sase_block.is_present
-            or line.sase_block.revision != request.sase_block_digest
+            not live_block_matches(request, line)
             or line.sase_block.text is None
             or not self._bead_matches(request, bead)
         ):
@@ -1052,29 +1089,18 @@ class LaunchDesk:
         return None if self._bead_matches(request, bead) else CHANGED
 
     def _route_drifted(self, request: Request, line: AgentRequest) -> bool:
-        projects = self.directory.projects()
         from bob_sase.scan import classify
 
         item = classify(
             line,
-            projects=projects,
+            projects=self.directory.projects(),
             config=self.config,
             visibility=self.directory.visibility,
-            mode=request.mode,
+            mode=recheck_mode(request),
             capabilities=getattr(self, "_mode_capabilities", None),
             analyzer=self.analyzer,
         )
-        if item.refusals or item.route is None or item.store is None:
-            return True
-        return (
-            item.route.project.key != request.destination.key
-            or item.store.visibility != request.visibility
-            or item.effective_mode != request.mode
-            or item.requires_cmdsub_gate != request.requires_cmdsub_gate
-            or item.size != request.effective_size
-            or item.sase_block_digest != request.sase_block_digest
-            or item.research_linker != request.research_linker
-        )
+        return reservation_drift(request, item) is not None
 
     def _writer_check(self, request: Request, line: AgentRequest) -> str | None:
         """bob's writer pin, probed by replaying the anchor (a no-op write)."""
@@ -1103,7 +1129,7 @@ class LaunchDesk:
     @staticmethod
     def _bead_matches(request: Request, bead: BeadRecord | None) -> bool:
         """The bead is still this generation's, open, and nobody's worker yet."""
-        matches = (
+        return (
             bead is not None
             and bead.status == "open"
             and bead.task_type == BOB_TASK_TYPE
@@ -1111,20 +1137,7 @@ class LaunchDesk:
             and bead.fields.get("request_digest") == request.digest12
             and bead.fields.get("mode", "direct") == request.mode
             and bead.fields.get("generation") == str(request.generation)
-            and bead.fields.get("sase_block_digest") == request.sase_block_digest
-        )
-        if not matches or bead is None:
-            return False
-        if request.sase_block_digest is not None:
-            from bob_sase.models import sase_block_digest
-
-            block = bead.fields.get("sase_block")
-            return (
-                isinstance(block, str)
-                and sase_block_digest(block) == request.sase_block_digest
-            )
-        return (
-            "sase_block" not in bead.fields and "sase_block_digest" not in bead.fields
+            and bead_recipe_matches(request, bead)
         )
 
     def _unreviewed_count(self) -> int:
@@ -1472,6 +1485,7 @@ __all__ = [
     "RESULT_SCHEMA",
     "REVIEW_BACKLOG",
     "TASK_CLOSED",
+    "TRANSIENT_HOLDS",
     "TRIAGE_REASON",
     "GateBob",
     "GateMember",

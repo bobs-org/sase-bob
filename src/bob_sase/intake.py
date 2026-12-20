@@ -315,6 +315,18 @@ def refusal_row(
             )
         key = (request.blocked_reason if request else None) or "unknown"
         return (f"the task is blocked ({key})", "unblock it, or remove the tag")
+    if (
+        refusal.code == "later_epic"
+        and request is not None
+        and request.sase_block.is_present
+    ):
+        # A block task already uses the plain tag; the block's own plan or
+        # research step is what this host has not enabled.
+        return (
+            _ROW_COPY["later_epic"][0],
+            "drop the plan or research step from the sase block, or remove "
+            "the sase block",
+        )
     copy = _ROW_COPY.get(refusal.code)
     if copy is not None:
         return copy

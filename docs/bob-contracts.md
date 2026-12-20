@@ -58,10 +58,20 @@ versions (`CONTRACTS["agents requests"].supported == (1, 2)`) and fails closed:
 `sase` blocks) and reports whether the installed sase has
 `sase.macro.sase_block.analyze_sase_block`.
 
+`tests/fixtures/bob/agents_requests_v2.json` is a genuine recording of a debug bob
+(`tools/record_bob_fixtures.py --only agents_requests_v2`) with one task per state.
+It shows the wire exactly: a present `text` is the fence interior after Bob's
+structural dedent with the single framing newline before the closing fence removed
+(deeper indents, blank lines, and trailing spaces stay), and Bob frames the block
+bytes into both `digest` and `intent_digest`, so a block-owning task hashes
+differently from the same task without one.
+
 Real-binary coverage for the v2 envelope lives in
 `tests/e2e/test_real_sase_blocks.py` (driver mode `sase_blocks`), which dispatches
-modifier/plan/research-swarm blocks against debug bob and the real source sase and
-asserts exact digests, fail-closed refusals, and privacy-sentinel silence.
+modifier, plan, research-swarm, and planning-swarm blocks against debug bob and the
+real source sase, asserts Bob's exact payloads and digests and fail-closed refusals,
+and matches each private recipe to its exact v2 `sase_block.text` leaf, the only
+place a strict privacy scan allows its marker.
 
 `anchor`, `refuse`, and `bind` in [claim mode](#claims) are the dispatch writes.
 sase-bob always passes `--origin dispatch`, so bob checks its `agents.writer` pin first

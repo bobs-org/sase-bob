@@ -541,7 +541,16 @@ def test_the_v2_fixture_matches_bobs_wire_format() -> None:
     # The v1 fields parse exactly as before.
     v1 = RequestsReport.from_json(fixture_json("agents_requests.json"), 1)
     assert [r.locator for r in report.requests] == [r.locator for r in v1.requests]
-    assert [r.digest for r in report.requests] == [r.digest for r in v1.requests]
+    # Bob frames the block bytes into both digests: tasks that own a present or
+    # invalid block hash differently from their block-free v1 twins, while the
+    # block-free tasks keep their v1 digests exactly.
+    for v2_request, v1_request in zip(report.requests, v1.requests, strict=True):
+        same = v2_request.sase_block.is_absent
+        assert (v2_request.digest == v1_request.digest) is same
+        assert (v2_request.intent_digest == v1_request.intent_digest) is same
+    present = report.requests[0].sase_block
+    assert present.text is not None
+    assert present.revision == sase_block_digest(present.text)
 
 
 def test_a_v2_report_without_blocks_fails_closed() -> None:

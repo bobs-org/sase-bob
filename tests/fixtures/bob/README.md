@@ -2,8 +2,8 @@
 
 The fake `bob` (`tests/fakes/fake_bob.py`) replays these files.
 
-Every file except the two hand-derived variants below was recorded from a real
-`bob` (a debug build of bob-cli `02f9dc36`, which has `bob agents refuse` and the
+Every file except `agents_requests_v2.json` (recorded separately, below) and the
+hand-derived variants was recorded from a real `bob` (a debug build of bob-cli `02f9dc36`, which has `bob agents refuse` and the
 dispatch claim mode) against a throwaway fixture vault by:
 
 ```bash
@@ -50,14 +50,30 @@ whenever bob-cli changes a `bob agents` contract, then reconcile
 | `agents_update_dispatch.json` | `update -a sase-q1 … -s needs_you -R launch -q … -O dispatch` | 0 |
 | `agents_update_dispatch_older.json` | the same note updated for another request (`stale_run`) | 0 |
 
+`agents_requests_v2.json` is recorded separately, because a current bob answers
+every `requests` call at `schema_version: 2` and the v1 files above must keep the
+pre-v2 wire byte-identical:
+
+```bash
+python3 tools/record_bob_fixtures.py --bob /path/to/bob --only agents_requests_v2
+```
+
+It was recorded from a debug build of bob-cli `746677ae` (the requests-v2
+revision; a later bob that adds snapshot fields records the same digests and
+`sase_block` objects) against a second throwaway vault whose four open agent tasks each own one `sase` block state, in
+request order: `present` (a multi-line recipe with a deeper-indented line),
+`absent`, `invalid` (a closed plus an unclosed fence, so `duplicate_sase_block`
+and `unclosed_sase_block`), and `absent`. Every value is genuine: the present
+`text` is Bob's structural dedent with the single framing newline before the
+closing fence removed, its `revision` is the SHA-256 of exactly that text, and
+Bob frames the block bytes into `digest` and `intent_digest`, so the two
+block-owning tasks hash differently from their v1 twins while the block-free
+tasks keep their v1 digests. Two recordings against the same bob are
+byte-identical.
+
 Hand-derived variants (edit by hand, keep the real envelope):
 
 - `agents_list_unknown_state.json`: one note in a state this sase-bob does not know.
-- `agents_requests_v2.json`: `agents_requests.json` at `schema_version: 2`. Every
-  request gains bob-cli's `sase_block` wire object, one of each state (`present`
-  with exact text and its real `sha256:` revision, `absent`, `invalid` with
-  diagnostics, `absent`). The request `digest` fields are carried over from v1
-  unchanged, since bob mixes the block into them and these tests never recompute them.
 - `agents_requests_v3.json`: a future `schema_version: 3` answer, for the
   "update sase-bob" teaching error.
 - `agents_requests_image.json`: `requests -t … -f json --image-index 1 --expect …`

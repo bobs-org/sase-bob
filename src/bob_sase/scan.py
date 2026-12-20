@@ -479,9 +479,9 @@ def classify(
     refusals = task_refusals(
         request, config, mode=effective_mode, capabilities=capabilities
     )
-    from bob_sase.sase_block import analyze_request_sase_block
+    from bob_sase.sase_block import decide_sase_block
 
-    route, resolved, block_refusals = analyze_request_sase_block(
+    decision = decide_sase_block(
         request,
         projects=projects,
         config=config,
@@ -489,7 +489,11 @@ def classify(
         capabilities=capabilities,
         mode=mode,
     )
-    refusals.extend(block_refusals)
+    route = decision.route
+    # A block refused only on its derived mode's prerequisites still reports
+    # that mode, size, and stores (and their exposure), never the bare tag's.
+    resolved = decision.facts
+    refusals.extend(decision.refusals)
     store: StoreVisibility | None = None
     if resolved is not None and route is not None:
         derived = resolved.mode

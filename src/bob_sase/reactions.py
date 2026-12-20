@@ -28,8 +28,16 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from typing import Final, Protocol
+from typing import Any, Final, Protocol
 
+from bob_sase.block_reservation import (
+    DESTINATION_CHANGED,
+    NOT_DISPATCHABLE,
+    VISIBILITY_CHANGED,
+    bead_recipe_matches,
+    recheck_mode,
+    reservation_drift,
+)
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import (
     UNPUBLISHED,
@@ -134,6 +142,8 @@ class Reactor:
     agents: SaseAgents
     admission: Admission | None = None
     image_uploader: object | None = None
+    #: ``sase`` block analyzer for live re-checks (``None``: the real one).
+    analyzer: Any | None = None
     counts: Counter[str] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
@@ -439,6 +449,8 @@ class Reactor:
         current = self.ledger.current_request(request.anchor)
         if current is None or current.request_id != request.request_id:
             return
+        # A new redo captures the live recipe once (edited, added, or removed);
+        # every later step compares the live task against that reservation.
         _line, item, reason = self._redo_check(request, check_caps=True)
         if reason is not None:
             self.counts["held"] += 1
@@ -482,7 +494,10 @@ class Reactor:
     def _redo_check(
         self, request: Request, *, check_caps: bool
     ) -> tuple[AgentRequest | None, ScanItem | None, str | None]:
-        """Return the checked live task snapshot or a safe hold reason."""
+        """Return the live task and its classification, or a safe hold reason.
+
+        A route or exposure reason still returns the snapshot it judged.
+        """
         dispatch = self.config.dispatch
         if not dispatch.enabled:
             return None, None, "dispatch paused"
@@ -523,21 +538,35 @@ class Reactor:
                 projects=projects,
                 config=self.config,
                 visibility=self.directory.visibility,
-                mode=request.mode,
+                mode=recheck_mode(request),
                 capabilities=getattr(self, "_mode_capabilities", None),
+                analyzer=self.analyzer,
             )
         except Exception:
             return None, None, "route unavailable"
         if item.refusals or item.route is None or item.store is None:
-            return None, None, "destination not dispatchable"
+            return line, item, NOT_DISPATCHABLE
         if item.route.project.key != request.destination.key:
-            return None, None, "destination changed"
+            return line, item, DESTINATION_CHANGED
         if item.store.visibility != request.visibility:
-            return None, None, "visibility changed"
+            return line, item, VISIBILITY_CHANGED
         return line, item, None
 
+    def _reserved_check(self, made: Request) -> tuple[AgentRequest | None, str | None]:
+        """The live task re-checked against the reserved generation ``made``.
+
+        Beyond the route and exposure, the live recipe must be exactly the
+        reserved one (or still absent) with the same derived mode, size,
+        linker, and ``$(...)`` gate flag; any drift holds as ``changed``.
+        """
+        line, item, reason = self._redo_check(made, check_caps=False)
+        if item is not None:
+            # A drifted recipe reads as ``changed`` ahead of any route reason.
+            reason = reservation_drift(made, item)
+        return (line if reason is None else None), reason
+
     def _checked_redo_line(self, made: Request, prior: Request) -> AgentRequest | None:
-        line, _item, reason = self._redo_check(prior, check_caps=False)
+        line, reason = self._reserved_check(made)
         if reason is not None:
             self._hold_redo(made, reason)
             return None
@@ -562,7 +591,7 @@ class Reactor:
             return
         feedback = change.feedback
         if made.state is S.HELD and made.held_from in (S.RESERVED, S.DRAFTED):
-            _line, _item, reason = self._redo_check(prior, check_caps=False)
+            _line, reason = self._reserved_check(made)
             if reason is not None:
                 self._hold_redo(made, reason)
                 return
@@ -620,6 +649,10 @@ class Reactor:
             ):
                 self._hold_redo(made, "conflicting_generation")
                 return False
+            if matches and not bead_recipe_matches(made, matches[0]):
+                # A recovered bead whose stored recipe drifted never binds.
+                self._hold_redo(made, CHANGED)
+                return False
             projection, prepared, uploader = prepare_dispatch_mirror(
                 bob=self.bob,
                 request=made,
@@ -628,15 +661,20 @@ class Reactor:
                 config=self.config,
                 image_uploader=self.image_uploader,
             )
-            base = bead_redo_draft(
-                made,
-                line,
-                prior.bead_id,
-                feedback,
-                enforced=enforced,
-                research_linker=use_linker,
-                projection=projection,
-            )
+            try:
+                base = bead_redo_draft(
+                    made,
+                    line,
+                    prior.bead_id,
+                    feedback,
+                    enforced=enforced,
+                    research_linker=use_linker,
+                    projection=projection,
+                )
+            except ValueError:
+                # The live recipe no longer matches the reservation.
+                self._hold_redo(made, CHANGED)
+                return False
             draft = replace(
                 base,
                 initial_note=prepared.draft.initial_note,
@@ -707,6 +745,9 @@ class Reactor:
             if owner is not None and owner.request_id != made.request_id:
                 self.counts["deferred"] += 1
                 return False
+            if not bead_recipe_matches(made, match):
+                self._hold_redo(made, CHANGED)
+                return False
             if not recovered_draft_matches(draft, match) or not verify_recovered(
                 match, uploader=uploader
             ):
@@ -758,6 +799,15 @@ class Reactor:
                 return False
         line = self._checked_redo_line(made, prior)
         if line is None:
+            return False
+        try:
+            bead = self.beads.bead(made.destination.key, made.bead_id)
+        except SaseApiError:
+            self.counts["deferred"] += 1
+            return False
+        if bead is None or not bead_recipe_matches(made, bead):
+            # Never bind a bead whose stored recipe left the reservation.
+            self._hold_redo(made, CHANGED)
             return False
         try:
             self.bob.claim(
@@ -847,6 +897,7 @@ def run_reactions(
     agents: SaseAgents,
     admission: Admission | None = None,
     image_uploader: object | None = None,
+    analyzer: Any | None = None,
 ) -> dict[str, int]:
     """One reactions pass; counts only, never vault text."""
     return dict(
@@ -860,6 +911,7 @@ def run_reactions(
             agents=agents,
             admission=admission,
             image_uploader=image_uploader,
+            analyzer=analyzer,
         ).run()
     )
 

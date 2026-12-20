@@ -26,7 +26,12 @@ from bob_sase.sase_api import (
     SaseBlockProjectRefFacts,
     SaseBlockTaskDispatchFacts,
 )
-from bob_sase.sase_block import analyze_request_sase_block, project_target_wires
+from bob_sase.sase_block import (
+    analyze_request_sase_block,
+    block_size,
+    decide_sase_block,
+    project_target_wires,
+)
 from bob_sase.sase_client import SaseProject
 from bob_sase.visibility import MODE_STORES
 from fakes.fake_vault import invalid_block, present_block
@@ -774,3 +779,235 @@ def test_analyzer_calls_carry_project_wires() -> None:
         keys = [str(wire["key"]) for wire in call.project_targets]
         assert "gh_bobs-org__bob-cli" in keys
         assert all(wire["state"] == "enabled" for wire in call.project_targets)
+
+
+# --------------------------------------------------------------------------- #
+# Planning swarms: plan and research prerequisites are independent
+# --------------------------------------------------------------------------- #
+
+PLANNING_SWARM = "#research_swarm(plan=true) Check docs\n"
+PLANNING_STORES = ("beads", "research", "agents", "plans", "primary")
+
+
+def _planning_swarm_analyzer(*, plan: bool = True) -> FakeSaseBlockAnalyzer:
+    stores = PLANNING_STORES if plan else ("beads", "research", "agents")
+    return FakeSaseBlockAnalyzer(
+        discovery={PLANNING_SWARM: _direct_facts()},
+        results={
+            PLANNING_SWARM: _direct_facts(
+                macros=(_swarm_macro(plan=plan),),
+                plan_requested=plan,
+                output_stores=stores,
+            )
+        },
+    )
+
+
+def _both_modes(**changes: Any) -> Any:
+    base: dict[str, Any] = {
+        "enforcement": {"enabled": True},
+        "modes": {"plan": True, "research": True},
+    }
+    base.update(changes)
+    return _config(**base)
+
+
+def test_block_size_follows_plan_requested_only() -> None:
+    assert block_size(plan_requested=True) == "large"
+    assert block_size(plan_requested=False) == "medium"
+
+
+def test_planning_swarm_keeps_research_delivery_and_is_large() -> None:
+    _, resolved, refusals = analyze_request_sase_block(
+        _request(sase_block=present_block(PLANNING_SWARM)),
+        projects=_projects(),
+        config=_both_modes(),
+        analyzer=_planning_swarm_analyzer(),
+        capabilities=READY_ALL,
+    )
+    assert refusals == []
+    assert resolved is not None
+    assert resolved.mode == "research"
+    assert resolved.size == "large"
+    assert resolved.plan_requested is True
+    assert resolved.output_stores == PLANNING_STORES
+
+
+def test_planning_swarm_refuses_when_plan_mode_is_disabled() -> None:
+    decision = decide_sase_block(
+        _request(sase_block=present_block(PLANNING_SWARM)),
+        projects=_projects(),
+        config=_both_modes(modes={"plan": False, "research": True}),
+        analyzer=_planning_swarm_analyzer(),
+        capabilities=READY_ALL,
+    )
+    assert decision.resolved is None
+    assert [r.code for r in decision.refusals] == ["later_epic"]
+    assert "#agent_plan" in decision.refusals[0].message
+    # The refused recipe still reports its own derived decision.
+    assert decision.derived is not None
+    assert decision.facts is decision.derived
+    assert decision.derived.mode == "research"
+    assert decision.derived.size == "large"
+    assert decision.derived.output_stores == PLANNING_STORES
+    assert decision.route is not None
+
+
+def test_planning_swarm_refuses_when_research_mode_is_disabled() -> None:
+    _, resolved, refusals = analyze_request_sase_block(
+        _request(sase_block=present_block(PLANNING_SWARM)),
+        projects=_projects(),
+        config=_both_modes(modes={"plan": True, "research": False}),
+        analyzer=_planning_swarm_analyzer(),
+        capabilities=READY_ALL,
+    )
+    assert resolved is None
+    assert [r.code for r in refusals] == ["later_epic"]
+    assert "#agent_research" in refusals[0].message
+
+
+def test_planning_swarm_refuses_both_disabled_modes() -> None:
+    _, _, refusals = analyze_request_sase_block(
+        _request(sase_block=present_block(PLANNING_SWARM)),
+        projects=_projects(),
+        config=_both_modes(modes={"plan": False, "research": False}),
+        analyzer=_planning_swarm_analyzer(),
+        capabilities=READY_ALL,
+    )
+    messages = [r.message for r in refusals]
+    assert [r.code for r in refusals] == ["later_epic", "later_epic"]
+    assert any("#agent_research" in m for m in messages)
+    assert any("#agent_plan" in m for m in messages)
+
+
+def test_planning_swarm_without_enforcement_refuses_once() -> None:
+    _, _, refusals = analyze_request_sase_block(
+        _request(sase_block=present_block(PLANNING_SWARM)),
+        projects=_projects(),
+        config=_both_modes(enforcement={"enabled": False}),
+        analyzer=_planning_swarm_analyzer(),
+        capabilities=READY_ALL,
+    )
+    assert [r.code for r in refusals] == ["enforcement_required"]
+
+
+def test_plan_block_without_enforcement_keeps_plan_copy() -> None:
+    text = "#plan\n"
+    analyzer = FakeSaseBlockAnalyzer(
+        discovery={text: _direct_facts()},
+        results={
+            text: _direct_facts(
+                macros=(SaseBlockMacroFacts(name="#plan", is_planning_marker=True),),
+                plan_requested=True,
+                output_stores=("beads", "plans", "agents", "primary"),
+            )
+        },
+    )
+    _, _, refusals = analyze_request_sase_block(
+        _request(sase_block=present_block(text)),
+        projects=_projects(),
+        config=_both_modes(enforcement={"enabled": False}),
+        analyzer=analyzer,
+        capabilities=READY_ALL,
+    )
+    assert [r.code for r in refusals] == ["plan_enforcement_required"]
+
+
+def test_planning_swarm_without_delegated_close_refuses() -> None:
+    caps = ModeCapabilities(
+        READY_ENFORCEMENT, PlanSupport(False), ResearchSupport(True, True), True
+    )
+    _, resolved, refusals = analyze_request_sase_block(
+        _request(sase_block=present_block(PLANNING_SWARM)),
+        projects=_projects(),
+        config=_both_modes(),
+        analyzer=_planning_swarm_analyzer(),
+        capabilities=caps,
+    )
+    assert resolved is None
+    assert [r.code for r in refusals] == ["delegated_close_unavailable"]
+
+
+def test_planning_swarm_needs_research_support_and_enforcement_too() -> None:
+    caps = ModeCapabilities(
+        EnforcementSupport(False, True),
+        PlanSupport(True),
+        ResearchSupport(False, True),
+        True,
+    )
+    _, _, refusals = analyze_request_sase_block(
+        _request(sase_block=present_block(PLANNING_SWARM)),
+        projects=_projects(),
+        config=_both_modes(),
+        analyzer=_planning_swarm_analyzer(),
+        capabilities=caps,
+    )
+    assert [r.code for r in refusals] == [
+        "enforcement_support_unavailable",
+        "research_lookup_unavailable",
+    ]
+
+
+def test_planning_swarm_probes_plan_support_when_only_research_was_probed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bob_sase import enforcement
+
+    seen: list[dict[str, Any]] = []
+
+    def _probe(**kwargs: Any) -> ModeCapabilities:
+        seen.append(kwargs)
+        return ModeCapabilities(READY_ENFORCEMENT, PlanSupport(False), None, None)
+
+    monkeypatch.setattr(enforcement, "detect_mode_capabilities", _probe)
+    _, _, refusals = analyze_request_sase_block(
+        _request(sase_block=present_block(PLANNING_SWARM)),
+        projects=_projects(),
+        config=_both_modes(),
+        analyzer=_planning_swarm_analyzer(),
+        capabilities=READY_RESEARCH,
+    )
+    assert seen and seen[0]["plan_enabled"] is True
+    assert [r.code for r in refusals] == ["delegated_close_unavailable"]
+
+
+def test_non_planning_swarm_stays_medium_and_ignores_plan_mode() -> None:
+    _, resolved, refusals = analyze_request_sase_block(
+        _request(sase_block=present_block(PLANNING_SWARM)),
+        projects=_projects(),
+        config=_both_modes(modes={"plan": False, "research": True}),
+        analyzer=_planning_swarm_analyzer(plan=False),
+        capabilities=READY_RESEARCH,
+    )
+    assert refusals == []
+    assert resolved is not None
+    assert resolved.mode == "research"
+    assert resolved.size == "medium"
+    assert resolved.plan_requested is False
+    assert resolved.output_stores == ("beads", "research", "agents")
+
+
+def test_decision_has_no_derived_facts_before_pass_two() -> None:
+    decision = decide_sase_block(
+        _request(sase_block=invalid_block("unclosed_sase_block")),
+        projects=_projects(),
+        config=_config(),
+        analyzer=FakeSaseBlockAnalyzer(),
+        capabilities=READY_ALL,
+    )
+    assert decision.facts is None
+    assert decision.route is None
+    assert [r.code for r in decision.refusals] == ["unclosed_sase_block"]
+
+
+def test_absent_block_sizes_stay_legacy() -> None:
+    for tag, size in (("agent", "medium"), ("agent_plan", "large")):
+        decision = decide_sase_block(
+            _request(mode=tag),
+            projects=_projects(),
+            config=_config(),
+            capabilities=READY_ALL,
+        )
+        assert decision.resolved is not None
+        assert decision.resolved.size == size
+        assert decision.derived is None
