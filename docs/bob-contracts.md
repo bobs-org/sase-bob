@@ -108,6 +108,43 @@ takes (`note:block-id`, `[[note#^block-id]]`, `note#^block-id`, or a stable key)
     - `intent_digest`: `digest` without managed `⚠️ AGENT:` rows, the line's own block
       ID, and agent links, so anchoring, binding, and refusal rows never change it.
 
+### Task mirrors
+
+Dispatch, redo, claim, and the local `#bob` prompt share one renderer.
+Four additive schema-2 fields on `snapshot` supply the task body.
+
+| Field | What the renderer reads |
+| --- | --- |
+| `title_parts[]` | Ordered `text`, `link`, `url`, and `embed` parts. An embed references a 1-based attachment number. |
+| `rows[]` | Authored rows in document order. Each carries `id`, `parent`, `depth`, and a role. Requirements, notes, drawers, checklists, continuations and subtask stubs use inline parts. Code carries `info` and `text`. |
+| `attachments[]` | One entry per distinct target with `n`, `kind`, `ext`, `status`, `owners`, and optional `path` and `size_bytes`. |
+| `metadata` | Type, priority, created, scheduled, start and due dates, and authored tags. Only populated fields appear. |
+
+`AgentRequest.mirror_capable` requires all four fields and known row roles,
+requirement states, part types, link target kinds, attachment kinds and statuses.
+Older responses still parse for other operations. A missing or unrecognized
+projection holds the mirror as `media_capability`. The same hold protects
+against dangling parent or embed references, inconsistent owners, and empty
+notes. The bridge never reconstructs the body from legacy `reqs` or `notes`.
+
+The quoted title and requirements are unabridged. Only the compact bead title
+has a 160-character limit. Pending requirements retain their paths, birth
+minutes and nested notes. Each met, moot, dropped, carried or excluded
+requirement gets a marked line under **Retired requirements**. Task notes
+retain source order. The direct SASE block stays separate from these rows.
+
+Beads strip inline links and mark a link-only row as `[link withheld]`.
+Remote media and embedded notes get labelled placeholders. The local prompt
+can show link destinations and read-only attachment paths. The renderer
+accounts for each row ID and attachment number as rendered, placeholdered,
+or held. A hold stops the entire draft before export or upload.
+
+| Reason | Cause |
+| --- | --- |
+| `attachment_not_found` | A target is missing or ambiguous. |
+| `attachment_too_large` | A target exceeds Bob's export limit. |
+| `attachment_unsupported` | An unsupported file or a non-image attachment needs an importer the bridge cannot yet use. |
+
 ### Guarded image reads
 
 Ordinary request records are byte-free. `BobClient.request_image` opts into one
@@ -133,13 +170,14 @@ The answer keeps the ordinary `request` object and adds `image`:
   hint to update bob-cli. The failure names no vault path and includes no
   bytes.
 
-For dispatch, sase-bob builds the worker snapshot from the request's title,
-open requirements, notes, and image embeds. It strips links and raw image
-targets from the cleaned text, keeps note context in source order, and
-replaces each image embed with a generated `image-N.<ext>` label. The separate
-initial note contains attachment references. The bead stores only safe
-attachment metadata; source paths and image bytes are never included in the
-bead, ledger, logs, or worker description. Upload visibility follows the
+For dispatch, sase-bob matches image paths to legacy `snapshot.images[]`
+indexes and exports in attachment order. A missing index holds the request
+as `media_capability`. Each occurrence gets a label such as `image-1.png`,
+including title, requirement and checklist embeds. Identical bytes share
+one stored attachment. The separate initial note contains attachment
+references. The bead stores only safe attachment metadata. Source paths
+and image bytes stay out of the description, bead fields, ledger and logs.
+Upload visibility follows the
 destination bead store. A public destination also requires the owner's
 existing `bob_sase.public_ok` approval; approval does not make a private
 destination public.

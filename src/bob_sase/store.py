@@ -40,6 +40,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal, Protocol, cast
 
 from bob_sase.draft import ProjectedImage, TaskProjection
+from bob_sase.mirror import HOLD_MESSAGES
 from bob_sase.sase_api import (
     BeadDraft,
     BeadRecord,
@@ -61,6 +62,8 @@ TRANSIENT_REASONS: Final = frozenset(
 #: Permanent reasons hold the request with a safe, actionable fix.
 PERMANENT_REASONS: Final = frozenset(
     {
+        *HOLD_MESSAGES,
+        "image_capability",
         "manifest_mismatch",
         "conflicting_generation",
         "image_refused",

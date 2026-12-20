@@ -71,7 +71,92 @@
           "text": "make `Z` work on that line"
         }
       ],
-      "title": "Fix images from Google Keep!"
+      "title": "Fix images from Google Keep!",
+      "title_parts": [
+        {
+          "t": "text",
+          "text": "Fix images from Google Keep!"
+        }
+      ],
+      "rows": [
+        {
+          "id": "r1",
+          "role": "req",
+          "depth": 1,
+          "parent": null,
+          "parts": [
+            {
+              "t": "text",
+              "text": "render the image inline"
+            }
+          ],
+          "req_n": 1,
+          "path": "1",
+          "state": "pending"
+        },
+        {
+          "id": "r2",
+          "role": "req",
+          "depth": 1,
+          "parent": null,
+          "parts": [
+            {
+              "t": "text",
+              "text": "make `Z` work on that line"
+            }
+          ],
+          "req_n": 2,
+          "path": "2",
+          "state": "pending"
+        },
+        {
+          "id": "r3",
+          "role": "note",
+          "depth": 1,
+          "parent": null,
+          "parts": [
+            {
+              "t": "text",
+              "text": "The image should be rendered (like `%c` does)! "
+            },
+            {
+              "t": "embed",
+              "attachment": 1
+            }
+          ],
+          "stamp": null,
+          "signer": null
+        },
+        {
+          "id": "r4",
+          "role": "note",
+          "depth": 1,
+          "parent": null,
+          "parts": [
+            {
+              "t": "text",
+              "text": "Seen on the Mac too"
+            }
+          ],
+          "stamp": "2026-12-14 18:20",
+          "signer": null
+        }
+      ],
+      "attachments": [
+        {
+          "n": 1,
+          "kind": "image",
+          "status": "resolved",
+          "path": "img/gkeep-20261214-1.png",
+          "ext": "png",
+          "owners": [
+            "r3"
+          ]
+        }
+      ],
+      "metadata": {
+        "tags": []
+      }
     },
     "status_symbol": " "
   },

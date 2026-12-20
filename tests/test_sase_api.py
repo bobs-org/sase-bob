@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 
 from bob_sase import sase_api
-from bob_sase.draft import VAULT_INSTRUCTIONS, WorkerSnapshot, bead_description
+from bob_sase.draft import VAULT_INSTRUCTIONS, bead_description
 from bob_sase.launch_gate import (
     DROP_CLOSE_REASON,
     GateMember,
@@ -30,6 +30,7 @@ from bob_sase.launch_gate import (
     gate_spec,
 )
 from bob_sase.ledger import request_digest
+from bob_sase.mirror import MirrorRender
 from bob_sase.returns import FENCE_INFO
 from bob_sase.sase_api import (
     CREATION_REASON,
@@ -62,7 +63,9 @@ SASE_BIN = Path(sys.executable).parent / "sase"
 
 
 def _draft(title: str = "Water the plants", **changes: Any) -> BeadDraft:
-    snapshot = WorkerSnapshot(title, ("every Monday", "the ferns too"))
+    snapshot = MirrorRender(
+        f"{title}\n\nRequirements:\n1. [ ] every Monday\n2. [ ] the ferns too"
+    )
     values: dict[str, Any] = {
         "title": title,
         "description": bead_description(snapshot),
@@ -342,7 +345,7 @@ def test_sase_bead_read_shows_the_snapshot_and_the_return_contract(
     )
     text = " ".join(proc.stdout.split())
     assert "Water the plants" in text
-    assert "- every Monday" in text and "- the ferns too" in text
+    assert "1. [ ] every Monday" in text and "2. [ ] the ferns too" in text
     assert " ".join(VAULT_INSTRUCTIONS.split()) in text
     assert f"```{FENCE_INFO}" in text
     for key in ("outcome:", "summary:", "verify:", "evidence:", "no_evidence:"):

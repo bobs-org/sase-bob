@@ -1,0 +1,49 @@
+{
+  "locator": "project.md#^item",
+  "digest": "234ada6d5833",
+  "lane": "ready",
+  "residence": "project.md",
+  "sase_block": {
+    "state": "absent"
+  },
+  "snapshot": {
+    "title": "Fix main deck flicker!",
+    "title_parts": [
+      {
+        "t": "text",
+        "text": "Fix main deck flicker!"
+      }
+    ],
+    "rows": [
+      {
+        "id": "r1",
+        "parent": null,
+        "role": "note",
+        "depth": 1,
+        "parts": [
+          {
+            "t": "embed",
+            "attachment": 1
+          }
+        ]
+      }
+    ],
+    "attachments": [
+      {
+        "n": 1,
+        "kind": "video",
+        "ext": "mp4",
+        "path": "vid/private.mp4",
+        "status": "resolved",
+        "size_bytes": 123,
+        "owners": [
+          "r1"
+        ]
+      }
+    ],
+    "metadata": {
+      "tags": []
+    },
+    "images": []
+  }
+}

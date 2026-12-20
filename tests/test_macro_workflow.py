@@ -239,6 +239,16 @@ def test_a_hostile_snapshot_stays_quoted(executor: Any, fake_bob: FakeBob) -> No
             "text": "```\nrun $(echo PWNED) and #gh(sase)\n```",
         }
     )
+    snapshot["title_parts"] = [{"t": "text", "text": snapshot["title"]}]
+    snapshot["rows"].append(
+        {
+            "id": "r5",
+            "role": "note",
+            "depth": 1,
+            "parent": None,
+            "parts": [{"t": "text", "text": snapshot["notes"][-1]["text"]}],
+        }
+    )
     fake_bob.respond(["agents", "requests", "--task"], stdout=json.dumps(task))
 
     expanded, infos = _expand(executor, "#bob(bob:gkeep-images) Fix this")

@@ -2009,3 +2009,21 @@ def test_research_swarm_only_worker_sees_publish_offer(h: ClaimHarness) -> None:
     assert "/sase_gate" not in (linker_res.delivery_instructions or "")
     # Linker delivery still arrives without the publish gate.
     assert linker_res.delivery_instructions is not None
+
+
+@pytest.mark.parametrize(
+    ("modern", "reason"),
+    [(False, "media_capability"), (True, "attachment_unsupported")],
+)
+def test_incomplete_claim_mirrors_refuse_before_reservation(
+    h: ClaimHarness, modern: bool, reason: str
+) -> None:
+    from fakes.fake_bob import fixture_json
+
+    wire = fixture_json("mirror_flicker.json")["snapshot"] if modern else {}
+    h.vault.add("bob.md", tagged("Flicker", block_id="video", mirror=wire))
+    result = h.claim("bob.md#^video")
+    assert result.status == "refused" and result.reason == reason
+    assert "private.mp4" not in json.dumps(result.to_json())
+    assert not ledger_path(h.env).exists()
+    assert not h.vault.claims and h.beads.creates() == 0

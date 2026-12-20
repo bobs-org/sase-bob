@@ -1308,24 +1308,6 @@ def _prepare_claim_mirror(
 ) -> tuple[TaskProjection, PreparedMirror, Uploader] | ClaimResult:
     from bob_sase.store import PERMANENT_REASONS, TRANSIENT_REASONS, StoreError
 
-    images = tuple(getattr(getattr(line, "snapshot", None), "images", ()) or ())
-    if images and image_uploader is None:
-        from bob_sase import sase_api
-
-        if not sase_api.agent_task_image_import_available():
-            return ClaimResult(
-                status="refused",
-                reason="image_capability",
-                message="this sase cannot import task images for agents",
-                hint="update sase so agent task-image import is available",
-                bead_id=bead_id,
-                request_id=request_id,
-                mode=target.mode,
-                project=target.route.project.name,
-                visibility=target.store.visibility,
-                worker_agent=worker_agent,
-                lead_agent=lead_agent,
-            )
     try:
         return prepare_task_mirror(
             bob=bob,
@@ -1371,6 +1353,9 @@ def _prepare_claim_mirror(
             status="refused",
             reason=reason,
             message=str(exc),
+            hint="update sase so agent task-image import is available"
+            if reason == "image_capability"
+            else None,
             bead_id=bead_id,
             request_id=request_id,
             mode=target.mode,

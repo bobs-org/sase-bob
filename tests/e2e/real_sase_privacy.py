@@ -2485,7 +2485,7 @@ def run_mirror_acceptance_proofs(mixed: Any) -> dict[str, Any]:
             raise AssertionError("image-only note missed @attachment:image-1.png")
         if "image-1.png" not in only_desc:
             raise AssertionError("image-only quoted note missed image-1.png")
-        if "Open requirements:" in only_desc:
+        if "Requirements:" in only_desc:
             raise AssertionError("image-only task quoted open requirements")
         leaked = (
             "img/mirror-only.png",

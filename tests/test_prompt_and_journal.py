@@ -12,11 +12,19 @@ from bob_sase import journal
 from bob_sase.models import AgentRequest
 from bob_sase.prompt import quote, render_prompt_part, snapshot_text
 from fakes.fake_bob import fixture_json
+from fakes.fake_vault import Task, mirror_fields
 
 
 def _request(**snapshot: Any) -> AgentRequest:
     data = copy.deepcopy(fixture_json("agents_requests_task.json")["request"])
-    data["snapshot"].update(snapshot)
+    values = data["snapshot"]
+    values.update(snapshot)
+    if snapshot:
+        values.update(
+            mirror_fields(
+                Task(**{k: values[k] for k in ("title", "reqs", "notes", "images")})
+            )
+        )
     return AgentRequest.from_json(data)
 
 
@@ -35,7 +43,7 @@ def test_bound_prompt_quotes_the_task_and_asks_for_a_return() -> None:
     assert "```text\nbob.md#^gkeep-images\nFix images from Google Keep!\n" in text
     assert "1. [ ] render the image inline" in text
     assert "- 2026-12-14 18:20 — Seen on the Mac too" in text
-    assert "- /vault/img/gkeep-20261214-1.png" in text
+    assert "- image-1.png: /vault/img/gkeep-20261214-1.png" in text
     assert "```bob-return\noutcome: done" in text
     assert "no_evidence: <reason>" in text
     assert text.endswith("`no_evidence: <reason>`.\n\n")
@@ -139,15 +147,16 @@ def test_snapshot_text_nests_reqs_and_signed_notes() -> None:
     snapshot = _request(
         reqs=[
             {"n": 1, "path": "1", "depth": 1, "state": "pending", "text": "first"},
-            {"n": 2, "path": "1.1", "depth": 2, "state": "done", "text": "nested"},
+            {"n": 2, "path": "1.1", "depth": 2, "state": "met", "text": "nested"},
             {"n": 3, "path": "2", "depth": 1, "state": "dropped", "text": "gone"},
-            {"n": 4, "path": "3", "depth": 1, "state": "odd", "text": "?"},
+            {"n": 4, "path": "3", "depth": 1, "state": "moot", "text": "?"},
         ],
         notes=[{"text": "signed", "stamp": "2026-12-14 18:40", "signer": "k3"}],
         images=[],
-    ).snapshot
+    )
     text = snapshot_text(snapshot, Path("/vault"))
-    assert "1. [ ] first\n  1.1. [x] nested\n2. [-] gone\n3. [?] ?" in text
+    assert "1. [ ] first\n\nRetired requirements:" in text
+    assert "  1.1. [met] nested\n2. [dropped] gone\n3. [moot] ?" in text
     assert "- 2026-12-14 18:40 · k3 — signed" in text
     assert "Images" not in text
 

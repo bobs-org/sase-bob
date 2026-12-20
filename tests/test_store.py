@@ -13,8 +13,9 @@ from typing import Any
 
 import pytest
 
-from bob_sase.draft import ProjectedImage, TaskProjection, WorkerSnapshot
+from bob_sase.draft import ProjectedImage, TaskProjection
 from bob_sase.intake import SaseDirectory
+from bob_sase.mirror import MirrorRender
 from bob_sase.sase_api import (
     BeadDraft,
     BeadRecord,
@@ -48,7 +49,7 @@ def _png(n: int = 64) -> bytes:
 def _projection(
     count: int = 1, *, note_text: str | None = None, data: bytes | None = None
 ) -> TaskProjection:
-    worker = WorkerSnapshot(title="T", reqs=(), notes=("a note",))
+    worker = MirrorRender("T\n\nNotes:\n- a note")
     if count == 0:
         return TaskProjection(worker=worker)
     payload = data if data is not None else _png()
@@ -156,7 +157,7 @@ def test_projection_validates_the_whole_set_before_any_upload() -> None:
 def test_repeated_bytes_reuse_one_name() -> None:
     payload = _png()
     digest = hashlib.sha256(payload).hexdigest()
-    worker = WorkerSnapshot(title="T", reqs=(), notes=())
+    worker = MirrorRender("T")
     images = (
         ProjectedImage(
             name="image-1.png",
@@ -217,7 +218,7 @@ def test_projection_refuses_an_unknown_audience_before_export() -> None:
 
 def test_projection_without_a_generated_note_fails_closed() -> None:
     projection = TaskProjection(
-        worker=WorkerSnapshot(title="T", reqs=(), notes=()),
+        worker=MirrorRender("T"),
         initial_note=None,
         manifest=(
             ProjectedImage(

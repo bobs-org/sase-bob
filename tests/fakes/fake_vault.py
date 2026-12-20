@@ -76,6 +76,7 @@ class Task:
     reqs: list[dict[str, Any]] = field(default_factory=list)
     notes: list[dict[str, Any]] = field(default_factory=list)
     images: list[str] = field(default_factory=list)
+    mirror: dict[str, Any] | None = None
     #: Raw ``sase_block`` wire dict (``state``/``text``/``revision``/...); when
     #: None the record omits ``sase_block`` and the request parses as absent.
     sase_block: dict[str, Any] | None = None
@@ -87,6 +88,99 @@ class Task:
     @property
     def full(self) -> str:
         return f"{self.intent}|{self.block_id}|{self.links}|{self.row}"
+
+
+def mirror_fields(task: Task) -> dict[str, Any]:
+    """The simple req/note/image subset used by the in-memory vault.
+
+    Tests of richer anatomy pass explicit wire records in Task.mirror.
+    """
+    if task.mirror is not None:
+        return task.mirror
+    attachments = [
+        {
+            "n": n,
+            "kind": "image",
+            "status": "resolved",
+            "path": path,
+            "ext": path.rsplit(".", 1)[-1],
+            "owners": [],
+        }
+        for n, path in enumerate(task.images, 1)
+    ]
+    rows: list[dict[str, Any]] = []
+
+    def parts(text: str, owner: str) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        for token in re.split(r"(!?\[\[.*?\]\]|!?\[.*?\]\(.*?\))", text):
+            if not token:
+                continue
+            if token.startswith("!"):
+                path = (
+                    token[3:-2].split("|")[0]
+                    if token.startswith("![[")
+                    else token.split("](")[-1][:-1]
+                )
+                if path in task.images:
+                    entry = attachments[task.images.index(path)]
+                    entry["owners"].append(owner)
+                    result.append({"t": "embed", "attachment": entry["n"]})
+                    continue
+            if token.startswith(("[[", "![[")):
+                result.append(
+                    {"t": "link", "display": "private", "target": {"kind": "note"}}
+                )
+            elif token.startswith("[") and "](" in token:
+                result.append(
+                    {"t": "url", "display": "web", "url": token.split("](")[1][:-1]}
+                )
+            else:
+                result.append({"t": "text", "text": token})
+        return result
+
+    title = parts(task.title, "title")
+    for role, items in (("req", task.reqs), ("note", task.notes)):
+        parents: dict[int, str] = {}
+        for n, item in enumerate(items, 1):
+            row_id = f"r{len(rows) + 1}"
+            depth = item.get("depth", 1)
+            row = {
+                "id": row_id,
+                "role": role,
+                "depth": depth,
+                "parent": parents.get(depth - 1),
+                "parts": parts(item["text"], row_id),
+            }
+            parents[depth] = row_id
+            if role == "req":
+                row.update(
+                    req_n=n,
+                    path=item.get("path", str(n)),
+                    state=item.get("state", "pending"),
+                )
+            else:
+                row.update(stamp=item.get("stamp"), signer=item.get("signer"))
+            rows.append(row)
+    # Tests specifying just images model a standalone embed note per file.
+    for entry in attachments:
+        if not entry["owners"]:
+            row_id = f"r{len(rows) + 1}"
+            entry["owners"].append(row_id)
+            rows.append(
+                {
+                    "id": row_id,
+                    "role": "note",
+                    "depth": 1,
+                    "parent": None,
+                    "parts": [{"t": "embed", "attachment": entry["n"]}],
+                }
+            )
+    return {
+        "title_parts": title,
+        "rows": rows,
+        "attachments": attachments,
+        "metadata": {"tags": []},
+    }
 
 
 class FakeVault:
@@ -188,6 +282,7 @@ class FakeVault:
                 "reqs": task.reqs,
                 "notes": task.notes,
                 "images": task.images,
+                **mirror_fields(task),
             },
             "flags": {"gmail": False, "recurring": False, "prj_line": False}
             | task.flags,

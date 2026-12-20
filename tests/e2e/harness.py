@@ -299,7 +299,9 @@ class Suite:
             tasks.append(
                 f"- [ ] #task {title} [[{SENTINEL_LINKED}|secret]] #agent{block_bit}\n"
                 f"  - {SENTINEL_NOTE} see https://{SENTINEL_EMBEDDED}/n\n"
-                f"  - [x] {SENTINEL_CHILD}\n"
+                "  - [x] Check pot sizes\n"
+                "  - [ ] #task Inspect seedlings ^seedlings\n"
+                f"    - {SENTINEL_CHILD}\n"
                 f"  - [ ] Attach the signed copy [[mail/2026/{SENTINEL_MAIL}]] "
                 f"{SNAPSHOT_MARKER} today\n"
                 f"  - ![[img/{SENTINEL_IMAGE}]]"
@@ -904,7 +906,7 @@ def _looks_like_worker_read(text: str) -> bool:
     return (
         " ".join(VAULT_INSTRUCTIONS.split()) in compact
         or "This task lives in Bryan's Bob vault" in compact
-        or "Open requirements:" in compact
+        or "Requirements:" in compact
         or REQUESTED_CHANGES in compact
     )
 

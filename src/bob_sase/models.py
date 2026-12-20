@@ -227,6 +227,216 @@ class TaskNote:
     depth: int = 1
 
 
+@dataclass(frozen=True, repr=False)
+class LinkTarget:
+    """Local resolution facts. Paths and target names stay off beads."""
+
+    kind: str
+    path: str | None
+    stem: str | None
+    fragment_kind: str | None
+    locator: str | None
+    title: str | None
+    lane: str | None
+    chain_stems: tuple[str, ...]
+    agent_stems: tuple[str, ...]
+    mail: bool
+
+    @classmethod
+    def from_json(cls, value: object) -> LinkTarget:
+        data = require_mapping(value, "target")
+        return cls(
+            kind=_req_str(data, "kind", "target"),
+            path=_opt_str(data, "path", "target"),
+            stem=_opt_str(data, "stem", "target"),
+            fragment_kind=_opt_str(data, "fragment_kind", "target"),
+            locator=_opt_str(data, "locator", "target"),
+            title=_opt_str(data, "title", "target"),
+            lane=_opt_str(data, "lane", "target"),
+            chain_stems=_str_list(data, "chain_stems", "target"),
+            agent_stems=_str_list(data, "agent_stems", "target"),
+            mail=_opt_bool(data, "mail", "target", False),
+        )
+
+
+@dataclass(frozen=True, repr=False)
+class InlinePart:
+    t: str
+    text: str = ""
+    display: str = ""
+    target: LinkTarget | None = None
+    url: str | None = None
+    attachment: int | None = None
+
+    @classmethod
+    def from_json(cls, value: object) -> InlinePart:
+        data = require_mapping(value, "part")
+        t = _req_str(data, "t", "part")
+        if t == "text":
+            return cls(t, text=_req_str(data, "text", "part"))
+        if t == "embed":
+            return cls(t, attachment=_req_positive_int(data, "attachment", "part"))
+        display = _opt_str(data, "display", "part") or ""
+        if t == "link":
+            return cls(
+                t, display=display, target=LinkTarget.from_json(data.get("target"))
+            )
+        if t == "url":
+            return cls(t, display=display, url=_req_str(data, "url", "part"))
+        return cls(t)  # Unknown discriminators hold just this request.
+
+    @property
+    def known(self) -> bool:
+        if self.t == "link":
+            return self.target is not None and self.target.kind in {
+                "task",
+                "note",
+                "missing",
+                "ambiguous",
+            }
+        return self.t in {"text", "url", "embed"}
+
+
+def _parts(value: object) -> tuple[InlinePart, ...]:
+    if not isinstance(value, list):
+        raise BobContractError("expected an inline part list")
+    return tuple(InlinePart.from_json(item) for item in value)
+
+
+@dataclass(frozen=True, repr=False)
+class TaskRow:
+    id: str
+    parent: str | None
+    depth: int
+    role: str
+    parts: tuple[InlinePart, ...]
+    req_n: int | None = None
+    path: str | None = None
+    state: str | None = None
+    created_at: str | None = None
+    stamp: str | None = None
+    signer: str | None = None
+    name: str | None = None
+    checked: bool | None = None
+    info: str = ""
+    text: str = ""
+    title: str | None = None
+    locator: str | None = None
+    lane: str | None = None
+
+    @classmethod
+    def from_json(cls, value: object) -> TaskRow:
+        data = require_mapping(value, "row")
+        role = _req_str(data, "role", "row")
+        if role == "code" and not isinstance(data.get("text"), str):
+            raise BobContractError("expected code text")
+        if role == "checklist" and not isinstance(data.get("checked"), bool):
+            raise BobContractError("expected a checklist state")
+        return cls(
+            id=_req_str(data, "id", "row"),
+            parent=_opt_str(data, "parent", "row"),
+            depth=_req_positive_int(data, "depth", "row"),
+            role=role,
+            parts=_parts(data.get("parts", [])),
+            req_n=_opt_int(data, "req_n", "row"),
+            path=_opt_str(data, "path", "row"),
+            state=_opt_str(data, "state", "row"),
+            created_at=_opt_str(data, "created_at", "row"),
+            stamp=_opt_str(data, "stamp", "row"),
+            signer=_opt_str(data, "signer", "row"),
+            name=_opt_str(data, "name", "row"),
+            checked=_opt_bool(data, "checked", "row", False)
+            if role == "checklist"
+            else None,
+            info=_opt_str(data, "info", "row") or "",
+            text=_opt_str(data, "text", "row") or "",
+            title=_opt_str(data, "title", "row"),
+            locator=_opt_str(data, "locator", "row"),
+            lane=_opt_str(data, "lane", "row"),
+        )
+
+    @property
+    def known(self) -> bool:
+        if self.role == "req":
+            return (
+                self.state
+                in {"pending", "met", "moot", "dropped", "carried", "excluded"}
+                and self.path is not None
+                and self.req_n is not None
+            )
+        if self.role == "code":
+            return not self.parts
+        return self.role in {"note", "drawer", "checklist", "continuation", "subtask"}
+
+
+@dataclass(frozen=True)
+class TaskAttachment:
+    n: int
+    kind: str
+    ext: str
+    status: str
+    path: str | None = field(repr=False)
+    size_bytes: int | None
+    owners: tuple[str, ...]
+
+    @classmethod
+    def from_json(cls, value: object) -> TaskAttachment:
+        data = require_mapping(value, "attachment")
+        return cls(
+            n=_req_positive_int(data, "n", "attachment"),
+            kind=_req_str(data, "kind", "attachment"),
+            ext=_opt_str(data, "ext", "attachment") or "",
+            status=_req_str(data, "status", "attachment"),
+            path=_opt_str(data, "path", "attachment"),
+            size_bytes=_opt_int(data, "size_bytes", "attachment"),
+            owners=_str_list(data, "owners", "attachment"),
+        )
+
+    @property
+    def known(self) -> bool:
+        return self.kind in {
+            "image",
+            "video",
+            "audio",
+            "pdf",
+            "text",
+            "transclusion",
+            "remote",
+            "file",
+        } and self.status in {
+            "resolved",
+            "missing",
+            "ambiguous",
+            "unsupported",
+            "too_large",
+            "remote",
+        }
+
+
+@dataclass(frozen=True, repr=False)
+class TaskMetadata:
+    type: str | None
+    priority: str | None
+    created: str | None
+    scheduled: str | None
+    start: str | None
+    due: str | None
+    tags: tuple[str, ...]
+
+    @classmethod
+    def from_json(cls, value: object) -> TaskMetadata:
+        data = require_mapping(value, "metadata")
+        return cls(
+            type=_opt_str(data, "type", "metadata"),
+            priority=_opt_str(data, "priority", "metadata"),
+            created=_opt_str(data, "created", "metadata"),
+            scheduled=_opt_str(data, "scheduled", "metadata"),
+            start=_opt_str(data, "start", "metadata"),
+            due=_opt_str(data, "due", "metadata"),
+            tags=_str_list(data, "tags", "metadata"),
+        )
+
+
 @dataclass(frozen=True)
 class TaskSnapshot:
     """The quoted task data an agent prompt may show (never macro-expanded)."""
@@ -235,6 +445,10 @@ class TaskSnapshot:
     reqs: tuple[TaskReq, ...]
     notes: tuple[TaskNote, ...]
     images: tuple[str, ...]
+    title_parts: tuple[InlinePart, ...] | None = None
+    rows: tuple[TaskRow, ...] | None = None
+    attachments: tuple[TaskAttachment, ...] | None = None
+    metadata: TaskMetadata | None = None
 
     @classmethod
     def from_json(cls, value: object, context: str) -> TaskSnapshot:
@@ -270,7 +484,33 @@ class TaskSnapshot:
                     depth=_opt_int(item, "depth", item_context) or 1,
                 )
             )
+        # Optional at the request boundary. A bad mirror must not abort a
+        # multi-task scan or expose the offending vault value in a diagnostic.
+        try:
+            title_parts = _parts(data["title_parts"]) if "title_parts" in data else None
+            rows = (
+                tuple(TaskRow.from_json(item) for item in _list(data, "rows", context))
+                if data.get("rows") is not None
+                else None
+            )
+            attachments = (
+                tuple(
+                    TaskAttachment.from_json(item)
+                    for item in _list(data, "attachments", context)
+                )
+                if data.get("attachments") is not None
+                else None
+            )
+            metadata = (
+                TaskMetadata.from_json(data["metadata"]) if "metadata" in data else None
+            )
+        except BobContractError:
+            title_parts = rows = attachments = metadata = None
         return cls(
+            title_parts=title_parts,
+            rows=rows,
+            attachments=attachments,
+            metadata=metadata,
             title=_req_str(data, "title", context),
             reqs=tuple(reqs),
             notes=tuple(notes),
@@ -545,6 +785,22 @@ class AgentRequest:
     sase_block: SaseBlock = field(default_factory=SaseBlock.absent)
     #: The ``bob agents requests`` ``schema_version`` this record was read at.
     schema_version: int = 1
+
+    @property
+    def mirror_capable(self) -> bool:
+        """Can this version of the bridge account for the whole snapshot?"""
+        snap = self.snapshot
+        return (
+            snap.title_parts is not None
+            and snap.metadata is not None
+            and snap.rows is not None
+            and snap.attachments is not None
+            and all(part.known for part in snap.title_parts)
+            and all(
+                row.known and all(part.known for part in row.parts) for row in snap.rows
+            )
+            and all(item.known for item in snap.attachments)
+        )
 
     @property
     def dispatch_ready(self) -> bool:
@@ -997,6 +1253,8 @@ __all__ = [
     "AnchorResult",
     "BindResult",
     "ImagePosition",
+    "InlinePart",
+    "LinkTarget",
     "ParentChainEntry",
     "RefuseResult",
     "RequestFlags",
@@ -1006,8 +1264,11 @@ __all__ = [
     "SaseBlock",
     "SaseBlockDiagnostic",
     "SaseBlockState",
+    "TaskAttachment",
+    "TaskMetadata",
     "TaskNote",
     "TaskReq",
+    "TaskRow",
     "TaskSnapshot",
     "UpdateResult",
     "normalize_locator",

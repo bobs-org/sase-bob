@@ -1,0 +1,284 @@
+{
+  "locator": "project.md#^item",
+  "digest": "234ada6d5833",
+  "lane": "ready",
+  "residence": "project.md",
+  "sase_block": {
+    "state": "absent"
+  },
+  "snapshot": {
+    "title": "Fix sase-bob integration so bob beads are full mirrors of the Obsidian task!",
+    "title_parts": [
+      {
+        "t": "text",
+        "text": "Fix sase-bob integration so bob beads are full mirrors of the Obsidian task! "
+      },
+      {
+        "t": "embed",
+        "attachment": 1
+      }
+    ],
+    "rows": [
+      {
+        "id": "r1",
+        "parent": null,
+        "role": "req",
+        "depth": 1,
+        "req_n": 1,
+        "path": "1",
+        "state": "pending",
+        "created_at": "2026-12-20T10:18",
+        "parts": [
+          {
+            "t": "text",
+            "text": "Keep attachments "
+          },
+          {
+            "t": "embed",
+            "attachment": 1
+          }
+        ]
+      },
+      {
+        "id": "r2",
+        "parent": "r1",
+        "role": "note",
+        "depth": 2,
+        "stamp": "2026-12-20 10:19",
+        "signer": "Bryan",
+        "parts": [
+          {
+            "t": "text",
+            "text": "Publish automatically, without a gate."
+          }
+        ]
+      },
+      {
+        "id": "r3",
+        "parent": "r2",
+        "role": "continuation",
+        "depth": 3,
+        "parts": [
+          {
+            "t": "text",
+            "text": "Include claims too."
+          }
+        ]
+      },
+      {
+        "id": "r4",
+        "parent": "r1",
+        "role": "req",
+        "depth": 2,
+        "req_n": 2,
+        "path": "1.1",
+        "state": "pending",
+        "parts": [
+          {
+            "t": "text",
+            "text": "Check retry behavior"
+          }
+        ]
+      },
+      {
+        "id": "r5",
+        "parent": null,
+        "role": "req",
+        "depth": 1,
+        "req_n": 3,
+        "path": "2",
+        "state": "dropped",
+        "parts": [
+          {
+            "t": "text",
+            "text": "Private only"
+          }
+        ]
+      },
+      {
+        "id": "r6",
+        "parent": null,
+        "role": "drawer",
+        "depth": 1,
+        "name": "What to verify",
+        "parts": [
+          {
+            "t": "text",
+            "text": "What to verify"
+          }
+        ]
+      },
+      {
+        "id": "r7",
+        "parent": "r6",
+        "role": "checklist",
+        "depth": 2,
+        "checked": true,
+        "parts": [
+          {
+            "t": "text",
+            "text": "First draft "
+          },
+          {
+            "t": "embed",
+            "attachment": 2
+          }
+        ]
+      },
+      {
+        "id": "r8",
+        "parent": "r6",
+        "role": "checklist",
+        "depth": 2,
+        "checked": false,
+        "parts": [
+          {
+            "t": "text",
+            "text": "Redo "
+          },
+          {
+            "t": "embed",
+            "attachment": 1
+          }
+        ]
+      },
+      {
+        "id": "r9",
+        "parent": "r6",
+        "role": "code",
+        "depth": 2,
+        "info": "sh",
+        "text": "  echo '```'\n  echo '$(inert)'"
+      },
+      {
+        "id": "r10",
+        "parent": null,
+        "role": "subtask",
+        "depth": 1,
+        "lane": "next",
+        "locator": "project.md#^private",
+        "title": "Check links",
+        "parts": [
+          {
+            "t": "text",
+            "text": "Check links"
+          }
+        ]
+      },
+      {
+        "id": "r11",
+        "parent": null,
+        "role": "note",
+        "depth": 1,
+        "parts": [
+          {
+            "t": "text",
+            "text": "See "
+          },
+          {
+            "t": "link",
+            "display": "secret",
+            "target": {
+              "kind": "task",
+              "locator": "private.md#^other",
+              "path": "private.md",
+              "chain_stems": [
+                "private"
+              ],
+              "agent_stems": [],
+              "mail": false
+            }
+          },
+          {
+            "t": "text",
+            "text": " for details "
+          },
+          {
+            "t": "url",
+            "display": "web",
+            "url": "https://private.example"
+          }
+        ]
+      },
+      {
+        "id": "r12",
+        "parent": null,
+        "role": "note",
+        "depth": 1,
+        "parts": [
+          {
+            "t": "embed",
+            "attachment": 3
+          },
+          {
+            "t": "text",
+            "text": " "
+          },
+          {
+            "t": "embed",
+            "attachment": 4
+          }
+        ]
+      }
+    ],
+    "attachments": [
+      {
+        "n": 1,
+        "kind": "image",
+        "ext": "png",
+        "status": "resolved",
+        "path": "img/private.png",
+        "owners": [
+          "title",
+          "r1",
+          "r8"
+        ]
+      },
+      {
+        "n": 2,
+        "kind": "image",
+        "ext": "jpg",
+        "status": "resolved",
+        "path": "img/other.jpg",
+        "owners": [
+          "r7"
+        ]
+      },
+      {
+        "n": 3,
+        "kind": "remote",
+        "ext": "png",
+        "status": "remote",
+        "owners": [
+          "r12"
+        ]
+      },
+      {
+        "n": 4,
+        "kind": "transclusion",
+        "ext": "md",
+        "status": "unsupported",
+        "path": "vault/secret.md",
+        "owners": [
+          "r12"
+        ]
+      }
+    ],
+    "metadata": {
+      "type": "dev",
+      "priority": "high",
+      "created": "2026-12-20",
+      "scheduled": "2026-12-21",
+      "start": "2026-12-22",
+      "due": "2026-12-23",
+      "tags": [
+        "#work",
+        "#release"
+      ]
+    },
+    "images": [
+      "img/private.png",
+      "img/other.jpg"
+    ]
+  }
+}

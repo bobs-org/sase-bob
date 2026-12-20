@@ -5,12 +5,10 @@ from __future__ import annotations
 import pytest
 
 from bob_sase.draft import (
-    SNAPSHOT_REQ_CHARS,
-    SNAPSHOT_REQ_LIMIT,
     VAULT_INSTRUCTIONS,
-    WorkerSnapshot,
     bead_redo_description,
 )
+from bob_sase.mirror import MirrorRender
 from bob_sase.returns import FENCE_INFO
 from bob_sase.sase_api import BeadReturnFacts
 from e2e.harness import (
@@ -80,13 +78,10 @@ def test_worker_read_is_the_cleaned_snapshot(e2e: Suite) -> None:
             continue
         assert sentinel not in draft.title
         assert sentinel not in draft.description
-    quoted = [
-        line[2:] for line in draft.description.splitlines() if line.startswith("- ")
-    ]
-    assert f"Attach the signed copy {SNAPSHOT_MARKER} today" in quoted
-    assert SNAPSHOT_MARKER in draft.description
-    assert len(quoted) <= SNAPSHOT_REQ_LIMIT
-    assert all(len(req) <= SNAPSHOT_REQ_CHARS for req in quoted)
+    assert "Requirements:" in draft.description
+    assert "Retired requirements:\n1. [met] Check pot sizes" in draft.description
+    assert "Inspect seedlings" in draft.description
+    assert f"[ ] Attach the signed copy {SNAPSHOT_MARKER} today" in draft.description
     assert len(draft.attachments) == 1
     assert draft.initial_note is not None
     assert "@attachment:image-1.png" in draft.initial_note
@@ -161,9 +156,9 @@ def test_snapshot_and_redo_feedback_stay_in_their_sections(e2e: Suite) -> None:
             continue
         assert sentinel not in draft.description
     redo = bead_redo_description(
-        WorkerSnapshot(
-            title=draft.title,
-            reqs=(f"Attach the signed copy {SNAPSHOT_MARKER} today",),
+        MirrorRender(
+            f"{draft.title}\n\nRequirements:\n1. [ ] Attach the signed copy "
+            f"{SNAPSHOT_MARKER} today"
         ),
         PRIVACY_FEEDBACK,
     )
@@ -193,3 +188,20 @@ def test_snapshot_and_redo_feedback_stay_in_their_sections(e2e: Suite) -> None:
     assert PROJECT_KEY not in shown
     assert SNAPSHOT_MARKER not in shown
     assert FEEDBACK_MARKER not in shown
+
+
+def test_video_only_note_holds_before_drafting(e2e: Suite) -> None:
+    (e2e.vault / "vid").mkdir(exist_ok=True)
+    (e2e.vault / "vid/private.mp4").write_bytes(b"synthetic video")
+    e2e.write_tasks(
+        "- [ ] #task Fix main deck flicker! #agent ^flicker",
+        "  - ![[vid/private.mp4|400]]",
+    )
+    e2e.tick()
+    e2e.advance(SETTLE)
+    result = e2e.tick()
+    assert result.counts["held"] == 1
+    assert e2e.request().reason == "attachment_unsupported"
+    assert e2e.beads.all() == []
+    assert e2e.image_uploader.uploads == 0
+    assert "private.mp4" not in str(e2e.dump_ledger())

@@ -1164,3 +1164,19 @@ def test_redo_of_claimed_generation_holds_when_not_dispatchable(h: Harness) -> N
     assert current.generation == 1
     assert current.state is S.REVIEW
     assert h.launcher.submits == []
+
+
+def test_redo_holds_the_new_generation_until_the_mirror_is_complete(h: Harness) -> None:
+    from fakes.fake_bob import fixture_json
+
+    prior = _prepare_redo(h)
+    _, task = h.vault.resolve(prior.anchor)
+    task.mirror = fixture_json("mirror_flicker.json")["snapshot"]
+    assert h.react()["held"] == 1
+    current = h.ledger.current_request(prior.anchor)
+    assert current and current.state is S.HELD and current.generation == 2
+    assert current.reason == "attachment_unsupported"
+    assert len(h.beads.all()) == 1 and h.image_uploader.uploads == 0
+    task.mirror = None
+    assert h.react()["redo_claimed"] == 1
+    assert len(h.beads.all()) == 2
