@@ -363,9 +363,19 @@ bead's stored description carries everything it needs (nothing relies on a
   labelled placeholder (`[link withheld]` or `[private link]`). Media embeds are
   represented by generated kind-and-index names; the initial note links to each mirrored
   attachment. Source paths and raw attachment bytes never enter bead text or the manifest.
-  Met, dropped, or carried requirements stay under Retired requirements. Harvest trips
-  on raw `[[wikilinks]]`, markdown whose target is not `https:` or `bead:`, and
-  `mailto:` / `file://` / `obsidian://` / `http://`;
+  Met, dropped, or carried requirements stay under Retired requirements. Retired
+  rows render as one marked historical line each under a Retired requirements
+  heading, never as active scope. Harvest trips on raw `[[wikilinks]]`, markdown
+  whose target is not `https:` or `bead:`, and `mailto:` / `file://` /
+  `obsidian://` / `http://`;
+- the mirror digest. Every draft and redo records a content-bound digest (sha256
+  over the canonical JSON of the ordered render plus the attachment content
+  digests) on the ledger request row, so a later re-render on changed bytes
+  mismatches instead of silently drifting. `sase bob mirror <locator>` prints
+  this same render read-only — the bead text, planned attachments with audience,
+  holds, a per-row and per-attachment parity table, and both the computed and
+  stored digests — without anchoring, locking the ledger for writing, or
+  touching the vault or the stores (see `commands.md`);
 - the return contract. With `enforcement.enabled` off, that is a fenced
   `bob-return` block (`outcome`, `summary` ≤ 160, `verify` ≤ 240, `evidence` or
   `no_evidence: <reason>`). With it on, the fence is dropped and the worker is told

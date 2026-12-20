@@ -892,6 +892,7 @@ class Drafter:
             verify_recovered,
         )
 
+        projection: TaskProjection | None = None
         try:
             matches = preflight_lookup(
                 self.beads, request.destination.key, request.external_ref
@@ -903,8 +904,8 @@ class Drafter:
                 bead = adopted.id
                 reason = None
                 if not drifted and line is not None:
-                    draft, prepared, uploader = self._prepare_dispatch_draft(
-                        request, line, enforced=enforced
+                    draft, prepared, uploader, projection = (
+                        self._prepare_dispatch_draft(request, line, enforced=enforced)
                     )
                     if prepared.wires:
                         current, changed = self._check(request)
@@ -921,7 +922,7 @@ class Drafter:
             elif drifted or line is None:
                 bead, reason = None, CHANGED
             else:
-                draft, prepared, uploader = self._prepare_dispatch_draft(
+                draft, prepared, uploader, projection = self._prepare_dispatch_draft(
                     request, line, enforced=enforced
                 )
                 # Prepare and validate the whole attachment set first. Re-read the
@@ -971,6 +972,8 @@ class Drafter:
             reason=reason,
             enforced=enforced,
         )
+        if projection is not None:
+            persist_mirror_digest(self.ledger, drafted.request_id, projection)
         if drifted:
             # The bead is recorded first, so it is never drafted twice.
             self._hold(drafted, CHANGED)
@@ -978,7 +981,7 @@ class Drafter:
 
     def _prepare_dispatch_draft(
         self, request: Request, line: AgentRequest, *, enforced: bool
-    ) -> tuple[BeadDraft, PreparedMirror, Uploader]:
+    ) -> tuple[BeadDraft, PreparedMirror, Uploader, TaskProjection]:
         """Build the notes projection and validated image manifest."""
         projection, prepared, uploader = prepare_dispatch_mirror(
             bob=self.bob,
@@ -1001,7 +1004,7 @@ class Drafter:
             initial_note=prepared.draft.initial_note,
             attachments=prepared.draft.attachments,
         )
-        return draft, prepared, uploader
+        return draft, prepared, uploader, projection
 
     def _check_image_destination(
         self, request: Request, line: AgentRequest | None, expected: str
@@ -1249,6 +1252,16 @@ class Drafter:
         return False
 
 
+def persist_mirror_digest(
+    ledger: Ledger, request_id: str, projection: TaskProjection
+) -> None:
+    """Record the content-bound mirror digest for one drafted generation."""
+    from bob_sase.mirror import mirror_digest
+
+    content = {item.name: item.sha256 for item in projection.manifest}
+    ledger.record_mirror_digest(request_id, mirror_digest(projection.worker, content))
+
+
 def run_draft(
     *,
     ledger: Ledger,
@@ -1318,6 +1331,7 @@ __all__ = [
     "clean_line",
     "leaks_links",
     "load_task_attachments",
+    "persist_mirror_digest",
     "prepare_bead_projection",
     "prepare_dispatch_mirror",
     "prepare_task_mirror",

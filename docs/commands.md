@@ -137,6 +137,28 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
 `conflict`, or `refused`; `1` on host errors. JSON output never includes raw vault
 task text or canonical project keys.
 
+## `sase bob mirror <locator> [-f json]`
+
+Preview the bead mirror for one Bob task without changing anything: the bead
+render for the task's routed destination, the planned attachments (label, kind,
+size, audience), the holds, a parity table (each row and attachment: rendered,
+placeholdered, or held — managed and generated rows stay out by rule and never
+enter parity), and the mirror digest. Read-only: it never anchors, never takes
+the ledger writer lock, and never writes the vault or the stores.
+
+```bash
+sase bob mirror sase:fix-main-deck-2
+sase bob mirror sase_bob:fix-sase-bob -f json
+```
+
+The digest is sha256 over the canonical JSON of the ordered render plus the
+attachment content digests. Draft and redo persist it on the ledger request row
+(schema v11 `mirror_digest`); the command prints both the freshly computed
+digest and the stored one (`stored_digest`, `none` when no generation was
+recorded yet) so a future sync can compare instead of re-reading the task.
+JSON follows the claim `--dry-run` privacy rules: the sanitized bead render is
+included, but no vault paths, private note names, or project keys ever appear.
+
 ## `sase bob refresh [<agent>…] [-f json]`
 
 Reconciles every agent note that has not yet returned (non-terminal, from

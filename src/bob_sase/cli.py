@@ -175,6 +175,22 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
     )
     _add_format(preview)
 
+    mirror = commands.add_parser(
+        "mirror",
+        help="Preview one task's bead mirror, parity, and digest (read-only)",
+        description=(
+            "Render one Bob task as the bead mirror would quote it, with the "
+            "planned attachments, holds, parity table, and mirror digest. "
+            "Read-only: it never anchors, never takes the ledger writer lock, "
+            "and never writes the vault or the stores."
+        ),
+    )
+    mirror.add_argument(
+        "locator",
+        help="the Bob task: note:block-id, [[note#^block-id]], or a stable key",
+    )
+    _add_format(mirror)
+
     area_check = commands.add_parser(
         "area-check",
         help="Verify private output stores and synthetic routing for life areas",
@@ -307,7 +323,7 @@ def main(argv: Sequence[str] | None = None, prog: str = "sase bob") -> int:
             else (_run_area_check(args, fmt, load_config()))
         )
 
-    if command in ("bind", "claim", "refresh", "scan"):
+    if command in ("bind", "claim", "mirror", "refresh", "scan"):
         return _run_bridge(parser, args, command, fmt, load_config())
 
     from bob_sase.health import collect
@@ -378,6 +394,10 @@ def _run_bridge(
             config=config,
             out=out,
             err=err,
+        )
+    if command == "mirror":
+        return commands.run_mirror(
+            args.locator, fmt=fmt, config=config, out=out, err=err
         )
     if command == "refresh":
         return commands.run_refresh(

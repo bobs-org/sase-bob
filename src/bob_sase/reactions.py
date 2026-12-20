@@ -42,6 +42,7 @@ from bob_sase.config import BobSaseConfig
 from bob_sase.draft import (
     UNPUBLISHED,
     bead_redo_draft,
+    persist_mirror_digest,
     prepare_dispatch_mirror,
 )
 from bob_sase.enforcement import research_lead_name
@@ -760,6 +761,7 @@ class Reactor:
                 bead_id=match.id,
                 enforced=self.config.enforcement.enabled,
             )
+            persist_mirror_digest(self.ledger, made.request_id, projection)
             self.counts["redo_drafted"] += 1
             return True
         if found.created is None:
@@ -782,6 +784,7 @@ class Reactor:
         except Exception:
             self.counts["deferred"] += 1
             return False
+        persist_mirror_digest(self.ledger, made.request_id, projection)
         self.counts["redo_drafted"] += 1
         return True
 

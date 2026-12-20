@@ -203,6 +203,10 @@ _V8: Final = (
 #: never inherits its predecessor's pending ID.
 _V9: Final = ("ALTER TABLE requests ADD COLUMN plan_question TEXT",)
 
+#: v11 (mirror digest): the content-bound task-mirror digest recorded at
+#: draft and redo time, for future one-way sync comparisons.
+_V11: Final = ("ALTER TABLE requests ADD COLUMN mirror_digest TEXT",)
+
 #: v10 (task-owned SASE blocks): retain only the opaque content digest and
 #: launch policy facts; raw block text stays on the live vault task/bead.
 _V10: Final = (
@@ -223,6 +227,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (8, _V8),
     (9, _V9),
     (10, _V10),
+    (11, _V11),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 

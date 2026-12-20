@@ -1599,6 +1599,9 @@ def _drive_attach_pipeline(
             bead_id=bead_id,
             enforced=enforced,
         )
+        from bob_sase.draft import persist_mirror_digest
+
+        persist_mirror_digest(ledger, req.request_id, projection)
 
     if req.state is S.DRAFTED:
         assert req.bead_id is not None

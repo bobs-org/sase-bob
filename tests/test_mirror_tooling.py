@@ -1,0 +1,249 @@
+"""`sase bob mirror` preview, the persisted mirror digest, and E2E edges."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bob_sase.cli import main
+from bob_sase.draft import bead_description, leaks_links
+from bob_sase.ledger import MIGRATIONS, SCHEMA_VERSION, Ledger, migrate, schema_version
+from bob_sase.ledger.states import LedgerState
+from bob_sase.mirror import (
+    MirrorPolicy,
+    canonical_mirror_payload,
+    mirror_digest,
+    render_task_mirror,
+)
+from bob_sase.models import AgentRequest
+from bob_sase.scan import Destination
+from fakes.fake_bob import fixture_json
+
+S = LedgerState
+_NEW_KEYS = ("title_parts", "rows", "attachments", "metadata", "relations")
+
+
+def _request(name: str = "task", **updates: Any) -> AgentRequest:
+    data = fixture_json(f"mirror_{name}.json")
+    data["snapshot"].update(updates)
+    return AgentRequest.from_json(data, schema_version=2)
+
+
+def _stale_request() -> AgentRequest:
+    """A pre-mirror bob: the snapshot without any schema-2 mirror fields."""
+    data = fixture_json("mirror_task.json")
+    data["snapshot"] = {
+        key: value for key, value in data["snapshot"].items() if key not in _NEW_KEYS
+    }
+    return AgentRequest.from_json(data, schema_version=2)
+
+
+# --------------------------------------------------------------------------- #
+# Mirror digest
+# --------------------------------------------------------------------------- #
+
+
+def test_mirror_digest_is_a_stable_hex_string() -> None:
+    render = render_task_mirror(_request(), MirrorPolicy.bead)
+    assert render.holds == ()
+    first = mirror_digest(render)
+    assert len(first) == 64
+    assert all(char in "0123456789abcdef" for char in first)
+    assert mirror_digest(render_task_mirror(_request(), MirrorPolicy.bead)) == first
+
+
+def test_mirror_digest_moves_with_text_labels_content_and_holds() -> None:
+    base = render_task_mirror(_request(), MirrorPolicy.bead)
+    assert base.holds == ()
+    flicker = render_task_mirror(_request("flicker"), MirrorPolicy.bead)
+    assert mirror_digest(flicker) != mirror_digest(base)
+    content = {item.label: "a" * 64 for item in base.attachments}
+    assert content, "the task fixture must carry attachments for this test"
+    assert mirror_digest(base, content) != mirror_digest(base)
+    assert mirror_digest(base, content) == mirror_digest(base, dict(content))
+    held = replace(base, holds=("media_capability",))
+    assert mirror_digest(held) != mirror_digest(base)
+
+
+def test_mirror_digest_payload_carries_no_vault_syntax_paths_or_names() -> None:
+    render = render_task_mirror(_request(), MirrorPolicy.bead)
+    payload = canonical_mirror_payload(
+        render, {item.label: "b" * 64 for item in render.attachments}
+    )
+    text = json.dumps(payload)
+    assert "[[" not in text
+    assert "]]" not in text
+    assert "/vault" not in text
+    # Link display text ("secret") is kept by design; vault paths are not.
+    assert "secret.md" not in text
+    assert "private.md" not in text
+
+
+# --------------------------------------------------------------------------- #
+# Ledger schema v11 and digest persistence
+# --------------------------------------------------------------------------- #
+
+
+def test_v11_adds_mirror_digest_defaulting_to_null(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:10])
+    assert schema_version(conn) == 10
+    names = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+    assert "mirror_digest" not in names
+    conn.close()
+    ledger = Ledger.connect(path, synchronous="OFF")
+    try:
+        assert ledger.schema_version == SCHEMA_VERSION == 11
+        columns = {
+            row[1] for row in ledger._conn.execute("PRAGMA table_info(requests)")
+        }
+        assert "mirror_digest" in columns
+    finally:
+        ledger.close()
+
+
+def _reserved(ledger: Ledger):
+    from bob_sase.ledger import ObservedLine
+
+    line = ObservedLine("bob.md@mirror", 0, "bob.md", "digest-mirror")
+    obs = ledger.observe(line)
+    ledger.transition_observation(obs.id, expect=S.OBSERVED, to=S.SETTLED)
+    anchored = ledger.transition_observation(
+        obs.id,
+        expect=S.SETTLED,
+        to=S.ANCHORED,
+        locator="bob.md#^mirror",
+        block_id="mirror",
+    )
+    return ledger.reserve(
+        anchored.id,
+        destination=Destination("k", "project"),
+        visibility="private",
+        fingerprint="f" * 16,
+        daily_cap=100,
+    ).request
+
+
+def test_record_mirror_digest_round_trip(tmp_path: Path) -> None:
+    ledger = Ledger.connect(tmp_path / "dispatch.sqlite", synchronous="OFF")
+    try:
+        req = _reserved(ledger)
+        assert req.mirror_digest is None
+        stored = ledger.record_mirror_digest(req.request_id, "d" * 64)
+        assert stored is not None and stored.mirror_digest == "d" * 64
+        found = ledger.request(req.request_id)
+        assert found is not None and found.mirror_digest == "d" * 64
+        assert ledger.record_mirror_digest("missing-request", "x") is None
+    finally:
+        ledger.close()
+
+
+# --------------------------------------------------------------------------- #
+# `sase bob mirror` (read-only)
+# --------------------------------------------------------------------------- #
+
+
+def _install_mirror_clients(
+    monkeypatch: pytest.MonkeyPatch, request: AgentRequest
+) -> None:
+    from bob_sase import bob_client, sase_client
+    from bob_sase.sase_client import SaseProject
+
+    monkeypatch.setattr(
+        bob_client.BobClient,
+        "request_for_task",
+        lambda self, locator: request,
+    )
+    project = SaseProject(key="k", name="project", aliases=(), raw={})
+    monkeypatch.setattr(sase_client.SaseClient, "projects", lambda self: (project,))
+    monkeypatch.setattr(sase_client.SaseClient, "repos", lambda self: ())
+
+
+@pytest.mark.usefixtures("use_config")
+def test_run_mirror_text_preview(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _install_mirror_clients(monkeypatch, _request())
+    code = main(["mirror", "project.md#^item"], prog="sase bob")
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "mirror_digest" in out
+    assert "stored_digest  none" in out
+    assert "Attachments:" in out and "Parity:" in out
+    assert "image-1.png" in out
+    assert "Holds: none" in out
+    assert "rows:" in out and "rendered" in out
+    assert "[[" not in out
+    assert "/vault" not in out
+    assert "private.md" not in out
+
+
+@pytest.mark.usefixtures("use_config")
+def test_run_mirror_json_preview_has_no_vault_text(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _install_mirror_clients(monkeypatch, _request())
+    code = main(["mirror", "project.md#^item", "-f", "json"], prog="sase bob")
+    assert code == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["command"] == "mirror" and data["ok"] is True
+    assert data["stored_mirror_digest"] is None
+    assert data["mirror_digest"] == mirror_digest(
+        render_task_mirror(_request(), MirrorPolicy.bead)
+    )
+    assert data["holds"] == []
+    assert data["parity"]["rows"], "every row must be accounted for"
+    assert data["attachments"], "planned attachments must be listed"
+    for entry in data["attachments"]:
+        assert set(entry) == {"label", "kind", "size_bytes", "audience"}
+        assert entry["audience"] in ("public", "private", "unknown")
+    blob = json.dumps(data)
+    assert "[[" not in blob
+    assert "/vault" not in blob
+    assert "private.md" not in blob
+    assert "secret.md" not in blob
+
+
+@pytest.mark.usefixtures("use_config")
+def test_run_mirror_stale_bob_holds_media_capability(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _install_mirror_clients(monkeypatch, _stale_request())
+    code = main(["mirror", "project.md#^item", "-f", "json"], prog="sase bob")
+    assert code == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["holds"] == [
+        {
+            "code": "media_capability",
+            "message": ("update bob-cli and sase-bob to read the full task snapshot"),
+        }
+    ]
+    assert data["render"] == ""
+    assert data["attachments"] == []
+    assert all(state == "held" for state in data["parity"]["rows"].values()), (
+        "a stale snapshot holds every row instead of dropping it"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Privacy sweep across the mirror surfaces
+# --------------------------------------------------------------------------- #
+
+
+def test_mirror_surfaces_carry_no_vault_syntax_paths_or_private_names() -> None:
+    render = render_task_mirror(_request(), MirrorPolicy.bead)
+    quoted = bead_description(render)
+    assert not leaks_links(quoted)
+    assert "/vault" not in quoted
+    assert "private.md" not in quoted
+    assert "secret.md" not in quoted
+    # The locator header ("Task: … · in …") is intentional; a bare "·" row
+    # (the old fail-open placeholder) must never appear.
+    assert "\n- ·" not in quoted
+    assert "\n·\n" not in quoted

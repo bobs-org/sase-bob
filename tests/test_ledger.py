@@ -150,7 +150,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 10
+    assert ledger.schema_version == SCHEMA_VERSION == 11
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -265,7 +265,7 @@ def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> Non
     assert "grant_state" not in names and "granted_at" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 10
+    assert ledger.schema_version == SCHEMA_VERSION == 11
     assert ledger.launch_authority() == "gate"
     assert ledger.launch_decisions_enabled()
     conn = _raw(ledger)
@@ -285,7 +285,7 @@ def test_v5_adds_redo_change_id_defaulting_to_null(tmp_path: Path) -> None:
     assert "redo_change_id" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 10
+    assert ledger.schema_version == SCHEMA_VERSION == 11
     conn = _raw(ledger)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
     assert "redo_change_id" in columns
@@ -332,7 +332,7 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 10
+    assert ledger.schema_version == SCHEMA_VERSION == 11
     migrated = ledger.request("req-v5")
     assert migrated is not None
     assert migrated.mode == "direct"
@@ -439,7 +439,7 @@ def test_migrates_intake_rows_preserving_gateway_ids(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 10
+    assert ledger.schema_version == SCHEMA_VERSION == 11
     migrated = ledger.request("req-v6")
     assert migrated is not None
     assert migrated.gate_notification_id == ("pending" if version == 7 else None)
@@ -469,7 +469,7 @@ def test_v9_adds_nullable_plan_question_defaulting_to_null(tmp_path: Path) -> No
     assert "plan_question" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 10
+    assert ledger.schema_version == SCHEMA_VERSION == 11
     names = {row[1] for row in ledger._conn.execute("PRAGMA table_info(requests)")}
     assert "plan_question" in names
     req = _reserved(ledger)
@@ -503,7 +503,7 @@ def test_v10_adds_sase_block_dispatch_facts(tmp_path: Path) -> None:
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 10
+    assert ledger.schema_version == SCHEMA_VERSION == 11
     legacy = _reserved(ledger)
     assert legacy.sase_block_digest is None
     assert legacy.requires_cmdsub_gate is False
@@ -625,9 +625,11 @@ def test_a_newer_ledger_refuses(tmp_path: Path) -> None:
     path = tmp_path / "dispatch.sqlite"
     Ledger.connect(path).close()
     conn = sqlite3.connect(path, isolation_level=None)
-    conn.execute("PRAGMA user_version = 11")
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
     conn.close()
-    with pytest.raises(LedgerSchemaError, match="schema v11, newer than"):
+    with pytest.raises(
+        LedgerSchemaError, match=f"schema v{SCHEMA_VERSION + 1}, newer than"
+    ):
         Ledger.connect(path)
 
 

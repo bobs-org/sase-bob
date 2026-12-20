@@ -78,6 +78,7 @@ ANNOTATIONS: Final = frozenset(
         "gate_notification_id",
         "note_gate_id",
         "plan_question",
+        "mirror_digest",
     }
 )
 #: Which path may launch a request. ``gate`` until the handoff phase commits
@@ -889,6 +890,26 @@ class Ledger:
         found = self.request(request_id)
         assert found is not None
         return found
+
+    def record_mirror_digest(self, request_id: str, digest: str) -> Request | None:
+        """Record the content-bound mirror digest without moving state.
+
+        Called right after a draft or redo generation is recorded, so a
+        later re-render on changed bytes mismatches instead of silently
+        drifting. Never raises on a ledger that predates the column: the
+        writer path migrates before any draft, and a missing column means
+        this host's checkout is older than the migration.
+        """
+        at = iso(self.now())
+        with self._write() as conn:
+            cursor = conn.execute(
+                "UPDATE requests SET mirror_digest = ?, updated_at = ? "
+                "WHERE request_id = ?",
+                (digest, at, request_id),
+            )
+            if cursor.rowcount != 1:
+                return None
+        return self.request(request_id)
 
     def request(self, request_id: str) -> Request | None:
         row = self._one("SELECT * FROM requests WHERE request_id = ?", request_id)

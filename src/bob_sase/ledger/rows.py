@@ -275,6 +275,8 @@ class Request:
     bead_size: str | None = None
     #: Whether research delivery requested a linker (schema v10).
     research_linker: bool = False
+    #: Content-bound task-mirror digest recorded at draft/redo (schema v11).
+    mirror_digest: str | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -373,6 +375,7 @@ class Request:
             ),
             bead_size=_maybe_column(row, "bead_size"),
             research_linker=bool(_maybe_column_int(row, "research_linker", 0)),
+            mirror_digest=_maybe_column(row, "mirror_digest"),
         )
 
 

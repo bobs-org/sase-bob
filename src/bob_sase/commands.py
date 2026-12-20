@@ -692,6 +692,241 @@ def _preview_failure(fmt: str, out: TextIO, err: TextIO) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# mirror
+# --------------------------------------------------------------------------- #
+
+
+def _mirror_failure(fmt: str, out: TextIO, err: TextIO) -> int:
+    """Keep Bob/SASE subprocess errors from echoing private task text."""
+    if fmt == "json":
+        _dump(
+            {
+                "schema_version": COMMANDS_SCHEMA_VERSION,
+                "command": "mirror",
+                "ok": False,
+                "error": {
+                    "code": "mirror_unavailable",
+                    "message": "Could not read the requested task mirror.",
+                },
+            },
+            out,
+        )
+    else:
+        err.write("error: could not read the requested task mirror\n")
+    return 1
+
+
+def _read_only_stored_digest(
+    request: AgentRequest, env: Mapping[str, str] | None
+) -> str | None:
+    """Best-effort stored mirror digest; ``None`` when no ledger row exists."""
+    import sqlite3
+
+    from bob_sase.ledger import Ledger, schema_version
+    from bob_sase.ledger.rows import ledger_path
+
+    path = ledger_path(env)
+    if not path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None)
+    except sqlite3.Error:
+        return None
+    try:
+        conn.row_factory = sqlite3.Row
+        try:
+            if schema_version(conn) < 1:
+                return None
+            ledger = Ledger(conn)
+        except sqlite3.Error:
+            return None
+        try:
+            current = ledger.current_request(request.locator)
+        except Exception:
+            return None
+        return current.mirror_digest if current is not None else None
+    finally:
+        conn.close()
+
+
+def _bound_beads_read_only(env: Mapping[str, str] | None) -> dict[str, str]:
+    """Best-effort bead bindings for link rewrites; empty without a ledger."""
+    import sqlite3
+
+    from bob_sase.draft import bound_beads_from_ledger
+    from bob_sase.ledger import Ledger, schema_version
+    from bob_sase.ledger.rows import ledger_path
+
+    path = ledger_path(env)
+    if not path.is_file():
+        return {}
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None)
+    except sqlite3.Error:
+        return {}
+    try:
+        conn.row_factory = sqlite3.Row
+        try:
+            if schema_version(conn) < 1:
+                return {}
+            ledger = Ledger(conn)
+        except sqlite3.Error:
+            return {}
+        try:
+            return bound_beads_from_ledger(ledger)
+        except Exception:
+            return {}
+    finally:
+        conn.close()
+
+
+def run_mirror(
+    locator: str,
+    *,
+    fmt: str,
+    config: BobSaseConfig,
+    out: TextIO,
+    err: TextIO,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Read-only task-mirror preview: render, planned attachments, parity, digest.
+
+    Never anchors, never takes the ledger writer lock, and never writes the
+    vault or the stores. Task text beyond the sanitized render never enters
+    the result or errors, following the claim ``--dry-run`` privacy rules.
+    """
+    from bob_sase.mirror import (
+        HOLD_MESSAGES,
+        MirrorPolicy,
+        mirror_digest,
+        render_task_mirror,
+    )
+
+    try:
+        bob = BobClient(config.bob_bin, env=env)
+        request = bob.request_for_task(locator)
+        sase = SaseClient(env=env)
+        projects, repos = sase.projects(), sase.repos()
+    except (BobSaseError, ValueError):
+        return _mirror_failure(fmt, out, err)
+
+    resolver = VisibilityResolver(repos, env=env)
+    try:
+        report = _preview_request(request, projects, resolver, config)
+    except (BobSaseError, ValueError):
+        return _mirror_failure(fmt, out, err)
+    route = report.get("route")
+    visibility = report.get("visibility")
+    project_name = route.get("project") if isinstance(route, Mapping) else None
+    block = report.get("sase_block")
+    mode = None
+    if isinstance(block, Mapping) and block.get("mode"):
+        mode = block["mode"]
+    if not mode:
+        mode = dispatch_mode(request.mode or "direct")
+    audience = visibility if visibility in ("public", "private") else "unknown"
+
+    private_sources = frozenset(
+        stem.casefold() for stem in config.private_sources or ()
+    )
+    bound = _bound_beads_read_only(env)
+    render = render_task_mirror(
+        request,
+        MirrorPolicy.bead,
+        private_sources=private_sources,
+        bound_beads=bound,
+    )
+    digest = mirror_digest(render)
+    stored = _read_only_stored_digest(request, env)
+
+    planned = [
+        {
+            "label": item.label,
+            "kind": item.source.kind,
+            "size_bytes": item.source.size_bytes,
+            "audience": audience,
+        }
+        for item in render.attachments
+    ]
+    holds = [
+        {"code": code, "message": HOLD_MESSAGES.get(code, code)}
+        for code in render.holds
+    ]
+    parity: dict[str, dict[str, str]] = {
+        "rows": dict(render.parity.rows),
+        "attachments": {
+            str(key): value for key, value in render.parity.attachments.items()
+        },
+    }
+    payload: dict[str, Any] = {
+        "schema_version": COMMANDS_SCHEMA_VERSION,
+        "command": "mirror",
+        "ok": True,
+        "route": (
+            {"project": project_name, "via": route.get("via")}
+            if isinstance(route, Mapping)
+            else None
+        ),
+        "visibility": visibility,
+        "mode": mode,
+        "render": render.text,
+        "attachments": planned,
+        "holds": holds,
+        "parity": parity,
+        "mirror_digest": digest,
+        "stored_mirror_digest": stored,
+    }
+    if fmt == "json":
+        _dump(payload, out)
+        return 0
+    glyph = _VISIBILITY_GLYPHS.get(visibility or "", "?")
+    dest = f" → {project_name} {glyph}".rstrip() if project_name else " (no route)"
+    out.write(f"Mirror{dest} · mode {mode} · {visibility or 'unknown'}\n")
+    out.write(f"  mirror_digest  {digest}\n")
+    out.write(f"  stored_digest  {stored or 'none'}\n")
+    if render.text:
+        out.write("\nBead render:\n")
+        out.write(render.text + "\n")
+    else:
+        out.write("\nBead render: (withheld)\n")
+    if planned:
+        out.write("\nAttachments:\n")
+        for entry in planned:
+            size = entry["size_bytes"]
+            size_text = f"{size} bytes" if size is not None else "size unknown"
+            out.write(
+                f"  {entry['label']} · {entry['kind']} · "
+                f"{size_text} · {entry['audience']}\n"
+            )
+    else:
+        out.write("\nAttachments: none\n")
+    if holds:
+        out.write("\nHolds:\n")
+        for hold in holds:
+            out.write(f"  {hold['code']}: {hold['message']}\n")
+    else:
+        out.write("\nHolds: none\n")
+    out.write("\nParity:\n")
+    row_states: dict[str, str] = parity["rows"]
+    if row_states:
+        rendered = sum(1 for state in row_states.values() if state == "rendered")
+        out.write(f"  rows: {len(row_states)} tracked · {rendered} rendered\n")
+        for row_id, state in row_states.items():
+            out.write(f"    {row_id}: {state}\n")
+    else:
+        out.write("  rows: none tracked\n")
+    attachment_states: dict[str, str] = parity["attachments"]
+    if attachment_states:
+        out.write(f"  attachments: {len(attachment_states)} tracked\n")
+        for key, state in attachment_states.items():
+            out.write(f"    {key}: {state}\n")
+    else:
+        out.write("  attachments: none tracked\n")
+    out.write("\nManaged and generated rows stay out by rule and never enter parity.\n")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
 # life-area sentinel check
 # --------------------------------------------------------------------------- #
 
@@ -1244,6 +1479,7 @@ __all__ = [
     "run_dispatch_pause",
     "run_dispatch_resume",
     "run_dispatch_status",
+    "run_mirror",
     "run_refresh",
     "run_scan",
 ]

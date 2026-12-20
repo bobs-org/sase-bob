@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import json
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
@@ -565,6 +567,52 @@ def clean_line(text: str) -> str:
     for pattern in _STRIPPED:
         text = pattern.sub(" ", text)
     return " ".join(text.split())
+
+
+def canonical_mirror_payload(
+    render: MirrorRender,
+    content_digests: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    """Canonical JSON payload behind a mirror digest (no paths, no bytes)."""
+    known = dict(content_digests or {})
+    attachments: list[dict[str, object]] = []
+    for item in render.attachments:
+        entry: dict[str, object] = {
+            "label": item.label,
+            "kind": item.source.kind,
+            "ext": item.source.ext,
+            "n": item.source.n,
+        }
+        sha = known.get(item.label)
+        if sha:
+            entry["sha256"] = sha
+        attachments.append(entry)
+    return {
+        "text": render.text,
+        "attachments": attachments,
+        "holds": list(render.holds),
+    }
+
+
+def mirror_digest(
+    render: MirrorRender,
+    content_digests: Mapping[str, str] | None = None,
+) -> str:
+    """Hex sha256 over the canonical JSON of the ordered render.
+
+    ``content_digests`` maps attachment label to its verified content sha256
+    (the draft manifest, when bytes were exported). A preview without exports
+    omits them; the ledger stores the content-bound digest at draft and redo
+    time so a later re-render on changed bytes mismatches instead of
+    silently drifting.
+    """
+    canonical = json.dumps(
+        canonical_mirror_payload(render, content_digests),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 _MARKDOWN_LINK: Final = re.compile(r"!?\[[^\]]*\]\(([^)]*)\)")

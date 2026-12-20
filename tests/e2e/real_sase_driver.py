@@ -275,6 +275,18 @@ def main() -> int:
                 mixed.close()
             suite.close()
             suite = mixed
+        elif mode == "mirror_proofs":
+            from e2e.real_sase_mirror_proofs import run_mirror_tooling_proofs
+            from e2e.real_sase_sandbox import MixedSaseWorld
+
+            mixed = MixedSaseWorld(world, bob_bin)
+            try:
+                mixed.setup_mixed(enforcement=True)
+                report = run_mirror_tooling_proofs(mixed)
+            finally:
+                mixed.close()
+            suite.close()
+            suite = mixed
         elif mode == "sandbox":
             from e2e.real_sase_sandbox import MixedSaseWorld, run_sandbox_proofs
 
