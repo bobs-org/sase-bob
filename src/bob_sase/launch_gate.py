@@ -20,7 +20,7 @@ the two paths never launch the same request:
    ``{"status": "ok|refused|busy|partial|failed", "detail": …}``. Under the
    ledger lock it compare-and-sets ``gated -> launching`` (a second answer is
    a no-op), then re-checks every request at execution: its generation and
-   bead, its route and destination, store visibility and ``dispatch_ok``, the
+   bead, its route and destination, store visibility and exposure, the
    caps, that the task is still open, and that this host is bob's writer (a
    no-op ``anchor`` replay). Drift holds it (``Held · changed``) and nothing
    launches; otherwise it calls ``submit_task_launch_for_project`` and

@@ -599,27 +599,28 @@ def test_beads_store_prefers_a_fresh_per_store_answer() -> None:
     _ = stale
 
 
-def test_owner_authorization_uses_the_existing_public_ok_list() -> None:
-    config = SimpleNamespace(public_ok=("sase",))
+def test_owner_authorization_uses_allow_public() -> None:
+    config = SimpleNamespace(allow_public=True, issues=())
 
     class _Project:
         key = "sase"
         name = "SASE"
 
-        def answers_to(self, candidate: str) -> bool:
-            return candidate == "sase"
-
     assert owner_authorizes_public(config, _Project()) is True
-    assert owner_authorizes_public(SimpleNamespace(public_ok=()), _Project()) is False
-
-    class _Other:
-        key = "other"
-        name = "Other"
-
-        def answers_to(self, candidate: str) -> bool:
-            return False
-
-    assert owner_authorizes_public(config, _Other()) is False
+    assert (
+        owner_authorizes_public(SimpleNamespace(allow_public=False), _Project())
+        is False
+    )
+    assert (
+        owner_authorizes_public(
+            SimpleNamespace(
+                allow_public=True, issues=("bob_sase.private_sources: bad",)
+            ),
+            _Project(),
+        )
+        is False
+    )
+    assert owner_authorizes_public(SimpleNamespace(), _Project()) is False
 
 
 def test_host_uploader_requires_owner_authorization_for_public_images(
@@ -630,24 +631,22 @@ def test_host_uploader_requires_owner_authorization_for_public_images(
 
     monkeypatch.setattr(sase.config, "get_machine_name", lambda: "athena")
     project = SimpleNamespace(key="gh_o__sase", name="Sase Lab")
-    private = host_uploader_for(project, SimpleNamespace(public_ok=()), "private")
+    private = host_uploader_for(project, SimpleNamespace(allow_public=False), "private")
     assert isinstance(private, HostUploader)
     assert isinstance(private.provenance, TaskAttachmentSourceProvenance)
     assert private.provenance.owner_authorized is True
     assert private.provenance.writer == "athena"
     assert private.provenance.destination == "private"
 
-    public = host_uploader_for(
-        project, SimpleNamespace(public_ok=("Sase Lab",)), "public"
-    )
+    public = host_uploader_for(project, SimpleNamespace(allow_public=True), "public")
     assert public.provenance.owner_authorized is True
     assert public.provenance.destination == "public"
 
     with pytest.raises(StoreError) as excinfo:
-        host_uploader_for(project, SimpleNamespace(public_ok=()), "public")
+        host_uploader_for(project, SimpleNamespace(allow_public=False), "public")
     assert excinfo.value.reason == "image_refused"
     with pytest.raises(StoreError) as excinfo:
-        host_uploader_for(project, SimpleNamespace(public_ok=()), "unknown")
+        host_uploader_for(project, SimpleNamespace(allow_public=False), "unknown")
     assert excinfo.value.reason == "store_unknown"
 
 
@@ -854,7 +853,7 @@ def test_agent_uploader_uses_store_audience_and_never_calls_host_import(
     uploader = agent_uploader_for(
         SimpleNamespace(key="destination"),
         visibility,
-        SimpleNamespace(public_ok=("destination",)),
+        SimpleNamespace(allow_public=True),
     )
     wire = _wire(visibility=visibility)
     imported = SimpleNamespace(visibility=visibility, wire=wire)
@@ -947,7 +946,7 @@ def test_uploaders_refuse_missing_writer_before_import(
 
     monkeypatch.setattr(sase_api, "machine_name", lambda: writer)
     project = SimpleNamespace(key="destination")
-    config = SimpleNamespace(public_ok=("destination",))
+    config = SimpleNamespace(allow_public=True)
     with pytest.raises(StoreError, match="sase config init") as host:
         host_uploader_for(project, config, "public")
     with pytest.raises(StoreError, match="sase config init") as agent:
@@ -963,14 +962,18 @@ def test_agent_uploader_for_builds_private_agent_provenance(
 
     monkeypatch.setattr(sase.config, "get_machine_name", lambda: "athena")
     project = SimpleNamespace(key="gh_o__sase", name="Sase Lab")
-    uploader = agent_uploader_for(project, "private", SimpleNamespace(public_ok=()))
+    uploader = agent_uploader_for(
+        project, "private", SimpleNamespace(allow_public=False)
+    )
     assert isinstance(uploader, AgentUploader)
     assert isinstance(uploader.provenance, TaskAttachmentSourceProvenance)
     assert uploader.provenance.caller == "agent"
     assert uploader.provenance.destination == "private"
     assert uploader.provenance.owner_authorized is True
-    unauthorized = agent_uploader_for(project, "public", SimpleNamespace(public_ok=()))
-    assert unauthorized.provenance.owner_authorized is False
+    import pytest as _pytest
+
+    with _pytest.raises(StoreError):
+        agent_uploader_for(project, "public", SimpleNamespace(allow_public=False))
     assert uploader.provenance.writer == "athena"
     assert uploader.destination_context == "gh_o__sase"
 

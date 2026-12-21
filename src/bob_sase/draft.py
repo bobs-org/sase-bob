@@ -481,12 +481,13 @@ def prepare_task_mirror(
 ) -> tuple[TaskProjection, PreparedMirror, Uploader]:
     """Export and validate the current snapshot without uploading bytes.
 
-    For agent claims, ``authorized_visibility`` is the mode visibility that
-    authorized the claim (the ``target.store.visibility`` from route and
-    privacy resolution, which includes the effective mode and SASE block
-    output stores). It is compared against the fresh ``beads`` store instead
-    of re-resolving a mode-wide visibility that would ignore the block's
-    stores and could observe a polluted resolver cache.
+    ``authorized_visibility`` is the visibility that authorized this write:
+    the reservation's saved scope for dispatch, or the live
+    ``target.store.visibility`` for agent claims (which includes the effective
+    mode and SASE block output stores). It is compared against the fresh
+    ``beads`` store instead of re-resolving a mode-wide visibility that would
+    ignore the block's stores and could observe a polluted resolver cache. A
+    private reservation never advances onto fresh public beads; unknown holds.
     """
     from bob_sase.store import (
         MemoryUploader,
@@ -495,9 +496,12 @@ def prepare_task_mirror(
         beads_store_fresh,
         host_uploader_for,
         manifest_from_projection,
+        owner_authorizes_public,
     )
 
-    private_sources = frozenset(stem.casefold() for stem in config.private_sources)
+    private_sources = frozenset(
+        stem.casefold() for stem in (getattr(config, "private_sources", ()) or ())
+    )
     bound_beads = bound_beads_from_ledger(ledger)
     render = _require_complete(
         render_task_mirror(
@@ -534,13 +538,6 @@ def prepare_task_mirror(
         private_sources=private_sources,
         bound_beads=bound_beads,
     )
-    if not attachments:
-        uploader = image_uploader or MemoryUploader()
-        prepared = manifest_from_projection(
-            projection, visibility="private", uploader=uploader
-        )
-        return projection, prepared, uploader
-
     project = next(
         (item for item in directory.projects() if item.key == destination_key),
         None,
@@ -549,18 +546,35 @@ def prepare_task_mirror(
         raise StoreError("store_unknown", "destination project is unknown")
     store = beads_store_fresh(directory, project)
     store_visibility = str(getattr(store, "visibility", "unknown"))
-    if caller == "agent":
-        if store_visibility not in ("public", "private"):
+    if store_visibility not in ("public", "private"):
+        raise StoreError("store_unknown", "destination visibility is unknown")
+    if authorized_visibility is not None:
+        if authorized_visibility not in ("public", "private"):
             raise StoreError("store_unknown", "destination visibility is unknown")
-        if authorized_visibility is not None:
-            if authorized_visibility not in ("public", "private"):
-                raise StoreError("store_unknown", "destination visibility is unknown")
-            if authorized_visibility == "private" and store_visibility == "public":
-                raise StoreError(
-                    "destination_changed",
-                    "destination visibility changed",
-                    transient=True,
-                )
+        if authorized_visibility == "private" and store_visibility == "public":
+            raise StoreError(
+                "destination_changed",
+                "destination visibility changed",
+                transient=True,
+            )
+    if store_visibility == "public" and not owner_authorizes_public(config, project):
+        raise StoreError(
+            "image_refused", "public attachment publication is not owner-authorized"
+        )
+    if not attachments:
+        # Text-only drafts still publish the mirror text to the bead store,
+        # so they take the same boundary. The placeholder carries no wires;
+        # its visibility is the fresh store, never a private probe.
+        uploader = image_uploader or MemoryUploader()
+        prepared = manifest_from_projection(
+            projection,
+            visibility=store_visibility,
+            uploader=uploader,
+            store_visibility=store_visibility,
+        )
+        return projection, prepared, uploader
+
+    if caller == "agent":
         uploader = image_uploader or agent_uploader_for(
             project, store_visibility, config
         )
@@ -574,7 +588,10 @@ def prepare_task_mirror(
 
     uploader = image_uploader or host_uploader_for(project, config, store_visibility)
     prepared = manifest_from_projection(
-        projection, visibility=store_visibility, uploader=uploader
+        projection,
+        visibility=store_visibility,
+        uploader=uploader,
+        store_visibility=store_visibility,
     )
     return projection, prepared, uploader
 
@@ -598,6 +615,7 @@ def prepare_dispatch_mirror(
         config=config,
         image_uploader=image_uploader,
         ledger=ledger,
+        authorized_visibility=request.visibility,
     )
 
 

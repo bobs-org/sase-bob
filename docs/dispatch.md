@@ -10,18 +10,19 @@ task type, and the routing and exposure rules it shares with
 [`sase bob scan --dry-run`](commands.md#sase-bob-scan---dry-run--f-json).
 
 **Everything here is inert by default.** The routine's job is disabled, intake is off,
-no project is open for dispatch, and bob's `agents.writer` pin is unset (which refuses
-every dispatch write). Turning it on is a deliberate rollout step.
+`allow_public` is off, and bob's `agents.writer` pin is unset (which refuses
+every dispatch write). Any routed project dispatches once exposure passes. Turning
+it on is a deliberate rollout step.
 
 ## Config
 
-All keys live under `bob_sase:` in your `sase.yml`, next to `bob_bin`, `public_ok`,
+All keys live under `bob_sase:` in your `sase.yml`, next to `bob_bin`, `allow_public`,
 and `routes`. The defaults ship in
 [`src/bob_sase/default_config.yml`](../src/bob_sase/default_config.yml):
 
 ```yaml
 bob_sase:
-  dispatch_ok: [] # destinations open for dispatch; empty = none
+  allow_public: false # owner opt-in for public stores; false refuses every public store
   private_sources: [] # note stems whose subtree may never route to a 🌐 project
   dispatch:
     enabled: false # intake kill switch; harvest ignores it
@@ -43,7 +44,7 @@ bob_sase:
 
 | Key                            | Type                | Meaning                                                                    |
 | ------------------------------ | ------------------- | -------------------------------------------------------------------------- |
-| `dispatch_ok`                  | list of projects    | SASE projects open for dispatch (key, display name, or alias)              |
+| `allow_public`                 | `true` / `false`    | owner opt-in for public stores; `false` refuses every public store        |
 | `private_sources`              | list of note stems  | a task anywhere beneath one of these notes never routes to a 🌐 store      |
 | `dispatch.enabled`             | `true` / `false`    | the intake kill switch                                                     |
 | `dispatch.daily_cap`           | whole number ≥ 0    | new request generations reserved per New York day                          |
@@ -60,9 +61,12 @@ bob_sase:
 
 A bad value never crashes anything: that one key keeps its default and
 `sase bob doctor` names the problem. An unknown key under `dispatch:` is reported with
-a did-you-mean, so a typo such as `enabeld: true` never turns intake on. Lists in your
-`sase.yml` replace the defaults; they do not append. `sase bob status` shows the intake
-switch and the two lists on its `dispatch` row.
+a did-you-mean, so a typo such as `enabeld: true` never turns intake on. A malformed
+`private_sources` keeps its issue and refuses public output until fixed. Retired keys
+`dispatch_ok` and `public_ok` are accepted for back-compat, ignored, and each emits one
+doctor warning; remove the key to clear it. While `public_ok` is still present, public
+output stays off even when `allow_public` is true. `sase bob status` shows the intake
+switch, `allow_public`, and the private-source count on its `dispatch` row.
 
 ## Routing and exposure
 
@@ -76,21 +80,26 @@ ledger stores it at reserve, and every later write and launch re-checks it
 
 **Exposure** (`qualify_exposure`) fails closed. In order:
 
-1. `not_dispatchable`: the destination is not in `dispatch_ok`.
-2. `store_unknown`: the bead store's visibility is unknown, including an expired
-   cached answer whose refresh failed. This **holds**, even for a project in
-   `public_ok`: an unknown store is never treated as public.
-3. `private_source`: the store is (or might be) 🌐, and a note in the task's parent
-   chain is in `private_sources`. The note's whole subtree is covered, whichever note
-   supplied the route, and `public_ok` cannot lift it.
-4. `public_store`: the store is 🌐 and the destination is not in `public_ok`.
+1. `store_unknown`: the bead store's visibility is unknown, including an expired
+   cached answer whose refresh failed. This **holds**: an unknown store is never
+   treated as public.
+2. `private_source`: the store is (or might be) 🌐, and a note anywhere in the task's
+   whole parent chain is in `private_sources`. The note's whole subtree is covered,
+   whichever note supplied the route — including a nearer route or a `+project`
+   override — and no public switch lifts it.
+3. `public_store`: the store is 🌐 without explicit owner opt-in via
+   `bob_sase.allow_public: true`. Set the switch to authorize public output, or route
+   the task to a 🔒 project.
 
 The destination bead store selects attachment visibility for dispatch, redo, and
-claim. `public_ok` is the owner's standing approval for importing task attachments
-into that public destination. Attachments for a private bead store stay private,
-even when its project also appears in `public_ok`. All three paths use the store's
-visibility and confirm every imported attachment before attaching the agent.
-An agent claiming a task in an approved public store gets the verified public
+claim. `allow_public: true` is the owner's standing approval for importing task
+mirrors, stored recipes and attachments into an eligible public destination.
+Attachments for a private bead store stay private either way. All three paths use the
+fresh bead-store visibility plus the reservation's saved scope and confirm every
+imported attachment before attaching the agent. A private reservation never advances
+onto fresh public beads; unknown holds. The inverse stays valid: a public primary,
+plans, or agents store can accompany private beads while attachments stay private.
+An agent claiming a task in an authorized public store gets the verified public
 attachments immediately, without a separate publish gate. If the SASE machine
 identity is missing, the bridge refuses the import before staging any bytes.
 Run `sase config init` on the writer to configure that identity.
@@ -284,7 +293,6 @@ Refusal rows read, for example:
 
 | Cause                | Row                                                                             |
 | -------------------- | ------------------------------------------------------------------------------- |
-| not in `dispatch_ok` | `⚠️ AGENT: not open for dispatch · add bob-cli to dispatch_ok, or remove the tag` |
 | the daily cap        | `⚠️ AGENT: daily cap of 12 reached · runs after midnight`                       |
 | the review hold      | `⚠️ AGENT: 8 returns await review · review one to resume`                       |
 | derived Blocked      | `⚠️ AGENT: the task is blocked (dep) · unblock it, or remove the tag`            |
@@ -503,7 +511,7 @@ a no-op. Then, for each, it **re-checks at execution**, cheap checks first:
 | fewer than `unreviewed_hold` notes await review                                        | `review backlog`  |
 | `bob agents requests --task` still finds the task, and its lane is not done or cancelled | `changed` / `task closed` |
 | the line still carries this request's own agent link                                   | `changed`         |
-| it still routes to the persisted destination, which still passes exposure (`dispatch_ok`, `public_ok`, `private_sources`, a readable store) with the visibility it was reserved with | `changed` |
+| it still routes to the persisted destination, which still passes exposure (a readable store, `private_sources`, `allow_public`) with the visibility it was reserved with | `changed` |
 | this host is bob's `agents.writer` (a no-op `bob agents anchor` replay)                | `not writer`      |
 | the bead is still open, `bob`, and this generation's (`external_ref`, `request_digest`, `generation`) | `changed` |
 

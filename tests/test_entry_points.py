@@ -192,9 +192,8 @@ def test_installed_sase_merges_the_plugin_defaults(tmp_path: Path) -> None:
     assert json.loads(proc.stdout.strip().splitlines()[-1]) == {
         "source": "sase config",
         "bob_bin": "bob",
-        "public_ok": [],
+        "allow_public": False,
         "routes": {},
-        "dispatch_ok": [],
         "private_sources": [],
         "dispatch": {
             "enabled": False,
@@ -223,9 +222,8 @@ def test_installed_sase_composes_and_uses_the_plugin_config_schema(
     config_dir.mkdir(parents=True)
     (config_dir / "sase.yml").write_text(
         """bob_sase:
-  public_ok: [sase]
+  allow_public: true
   routes: {gkeep: sase}
-  dispatch_ok: [sase]
   private_sources: [health]
   dispatch: {enabled: true}
   enforcement: {enabled: true}
@@ -298,14 +296,20 @@ print(json.dumps({"schema_has_bob_sase": True, "errors": []}))
     validator.validate(
         {
             "bob_sase": {
-                "public_ok": ["sase"],
+                "allow_public": True,
                 "routes": {"gkeep": "sase"},
-                "dispatch_ok": ["sase"],
                 "private_sources": ["health"],
                 "dispatch": {"enabled": True},
                 "enforcement": {"enabled": True},
             }
         }
     )
+    # Retired lists still validate when well-formed.
+    validator.validate({"bob_sase": {"public_ok": ["sase"]}})
+    validator.validate({"bob_sase": {"dispatch_ok": ["sase"]}})
+    with pytest.raises(ValidationError):
+        validator.validate({"bob_sase": {"public_ok": "sase"}})
+    with pytest.raises(ValidationError):
+        validator.validate({"bob_sase": {"dispatch_ok": "sase"}})
     with pytest.raises(ValidationError):
         validator.validate({"bob_sase": {"unknown": True}})

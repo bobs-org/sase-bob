@@ -17,7 +17,6 @@ from bob_sase.ledger import LedgerState, writer_lock
 from e2e.harness import (
     OTHER_HOST,
     PROJECT_KEY,
-    PROJECT_NAME,
     SENTINEL_SIBLING,
     WRITER,
     CrashInjected,
@@ -351,10 +350,10 @@ def test_budget_restarts_at_new_york_midnight(e2e: Suite) -> None:
         ledger.close()
 
 
-def test_public_store_refuses_until_public_ok(e2e: Suite) -> None:
+def test_public_store_refuses_until_allow_public(e2e: Suite) -> None:
     e2e.store = e2e.store.__class__("e2e-org/garden-lab", "public", "metadata")
     e2e.directory.store = e2e.store
-    e2e.public_ok = []
+    e2e.allow_public = False
     e2e.write_note(tagged=True)
     e2e.tick()
     e2e.advance(60)
@@ -369,7 +368,7 @@ def test_public_store_refuses_until_public_ok(e2e: Suite) -> None:
     e2e.tick()
     e2e.tick()
     assert e2e.read_note().count("⚠️ AGENT") == row.count("⚠️ AGENT") == 1
-    e2e.public_ok = [PROJECT_NAME]
+    e2e.allow_public = True
     cleared = e2e.tick()
     assert cleared.counts.get("rows_cleared", 0) == 1
     if cleared.counts.get("reserved", 0) != 1:

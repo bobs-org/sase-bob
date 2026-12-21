@@ -76,7 +76,6 @@ class Harness:
         self.directory = Directory()
         self.analyzer: Any | None = None
         self.block: dict[str, Any] = {
-            "dispatch_ok": ["bob-cli", "sase"],
             "dispatch": {"enabled": True, "settle_seconds": 60},
         }
         self.ledger = Ledger.connect(path, clock=clock, synchronous="OFF")
@@ -887,10 +886,9 @@ def test_redo_rechecks_route_before_retrying_failed_draft(h: Harness) -> None:
     assert made is not None and made.state is S.RESERVED
     payloads_before_hold = len(h.beads.payloads)
     budget_after_reserve = h.ledger.budget_used(made.budget_day)
-    original_allowlist = list(h.block["dispatch_ok"])
-    h.block["dispatch_ok"] = [
-        name for name in original_allowlist if name != prior.destination.name
-    ]
+    from bob_sase.visibility import StoreVisibility as _SV
+
+    h.directory.stores["bob-cli"] = _SV(None, "unknown", "none", "no remote")
 
     held = h.react()
 
@@ -903,7 +901,7 @@ def test_redo_rechecks_route_before_retrying_failed_draft(h: Harness) -> None:
         claim.get("request") == made.request_id for claim in h.vault.claims.values()
     )
 
-    h.block["dispatch_ok"] = original_allowlist
+    h.directory.stores.pop("bob-cli", None)
     resumed = h.react()
     made = h.ledger.current_request(prior.anchor)
     assert resumed["redo_claimed"] == 1
@@ -1177,7 +1175,7 @@ def test_redo_of_claimed_generation_holds_when_not_dispatchable(h: Harness) -> N
     request = _stamp_attached(h, request, agent="worker-1", run="20261215170000")
     h.vault.set_note_state(request.bead_id, "review")
     h.vault.set_change_request(request.bead_id, "change-claimed", "please fix")
-    h.block["dispatch_ok"] = []
+    h.block["routes"] = {"bob": "sase"}  # retired list -> genuine drift
     counts = h.react()
     assert counts.get("held") == 1
     current = h.ledger.current_request(request.anchor)

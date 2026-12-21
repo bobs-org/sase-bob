@@ -140,10 +140,9 @@ class MixedSaseWorld(RealSaseWorld):
         raw: dict[str, Any] = {
             "bob_sase": {
                 "bob_bin": str(self.bob_bin),
-                "dispatch_ok": [self.body_name, self.sase_name],
-                "public_ok": [self.sase_name],
+                "allow_public": True,
                 "routes": {},
-                "private_sources": [],
+                "private_sources": ["body"],
                 "dispatch": {"enabled": True, "settle_seconds": 60},
                 "enforcement": {"enabled": bool(enforcement)},
                 "modes": {"plan": True, "research": True},
@@ -380,11 +379,15 @@ raise SystemExit(1)
         task_launch.submit_task_launch_for_project = self._record_submit
         merged = load_merged_config()
         block = merged.get("bob_sase")
-        dispatch_ok = block.get("dispatch_ok") if isinstance(block, Mapping) else None
-        if not isinstance(dispatch_ok, list) or self.body_name not in dispatch_ok:
+        if not isinstance(block, Mapping):
             raise AssertionError("mixed Bob dispatch config is not active")
-        if self.sase_name not in dispatch_ok:
-            raise AssertionError("mixed Bob dispatch config is missing sase project")
+        if block.get("bob_bin") != str(self.bob_bin):
+            raise AssertionError("mixed Bob dispatch config is not active")
+        dispatch = block.get("dispatch", {})
+        from collections.abc import Mapping as _Mapping
+
+        if not isinstance(dispatch, _Mapping) or dispatch.get("enabled") is not True:
+            raise AssertionError("mixed Bob dispatch config is not active")
 
     @contextmanager
     def _open_mixed_store(self, project: str) -> Iterator[tuple[Path, Path, Any]]:

@@ -196,7 +196,7 @@ class Suite:
             "settle_seconds": SETTLE,
             "daily_cap": 12,
         }
-        self.public_ok: list[str] = [PROJECT_NAME]
+        self.allow_public: bool = True
         self.private_sources: list[str] = []
         self.env: dict[str, str] = {}
         self._faults: dict[str, str] = {}
@@ -395,8 +395,7 @@ class Suite:
         return parse_config(
             {
                 "bob_bin": str(self.bob_bin),
-                "dispatch_ok": [PROJECT_NAME],
-                "public_ok": list(self.public_ok),
+                "allow_public": self.allow_public,
                 "private_sources": list(self.private_sources),
                 "dispatch": dict(self.dispatch),
             },

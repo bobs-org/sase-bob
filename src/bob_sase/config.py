@@ -26,15 +26,19 @@ DEFAULT_BOB_BIN = "bob"
 #: Top-level ``bob_sase:`` keys, in ``default_config.yml`` order.
 KNOWN_KEYS = (
     "bob_bin",
-    "public_ok",
+    "allow_public",
     "routes",
-    "dispatch_ok",
     "private_sources",
     "dispatch",
     "enforcement",
     "modes",
     "research",
     "gateway",
+)
+#: Retired enrollment lists: accepted for back-compat, ignored, one issue each.
+RETIRED_KEYS: tuple[str, ...] = (
+    "dispatch_ok",
+    "public_ok",
 )
 #: Keys of the ``bob_sase.dispatch:`` block, in ``default_config.yml`` order.
 DISPATCH_KEYS = (
@@ -65,8 +69,8 @@ def _empty_routes() -> Mapping[str, str]:
 class DispatchConfig:
     """The ``bob_sase.dispatch:`` block: the ``#agent`` dispatch loop's knobs.
 
-    Every default is inert: intake is off until ``enabled`` is set, and even
-    then nothing dispatches until a project is in ``bob_sase.dispatch_ok``.
+    Every default is inert: intake is off until ``enabled`` is set. Any routed
+    project dispatches once exposure checks pass.
     """
 
     #: The intake kill switch. Harvest ignores it.
@@ -143,9 +147,8 @@ class BobSaseConfig:
     """Effective ``bob_sase:`` settings plus any problems found reading them."""
 
     bob_bin: str = DEFAULT_BOB_BIN
-    public_ok: tuple[str, ...] = ()
+    allow_public: bool = False
     routes: Mapping[str, str] = field(default_factory=_empty_routes)
-    dispatch_ok: tuple[str, ...] = ()
     private_sources: tuple[str, ...] = ()
     dispatch: DispatchConfig = field(default_factory=DispatchConfig)
     enforcement: EnforcementConfig = field(default_factory=EnforcementConfig)
@@ -160,9 +163,8 @@ class BobSaseConfig:
         return {
             "source": self.source,
             "bob_bin": self.bob_bin,
-            "public_ok": list(self.public_ok),
+            "allow_public": self.allow_public,
             "routes": dict(self.routes),
-            "dispatch_ok": list(self.dispatch_ok),
             "private_sources": list(self.private_sources),
             "dispatch": self.dispatch.summary(),
             "enforcement": self.enforcement.summary(),
@@ -185,14 +187,20 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
         )
 
     for key in block:
+        if key in RETIRED_KEYS:
+            issues.append(_retired_key_issue(str(key), block.get(key)))
+            continue
         if key not in KNOWN_KEYS:
             issues.append(_unknown_key_issue(str(key), KNOWN_KEYS, CONFIG_KEY))
 
     bob_bin = _read(block, "bob_bin", DEFAULT_BOB_BIN, _as_bob_bin, issues)
-    no_names: tuple[str, ...] = ()
-    public_ok = _read(block, "public_ok", no_names, _as_project_list, issues)
+    allow_public = _read(block, "allow_public", False, _as_bool, issues)
+    # A partial update may still carry the retired public_ok list alongside
+    # the new switch. Keep the policy off until the retired key is removed.
+    if "public_ok" in block and block.get("public_ok") is not None and allow_public:
+        allow_public = False
     routes = _read(block, "routes", _empty_routes(), _as_routes, issues)
-    dispatch_ok = _read(block, "dispatch_ok", no_names, _as_project_list, issues)
+    no_names: tuple[str, ...] = ()
     private_sources = _read(block, "private_sources", no_names, _as_stem_list, issues)
     dispatch = _read_dispatch(block.get("dispatch"), issues)
     enforcement = _read_enforcement(block.get("enforcement"), issues)
@@ -201,9 +209,8 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
     gateway = _read_gateway(block.get("gateway"), issues)
     return BobSaseConfig(
         bob_bin=bob_bin,
-        public_ok=public_ok,
+        allow_public=allow_public,
         routes=routes,
-        dispatch_ok=dispatch_ok,
         private_sources=private_sources,
         dispatch=dispatch,
         enforcement=enforcement,
@@ -378,14 +385,6 @@ def _as_bob_bin(value: object) -> str:
     return value.strip()
 
 
-def _as_project_list(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list) or not all(
-        isinstance(item, str) and item.strip() for item in value
-    ):
-        raise ValueError("expected a list of SASE project names")
-    return tuple(dict.fromkeys(item.strip() for item in value))
-
-
 def _as_stem_list(value: object) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(
         isinstance(item, str) and item.strip() for item in value
@@ -440,6 +439,18 @@ def _unknown_key_issue(key: str, known: tuple[str, ...], where: str) -> str:
     return f"{where}.{key}: unknown key{hint}; it is ignored"
 
 
+def _retired_key_issue(key: str, value: object) -> str:
+    base = f"{CONFIG_KEY}.{key} is retired and ignored; remove it to clear this warning"
+    if key == "public_ok" and value is not None:
+        return (
+            f"{base}; public output stays off while this key is present "
+            "even when bob_sase.allow_public is true"
+        )
+    if key == "dispatch_ok":
+        return f"{base}; every routed project is now dispatchable"
+    return base
+
+
 def _type_name(value: object) -> str:
     return type(value).__name__
 
@@ -453,6 +464,7 @@ __all__ = [
     "KNOWN_KEYS",
     "MODES_KEYS",
     "RESEARCH_KEYS",
+    "RETIRED_KEYS",
     "BobSaseConfig",
     "DispatchConfig",
     "EnforcementConfig",

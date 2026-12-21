@@ -72,7 +72,22 @@ def test_preview_shows_all_modes_without_task_text_or_project_keys(
     fake_sase: FakeCli,
     capsys: pytest.CaptureFixture[str],
     use_config,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from bob_sase import enforcement as enforcement_mod
+
+    real_detect = enforcement_mod.detect_mode_capabilities
+
+    def _with_swarm(*, plan_enabled: bool, research_enabled: bool):  # type: ignore[no-untyped-def]
+        caps = real_detect(plan_enabled=plan_enabled, research_enabled=research_enabled)
+        return caps.__class__(
+            enforcement=caps.enforcement,
+            plan=caps.plan,
+            research=caps.research,
+            research_swarm_macro=True,
+        )
+
+    monkeypatch.setattr(enforcement_mod, "detect_mode_capabilities", _with_swarm)
     fake_bob.modern()
     key = "gh_bobs-org__bob-cli"
     _sase_world(
@@ -82,7 +97,6 @@ def test_preview_shows_all_modes_without_task_text_or_project_keys(
     )
     use_config(
         {
-            "dispatch_ok": ["bob-cli"],
             "enforcement": {"enabled": True},
             "modes": {"plan": True, "research": True},
         }
@@ -154,7 +168,6 @@ def test_preview_uses_safe_mode_readiness_refusals(
     )
     use_config(
         {
-            "dispatch_ok": ["bob-cli"],
             "enforcement": {"enabled": True},
             "modes": {"plan": True, "research": True},
         }
@@ -443,7 +456,6 @@ def test_preview_derived_plan_reports_block_and_gate(
     )
     use_config(
         {
-            "dispatch_ok": ["bob-cli"],
             "enforcement": {"enabled": True},
             "modes": {"plan": True},
         }
@@ -609,7 +621,6 @@ def _block_preview(
     use_config(
         block
         or {
-            "dispatch_ok": ["bob-cli"],
             "enforcement": {"enabled": True},
             "modes": {"plan": True, "research": True},
         }
@@ -667,7 +678,6 @@ def test_preview_planning_swarm_refuses_when_plan_mode_is_disabled(
         PLANNING_SWARM,
         _swarm_analyzer(),
         block={
-            "dispatch_ok": ["bob-cli"],
             "enforcement": {"enabled": True},
             "modes": {"plan": False, "research": True},
         },
@@ -697,7 +707,6 @@ def test_preview_non_planning_swarm_ignores_disabled_plan_mode(
         PLANNING_SWARM,
         _swarm_analyzer(plan=False),
         block={
-            "dispatch_ok": ["bob-cli"],
             "enforcement": {"enabled": True},
             "modes": {"plan": False, "research": True},
         },

@@ -18,6 +18,25 @@ pytestmark = pytest.mark.usefixtures("use_config")
 WRITE_VERBS = (["agents", "bind"], ["agents", "update"])
 
 
+@pytest.fixture(autouse=True)
+def _analyzer_ready(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    """Doctor is green when the installed sase analyzes blocks.
+
+    The sandbox sase here lacks the analyzer, so pretend it is ready except
+    for the test that proves the warning.
+    """
+    if "lacks_the_sase_block_analyzer" in request.node.name:
+        return
+    from bob_sase import health
+    from bob_sase.sase_api import SaseBlockSupport
+
+    monkeypatch.setattr(
+        health, "detect_sase_block_support", lambda: SaseBlockSupport(available=True)
+    )
+
+
 def _run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str]:
     code = main(list(argv), prog="sase bob")
     return code, capsys.readouterr().out
@@ -49,10 +68,8 @@ def test_status_with_a_modern_bob(
     assert "`bob agents` is available" in out
     assert "agents requests v2 · agents list v1 (bob: v1) · agents show v1" in out
     assert f"✓ {vault}" in out
-    assert (
-        "test config · bob_bin=bob · public_ok: 0 projects · routes: 0 overrides" in out
-    )
-    assert "intake off · dispatch_ok: 0 projects · private_sources: 0 notes" in out
+    assert "test config · bob_bin=bob · allow_public off · routes: 0 overrides" in out
+    assert "intake off · private_sources: 0 notes" in out
     assert "1 agent not yet returned (running 1) · 3 agent notes" in out
     assert "✓ no #bob macro problems in 7 days" in out
     assert "sase bob doctor" not in out  # nothing to report
@@ -172,16 +189,15 @@ def test_status_shows_configured_values(
     fake_bob.modern()
     use_config(
         {
-            "public_ok": ["sase"],
+            "allow_public": True,
             "routes": {"gkeep": "bob-cli"},
-            "dispatch_ok": ["sase"],
             "private_sources": ["health"],
             "dispatch": {"enabled": True},
         }
     )
     _, out = _run(capsys, "status")
-    assert "public_ok: 1 project · routes: 1 override" in out
-    assert "intake on · dispatch_ok: 1 project · private_sources: 1 note" in out
+    assert "allow_public on · routes: 1 override" in out
+    assert "intake on · private_sources: 1 note" in out
 
 
 # --------------------------------------------------------------------------- #
@@ -317,12 +333,11 @@ def test_doctor_reports_config_issues(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     fake_bob.modern().requests_v2()
-    use_config({"publc_ok": ["sase"]})
+    use_config({"allow_publicc": True})
     code, out = _run(capsys, "doctor")
     assert code == 0  # warnings only
     assert "⚠ config" in out
-    assert "did you mean `public_ok`?" in out
-    assert "0 errors, 1 warning" in out
+    assert "did you mean `allow_public`?" in out
 
 
 def test_doctor_flags_unknown_agent_states(

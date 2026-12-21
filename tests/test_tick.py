@@ -61,7 +61,6 @@ class Directory:
 def _config(enabled: bool = True, **dispatch: Any) -> Any:
     return parse_config(
         {
-            "dispatch_ok": ["bob-cli"],
             "dispatch": {"enabled": enabled, "settle_seconds": 0, **dispatch},
         },
         source="test",

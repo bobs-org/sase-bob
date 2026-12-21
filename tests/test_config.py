@@ -49,13 +49,12 @@ def test_packaged_defaults_are_clean_and_fail_closed() -> None:
     defaults = load_packaged_defaults()
     assert defaults.issues == ()
     assert defaults.bob_bin == "bob"
-    assert defaults.public_ok == ()  # no personal allowlist ships in the repo
+    assert defaults.allow_public is False  # no public output ships in the repo
     assert dict(defaults.routes) == {}
 
 
 def test_packaged_dispatch_defaults_are_inert() -> None:
     defaults = load_packaged_defaults()
-    assert defaults.dispatch_ok == ()  # no project is open for dispatch
     assert defaults.private_sources == ()
     assert defaults.dispatch == DispatchConfig()
     assert defaults.dispatch.enabled is False
@@ -96,15 +95,21 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
     Draft7Validator.check_schema(schema)
     bob_schema = schema["properties"]["bob_sase"]
     properties = bob_schema["properties"]
-    assert set(properties) == set(KNOWN_KEYS)
+    from bob_sase.config import RETIRED_KEYS
+
+    assert set(properties) == set(KNOWN_KEYS) | set(RETIRED_KEYS)
+    assert properties["dispatch_ok"].get("deprecated") is True
+    assert properties["public_ok"].get("deprecated") is True
+    assert "default" not in properties["dispatch_ok"]
+    assert "default" not in properties["public_ok"]
     assert set(properties["dispatch"]["properties"]) == set(DISPATCH_KEYS)
     assert set(properties["enforcement"]["properties"]) == set(ENFORCEMENT_KEYS)
     assert set(properties["modes"]["properties"]) == set(MODES_KEYS)
     assert set(properties["research"]["properties"]) == set(RESEARCH_KEYS)
     assert set(properties["gateway"]["properties"]) == set(GATEWAY_KEYS)
-    public_ok_description = properties["public_ok"]["description"].casefold()
-    assert "bob task mirrors and verified attachments" in public_ok_description
-    assert "private bead stores keep attachments private" in public_ok_description
+    allow_description = properties["allow_public"]["description"].casefold()
+    assert "public" in allow_description
+    assert properties["allow_public"]["type"] == "boolean"
 
     defaults_text = (
         resources.files("bob_sase").joinpath("default_config.yml").read_text()
@@ -115,9 +120,8 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
     validator.validate(
         {
             **defaults["bob_sase"],
-            "public_ok": ["sase", "bob-cli"],
+            "allow_public": True,
             "routes": {"gkeep": "bob-cli"},
-            "dispatch_ok": ["sase"],
             "private_sources": ["health"],
             "dispatch": {**defaults["bob_sase"]["dispatch"], "enabled": True},
             "enforcement": {"enabled": True},
@@ -126,6 +130,9 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
             "gateway": {"gate_id": True},
         }
     )
+    # Retired lists still validate when well-formed (back-compat).
+    validator.validate({**defaults["bob_sase"], "public_ok": ["sase"]})
+    validator.validate({**defaults["bob_sase"], "dispatch_ok": ["sase"]})
 
 
 @pytest.mark.parametrize(
@@ -134,9 +141,13 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
         (("typo",), True),
         (("dispatch", "enabeld"), True),
         (("bob_bin",), "  "),
+        (("allow_public",), "yes"),
+        (("allow_public",), 1),
         (("public_ok",), [""]),
         (("routes",), {"": "sase"}),
         (("routes",), {"stem": "  "}),
+        (("dispatch_ok",), "sase"),
+        (("dispatch_ok",), [""]),
         (("dispatch", "unreviewed_hold"), 0),
         (("dispatch", "daily_cap"), -1),
         (("dispatch", "held_revoke_hours"), 0),
@@ -153,9 +164,8 @@ def test_config_schema_rejects_invalid_plugin_values(
     )["properties"]["bob_sase"]
     config: dict[str, object] = {
         "bob_bin": "bob",
-        "public_ok": [],
+        "allow_public": False,
         "routes": {},
-        "dispatch_ok": [],
         "private_sources": [],
         "dispatch": dict(INERT_DISPATCH),
         "enforcement": dict(INERT_ENFORCEMENT),
@@ -177,21 +187,20 @@ def test_custom_values() -> None:
     config = parse_config(
         {
             "bob_bin": " ~/bin/bob ",
-            "public_ok": ["sase", "bob-cli", "sase"],
+            "allow_public": True,
             "routes": {"gkeep": "bob-cli"},
         },
         source="test",
     )
     assert config.bob_bin == "~/bin/bob"
-    assert config.public_ok == ("sase", "bob-cli")
+    assert config.allow_public is True
     assert dict(config.routes) == {"gkeep": "bob-cli"}
     assert config.issues == ()
     assert config.summary() == {
         "source": "test",
         "bob_bin": "~/bin/bob",
-        "public_ok": ["sase", "bob-cli"],
+        "allow_public": True,
         "routes": {"gkeep": "bob-cli"},
-        "dispatch_ok": [],
         "private_sources": [],
         "dispatch": INERT_DISPATCH,
         "enforcement": INERT_ENFORCEMENT,
@@ -205,7 +214,7 @@ def test_custom_values() -> None:
 def test_custom_dispatch_values() -> None:
     config = parse_config(
         {
-            "dispatch_ok": ["sase", " bob-cli ", "sase"],
+            "allow_public": True,
             "private_sources": ["health", "journal"],
             "dispatch": {
                 "enabled": True,
@@ -221,7 +230,7 @@ def test_custom_dispatch_values() -> None:
         source="test",
     )
     assert config.issues == ()
-    assert config.dispatch_ok == ("sase", "bob-cli")
+    assert config.allow_public is True
     assert config.private_sources == ("health", "journal")
     assert config.dispatch == DispatchConfig(
         enabled=True,
@@ -234,7 +243,7 @@ def test_custom_dispatch_values() -> None:
         max_failed_launches=1,
     )
     summary = config.summary()
-    assert summary["dispatch_ok"] == ["sase", "bob-cli"]
+    assert summary["allow_public"] is True
     assert summary["private_sources"] == ["health", "journal"]
     assert summary["dispatch"]["enabled"] is True
 
@@ -288,8 +297,7 @@ def test_dispatch_problems_report_without_breaking_the_rest() -> None:
         source="test",
     )
     assert config.issues == (
-        "bob_sase.dispatch_okk: unknown key (did you mean `dispatch_ok`?); it is "
-        "ignored",
+        "bob_sase.dispatch_okk: unknown key (did you mean `dispatch`?); it is ignored",
         "bob_sase.dispatch.enabeld: unknown key (did you mean `enabled`?); it is "
         "ignored",
     )
@@ -386,7 +394,7 @@ def test_custom_modes_and_research_values() -> None:
 def test_unknown_keys_suggest_a_fix() -> None:
     config = parse_config({"public_okk": ["sase"], "zzz": 1}, source="test")
     assert config.issues == (
-        "bob_sase.public_okk: unknown key (did you mean `public_ok`?); it is ignored",
+        "bob_sase.public_okk: unknown key; it is ignored",
         "bob_sase.zzz: unknown key; it is ignored",
     )
 
@@ -395,11 +403,10 @@ def test_unknown_keys_suggest_a_fix() -> None:
     ("block", "issue"),
     [
         ({"bob_bin": ""}, "bob_sase.bob_bin: expected a non-empty string"),
-        ({"public_ok": "sase"}, "bob_sase.public_ok: expected a list"),
-        ({"public_ok": ["sase", 3]}, "bob_sase.public_ok: expected a list"),
+        ({"allow_public": "yes"}, "bob_sase.allow_public: expected true or false"),
+        ({"allow_public": 1}, "bob_sase.allow_public: expected true or false"),
         ({"routes": ["sase"]}, "bob_sase.routes: expected a mapping"),
         ({"routes": {"a": ""}}, "bob_sase.routes: expected a mapping"),
-        ({"dispatch_ok": "sase"}, "bob_sase.dispatch_ok: expected a list"),
         ({"private_sources": [""]}, "bob_sase.private_sources: expected a list"),
     ],
 )
@@ -411,15 +418,12 @@ def test_bad_values_fall_back_with_an_issue(
     assert config.issues[0].startswith(issue)
     assert config.issues[0].endswith("using the default")
     defaults = load_packaged_defaults()
-    assert (config.bob_bin, config.public_ok, dict(config.routes)) == (
+    assert (config.bob_bin, config.allow_public, dict(config.routes)) == (
         defaults.bob_bin,
-        defaults.public_ok,
+        defaults.allow_public,
         dict(defaults.routes),
     )
-    assert (config.dispatch_ok, config.private_sources) == (
-        defaults.dispatch_ok,
-        defaults.private_sources,
-    )
+    assert config.private_sources == defaults.private_sources
 
 
 def test_null_values_mean_default() -> None:
@@ -435,9 +439,9 @@ def test_non_mapping_block() -> None:
 
 
 def test_load_config_from_a_given_root() -> None:
-    config = load_config({"bob_sase": {"public_ok": ["sase"]}, "other": 1})
+    config = load_config({"bob_sase": {"allow_public": True}, "other": 1})
     assert config.source == "sase config"
-    assert config.public_ok == ("sase",)
+    assert config.allow_public is True
 
 
 def test_load_config_reads_the_merged_sase_config(
@@ -474,3 +478,28 @@ def test_module_attribute_is_the_loader_the_cli_calls() -> None:
     # The CLI imports load_config at call time so tests (and future callers)
     # can swap it; keep that seam.
     assert config_mod.load_config is load_config
+
+
+def test_retired_keys_are_ignored_with_one_issue_each() -> None:
+    config = parse_config(
+        {"dispatch_ok": ["sase"], "public_ok": ["sase"], "allow_public": True},
+        source="test",
+    )
+    assert config.allow_public is False
+    assert len(config.issues) == 2
+    assert any("bob_sase.dispatch_ok is retired" in i for i in config.issues)
+    assert any("bob_sase.public_ok is retired" in i for i in config.issues)
+    assert any("remove it to clear this warning" in i for i in config.issues)
+    # Any type is ignored with a single issue, never a type error as well.
+    weird = parse_config({"dispatch_ok": 123, "public_ok": "sase"}, source="test")
+    assert len(weird.issues) == 2
+    assert weird.allow_public is False
+
+
+def test_malformed_private_sources_blocks_public() -> None:
+    from bob_sase.scan import _allow_public
+
+    bad = parse_config({"private_sources": [""]}, source="test")
+    assert len(bad.issues) == 1
+    assert bad.private_sources == ()
+    assert _allow_public(bad) is False

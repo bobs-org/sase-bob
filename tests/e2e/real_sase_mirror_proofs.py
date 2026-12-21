@@ -239,18 +239,18 @@ def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
         _mirror_slug_map,
         _prepare_attachment_sidecars,
         _read_remote_attachment,
-        _set_public_ok,
+        _set_allow_public,
         _settle_dispatch,
         without_task_header,
     )
     from e2e.real_sase_research import setup_research_sidecars
-    from e2e.real_sase_sandbox import BODY_DISPLAY, BODY_KEY, SASE_DISPLAY, SASE_KEY
+    from e2e.real_sase_sandbox import BODY_KEY, SASE_DISPLAY, SASE_KEY
 
     sidecars = setup_research_sidecars(mixed, include_agents=True)
     _prepare_attachment_sidecars(mixed, sidecars)
     mixed.image_uploader = None
     _apply_mirror_visibility(mixed, _mirror_slug_map())
-    _set_public_ok(mixed, [SASE_DISPLAY, BODY_DISPLAY])
+    _set_allow_public(mixed, True)
 
     seeds = _seed_vault(mixed)
     secret = str(seeds["secret_value"])

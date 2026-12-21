@@ -483,11 +483,12 @@ def _print_status(report: HealthReport, out: TextIO) -> None:
     rows.append(("vault", f"{vault_glyph} {report.vault}"))
 
     config = report.config
+    allow_public = "on" if getattr(config, "allow_public", False) is True else "off"
     rows.append(
         (
             "config",
             f"{config.source} · bob_bin={config.bob_bin} · "
-            f"public_ok: {_plural(len(config.public_ok), 'project')} · "
+            f"allow_public {allow_public} · "
             f"routes: {_plural(len(config.routes), 'override')}",
         )
     )
@@ -498,7 +499,6 @@ def _print_status(report: HealthReport, out: TextIO) -> None:
         intake = str(report.dispatch.get("intake") or intake)
     dispatch = (
         f"intake {intake} · "
-        f"dispatch_ok: {_plural(len(config.dispatch_ok), 'project')} · "
         f"private_sources: {_plural(len(config.private_sources), 'note')}"
     )
     if trip:

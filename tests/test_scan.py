@@ -54,8 +54,8 @@ pytestmark = pytest.mark.usefixtures("use_config")
 PRIVATE = StoreVisibility("o/r", "private", "gh")
 PUBLIC = StoreVisibility("o/r", "public", "gh")
 UNKNOWN = StoreVisibility(None, "unknown", "none", "`gh` is not installed")
-#: Every fixture project open for dispatch, so a test sees only its own refusal.
-OPEN = {"dispatch_ok": ["bob-cli", "sase", "sase-spotify", "dev"]}
+#: Base config: every routed project dispatches; public needs explicit opt-in.
+OPEN: dict[str, object] = {}
 
 
 def _projects(*rows: dict[str, Any]) -> list[SaseProject]:
@@ -282,7 +282,7 @@ def test_refusal_messages() -> None:
 
 def test_a_public_store_refuses_unless_the_project_is_allowed() -> None:
     assert _classify(_request(), store=PUBLIC) == ["public_store"]
-    allowed = {"public_ok": ["BOB-CLI"]}
+    allowed = {"allow_public": True}
     assert _classify(_request(), store=PUBLIC, config=allowed) == []
     item = classify(
         _request(),
@@ -291,8 +291,16 @@ def test_a_public_store_refuses_unless_the_project_is_allowed() -> None:
         visibility=lambda project: PUBLIC,
     )
     assert item.refusals[0].message == (
-        "public bead store o/r · add bob-cli to bob_sase.public_ok"
+        "public bead store o/r · set bob_sase.allow_public: true to authorize "
+        "public output, or route it to a 🔒 project"
     )
+    # Missing, false, or malformed settings all refuse.
+    assert _classify(_request(), store=PUBLIC, config={"allow_public": False}) == [
+        "public_store"
+    ]
+    assert _classify(_request(), store=PUBLIC, config={"allow_public": "yes"}) == [
+        "public_store"
+    ]
 
 
 def test_unknown_visibility_holds_even_when_public_ok() -> None:
@@ -308,8 +316,8 @@ def test_unknown_visibility_holds_even_when_public_ok() -> None:
         "visibility can be read"
     )
     assert UNKNOWN.glyph == "🌐"
-    # public_ok never opens a store whose visibility is unknown.
-    allowed = {"public_ok": ["gh_bobs-org__bob-cli"]}
+    # allow_public never opens a store whose visibility is unknown.
+    allowed = {"allow_public": True}
     assert _classify(_request(), store=UNKNOWN, config=allowed) == ["store_unknown"]
 
 
@@ -396,34 +404,26 @@ def _exposure(
     return [refusal.code for refusal in refusals]
 
 
-def test_a_destination_must_be_open_for_dispatch() -> None:
+def test_every_routed_destination_dispatches_without_enrollment() -> None:
     request = _request()
-    assert _exposure(request, PRIVATE, {}) == ["not_dispatchable"]
+    assert _exposure(request, PRIVATE, {}) == []
     route = _route(request)
-    (refusal,) = qualify_exposure(
-        request, route, PRIVATE, parse_config({}, source="test")
+    assert (
+        qualify_exposure(request, route, PRIVATE, parse_config({}, source="test")) == ()
     )
-    assert refusal.message == (
-        "not open for dispatch · add bob-cli to dispatch_ok, or remove the tag"
-    )
-    # Any name the project answers to opens it, ignoring case.
-    for name in ("bob-cli", "BOB-CLI", "gh_bobs-org__bob-cli"):
-        assert _exposure(request, PRIVATE, {"dispatch_ok": [name]}) == []
-    assert _exposure(request, PRIVATE, {"dispatch_ok": ["sase"]}) == [
-        "not_dispatchable"
-    ]
+    # Private routes need no opt-in, whatever the project answers to.
+    for _name in ("bob-cli", "BOB-CLI", "gh_bobs-org__bob-cli"):
+        assert _exposure(request, PRIVATE, {"allow_public": False}) == []
 
 
 def test_exposure_lists_every_problem_in_order() -> None:
     request = _request(chain=[("health",), ("bob", ["bob-cli"])])
     config = {"private_sources": ["health"]}
     assert _exposure(request, PUBLIC, config) == [
-        "not_dispatchable",
         "private_source",
         "public_store",
     ]
     assert _exposure(request, UNKNOWN, config) == [
-        "not_dispatchable",
         "store_unknown",
         "private_source",
     ]
@@ -432,10 +432,10 @@ def test_exposure_lists_every_problem_in_order() -> None:
 def test_a_private_source_never_reaches_a_public_store() -> None:
     # The route comes from the ancestor `bob`; the nearer `health` is private.
     request = _request(chain=[("health",), ("bob", ["bob-cli"])])
-    config = {"dispatch_ok": ["bob-cli"], "private_sources": ["Health"]}
+    config: dict[str, object] = {"private_sources": ["Health"]}
     assert _exposure(request, PUBLIC, config) == ["private_source", "public_store"]
-    # public_ok cannot lift it.
-    allowed = {**config, "public_ok": ["bob-cli"]}
+    # allow_public cannot lift it.
+    allowed = {**config, "allow_public": True}
     assert _exposure(request, PUBLIC, allowed) == ["private_source"]
     route = _route(request)
     (refusal,) = qualify_exposure(
@@ -451,9 +451,8 @@ def test_a_private_source_never_reaches_a_public_store() -> None:
 def test_a_private_source_covers_its_whole_subtree() -> None:
     # `journal` is above the note that routes: the task is still beneath it.
     request = _request(chain=[("bob", ["bob-cli"]), ("journal",)])
-    config = {
-        "dispatch_ok": ["bob-cli"],
-        "public_ok": ["bob-cli"],
+    config: dict[str, object] = {
+        "allow_public": True,
         "private_sources": ["journal"],
     }
     assert _exposure(request, PUBLIC, config) == ["private_source"]
@@ -462,11 +461,16 @@ def test_a_private_source_covers_its_whole_subtree() -> None:
     assert _exposure(request, PUBLIC, config) == ["private_source"]
     config["private_sources"] = ["elsewhere"]
     assert _exposure(request, PUBLIC, config) == []
+    # A +project override to a public store still hits the ancestor source.
+    assert _exposure(request, PUBLIC, {"private_sources": ["journal"]}) == [
+        "private_source",
+        "public_store",
+    ]
 
 
 def test_scan_classify_applies_exposure() -> None:
-    assert _classify(_request(), config={"dispatch_ok": []}) == ["not_dispatchable"]
-    private = {"private_sources": ["bob"], "public_ok": ["bob-cli"]}
+    assert _classify(_request(), config={}) == []
+    private = {"private_sources": ["bob"], "allow_public": True}
     assert _classify(_request(), store=PUBLIC, config=private) == ["private_source"]
 
 
@@ -514,8 +518,8 @@ def test_recheck_refuses_a_moved_route() -> None:
 def test_recheck_refuses_exposure_drift_and_a_lost_route() -> None:
     request = _request()
     destination = _route(request).destination
-    closed = _recheck(request, destination, config={"dispatch_ok": []})
-    assert [refusal.code for refusal in closed] == ["not_dispatchable"]
+    closed = _recheck(request, destination, config={})
+    assert [refusal.code for refusal in closed] == []
     gone_public = _recheck(request, destination, store=PUBLIC)
     assert [refusal.code for refusal in gone_public] == ["public_store"]
     lost = _recheck(_request(chain=[("inbox",)]), destination)
@@ -708,7 +712,7 @@ def test_scan_json(
     capsys: pytest.CaptureFixture[str],
     use_config: Callable[[Any], None],
 ) -> None:
-    use_config({"dispatch_ok": ["bob-cli"]})
+    use_config({})
     code, out, _ = scan_world(capsys, "--dry-run", "-f", "json")
     assert code == 0
     data = json.loads(out)
@@ -765,7 +769,7 @@ def test_scan_text(
     capsys: pytest.CaptureFixture[str],
     use_config: Callable[[Any], None],
 ) -> None:
-    use_config({"public_ok": ["nope"], "routez": {}, "dispatch_ok": ["bob-cli"]})
+    use_config({"routez": {}})
     code, out, _ = scan_world(capsys, "--dry-run")
     assert code == 0
     lines = out.splitlines()
@@ -791,19 +795,14 @@ def test_scan_reports_the_dispatch_refusals_by_default(
     scan_world: Callable[..., tuple[int, str, str]],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # The packaged defaults open no project: nothing would dispatch.
+    # The packaged defaults dispatch private routes; only non-private refusals remain.
     code, out, _ = scan_world(capsys, "--dry-run", "-f", "json")
     assert code == 0
     data = json.loads(out)
     assert data["schema_version"] == 1
-    assert data["counts"] == {"tagged": 4, "launchable": 0, "refused": 4}
+    assert data["counts"] == {"tagged": 4, "launchable": 1, "refused": 3}
     first = data["tasks"][0]
-    assert first["refusal"] == {
-        "code": "not_dispatchable",
-        "message": (
-            "not open for dispatch · add bob-cli to dispatch_ok, or remove the tag"
-        ),
-    }
+    assert first["refusal"] is None
     assert first["route"]["project_key"] == "gh_bobs-org__bob-cli"
     assert [r["code"] for r in data["tasks"][1]["refusals"]] == [
         "retired_agent_tag",
@@ -985,7 +984,6 @@ def test_qualify_exposure_and_recheck_destination_respect_mode_visibility() -> N
     )
     config = parse_config(
         {
-            "dispatch_ok": ["life-area"],
             "enforcement": {"enabled": True},
             "modes": {"research": True},
         },
@@ -1020,6 +1018,17 @@ def test_qualify_exposure_and_recheck_destination_respect_mode_visibility() -> N
     assert "public store: primary" in direct_refusals[0].message
 
     # recheck_destination accepts explicit mode (e.g. after claim stripped the tag).
+    from bob_sase.enforcement import (
+        EnforcementSupport,
+        ModeCapabilities,
+        ResearchSupport,
+    )
+
+    research_caps = ModeCapabilities(
+        enforcement=EnforcementSupport(True, True),
+        research=ResearchSupport(True, True),
+        research_swarm_macro=True,
+    )
     claimed_line = _request(mode=None, chain=[("life", (), "life-area")])
     rechecked = recheck_destination(
         claimed_line,
@@ -1028,6 +1037,7 @@ def test_qualify_exposure_and_recheck_destination_respect_mode_visibility() -> N
         visibility=resolver,
         config=config,
         mode="research",
+        capabilities=research_caps,
     )
     assert rechecked == ()
     # Same claimed line in direct mode fails because primary is public.
@@ -1075,7 +1085,6 @@ def test_research_mode_gating_off_without_enforcement_and_enabled() -> None:
     # modes.research=true + enforcement.enabled=true -> launchable, medium size.
     on_cfg = parse_config(
         {
-            "dispatch_ok": ["life-area"],
             "enforcement": {"enabled": True},
             "modes": {"research": True},
         },
@@ -1130,7 +1139,6 @@ def test_plan_mode_is_default_off_requires_enforcement_and_uses_large_size() -> 
         visibility=lambda _p, _mode: PRIVATE,
         config=parse_config(
             {
-                "dispatch_ok": ["life-area"],
                 "enforcement": {"enabled": True},
                 "modes": {"plan": True},
             },
@@ -1150,7 +1158,6 @@ def test_enabled_modes_fail_closed_on_injected_missing_sase_support() -> None:
     plan_req = _request(mode="agent", chain=[("life", (), "life-area")])
     plan_config = parse_config(
         {
-            "dispatch_ok": ["life-area"],
             "enforcement": {"enabled": True},
             "modes": {"plan": True},
         },
@@ -1186,7 +1193,6 @@ def test_enabled_modes_fail_closed_on_injected_missing_sase_support() -> None:
     research_req = _request(mode="agent", chain=[("life", (), "life-area")])
     research_config = parse_config(
         {
-            "dispatch_ok": ["life-area"],
             "enforcement": {"enabled": True},
             "modes": {"research": True},
         },
@@ -1272,7 +1278,6 @@ def test_scan_resolves_enabled_capabilities_once_and_skips_disabled_probes(
     )
     enabled = parse_config(
         {
-            "dispatch_ok": ["life-area"],
             "enforcement": {"enabled": True},
             "modes": {"plan": True},
         },
@@ -1473,7 +1478,7 @@ def test_classify_private_source_uses_derived_stores() -> None:
     config = _config(
         {
             "private_sources": ["priv"],
-            "public_ok": ["bob-cli"],
+            "allow_public": True,
             "enforcement": {"enabled": True},
             "modes": {"plan": True},
         }
@@ -1599,7 +1604,7 @@ def _life_directory(
 
 def _life_config(**changes: Any) -> Any:
     block: dict[str, Any] = {
-        "dispatch_ok": ["life-area"],
+        "allow_public": True,
         "enforcement": {"enabled": True},
         "modes": {"plan": True, "research": True},
     }
@@ -1645,7 +1650,7 @@ def test_planning_swarm_refuses_when_only_plans_or_primary_is_public(
     store: str,
 ) -> None:
     project, directory = _life_directory(public=(store,))
-    item = _swarm_item(directory, project)
+    item = _swarm_item(directory, project, config=_life_config(allow_public=False))
     assert [r.code for r in item.refusals] == ["public_store"]
     assert f"public store: {store}" in item.refusals[0].message
     assert "gh_" not in item.refusals[0].message
@@ -1667,7 +1672,7 @@ def test_planning_swarm_protects_private_sources_on_classify_and_recheck(
     store: str,
 ) -> None:
     project, directory = _life_directory(public=(store,))
-    config = _life_config(private_sources=["journal"], public_ok=["life-area"])
+    config = _life_config(private_sources=["journal"], allow_public=True)
     item = _swarm_item(directory, project, chain=PRIVATE_CHAIN, config=config)
     assert [r.code for r in item.refusals] == ["private_source"]
     assert "Check docs" not in item.refusals[0].message
@@ -1704,7 +1709,9 @@ def test_refused_planning_swarm_still_reports_its_derived_decision() -> None:
     item = _swarm_item(
         directory,
         project,
-        config=_life_config(modes={"plan": False, "research": True}),
+        config=_life_config(
+            allow_public=False, modes={"plan": False, "research": True}
+        ),
     )
     assert [r.code for r in item.refusals] == ["mode_disabled", "public_store"]
     assert item.effective_mode == "research"

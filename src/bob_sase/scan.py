@@ -405,12 +405,26 @@ def retired_tag_refusal(request: AgentRequest) -> Refusal | None:
 
 
 def private_source(request: AgentRequest, config: BobSaseConfig) -> str | None:
-    """The first note of the task's chain listed in ``private_sources``."""
-    private = {stem.casefold() for stem in config.private_sources}
+    """The first note of the task's whole chain listed in ``private_sources``."""
+    private = {
+        stem.casefold() for stem in (getattr(config, "private_sources", ()) or ())
+    }
     for entry in chain_of(request):
         if entry.stem.casefold() in private:
             return entry.stem
     return None
+
+
+def _allow_public(config: BobSaseConfig) -> bool:
+    """Effective ``bob_sase.allow_public``: explicit ``True`` only, fail closed."""
+    if getattr(config, "allow_public", False) is not True:
+        return False
+    # A malformed private_sources falls back to an empty list; never let that
+    # empty list permit public writes.
+    for issue in getattr(config, "issues", ()):
+        if "private_sources" in str(issue):
+            return False
+    return True
 
 
 def qualify_exposure(
@@ -424,14 +438,14 @@ def qualify_exposure(
 ) -> tuple[Refusal, ...]:
     """Every exposure refusal for ``request`` routed to ``route`` (fail closed).
 
-    1. The destination must be in ``bob_sase.dispatch_ok`` (``not_dispatchable``).
-    2. Its output store(s) must be readable: unknown visibility, including an
-       expired cache whose refresh failed, holds (``store_unknown``). Unknown
-       is never treated as public, so ``public_ok`` cannot open it.
-    3. A 🌐 store never takes a task from the subtree of a note listed in
-       ``bob_sase.private_sources``, even when the route came from a farther
-       ancestor (``private_source``). ``public_ok`` cannot lift this.
-    4. A 🌐 store must also be in ``bob_sase.public_ok`` (``public_store``).
+    1. Its output store(s) must be readable: unknown visibility, including an
+       expired cache whose refresh failed, holds (``store_unknown``).
+    2. A 🌐 store (public or unknown) never takes a task from the subtree of
+       a note listed in ``bob_sase.private_sources``, even when the route came
+       from a nearer note or a ``+project`` override (``private_source``).
+       No public switch lifts this.
+    3. A 🌐 store must also have explicit owner opt-in via
+       ``bob_sase.allow_public: true`` (``public_store``).
 
     When ``stores`` is given, a ``VisibilityResolver`` aggregates exactly those
     output stores instead of the mode-wide set.
@@ -447,15 +461,6 @@ def qualify_exposure(
     else:
         resolved = store
     refusals: list[Refusal] = []
-    project = route.project
-    if not any(project.answers_to(name) for name in config.dispatch_ok):
-        refusals.append(
-            Refusal(
-                "not_dispatchable",
-                f"not open for dispatch · add {project.name} to dispatch_ok, or "
-                "remove the tag",
-            )
-        )
     if resolved.visibility == "unknown":
         why = f": {resolved.detail}" if resolved.detail else ""
         refusals.append(
@@ -474,18 +479,18 @@ def qualify_exposure(
                 "remove the tag",
             )
         )
-    if resolved.visibility == "public" and not any(
-        project.answers_to(name) for name in config.public_ok
-    ):
+    if resolved.visibility == "public" and not _allow_public(config):
         if resolved.detail:
             msg = (
-                f"public store {resolved.repo} ({resolved.detail}) · add "
-                f"{project.name} to bob_sase.public_ok"
+                f"public store {resolved.repo} ({resolved.detail}) · "
+                "set bob_sase.allow_public: true to authorize public output, "
+                "or route it to a 🔒 project"
             )
         else:
             msg = (
-                f"public bead store {resolved.repo} · add {project.name} to "
-                "bob_sase.public_ok"
+                f"public bead store {resolved.repo} · "
+                "set bob_sase.allow_public: true to authorize public output, "
+                "or route it to a 🔒 project"
             )
         refusals.append(Refusal("public_store", msg))
     return tuple(refusals)

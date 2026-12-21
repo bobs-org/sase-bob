@@ -560,3 +560,33 @@ def test_older_snapshots_without_relations_stay_capable() -> None:
 )
 def test_harvest_leak_trips_on_forbidden_forms_only(text: str, leaks: bool) -> None:
     assert leaks_links(text) is leaks
+
+
+def test_private_link_omits_bound_bead_from_related() -> None:
+    request = _capable(
+        relations=[
+            {
+                "kind": "depends-on",
+                "origin": "authored",
+                "targets": [
+                    {
+                        "display": "Secret",
+                        **_link_target(
+                            kind="task",
+                            locator="projects/secret.md#^prep",
+                            chain_stems=["journal"],
+                            agent_stems=["k9"],
+                        ),
+                    },
+                ],
+            },
+        ]
+    )
+    mirror = render_task_mirror(
+        request,
+        MirrorPolicy.bead,
+        private_sources={"journal"},
+        bound_beads={"k9": "k9", "projects/secret.md#^prep": "k9"},
+    )
+    assert "- [private link]" in mirror.text
+    assert mirror.related_beads == ()

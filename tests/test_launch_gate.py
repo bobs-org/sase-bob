@@ -57,6 +57,7 @@ S = LedgerState
 #: 2026-12-15 12:00 New York (EST).
 NOON = datetime(2026, 12, 15, 17, 0, tzinfo=UTC)
 PRIVATE = StoreVisibility("o/r", "private", "gh")
+UNKNOWN = StoreVisibility(None, "unknown", "none", "no remote")
 PUBLIC = StoreVisibility("o/r", "public", "gh")
 BOB_CLI = "gh_bobs-org__bob-cli"
 GATE = "bob-launch-bob-cli-1"
@@ -103,7 +104,6 @@ class Harness:
         self.gateway_support = GatewaySupport(bob_gate_id=True, pending_gate=True)
         self.analyzer: Any | None = None
         self.block: dict[str, Any] = {
-            "dispatch_ok": ["bob-cli", "sase"],
             "dispatch": {"enabled": True, "settle_seconds": 60},
         }
         self.ledger = Ledger.connect(path, clock=clock, synchronous="OFF")
@@ -666,7 +666,7 @@ def _drift(h: Harness, kind: str) -> None:
     elif kind == "rerouted":
         h.vault.chains["bob.md"][0]["sase_project"] = "sase"
     elif kind == "not_dispatchable":
-        h.block["dispatch_ok"] = ["sase"]
+        h.directory.stores["bob-cli"] = UNKNOWN
     elif kind == "went_public":
         h.directory.stores["bob-cli"] = PUBLIC
     elif kind == "blocked":

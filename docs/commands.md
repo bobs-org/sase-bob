@@ -112,16 +112,19 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
    and blocked tasks (permitting `[?]` tasks blocked only by `date` or `priority`),
    verifies `route.project.key == LaunchFacts.project_key` (never comparing display
    names), and enforces `store_unknown`, `private_source`, and `public_store` while
-   bypassing `dispatch_ok`, `dispatch.enabled`, `daily_cap`, and `unreviewed_hold`.
+   bypassing `dispatch.enabled`, `daily_cap`, and `unreviewed_hold`. Same-project
+   running-agent claims still bypass intake and caps.
 3. **Writer-pin, task mirroring & atomic attach:** verifies `agents.writer` via
    `bob agents anchor` before mutating the ledger or bead store (`not_writer` returns
    `status: "skipped"`, exit 0 with `--if-writer` and exit 2 otherwise), mirrors
    the complete cleaned task mirror and validated attachments onto the drafted `bob` bead, binds
    without blind digest-refresh retries (exit 3 on `digest_mismatch`), and replays
    idempotently (`status: "already_attached"`) from the same live worker. Claim runs as
-   the agent. Attachment visibility follows the destination bead store: public stores
-   in `public_ok` receive public mirrors, and private stores receive private mirrors.
-   Both paths confirm uploaded bytes before attaching. No claim publish gate is needed
+   the agent. Attachment visibility follows the destination bead store: authorized public
+   stores (`bob_sase.allow_public: true`) receive public mirrors and verified
+   attachments, and private stores receive private mirrors. Both paths check the
+   reservation's saved scope plus the fresh bead store and confirm uploaded bytes
+   before attaching. No claim publish gate is needed
    for mirror attachments. A sase without the generalized agent import entrypoint
    refuses `attachment_capability`.
    Resuming an interrupted claim whose task `sase` block (or its derived mode, size,
@@ -213,14 +216,13 @@ Classifies every task from `bob agents requests`. It writes nothing to the vault
 bead store, and launches nothing. This release only previews, so `--dry-run` is
 required. The only file it writes is its visibility cache (below), in sase-bob's
 state dir. Its routing and exposure checks are the ones the `#agent` dispatch loop
-uses ([docs/dispatch.md](dispatch.md)), so with the shipped defaults (no project in
-`bob_sase.dispatch_ok`) every routed task shows `not open for dispatch`. With
-`sase-spotify` and `bob-cli` in `dispatch_ok`:
+uses ([docs/dispatch.md](dispatch.md)), so with the shipped defaults (`allow_public: false`)
+public routes refuse as `public_store` until the owner opts in. With `allow_public: true`:
 
 ```text
 ROUTE            MODE            SIZE    TASK                          REFUSAL
 🔒 sase-spotify  agent           medium  Clean playlists               ✓ would launch
-🌐 bob-cli       agent           medium  Fix images from Google Keep!  public bead store bobs-org/bob-cli--beads · add bob-cli to bob_sase.public_ok
+🌐 bob-cli       agent           medium  Fix images from Google Keep!  ✓ would launch
 🌐 bob-cli       plan            large   Ship the bridge (#plan recipe) derived Blocked (unknown) (+2 more)
 —                agent           medium  Fix the sink                  no SASE project for home · add project_name_aliases or sase_project:
 
@@ -249,7 +251,9 @@ route of their own.
 An override or `sase_project:` that names no enabled project **refuses** instead of
 falling through, because an explicit route is never second-guessed. If nothing matches,
 the scan refuses with `no SASE project for <note> · add project_name_aliases or
-sase_project:`. sase-bob never guesses.
+sase_project:`. sase-bob never guesses. A per-task `+project` override in the
+task's `sase` block still wins for that task; otherwise the chain signals above
+are the only routing inputs.
 
 ### Bead store visibility (🔒 private, 🌐 public)
 
@@ -265,8 +269,8 @@ comes from, in order:
 
 **Unknown holds:** no GitHub remote, no `gh`, a `gh` error, or an expired cached answer
 whose refresh failed all make the visibility unknown, and an unknown store refuses
-every task (`store_unknown`), even for a project in `bob_sase.public_ok` (fail closed).
-A public store refuses unless its project is in `bob_sase.public_ok`. An unknown store
+every task (`store_unknown`) (fail closed). A public store refuses unless
+`bob_sase.allow_public` is explicitly `true`. An unknown store
 still shows 🌐, because it might be public.
 
 ### Refusals
@@ -288,10 +292,9 @@ JSON lists them all.
 | `sase_project_unknown`  | a `sase_project:` names no enabled project                     |
 | `ambiguous_route`       | `<name> on <note> matches N projects (<names>) · pick one with sase_project: or bob_sase.routes` |
 | `no_route`              | `no SASE project for <note> · add project_name_aliases or sase_project:` |
-| `not_dispatchable`      | `not open for dispatch · add <project> to dispatch_ok, or remove the tag` |
 | `store_unknown`         | `bead store visibility unknown: <why> · retry once its visibility can be read` |
 | `private_source`        | `<note> is a private source · route it to a 🔒 project, or remove the tag` |
-| `public_store`          | `public bead store <repo> · add <project> to bob_sase.public_ok` |
+| `public_store`          | `public bead store <repo> · set bob_sase.allow_public: true to authorize public output, or route it to a 🔒 project` |
 | `unclosed_sase_block` / `duplicate_sase_block` / `ambiguous_sase_block_indent` / `invalid_sase_block` | the vault block itself is malformed (bob's diagnostic code) |
 | `sase_block_unknown_project` | a `+project` override names no enabled project |
 | `multiple_projects_in_sase_block` | more than one `+project` override in one block |

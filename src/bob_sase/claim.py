@@ -14,7 +14,7 @@ the ``/bob_claim`` skill, and the upgraded ``#bob(<locator>)`` macro:
    fan-out swarm) or ``direct``, validate ``plan``/``research`` against config,
    verify the route matches ``LaunchFacts.project_key`` (never display label),
    and enforce ``store_unknown``, ``private_source``, and ``public_store``
-   without requiring ``dispatch_ok`` or ``dispatch.enabled``.
+   without requiring ``dispatch.enabled``.
 4. **Writer-pin & atomic attach:** under the ledger lock (or read-only on
    ``--dry-run``), reject trips, foreign ``agent_links``, and active
    generations; verify ``agents.writer`` via ``bob agents anchor`` before any
@@ -735,15 +735,11 @@ def _resolve_route_and_privacy(
     store = resolve_store_visibility(
         directory.visibility, routed.project, effective_mode, stores=effective_stores
     )
-    # require_dispatch_ok = route_and_privacy: enforce store_unknown,
-    # private_source, and public_store while bypassing dispatch_ok.
-    exposure = [
-        refusal
-        for refusal in qualify_exposure(
+    exposure = list(
+        qualify_exposure(
             line, routed, store, config, mode=effective_mode, stores=effective_stores
         )
-        if refusal.code != "not_dispatchable"
-    ]
+    )
     if exposure:
         first = exposure[0]
         return ClaimResult(
@@ -1443,36 +1439,38 @@ def _draft_or_recover_claim_bead(
 
     try:
         matches = preflight_lookup(beads, req.destination.key, req.external_ref)
-        if prepared.wires:
-            fresh_project = next(
-                (
-                    item
-                    for item in directory.projects()
-                    if item.key == req.destination.key
-                ),
-                target.route.project,
+        fresh_project = next(
+            (item for item in directory.projects() if item.key == req.destination.key),
+            target.route.project,
+        )
+        actual = beads_store_fresh(directory, fresh_project)
+        actual_vis = getattr(actual, "visibility", "unknown")
+        if actual_vis not in ("public", "private"):
+            raise StoreError("store_unknown", "destination visibility is unknown")
+        if actual_vis != prepared.store_visibility:
+            raise StoreError(
+                "destination_changed",
+                "destination visibility changed",
+                transient=True,
             )
-            actual = beads_store_fresh(directory, fresh_project)
-            actual_vis = getattr(actual, "visibility", "unknown")
-            if actual_vis not in ("public", "private"):
-                raise StoreError("store_unknown", "destination visibility is unknown")
-            if actual_vis != prepared.store_visibility:
-                raise StoreError(
-                    "destination_changed",
-                    "destination visibility changed",
-                    transient=True,
-                )
-            # A private reservation must never adopt or advance onto public
-            # beads, even when the new invocation resolves public with
-            # public_ok. The fresh beads store is authoritative; a private
-            # saved scope with public beads refuses. The inverse (public mode
-            # with private beads from another output) stays valid.
-            if req.visibility == "private" and actual_vis == "public":
-                raise StoreError(
-                    "destination_changed",
-                    "destination visibility changed",
-                    transient=True,
-                )
+        # A private reservation must never adopt or advance onto public
+        # beads, even when the new invocation resolves public with
+        # allow_public. The fresh beads store is authoritative; a private
+        # saved scope with public beads refuses. The inverse (public mode
+        # with private beads from another output) stays valid. This runs
+        # for text-only drafts too: no wires is not a private probe.
+        if req.visibility == "private" and actual_vis == "public":
+            raise StoreError(
+                "destination_changed",
+                "destination visibility changed",
+                transient=True,
+            )
+        if target.store.visibility == "private" and actual_vis == "public":
+            raise StoreError(
+                "destination_changed",
+                "destination visibility changed",
+                transient=True,
+            )
         if matches:
             if len(matches) != 1 or not _matches_generation(matches[0]):
                 return ClaimResult(

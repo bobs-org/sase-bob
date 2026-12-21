@@ -2,8 +2,8 @@
 
 A dispatched Bob task would become a bead, and a bead's text lands in the
 project's bead store. ``sase bob scan`` refuses to route a task to a public
-store unless the project is in ``bob_sase.public_ok``, and it **fails
-closed**: an unknown visibility holds every task, ``public_ok`` or not.
+store unless ``bob_sase.allow_public`` is explicitly true, and it **fails
+closed**: an unknown visibility holds every task, whatever the switch says.
 
 Where the answer comes from, in order:
 

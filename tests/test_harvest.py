@@ -145,7 +145,6 @@ class Harness:
         self.gateway_support = GATEWAY_READY
         self.directory = Directory()
         self.block: dict[str, Any] = {
-            "dispatch_ok": ["bob-cli", "sase"],
             "dispatch": {"enabled": True, "settle_seconds": 60},
         }
         self.ledger = Ledger.connect(path, clock=clock, synchronous="OFF")
@@ -1089,7 +1088,7 @@ def test_one_notification_per_failure(h: Harness) -> None:
 
 
 def test_a_stale_refusal_posts_once(h: Harness) -> None:
-    h.block["dispatch_ok"] = []
+    h.block["routes"] = {"bob": "sase"}  # retired list -> genuine drift
     h.intake(advance=0)
     h.vault.add("bob.md", tagged("Nope"))
     h.intake()

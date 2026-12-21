@@ -203,8 +203,8 @@ The answer keeps the ordinary `request` object and adds `attachment`:
   attachment references. Source paths and raw bytes stay out of the bead
   description, fields, ledger, and logs.
 - Upload visibility follows the destination bead store for dispatch, redo,
-  and claim. `public_ok` authorizes a public destination; a private bead
-  store remains private even when its project is listed.
+  and claim. `bob_sase.allow_public: true` authorizes an eligible public
+  destination; a private bead store remains private either way.
 
 The legacy `--image-index` entrypoint remains image-only and strict for callers
 that use it directly. Task mirrors use `--attachment-index` for every media kind.

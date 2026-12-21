@@ -1133,8 +1133,7 @@ def _synthetic_sentinel_check(
             return StoreVisibility(None, "unknown", "none", "synthetic route")
 
         synthetic_config = BobSaseConfig(
-            public_ok=(public_fallback.name,),
-            dispatch_ok=(project.name, public_fallback.name),
+            allow_public=True,
             private_sources=("synthetic-private-source",),
             enforcement=type(config.enforcement)(enabled=True),
             modes=type(config.modes)(plan=True, research=True),

@@ -98,7 +98,6 @@ class Harness:
         self.gateway_support = GatewaySupport(bob_gate_id=True, pending_gate=True)
         self.directory = Directory()
         self.block: dict[str, Any] = {
-            "dispatch_ok": ["bob-cli", "sase"],
             "dispatch": {"enabled": True, "settle_seconds": 60},
         }
         self.ledger = Ledger.connect(path, clock=clock, synchronous="OFF")
@@ -1837,7 +1836,6 @@ def test_stale_launched_plan_note_repairs_to_running_needs_you_and_queued(
 def test_run_tick_in_approved_mode_grants_instead_of_gating() -> None:
     config = parse_config(
         {
-            "dispatch_ok": ["bob-cli", "sase"],
             "dispatch": {"enabled": True, "settle_seconds": 0},
         },
         source="test",

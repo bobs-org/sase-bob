@@ -472,7 +472,7 @@ def test_privacy_and_exposure_gates_bypass_dispatch_ok(h: ClaimHarness) -> None:
     h.block["private_sources"] = ["health"]
 
     # Unknown store refuses even when public_ok includes bob-cli.
-    h.block["public_ok"] = ["bob-cli"]
+    h.block["allow_public"] = True
     h.directory.stores["bob-cli"] = UNKNOWN
     res_unknown = h.claim("health.md#^h1")
     assert res_unknown.status == "refused" and res_unknown.reason == "store_unknown"
@@ -486,14 +486,14 @@ def test_privacy_and_exposure_gates_bypass_dispatch_ok(h: ClaimHarness) -> None:
 
     # Public store without private_source still refuses unless in public_ok.
     h.vault.add("bob.md", tagged(sentinel, block_id="b1"), project="bob-cli")
-    h.block["public_ok"] = []
+    h.block["allow_public"] = False
     res_pub = h.claim("bob.md#^b1")
     assert res_pub.status == "refused" and res_pub.reason == "public_store"
     assert sentinel not in json.dumps(res_pub.to_json())
     h.assert_zero_mutations()
 
     # Adding bob-cli to public_ok succeeds even though dispatch_ok is empty!
-    h.block["public_ok"] = ["bob-cli"]
+    h.block["allow_public"] = True
     ok = h.claim("bob.md#^b1")
     assert ok.status == "attached" and ok.bead_id == "bob-cli-1"
     assert sentinel not in json.dumps(ok.to_json())
@@ -1356,7 +1356,7 @@ def test_public_ok_claim_attaches_public_images_without_publish_gate(
 ) -> None:
     from bob_sase.store import MemoryUploader
 
-    h.block["public_ok"] = ["bob-cli"]
+    h.block["allow_public"] = True
     h.directory.stores["bob-cli"] = PUBLIC
     uploader = MemoryUploader()
     h.vault.add("bob.md", _image_task("Public store shot", "pub1", "img/a.png"))
@@ -1390,7 +1390,7 @@ def test_public_mode_private_beads_attaches_without_publish_reminder(
 ) -> None:
     from bob_sase.store import MemoryUploader
 
-    h.block["public_ok"] = ["bob-cli"]
+    h.block["allow_public"] = True
     h.directory.stores["bob-cli"] = PUBLIC
     h.directory.beads_store = lambda _project: PRIVATE  # type: ignore[method-assign]
     uploader = MemoryUploader()
@@ -1512,7 +1512,7 @@ def test_private_mode_public_beads_at_prepare_is_destination_changed(
 ) -> None:
     from bob_sase.store import MemoryUploader
 
-    h.block["public_ok"] = ["bob-cli"]
+    h.block["allow_public"] = True
     h.directory.beads_store = lambda _project: PUBLIC  # type: ignore[method-assign]
     h.vault.add("bob.md", _image_task("Mode private beads public", "chg1", "img/a.png"))
     res = h.claim("bob.md#^chg1", image_uploader=MemoryUploader())
@@ -1527,7 +1527,7 @@ def test_beads_store_flip_on_recheck_refuses_after_reservation(
 ) -> None:
     from bob_sase.store import MemoryUploader
 
-    h.block["public_ok"] = ["bob-cli"]
+    h.block["allow_public"] = True
     h.directory.stores["bob-cli"] = PUBLIC
     h.directory.beads_store = _FlipStore(PRIVATE, PUBLIC)  # type: ignore[method-assign]
     h.vault.add("bob.md", _image_task("Flip on recheck", "flip1", "img/a.png"))
@@ -1545,7 +1545,7 @@ def test_unknown_beads_store_on_recheck_refuses_after_reservation(
 ) -> None:
     from bob_sase.store import MemoryUploader
 
-    h.block["public_ok"] = ["bob-cli"]
+    h.block["allow_public"] = True
     h.directory.stores["bob-cli"] = PUBLIC
     h.directory.beads_store = _FlipStore(PRIVATE, UNKNOWN)  # type: ignore[method-assign]
     h.vault.add("bob.md", _image_task("Unknown on recheck", "flipu", "img/a.png"))
@@ -1570,7 +1570,7 @@ def test_crash_after_create_then_public_beads_does_not_adopt(
     with pytest.raises(SaseApiError):
         h.claim("bob.md#^cr1", image_uploader=uploader)
     assert len(h.beads.all()) == 1
-    h.block["public_ok"] = ["bob-cli"]
+    h.block["allow_public"] = True
     h.directory.beads_store = lambda _project: PUBLIC  # type: ignore[method-assign]
     res = h.claim("bob.md#^cr1", image_uploader=uploader)
     assert res.status == "refused" and res.reason == "destination_changed"
@@ -1753,7 +1753,7 @@ def test_private_authorization_with_public_beads_refuses_in_all_modes(
         root.mkdir(parents=True, exist_ok=True)
 
         iso = ClaimHarness(root, Clock())
-        iso.block["public_ok"] = []
+        h.block["allow_public"] = False
         iso.directory.stores["bob-cli"] = PRIVATE
         # Fresh beads probes report public; mode-wide stays private.
         iso.directory.beads_store = lambda _project: PUBLIC  # type: ignore[method-assign]
@@ -1804,7 +1804,7 @@ def test_private_reservation_retry_with_public_scope_refuses_then_recovers(
     assert uploader.uploads == 1
 
     # Retry with mode and beads public plus public_ok must still refuse.
-    h.block["public_ok"] = ["bob-cli"]
+    h.block["allow_public"] = True
     h.directory.stores["bob-cli"] = PUBLIC
     h.directory.beads_store = lambda _project: PUBLIC  # type: ignore[method-assign]
     res = h.claim("bob.md#^cr2", image_uploader=uploader)
@@ -1821,7 +1821,7 @@ def test_private_reservation_retry_with_public_scope_refuses_then_recovers(
     assert len(h.beads.all()) == 1
 
     # Private stores return: idempotent recovery attaches once without re-upload.
-    h.block["public_ok"] = []
+    h.block["allow_public"] = False
     h.directory.stores["bob-cli"] = PRIVATE
     h.directory.beads_store = lambda _project: PRIVATE  # type: ignore[method-assign]
     retry = h.claim("bob.md#^cr2", image_uploader=uploader)
@@ -1838,7 +1838,7 @@ def test_text_only_replay_with_later_private_file_offers_nothing(
 
     from bob_sase.store import MemoryUploader
 
-    h.block["public_ok"] = ["bob-cli"]
+    h.block["allow_public"] = True
     h.directory.stores["bob-cli"] = PUBLIC
     h.vault.add("bob.md", tagged("Text only", block_id="txt9"))
     res = h.claim("bob.md#^txt9", image_uploader=MemoryUploader())
@@ -1868,7 +1868,7 @@ def test_image_replay_ignores_unrelated_replaced_and_published(
 
     from bob_sase.store import MemoryUploader
 
-    h.block["public_ok"] = ["bob-cli"]
+    h.block["allow_public"] = True
     h.directory.stores["bob-cli"] = PUBLIC
     h.vault.add("bob.md", _image_task("Shot", "img9", "img/a.png"))
     uploader = MemoryUploader()
@@ -2008,7 +2008,7 @@ def test_sase_directory_cache_pollution_still_refuses_private_claim(
     iso_root = tmp_path / "sase-dir-iso"
     iso_root.mkdir(parents=True, exist_ok=True)
     iso = ClaimHarness(iso_root, Clock())
-    iso.block["public_ok"] = []
+    h.block["allow_public"] = False
     iso.directory = SaseDirectory(load_projects, load_visibility)  # type: ignore[assignment]
     task = tagged("Shot", block_id="sd1", sase_block=present_block(block_text))
     task.images = ["img/a.png"]
@@ -2025,7 +2025,7 @@ def test_sase_directory_cache_pollution_still_refuses_private_claim(
 def test_research_swarm_mirrors_publicly_without_publish_offer(h: ClaimHarness) -> None:
     from bob_sase.store import MemoryUploader
 
-    h.block["public_ok"] = ["bob-cli"]
+    h.block["allow_public"] = True
     h.directory.stores["bob-cli"] = PUBLIC
     h.vault.add("bob.md", _image_task("Research shot", "rs1", "img/a.png"))
     uploader = MemoryUploader()

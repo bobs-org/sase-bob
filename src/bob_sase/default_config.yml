@@ -1,27 +1,23 @@
 # sase-bob plugin defaults for sase, loaded through the `sase_config` entry
 # point and merged under your own sase config (~/.config/sase/sase.yml).
 #
-# This file ships no personal data. Allowlists and route overrides are
-# personal, so they live in your own sase.yml (chezmoi-managed on Bryan's
-# hosts). Lists in your sase.yml replace these defaults; they do not append.
+# This file ships no personal data. Route overrides are personal, so they
+# live in your own sase.yml (chezmoi-managed on Bryan's hosts). Lists in
+# your sase.yml replace these defaults; they do not append.
 bob_sase:
   # The `bob` executable sase-bob calls. A bare name is looked up on PATH.
   bob_bin: bob
-  # SASE projects whose public bead stores may receive sanitized Bob task
-  # text, notes, and verified task attachments. Empty means every
-  # public store refuses (fail closed). Private bead stores keep attachments
-  # private even when their project is listed here.
-  public_ok: []
+  # Owner authorization for public bead stores: false means every public
+  # store refuses (fail closed). When true, sanitized Bob task text, notes,
+  # the stored recipe and verified attachments may go to an eligible public
+  # route. Private bead stores keep attachments private either way.
+  allow_public: false
   # Route overrides for `sase bob scan`: Bob note stem -> SASE project name.
   # On its note, an override beats the stem, project_name_aliases, and
   # sase_project:; a nearer note's own route still beats a farther override.
   routes: {}
-  # SASE projects open for `#agent` dispatch. Empty means none: a tagged task
-  # whose route lands anywhere else gets an `⚠️ AGENT: not open for dispatch`
-  # row instead of an agent.
-  dispatch_ok: []
   # Bob note stems whose subtree may never route to a 🌐 (public) project,
-  # even one in public_ok.
+  # even when public output is authorized.
   private_sources: []
   # The `#agent` dispatch loop (athena only). Every default is inert.
   dispatch:

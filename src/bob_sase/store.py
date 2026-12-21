@@ -622,20 +622,20 @@ class AgentUploader(_CachedSaseUploader):
 
 
 def owner_authorizes_public(config: Any, project: Any) -> bool:
-    """True when the owner's ``public_ok`` enrolls this destination.
+    """True when the owner explicitly opts into public output.
 
-    The configured public enrollment is standing authorization for task
-    attachment mirrors; no second list is consulted.
+    Reads the same effective ``bob_sase.allow_public`` boolean as
+    ``scan.qualify_exposure``: explicit ``True`` only, fail closed. A malformed
+    ``private_sources`` never permits public writes, and no per-project list
+    is consulted.
     """
-    public_ok = tuple(getattr(config, "public_ok", ()) or ())
-    if not public_ok:
+    del project
+    if getattr(config, "allow_public", False) is not True:
         return False
-    answers_to = getattr(project, "answers_to", None)
-    if callable(answers_to):
-        return any(project.answers_to(name) for name in public_ok)
-    key = str(getattr(project, "key", "") or "")
-    name = str(getattr(project, "name", "") or "")
-    return any(candidate in (key, name) for candidate in public_ok)
+    for issue in getattr(config, "issues", ()):
+        if "private_sources" in str(issue):
+            return False
+    return True
 
 
 def _attachment_writer() -> str:
@@ -679,13 +679,17 @@ def agent_uploader_for(
 
     if visibility not in ("public", "private"):
         raise StoreError("store_unknown", "destination visibility is unknown")
+    authorized = visibility == "private" or (
+        config is not None and owner_authorizes_public(config, project)
+    )
+    if not authorized:
+        raise StoreError(
+            "image_refused", "public attachment publication is not owner-authorized"
+        )
     provenance = sase_api.task_attachment_source_provenance(
         caller="agent",
         writer=_attachment_writer(),
-        owner_authorized=(
-            visibility == "private"
-            or (config is not None and owner_authorizes_public(config, project))
-        ),
+        owner_authorized=True,
         destination=cast(Literal["public", "private"], visibility),
     )
     return AgentUploader(project.key, provenance)

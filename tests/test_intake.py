@@ -51,7 +51,7 @@ S = LedgerState
 NOON = datetime(2026, 12, 15, 17, 0, tzinfo=UTC)
 PRIVATE = StoreVisibility("o/r", "private", "gh")
 UNKNOWN = StoreVisibility(None, "unknown", "none", "`gh` is not installed")
-NOT_OPEN = "not open for dispatch · add bob-cli to dispatch_ok, or remove the tag"
+NOT_OPEN = "bead store visibility unknown"
 
 
 class Clock:
@@ -90,7 +90,6 @@ class Harness:
         self.vault = FakeVault()
         self.directory = Directory()
         self.block: dict[str, Any] = {
-            "dispatch_ok": ["bob-cli"],
             "dispatch": {"enabled": True, "settle_seconds": 60},
         }
         self.analyzer: Any | None = None
@@ -284,15 +283,15 @@ def test_missing_plan_capability_defers_without_anchor_or_debit(
 def test_a_refused_tag_is_anchored_then_gets_one_row_without_churn(
     h: Harness,
 ) -> None:
-    h.block["dispatch_ok"] = []
+    h.directory.stores["bob-cli"] = UNKNOWN
     h.start()
     (task,) = h.vault.add("bob.md", tagged("Water"))
     report = h.settle()
     assert report.as_counts()["rows_written"] == 1
     assert task.block_id == "water"
-    assert task.row == f"⚠️ AGENT: {NOT_OPEN}"
+    assert task.row is not None and NOT_OPEN in task.row
     (obs,) = h.obs()
-    assert obs.state is S.REFUSED and obs.reason == NOT_OPEN
+    assert obs.state is S.REFUSED and obs.reason is not None and NOT_OPEN in obs.reason
     writes = len(h.vault.writes())
     for _ in range(3):
         h.tick()
@@ -303,12 +302,16 @@ def test_a_refused_tag_is_anchored_then_gets_one_row_without_churn(
 def test_a_refusal_row_is_rewritten_only_when_its_reason_changes(
     h: Harness,
 ) -> None:
-    h.block["dispatch_ok"] = []
+    h.directory.stores["bob-cli"] = UNKNOWN
     h.start()
     (task,) = h.vault.add("bob.md", tagged("Water"))
     h.settle()
-    h.directory.stores["bob-cli"] = UNKNOWN
-    h.block["dispatch_ok"] = ["bob-cli"]
+    # Change the refusal reason: unknown with a different detail still rewrites.
+    from bob_sase.visibility import StoreVisibility
+
+    h.directory.stores["bob-cli"] = StoreVisibility(
+        None, "unknown", "none", "no remote"
+    )
     report = h.tick()
     assert report.as_counts()["rows_written"] == 1
     assert task.row is not None and task.row.startswith(
@@ -320,11 +323,11 @@ def test_a_refusal_row_is_rewritten_only_when_its_reason_changes(
 
 
 def test_a_refusal_row_clears_once_the_cause_is_gone(h: Harness) -> None:
-    h.block["dispatch_ok"] = []
+    h.directory.stores["bob-cli"] = UNKNOWN
     h.start()
     (task,) = h.vault.add("bob.md", tagged("Water"))
     h.settle()
-    h.block["dispatch_ok"] = ["bob-cli"]
+    h.directory.stores.pop("bob-cli", None)
     report = h.tick()
     counts = report.as_counts()
     assert counts["rows_cleared"] == 1
@@ -334,7 +337,7 @@ def test_a_refusal_row_clears_once_the_cause_is_gone(h: Harness) -> None:
 
 
 def test_a_refusal_row_clears_when_the_tag_is_removed(h: Harness) -> None:
-    h.block["dispatch_ok"] = []
+    h.directory.stores["bob-cli"] = UNKNOWN
     h.start()
     (task,) = h.vault.add("bob.md", tagged("Water"))
     h.settle()
@@ -348,7 +351,7 @@ def test_a_refusal_row_clears_when_the_tag_is_removed(h: Harness) -> None:
 
 
 def test_a_removed_block_id_is_re_anchored_without_a_collision(h: Harness) -> None:
-    h.block["dispatch_ok"] = []
+    h.directory.stores["bob-cli"] = UNKNOWN
     h.start()
     (task,) = h.vault.add("bob.md", tagged("Water"))
     h.settle()
@@ -362,7 +365,7 @@ def test_a_removed_block_id_is_re_anchored_without_a_collision(h: Harness) -> No
 
 
 def test_a_closed_task_keeps_its_row_and_is_forgotten(h: Harness) -> None:
-    h.block["dispatch_ok"] = []
+    h.directory.stores["bob-cli"] = UNKNOWN
     h.start()
     (task,) = h.vault.add("bob.md", tagged("Water"))
     h.settle()
@@ -374,7 +377,7 @@ def test_a_closed_task_keeps_its_row_and_is_forgotten(h: Harness) -> None:
 
 
 def test_a_row_clear_that_bob_cannot_do_now_is_retried(h: Harness) -> None:
-    h.block["dispatch_ok"] = []
+    h.directory.stores["bob-cli"] = UNKNOWN
     h.start()
     (task,) = h.vault.add("bob.md", tagged("Water"))
     h.settle()
@@ -524,7 +527,7 @@ def test_not_writer_stops_intake_and_writes_nothing(h: Harness) -> None:
 
 
 def test_not_writer_while_clearing_a_vanished_row_stops_intake(h: Harness) -> None:
-    h.block["dispatch_ok"] = []
+    h.directory.stores["bob-cli"] = UNKNOWN
     h.start()
     (task,) = h.vault.add("bob.md", tagged("Water"))
     h.settle()
@@ -654,7 +657,7 @@ def test_a_refused_line_with_a_live_generation_joins_it(h: Harness) -> None:
     h.tick()
     task.mode = "agent"
     task.row = "⚠️ AGENT: stale"  # a row left from an older pass
-    h.block["dispatch_ok"] = []  # would refuse a new generation
+    h.directory.stores["bob-cli"] = UNKNOWN  # would refuse a new generation
     h.tick()
     report = h.tick()
     assert report.as_counts()["joined"] == 1
@@ -680,7 +683,7 @@ def test_a_line_that_returns_edited_joins_and_holds_its_generation(
 def test_a_refused_line_whose_block_gains_a_live_generation_joins_it(
     h: Harness,
 ) -> None:
-    h.block["dispatch_ok"] = []
+    h.directory.stores["bob-cli"] = UNKNOWN
     h.start()
     (task,) = h.vault.add("bob.md", tagged("Water"))
     h.settle()
@@ -720,7 +723,7 @@ def test_a_new_twin_of_a_still_tagged_reserved_line_needs_no_probe(
 
 
 def test_a_digest_race_while_anchoring_a_refused_line(h: Harness) -> None:
-    h.block["dispatch_ok"] = []
+    h.directory.stores["bob-cli"] = UNKNOWN
     h.start()
     (task,) = h.vault.add("bob.md", tagged("Water"))
     h.tick()

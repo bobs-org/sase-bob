@@ -416,12 +416,12 @@ class _Renderer:
             if bucket is None:
                 continue
             for item in relation.targets:
-                bucket.append(
-                    "- "
-                    + self.surgical.render_target(
-                        item.display, item.target, with_lane=True
-                    )
+                rendered = self.surgical.render_target(
+                    item.display, item.target, with_lane=True
                 )
+                bucket.append("- " + rendered)
+                if rendered.strip() == "[private link]":
+                    continue
                 bead_id = _bound_bead_id(item.target, self.surgical.bound_beads)
                 if bead_id:
                     related.append((relation.kind, bead_id))

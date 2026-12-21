@@ -2176,14 +2176,22 @@ def _apply_mirror_visibility(mixed: Any, slug_map: dict[str, str]) -> Path:
     return map_path
 
 
-def _set_public_ok(mixed: Any, names: list[str]) -> None:
+def _set_allow_public(mixed: Any, allow: bool) -> None:
     config_path = mixed.home / ".config" / "sase" / "sase.yml"
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    config["bob_sase"]["public_ok"] = list(names)
+    config["bob_sase"]["allow_public"] = bool(allow)
+    # Retired lists stay retired: drop them so public output is governed by the switch.
+    config["bob_sase"].pop("public_ok", None)
+    config["bob_sase"].pop("dispatch_ok", None)
     config_path.write_text(json.dumps(config) + "\n", encoding="utf-8")
     from sase.config.core import clear_config_cache
 
     clear_config_cache()
+
+
+def _set_public_ok(mixed: Any, names: list[str]) -> None:
+    # Back-compat shim: retired lists are ignored; public output follows allow_public.
+    _set_allow_public(mixed, True)
 
 
 def _jpeg_bytes() -> bytes:
@@ -2401,7 +2409,7 @@ def run_mirror_acceptance_proofs(mixed: Any) -> dict[str, Any]:
     mixed.image_uploader = None
     slug_map = _mirror_slug_map()
     _apply_mirror_visibility(mixed, slug_map)
-    _set_public_ok(mixed, [SASE_DISPLAY, BODY_DISPLAY])
+    _set_allow_public(mixed, True)
 
     image_root = mixed.vault / "img"
     image_root.mkdir(parents=True, exist_ok=True)
@@ -2679,7 +2687,7 @@ def run_mirror_acceptance_proofs(mixed: Any) -> dict[str, Any]:
             raise AssertionError("unknown visibility wrote a public store")
 
         _apply_mirror_visibility(mixed, slug_map)
-        _set_public_ok(mixed, [BODY_DISPLAY])
+        _set_allow_public(mixed, True)
         refused_png = _png_bytes((9, 8, 7))
         (image_root / "mirror-refused.png").write_bytes(refused_png)
         _write_area_note(

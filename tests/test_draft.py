@@ -97,7 +97,6 @@ class Harness:
         self.analyzer: Any | None = None
         self.directory = Directory()
         self.block: dict[str, Any] = {
-            "dispatch_ok": ["bob-cli", "sase"],
             "dispatch": {"enabled": True, "settle_seconds": 60},
         }
         self.ledger = Ledger.connect(path, clock=clock, synchronous="OFF")
@@ -881,7 +880,7 @@ def test_legacy_bob_holds_an_image_task_without_creating_a_bead(h: Harness) -> N
 def test_public_mode_visibility_does_not_publish_images_for_private_bead_store(
     h: Harness,
 ) -> None:
-    h.block["public_ok"] = ["bob-cli"]
+    h.block["allow_public"] = True
     h.directory.stores["bob-cli"] = PUBLIC
     h.directory.beads_store = lambda _project: PRIVATE
     h.reserve(tagged("Water", images=["img/secret.png"]))
@@ -1148,7 +1147,7 @@ def test_a_store_that_turned_public_holds_before_the_claim(h: Harness) -> None:
     h.reserve(tagged("Water"))
     h.draft()
     h.directory.stores["bob-cli"] = PUBLIC
-    h.block["public_ok"] = ["bob-cli"]  # still allowed, but not what was approved
+    h.block["allow_public"] = True  # still allowed, but not what was approved
     h.claim()
     assert h.request().state is S.HELD and h.request().reason == CHANGED
 
@@ -1156,7 +1155,7 @@ def test_a_store_that_turned_public_holds_before_the_claim(h: Harness) -> None:
 def test_a_destination_closed_to_dispatch_holds(h: Harness) -> None:
     h.reserve(tagged("Water"))
     h.draft()
-    h.block["dispatch_ok"] = ["sase"]
+    h.block["routes"] = {"bob": "sase"}  # genuine drift: new destination
     h.claim()
     assert h.request().state is S.HELD and h.request().reason == CHANGED
 
