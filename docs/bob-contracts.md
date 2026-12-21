@@ -281,6 +281,8 @@ Before every evidence write (dispatch harvest, the `#bob` macro post-step, and
 to verify each string against the run's own project key and sends the verified
 items as objects:
 
+For design background, see the [host-resolved evidence link study](https://github.com/bbugyi200/dev--research/blob/main/202612/agent_evidence_link_resolution/agent_evidence_link_resolution.md).
+
 ```json
 {"text": "<agent text>", "link": {"url": "…", "status": "linked", "target": "document", "project": "demo"}}
 ```
