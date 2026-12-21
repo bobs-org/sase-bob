@@ -46,7 +46,7 @@ from fakes.fake_agents import FakeAgents, FakeNotifier
 from fakes.fake_beads import FakeBeads, StoredBead
 from fakes.fake_gates import FakeGates, FakeLauncher
 from fakes.fake_host_completion import FakeHostCompletion
-from fakes.fake_vault import FakeVault, tagged
+from fakes.fake_vault import FakeVault, present_block, tagged
 from fakes.sase_data import PROJECTS
 
 S = LedgerState
@@ -162,7 +162,7 @@ class Harness:
     def claim_plan(self, title: str = "Plan the work") -> Request:
         self.block.update({"enforcement": {"enabled": True}, "modes": {"plan": True}})
         self.intake(advance=0)
-        self.vault.add("bob.md", tagged(title, mode="agent_plan"))
+        self.vault.add("bob.md", tagged(title, sase_block=present_block("#plan\n")))
         self.intake()
         self.intake()
         self.draft_and_claim()

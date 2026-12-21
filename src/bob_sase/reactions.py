@@ -36,6 +36,8 @@ from bob_sase.block_reservation import (
     VISIBILITY_CHANGED,
     bead_recipe_matches,
     recheck_mode,
+    recipe_recovery_reason,
+    recipe_required,
     reservation_drift,
 )
 from bob_sase.config import BobSaseConfig
@@ -500,6 +502,8 @@ class Reactor:
         A route or exposure reason still returns the snapshot it judged.
         """
         dispatch = self.config.dispatch
+        if recipe_required(request):
+            return None, None, recipe_recovery_reason(request)
         if not dispatch.enabled:
             return None, None, "dispatch paused"
         try:

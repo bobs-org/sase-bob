@@ -55,8 +55,6 @@ MODE_STORES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
 _REQUEST_TO_DISPATCH_MODE: Final[Mapping[str, str]] = MappingProxyType(
     {
         "agent": "direct",
-        "agent_plan": "plan",
-        "agent_research": "research",
         "direct": "direct",
         "plan": "plan",
         "research": "research",
@@ -65,7 +63,7 @@ _REQUEST_TO_DISPATCH_MODE: Final[Mapping[str, str]] = MappingProxyType(
 
 
 def dispatch_mode(mode: str | None) -> str:
-    """Normalize a Bob tag mode or ``bob`` bead mode into ``direct|plan|research``."""
+    """Normalize an active Bob tag or internal mode into ``direct|plan|research``."""
     if mode is None:
         return "direct"
     return _REQUEST_TO_DISPATCH_MODE.get(mode, mode)

@@ -30,6 +30,20 @@ DESTINATION_CHANGED: Final = "destination changed"
 VISIBILITY_CHANGED: Final = "visibility changed"
 
 
+def recipe_required(request: Request) -> bool:
+    """Whether a stored plan/research generation lacks its required recipe."""
+    return request.mode in ("plan", "research") and request.sase_block_digest is None
+
+
+def recipe_recovery_reason(request: Request) -> str:
+    """Actionable hold reason for an unlaunched legacy mode without a recipe."""
+    recipe = "#plan" if request.mode == "plan" else "#research_swarm"
+    return (
+        f"recipe required: keep #agent and restore a bare sase block with "
+        f"{recipe} before retrying"
+    )
+
+
 def recheck_mode(request: Request) -> str | None:
     """The ``mode`` a live re-classification of ``request`` should pin.
 
@@ -95,6 +109,8 @@ def reservation_drift(request: Request, item: ScanItem) -> str | None:
     added block, or any derived fact) is ``changed``; a route or exposure
     change keeps its specific reason.
     """
+    if recipe_required(request):
+        return recipe_recovery_reason(request)
     if not live_block_matches(request, item.request):
         return CHANGED
     if item.refusals or item.route is None or item.store is None:
@@ -121,6 +137,8 @@ __all__ = [
     "bead_recipe_matches",
     "live_block_matches",
     "recheck_mode",
+    "recipe_recovery_reason",
+    "recipe_required",
     "reservation_drift",
     "stored_block_matches",
 ]

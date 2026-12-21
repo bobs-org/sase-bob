@@ -21,6 +21,7 @@ from bob_sase.task_types import (
     request_tag_mode,
     task_type_spec,
 )
+from bob_sase.visibility import dispatch_mode
 
 
 def test_the_spec_is_bridge_only_and_medium() -> None:
@@ -191,8 +192,11 @@ def test_bob_task_fields() -> None:
     assert mode_size("research") == BOB_DEFAULT_SIZE == "medium"
     assert mode_size("plan") == BOB_PLAN_SIZE == "large"
     assert request_tag_mode("direct") == "agent"
-    assert request_tag_mode("plan") == "agent_plan"
-    assert request_tag_mode("research") == "agent_research"
+    assert request_tag_mode("plan") == "agent"
+    assert request_tag_mode("research") == "agent"
+    assert dispatch_mode("agent") == "direct"
+    assert dispatch_mode("agent_plan") == "agent_plan"
+    assert dispatch_mode("agent_research") == "agent_research"
 
 
 # --------------------------------------------------------------------------- #

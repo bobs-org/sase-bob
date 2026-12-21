@@ -59,8 +59,8 @@ def test_real_sase_blocks_dispatch_privacy_and_docs(
     assert report["cmdsub_gate"]["gate_id"]
     assert len(report["cmdsub_gate"]["block_digest"]) == 12
     assert report["digest_race"]["held_state"] == "held"
-    assert set(report["dual_read"]["legacy_modes"]) >= {"plan", "research"}
-    assert report["dual_read"]["refusal_rows"] >= 2
+    assert report["retired_tags"]["retired_refusals"] == 4
+    assert report["retired_tags"]["requests_created_for_retired_tags"] == 0
     assert report["plan_mode_required"]["refusal_rows"] >= 1
 
     privacy = report["privacy_scan"]

@@ -220,8 +220,8 @@ def test_a_clean_task_on_a_private_store_would_launch() -> None:
             {"lane": "blocked", "blocked_reason": "waits on x", "eligible": False},
             "blocked",
         ),
-        ({"mode": "agent_plan"}, "later_epic"),
-        ({"mode": "agent_research"}, "later_epic"),
+        ({"mode": "agent_plan"}, "retired_agent_tag"),
+        ({"mode": "agent_research"}, "retired_agent_tag"),
         ({"flags": {"gmail": True}}, "gmail"),
         ({"flags": {"recurring": True}}, "recurring"),
         ({"flags": {"prj_line": True}}, "prj_line"),
@@ -230,6 +230,24 @@ def test_a_clean_task_on_a_private_store_would_launch() -> None:
 )
 def test_each_refusal(changes: dict[str, Any], code: str) -> None:
     assert _classify(_request(**changes)) == [code]
+
+
+def test_retired_tag_refuses_before_mode_override_and_recipe_analysis() -> None:
+    text = "#plan\n"
+    analyzer = FakeSaseBlockAnalyzer(
+        discovery={text: SaseBlockAnalysisFacts()},
+        results={text: SaseBlockAnalysisFacts()},
+    )
+    item = classify(
+        _block_request(text, mode="agent_research"),
+        projects=_projects(),
+        config=_config(),
+        visibility=lambda _project: PRIVATE,
+        mode="direct",
+        analyzer=analyzer,
+    )
+    assert [refusal.code for refusal in item.refusals] == ["retired_agent_tag"]
+    assert analyzer.calls == []
 
 
 def test_refusal_messages() -> None:
@@ -246,8 +264,9 @@ def test_refusal_messages() -> None:
         visibility=lambda project: PRIVATE,
     )
     assert [refusal.message for refusal in item.refusals] == [
+        "#agent_research is retired · replace it with #agent and add a bare sase "
+        "block containing #research_swarm",
         "derived Blocked (unknown)",
-        "#agent_research is supported in a later epic",
         "Gmail-derived task",
         "recurring task",
         "a ^prj project line",
@@ -722,13 +741,13 @@ def test_scan_json(
         "refusals": [],
     }
     assert [task["refusal"]["code"] for task in data["tasks"][1:]] == [
-        "blocked",
+        "retired_agent_tag",
         "gmail",
-        "later_epic",
+        "retired_agent_tag",
     ]
     assert [r["code"] for r in data["tasks"][1]["refusals"]] == [
+        "retired_agent_tag",
         "blocked",
-        "later_epic",
     ]
     # Write nothing anywhere: only read verbs, and the vault stays empty.
     assert fake_bob.argvs() == [["agents", "requests", "-f", "json"]]
@@ -747,9 +766,9 @@ def test_scan_text(
     assert lines[0].split() == ["ROUTE", "MODE", "SIZE", "TASK", "REFUSAL"]
     assert lines[1].startswith("🔒 bob-cli  agent")
     assert lines[1].endswith("✓ would launch")
-    assert "derived Blocked (unknown) (+1 more)" in lines[2]
+    assert "#agent_plan is retired" in lines[2] and "(+1 more)" in lines[2]
     assert lines[3].endswith("Gmail-derived task")
-    assert "#agent_research is supported in a later epic" in lines[4]
+    assert "#agent_research is retired" in lines[4]
     # Columns line up on screen even though the lock glyph is two cells wide.
     route_cell = lines[1][: lines[1].index("agent")]
     assert display_width(route_cell) == lines[0].index("MODE")
@@ -781,9 +800,8 @@ def test_scan_reports_the_dispatch_refusals_by_default(
     }
     assert first["route"]["project_key"] == "gh_bobs-org__bob-cli"
     assert [r["code"] for r in data["tasks"][1]["refusals"]] == [
+        "retired_agent_tag",
         "blocked",
-        "later_epic",
-        "not_dispatchable",
     ]
 
 
@@ -1020,17 +1038,18 @@ def test_qualify_exposure_and_recheck_destination_respect_mode_visibility() -> N
 
 def test_research_mode_gating_off_without_enforcement_and_enabled() -> None:
     project = _sidecar_project()
-    research_req = _request(mode="agent_research", chain=[("life", (), "life-area")])
+    research_req = _request(mode="agent", chain=[("life", (), "life-area")])
 
-    # Default off -> later_epic refusal.
+    # Explicit manual mode still obeys the configured mode switch.
     off_cfg = parse_config({"dispatch_ok": ["life-area"]}, source="test")
     off_item = classify(
         research_req,
         projects=[project],
         visibility=lambda _p: PRIVATE,
         config=off_cfg,
+        mode="research",
     )
-    assert [r.code for r in off_item.refusals] == ["later_epic"]
+    assert [r.code for r in off_item.refusals] == ["mode_disabled"]
 
     # modes.research=true without enforcement -> enforcement_required refusal.
     no_enf_cfg = parse_config(
@@ -1042,6 +1061,7 @@ def test_research_mode_gating_off_without_enforcement_and_enabled() -> None:
         projects=[project],
         visibility=lambda _p: PRIVATE,
         config=no_enf_cfg,
+        mode="research",
     )
     assert [r.code for r in no_enf.refusals] == ["enforcement_required"]
     assert "research mode needs enforcement enabled" in no_enf.refusals[0].message
@@ -1060,6 +1080,7 @@ def test_research_mode_gating_off_without_enforcement_and_enabled() -> None:
         projects=[project],
         visibility=lambda _p: PRIVATE,
         config=on_cfg,
+        mode="research",
         capabilities=ModeCapabilities(
             enforcement=EnforcementSupport(True, True),
             research=ResearchSupport(True, True),
@@ -1073,14 +1094,15 @@ def test_research_mode_gating_off_without_enforcement_and_enabled() -> None:
 
 def test_plan_mode_is_default_off_requires_enforcement_and_uses_large_size() -> None:
     project = _sidecar_project()
-    plan_req = _request(mode="agent_plan", chain=[("life", (), "life-area")])
+    plan_req = _request(mode="agent", chain=[("life", (), "life-area")])
     off = classify(
         plan_req,
         projects=[project],
         visibility=lambda _p, _mode: PRIVATE,
         config=parse_config({"dispatch_ok": ["life-area"]}, source="test"),
+        mode="plan",
     )
-    assert [refusal.code for refusal in off.refusals] == ["later_epic"]
+    assert [refusal.code for refusal in off.refusals] == ["mode_disabled"]
 
     no_enforcement = classify(
         plan_req,
@@ -1090,6 +1112,7 @@ def test_plan_mode_is_default_off_requires_enforcement_and_uses_large_size() -> 
             {"dispatch_ok": ["life-area"], "modes": {"plan": True}},
             source="test",
         ),
+        mode="plan",
     )
     assert [refusal.code for refusal in no_enforcement.refusals] == [
         "plan_enforcement_required"
@@ -1110,6 +1133,7 @@ def test_plan_mode_is_default_off_requires_enforcement_and_uses_large_size() -> 
         capabilities=ModeCapabilities(
             enforcement=EnforcementSupport(True, True), plan=PlanSupport(True)
         ),
+        mode="plan",
     )
     assert enabled.launchable and enabled.refusals == ()
     assert enabled.size == "large"
@@ -1117,7 +1141,7 @@ def test_plan_mode_is_default_off_requires_enforcement_and_uses_large_size() -> 
 
 def test_enabled_modes_fail_closed_on_injected_missing_sase_support() -> None:
     project = _sidecar_project()
-    plan_req = _request(mode="agent_plan", chain=[("life", (), "life-area")])
+    plan_req = _request(mode="agent", chain=[("life", (), "life-area")])
     plan_config = parse_config(
         {
             "dispatch_ok": ["life-area"],
@@ -1135,6 +1159,7 @@ def test_enabled_modes_fail_closed_on_injected_missing_sase_support() -> None:
         visibility=lambda _p, _mode: PRIVATE,
         config=plan_config,
         capabilities=plan_capabilities,
+        mode="plan",
     )
     assert [item.code for item in plan.refusals] == ["delegated_close_unavailable"]
     route = route_request(plan_req, [project], plan_config.routes)
@@ -1148,10 +1173,11 @@ def test_enabled_modes_fail_closed_on_injected_missing_sase_support() -> None:
             config=plan_config,
             visibility=lambda _p, _mode: PRIVATE,
             capabilities=plan_capabilities,
+            mode="plan",
         )
     ] == ["delegated_close_unavailable"]
 
-    research_req = _request(mode="agent_research", chain=[("life", (), "life-area")])
+    research_req = _request(mode="agent", chain=[("life", (), "life-area")])
     research_config = parse_config(
         {
             "dispatch_ok": ["life-area"],
@@ -1165,6 +1191,7 @@ def test_enabled_modes_fail_closed_on_injected_missing_sase_support() -> None:
         projects=[project],
         visibility=lambda _p, _mode: PRIVATE,
         config=research_config,
+        mode="research",
         capabilities=ModeCapabilities(
             enforcement=EnforcementSupport(False, True),
             research=ResearchSupport(False, True),
@@ -1186,6 +1213,7 @@ def test_enabled_modes_fail_closed_on_injected_missing_sase_support() -> None:
             projects=[project],
             visibility=lambda _p, _mode: PRIVATE,
             config=research_config,
+            mode="research",
             capabilities=ModeCapabilities(
                 enforcement=support,
                 research=ResearchSupport(True, True),
@@ -1205,6 +1233,7 @@ def test_enabled_modes_fail_closed_on_injected_missing_sase_support() -> None:
             projects=[project],
             visibility=lambda _p, _mode: PRIVATE,
             config=research_config,
+            mode="research",
             capabilities=ModeCapabilities(
                 enforcement=EnforcementSupport(True, True),
                 research=support,
@@ -1223,7 +1252,18 @@ def test_scan_resolves_enabled_capabilities_once_and_skips_disabled_probes(
 
     project = _sidecar_project()
     real_detect_mode_capabilities = enforcement.detect_mode_capabilities
-    plan_req = _request(mode="agent_plan", chain=[("life", (), "life-area")])
+    text = "#plan\n"
+    plan_req = _block_request(text, mode="agent", chain=[("life", (), "life-area")])
+    analyzer = FakeSaseBlockAnalyzer(
+        discovery={text: SaseBlockAnalysisFacts()},
+        results={
+            text: SaseBlockAnalysisFacts(
+                macros=(SaseBlockMacroFacts(name="#plan", is_planning_marker=True),),
+                plan_requested=True,
+                output_stores=("beads", "plans", "agents", "primary"),
+            )
+        },
+    )
     enabled = parse_config(
         {
             "dispatch_ok": ["life-area"],
@@ -1249,6 +1289,7 @@ def test_scan_resolves_enabled_capabilities_once_and_skips_disabled_probes(
         projects=[project],
         config=enabled,
         visibility=lambda _p, _mode: PRIVATE,
+        analyzer=analyzer,
     )
     assert calls == [(True, False)]
     assert [[refusal.code for refusal in item.refusals] for item in report.items] == [
@@ -1274,6 +1315,7 @@ def test_scan_resolves_enabled_capabilities_once_and_skips_disabled_probes(
         projects=[project],
         config=disabled,
         visibility=lambda _p, _mode: PRIVATE,
+        analyzer=analyzer,
     )
     assert [refusal.code for refusal in held.items[0].refusals] == [
         "plan_enforcement_required"
@@ -1473,7 +1515,7 @@ def test_classify_invalid_block_never_consults_the_analyzer() -> None:
     assert analyzer.calls == []
 
 
-def test_classify_dual_read_never_consults_the_analyzer() -> None:
+def test_classify_retired_tag_never_consults_the_analyzer() -> None:
     analyzer = FakeSaseBlockAnalyzer()
     item = classify(
         _block_request("#plan\n", mode="agent_plan"),
@@ -1482,7 +1524,7 @@ def test_classify_dual_read_never_consults_the_analyzer() -> None:
         visibility=lambda project: PRIVATE,
         analyzer=analyzer,
     )
-    assert "legacy_tag_with_sase_block" in [r.code for r in item.refusals]
+    assert "retired_agent_tag" in [r.code for r in item.refusals]
     assert analyzer.calls == []
 
 
@@ -1658,7 +1700,7 @@ def test_refused_planning_swarm_still_reports_its_derived_decision() -> None:
         project,
         config=_life_config(modes={"plan": False, "research": True}),
     )
-    assert [r.code for r in item.refusals] == ["later_epic", "public_store"]
+    assert [r.code for r in item.refusals] == ["mode_disabled", "public_store"]
     assert item.effective_mode == "research"
     assert item.size == "large"
     assert item.output_stores == PLANNING_STORES

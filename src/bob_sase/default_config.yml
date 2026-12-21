@@ -48,12 +48,12 @@ bob_sase:
   # Rollout-3 sets this true.
   enforcement:
     enabled: false
-  # Opt-in dispatch modes beyond plain `#agent` (direct). Both ship off
-  # until rollout-4 flips them (and both require enforcement.enabled).
+  # Opt-in recipe modes beyond plain `#agent` (direct). Plan and research
+  # intent is authored in the task's bare `sase` block.
   modes:
     plan: false
     research: false
-  # `#agent_research` swarm options. Default off: the lead (.final) writes
+  # Research swarm options. Default off: the lead (.final) writes
   # and registers the canonical report directly without a separate linker.
   research:
     linker: false

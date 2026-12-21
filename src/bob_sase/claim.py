@@ -86,7 +86,7 @@ from bob_sase.sase_api import (
     TurnBeadConflictError,
     bind_turn_bead,
 )
-from bob_sase.scan import Route, qualify_exposure
+from bob_sase.scan import Route, qualify_exposure, retired_tag_refusal
 from bob_sase.task_types import BOB_MODES, BOB_TASK_TYPE, mode_size
 from bob_sase.tick import default_directory
 from bob_sase.visibility import StoreVisibility, resolve_store_visibility
@@ -621,6 +621,13 @@ def _resolve_route_and_privacy(
     directory: Directory,
     analyzer: Any | None = None,
 ) -> _ResolvedTarget | ClaimResult:
+    retired = retired_tag_refusal(line)
+    if retired is not None:
+        return ClaimResult(
+            status="refused",
+            reason=retired.code,
+            message=_sanitize_project_keys(retired.message),
+        )
     resolved_mode = (
         ("research" if caller.is_fanout else "direct")
         if requested_mode == "auto"
@@ -630,7 +637,7 @@ def _resolve_route_and_privacy(
         if not config.modes.plan:
             return ClaimResult(
                 status="refused",
-                reason="later_epic",
+                reason="mode_disabled",
                 message="plan mode is disabled in bob_sase.modes.plan",
                 mode=resolved_mode,
             )
@@ -645,7 +652,7 @@ def _resolve_route_and_privacy(
         if not config.modes.research:
             return ClaimResult(
                 status="refused",
-                reason="later_epic",
+                reason="mode_disabled",
                 message="research mode is disabled in bob_sase.modes.research",
                 mode=resolved_mode,
             )

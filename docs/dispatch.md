@@ -35,8 +35,8 @@ bob_sase:
   enforcement:
     enabled: false # return contract and honest Review; harvest ignores in-flight gens
   modes:
-    plan: false # #agent_plan; requires enforcement and delegated-close support
-    research: false # #agent_research; requires enforcement and research APIs
+    plan: false # #plan recipe; requires enforcement and delegated-close support
+    research: false # #research_swarm recipe; requires enforcement and research APIs
   gateway:
     gate_id: false # sparse Agent Note gate_id; harvest ignores it when off
 ```
@@ -54,8 +54,8 @@ bob_sase:
 | `dispatch.held_revoke_hours`   | whole number ≥ 1    | a request held this long is handed to ordinary triage                      |
 | `dispatch.max_failed_launches` | whole number ≥ 1    | failed launches before a request is handed to ordinary triage              |
 | `enforcement.enabled`          | `true` / `false`    | the return contract; off keeps epic 2's spec, prompt, and harvest mapping  |
-| `modes.plan`                   | `true` / `false`    | allow `#agent_plan`; requires enforcement and delegated-parent-close support |
-| `modes.research`               | `true` / `false`    | allow `#agent_research`; requires enforcement and research APIs             |
+| `modes.plan`                   | `true` / `false`    | allow `#plan` recipes; requires enforcement and delegated-parent-close support |
+| `modes.research`               | `true` / `false`    | allow `#research_swarm` recipes; requires enforcement and research APIs       |
 | `gateway.gate_id`              | `true` / `false`    | publish the pending SASE notification ID on `needs_you` notes               |
 
 A bad value never crashes anything: that one key keeps its default and
@@ -104,10 +104,10 @@ reads it fail-closed and never stores its text in the ledger.
 
 **Two-pass static analysis** (`bob_sase.sase_block`, before `qualify_exposure`):
 
-1. **Dual-read guard.** `#agent_plan` or `#agent_research` combined with a
-   non-absent block refuses (`legacy_tag_with_sase_block`). Legacy tags keep
-   working on their own; the fence is the only way to combine plan/research
-   semantics with a block.
+1. **Retired-tag guard.** `#agent_plan` and `#agent_research` refuse with or
+   without a block (`retired_agent_tag`). The row names the replacement and
+   preserves any existing block for human review. New work uses `#agent`;
+   `#plan` and `#research_swarm` in its bare `sase` block select recipe mode.
 2. **Invalid guard.** An `invalid` block refuses immediately under bob's own
    diagnostic code (`unclosed_sase_block`, `duplicate_sase_block`,
    `ambiguous_sase_block_indent`, else `invalid_sase_block`), never falling back
@@ -130,7 +130,7 @@ reads it fail-closed and never stores its text in the ledger.
 dispatch (a planning swarm keeps research delivery), `plan` when a non-swarm
 block requests planning, else `direct`. `size` is `large` whenever the block
 requests planning (`#plan` or `#research_swarm(plan=true)`) and `medium`
-otherwise; legacy tags keep their mode-derived sizes. `output_stores` always
+otherwise. `output_stores` always
 contains `beads` and `agents`, plus `research` for research dispatches, `plans`
 when planning, and `primary` unless purely research. Exposure is checked against those
 derived stores (`VisibilityResolver.for_stores`): `unknown` if any store is
@@ -165,6 +165,9 @@ as `changed` with no duplicate bead and no budget debit; an interrupted claim
 returns a safe conflict instead of a raw error. Claim delivery uses the
 reserved linker flag for block requests (legacy claims keep the configured
 default), so a linker-disabled swarm never asks its lead for a linker report.
+An unlaunched historical plan or research reservation without a pinned block is
+held with a recovery instruction to restore its `#plan` or `#research_swarm`
+recipe under `#agent` before retrying.
 
 **`command_substitution_policy = gate_confirm`.** A block with `$(...)` sets
 `requires_cmdsub_gate` and is never granted unattended — not even under
@@ -188,7 +191,7 @@ public project's stores and the shared ledger, gates, logs, and notifications
 with the exact v2 Bob `sase_block.text` leaf as the only allowance and zero
 drafts on refusal and retick; unknown, disabled, and multi-project overrides;
 malformed blocks; `$(...)` gate confirmation with both digests; digest race
-holds; both legacy-tag conflicts and standalone dual-read fallbacks; and a
+holds; retired tags with and without blocks plus a healthy `#agent` control; and a
 planning swarm refused while plan mode is disabled.
 
 ## The tick
@@ -247,8 +250,8 @@ Intake turns a settled tag into a reserved request, or into one inline refusal r
 calls only bob verbs, and every vault write is a dispatch write pinned to bob's
 `agents.writer` host.
 
-1. **Observe.** One `bob agents requests` call. Every family-tagged line (`#agent`,
-   `#agent_plan`, `#agent_research`) is recorded by its locator, occurrence, and
+1. **Observe.** One `bob agents requests` call. Every active `#agent` line and
+   retired-tag refusal candidate is recorded by its locator, occurrence, and
    `intent_digest`. A bob whose records lack those fields is too old, and intake
    refuses to run.
 2. **Settle.** A line settles after two sightings at least `settle_seconds` apart with
@@ -257,8 +260,8 @@ calls only bob verbs, and every vault write is a dispatch write pinned to bob's
    - **First enable.** The first intake run ever records a **baseline** of every tag
      present and fires none of them. A baselined tag fires only after it disappears
      for one tick and then returns.
-3. **Qualify.** In order: task refusals (derived Blocked, a disabled later-epic mode,
-   missing enforcement for an enabled mode, Gmail, recurring, a project line), the
+3. **Qualify.** In order: task refusals (retired tags, derived Blocked, a disabled
+   recipe mode, missing enforcement for an enabled mode, Gmail, recurring, a project line), the
    route and exposure checks below, then the
    caps: `daily_cap` new generations per New York day, and a hold while
    `unreviewed_hold` `review` or `review_thin` notes wait (from `bob agents list`).
@@ -285,7 +288,7 @@ Refusal rows read, for example:
 | the daily cap        | `⚠️ AGENT: daily cap of 12 reached · runs after midnight`                       |
 | the review hold      | `⚠️ AGENT: 8 returns await review · review one to resume`                       |
 | derived Blocked      | `⚠️ AGENT: the task is blocked (dep) · unblock it, or remove the tag`            |
-| a disabled mode      | `⚠️ AGENT: this mode is supported in a later epic · enable its mode, or use the plain agent tag` |
+| a retired tag        | `⚠️ AGENT: #agent_plan is retired · replace it with #agent and add a bare sase block containing #plan` |
 | plan without enforcement | `⚠️ AGENT: plan mode needs enforcement enabled · enable enforcement, or disable plan mode` |
 | a re-tag without its link | `⚠️ AGENT: this request already ran · keep its 🤖 link and tag again, or remove the tag` |
 
@@ -692,7 +695,7 @@ clears a previous value. Credentials, gateway URLs, and gate options never go on
 
 ### Plan requests
 
-`#agent_plan` stays refused while `bob_sase.modes.plan` is off. Enabling it also
+`#plan` recipes stay refused while `bob_sase.modes.plan` is off. Enabling it also
 requires `bob_sase.enforcement.enabled` and the installed SASE delegated-parent-close
 feature; `sase bob doctor` reports missing capabilities. Accepted plan requests draft a
 `large` `bob` bead whose instructions ask the planner to propose through `/sase_plan`.

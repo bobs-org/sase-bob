@@ -72,7 +72,7 @@ from fakes.fake_agents import FakeAgents, FakeNotifier
 from fakes.fake_beads import FakeBeads, StoredBead
 from fakes.fake_gates import FakeGates, FakeLauncher
 from fakes.fake_host_completion import FakeHostCompletion
-from fakes.fake_vault import FakeVault, tagged
+from fakes.fake_vault import FakeVault, present_block, tagged
 from fakes.sase_data import PROJECTS, write_done
 
 S = LedgerState
@@ -187,7 +187,7 @@ class Harness:
     def claim_plan(self, title: str = "Plan the work") -> Request:
         self.block.update({"enforcement": {"enabled": True}, "modes": {"plan": True}})
         self.intake(advance=0)
-        self.vault.add("bob.md", tagged(title, mode="agent_plan"))
+        self.vault.add("bob.md", tagged(title, sase_block=present_block("#plan\n")))
         self.intake()
         self.intake()
         self.draft_and_claim()
@@ -1882,7 +1882,8 @@ def _launch_research(
         h.block["research"] = {"linker": True}
     with patch("bob_sase.enforcement.detect_research_swarm_macro", return_value=True):
         h.intake(advance=0)
-        h.vault.add("bob.md", tagged(title, mode="agent_research"))
+        recipe = "#research_swarm(linker=true)\n" if linker else "#research_swarm\n"
+        h.vault.add("bob.md", tagged(title, sase_block=present_block(recipe)))
         h.intake()
         h.intake()
         h.draft_and_claim()
@@ -2153,7 +2154,13 @@ def test_research_harvest_grant_proof_and_declined_via_tick(
     h.block["enforcement"] = {"enabled": True}
     h.block["modes"] = {"research": True}
     h.intake(advance=0)
-    h.vault.add("bob.md", tagged("Evaluate databases", mode="agent_research"))
+    h.vault.add(
+        "bob.md",
+        tagged(
+            "Evaluate databases",
+            sase_block=present_block("#research_swarm\n"),
+        ),
+    )
     h.intake()
     h.intake()
     h.draft_and_claim()

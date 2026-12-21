@@ -27,8 +27,8 @@ A route resolves to a :class:`Destination` (the project key plus its display
 name). The dispatch loop persists it, then re-checks it with
 :func:`recheck_destination` before every write and launch.
 
-**Refusals**, in the order they are reported: derived Blocked,
-``#agent_plan``/``#agent_research`` (a later epic), Gmail-derived, recurring,
+**Refusals**, in the order they are reported: retired tag, derived Blocked,
+Gmail-derived, recurring,
 a ``^prj`` line, the route's own refusals, then the exposure checks of
 :func:`qualify_exposure`.
 """
@@ -55,8 +55,12 @@ from bob_sase.visibility import (
 SCAN_SCHEMA_VERSION: Final = 1
 #: Every dispatch in the coming #agent loop defaults to this bead size.
 DEFAULT_SIZE: Final = "medium"
-#: Request modes that launch in a later epic.
-LATER_MODES: Final = {"agent_plan": "#agent_plan", "agent_research": "#agent_research"}
+#: Bob tag spellings retired from new dispatch. They remain decoded only so
+#: each task gets a stable refusal and repair instruction.
+RETIRED_TAGS: Final = {
+    "agent_plan": ("#agent_plan", "#plan"),
+    "agent_research": ("#agent_research", "#research_swarm"),
+}
 
 RouteVia = Literal["override", "sase_project", "stem", "alias", "sase_block"]
 
@@ -280,6 +284,9 @@ def task_refusals(
 ) -> list[Refusal]:
     """Refusals that come from the task itself, before any routing."""
     refusals: list[Refusal] = []
+    retired = retired_tag_refusal(request)
+    if retired is not None:
+        refusals.append(retired)
     if not request.eligible or request.lane == "blocked":
         reason = request.blocked_reason or "unknown"
         refusals.append(Refusal("blocked", f"derived Blocked ({reason})"))
@@ -288,12 +295,12 @@ def task_refusals(
         dispatch_mode(effective_mode) if effective_mode is not None else None
     )
     mode_enabled = False
-    if canonical_mode == "plan":
+    if retired is None and canonical_mode == "plan":
         if config is None or not config.modes.plan:
             refusals.append(
                 Refusal(
-                    "later_epic",
-                    f"{LATER_MODES['agent_plan']} is supported in a later epic",
+                    "mode_disabled",
+                    "plan recipes are disabled in bob_sase.modes.plan",
                 )
             )
         elif not config.enforcement.enabled:
@@ -305,12 +312,12 @@ def task_refusals(
             )
         else:
             mode_enabled = True
-    elif canonical_mode == "research":
+    elif retired is None and canonical_mode == "research":
         if config is None or not config.modes.research:
             refusals.append(
                 Refusal(
-                    "later_epic",
-                    f"{LATER_MODES['agent_research']} is supported in a later epic",
+                    "mode_disabled",
+                    "research recipes are disabled in bob_sase.modes.research",
                 )
             )
         elif not config.enforcement.enabled:
@@ -376,6 +383,25 @@ def task_refusals(
     if request.flags.prj_line:
         refusals.append(Refusal("prj_line", "a ^prj project line"))
     return refusals
+
+
+def retired_tag_refusal(request: AgentRequest) -> Refusal | None:
+    """Refuse a retired request before any recipe or mode override is applied."""
+    retired = RETIRED_TAGS.get(request.mode or "")
+    if retired is None:
+        return None
+    tag, replacement = retired
+    if request.sase_block.is_absent:
+        message = (
+            f"{tag} is retired · replace it with #agent and add a bare sase "
+            f"block containing {replacement}"
+        )
+    else:
+        message = (
+            f"{tag} is retired · remove it and review the existing sase block; "
+            "the block was left unchanged"
+        )
+    return Refusal("retired_agent_tag", message)
 
 
 def private_source(request: AgentRequest, config: BobSaseConfig) -> str | None:
@@ -493,7 +519,10 @@ def classify(
     # A block refused only on its derived mode's prerequisites still reports
     # that mode, size, and stores (and their exposure), never the bare tag's.
     resolved = decision.facts
-    refusals.extend(decision.refusals)
+    seen = {refusal.code for refusal in refusals}
+    refusals.extend(
+        refusal for refusal in decision.refusals if refusal.code not in seen
+    )
     store: StoreVisibility | None = None
     if resolved is not None and route is not None:
         derived = resolved.mode

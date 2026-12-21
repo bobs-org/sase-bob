@@ -401,8 +401,8 @@ def test_mode_gating_against_config_and_swarm(h: ClaimHarness) -> None:
     h.vault.add("bob.md", tagged("Task", block_id="t1"))
 
     h.block["modes"] = {"plan": False, "research": False}
-    assert h.claim("bob.md#^t1", mode="plan").reason == "later_epic"
-    assert h.claim("bob.md#^t1", mode="research").reason == "later_epic"
+    assert h.claim("bob.md#^t1", mode="plan").reason == "mode_disabled"
+    assert h.claim("bob.md#^t1", mode="research").reason == "mode_disabled"
 
     h.block["modes"] = {"plan": True, "research": True}
     h.block["enforcement"] = {"enabled": False}
@@ -411,6 +411,26 @@ def test_mode_gating_against_config_and_swarm(h: ClaimHarness) -> None:
 
     h.block["enforcement"] = {"enabled": True}
     assert h.claim("bob.md#^t1", mode="research").reason == "research_requires_swarm"
+    h.assert_zero_mutations()
+
+
+def test_retired_tag_refuses_before_explicit_claim_mode(h: ClaimHarness) -> None:
+    h.block["modes"] = {"plan": True, "research": True}
+    h.block["enforcement"] = {"enabled": True}
+    task = h.vault.add(
+        "bob.md",
+        tagged(
+            "Retired research",
+            block_id="retired1",
+            mode="agent_research",
+            sase_block=present_block("#research_swarm\n"),
+        ),
+    )[0]
+    result = h.claim("bob.md#^retired1", mode="direct")
+    assert result.status == "refused"
+    assert result.reason == "retired_agent_tag"
+    assert "block was left unchanged" in result.message
+    assert task.sase_block == present_block("#research_swarm\n")
     h.assert_zero_mutations()
 
 

@@ -1038,7 +1038,13 @@ def test_research_redo_preserves_mode_size_linker_and_derives_from(
         "bob_sase.enforcement.detect_research_swarm_macro", lambda: True
     )
     h.intake(advance=0)
-    h.vault.add("bob.md", tagged("Compare SQLite engines", mode="agent_research"))
+    h.vault.add(
+        "bob.md",
+        tagged(
+            "Compare SQLite engines",
+            sase_block=present_block("#research_swarm(linker=true)\n"),
+        ),
+    )
     h.intake()
     h.intake()
     h.draft_and_claim()
@@ -1080,7 +1086,13 @@ def test_research_drop_checks_lead_agent_live_status(
         "bob_sase.enforcement.detect_research_swarm_macro", lambda: True
     )
     h.intake(advance=0)
-    h.vault.add("bob.md", tagged("Survey vector stores", mode="agent_research"))
+    h.vault.add(
+        "bob.md",
+        tagged(
+            "Survey vector stores",
+            sase_block=present_block("#research_swarm\n"),
+        ),
+    )
     h.intake()
     h.intake()
     h.draft_and_claim()

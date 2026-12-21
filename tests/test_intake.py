@@ -258,7 +258,7 @@ def test_missing_plan_capability_defers_without_anchor_or_debit(
     h.block["enforcement"] = {"enabled": True}
     h.block["modes"] = {"plan": True}
     h.start()
-    (task,) = h.vault.add("bob.md", tagged("Plan", mode="agent_plan"))
+    (task,) = h.vault.add("bob.md", tagged("Plan", sase_block=present_block("#plan\n")))
     monkeypatch.setattr(
         enforcement,
         "detect_mode_capabilities",
@@ -400,8 +400,8 @@ def test_a_row_clear_that_bob_cannot_do_now_is_retried(h: Harness) -> None:
         ),
         (
             Task("Plan it", mode="agent_plan"),
-            "plan and research requests come in a later epic · use the plain "
-            "agent tag, or remove the tag",
+            "#agent_plan is retired · replace it with #agent and add a bare "
+            "sase block containing #plan",
         ),
         (
             Task("Mail", flags={"gmail": True}),
@@ -900,7 +900,7 @@ def test_invalid_block_writes_an_actionable_row(h: Harness) -> None:
     assert h.ledger.requests() == ()
 
 
-def test_dual_read_writes_an_actionable_row(h: Harness) -> None:
+def test_retired_tag_with_block_writes_an_actionable_preserving_row(h: Harness) -> None:
     h.block["enforcement"] = {"enabled": True}
     h.block["modes"] = {"plan": True}
     h.start()
@@ -915,7 +915,8 @@ def test_dual_read_writes_an_actionable_row(h: Harness) -> None:
     report = h.settle()
     assert report.as_counts()["rows_written"] == 1
     assert task.row is not None and task.row.startswith(
-        "⚠️ AGENT: a sase block cannot be combined with #agent_plan/#agent_research"
+        "⚠️ AGENT: #agent_plan is retired · remove it and review the existing "
+        "sase block; the block was left unchanged"
     )
 
 
@@ -1132,10 +1133,10 @@ def test_planning_swarm_with_plan_mode_disabled_writes_a_row(
     )
     report = h.settle()
     assert report.as_counts()["rows_written"] == 1
-    assert task.row is not None and "later epic" in task.row
+    assert task.row is not None and "recipe mode is disabled" in task.row
     # A block task already uses the plain tag: the fix names the block step.
     assert "plain agent tag" not in task.row
-    assert "drop the plan or research step from the sase block" in task.row
+    assert "enable the requested bob_sase.modes setting" in task.row
     assert "Check docs" not in task.row
     assert h.ledger.requests() == ()
 

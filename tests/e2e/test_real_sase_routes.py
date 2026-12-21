@@ -99,8 +99,8 @@ def test_routes_preview_refusals_match_without_dispatch(
         scenario="preview_refusals",
     )
     refused = report["refused"]
-    assert "later epic" in refused["plan"]["refusal"]["message"]
-    assert "later epic" in refused["research"]["refusal"]["message"]
+    assert "recipes are disabled" in refused["plan"]["refusal"]["message"]
+    assert "recipes are disabled" in refused["research"]["refusal"]["message"]
     assert refused["plan"]["expected"]
     assert refused["research"]["expected"]
     assert refused["plan"]["refusal"] == refused["plan"]["expected"][0]

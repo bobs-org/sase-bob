@@ -29,10 +29,10 @@ BOB_TASK_TYPE: Final = "bob"
 #: The bead size direct and research dispatches draft. sase never applies a
 #: spec's ``default_size``, so the bridge passes this itself.
 BOB_DEFAULT_SIZE: Final = "medium"
-#: The bead size plan dispatches draft (``#agent_plan``).
+#: The bead size plan dispatches draft (``#plan`` recipe).
 BOB_PLAN_SIZE: Final = "large"
-#: Dispatch modes a ``bob`` bead can carry (``#agent``, ``#agent_plan``,
-#: ``#agent_research``).
+#: Internal dispatch modes a ``bob`` bead can carry. New Bob requests use
+#: ``#agent``; recipe content carries plan and research intent.
 BOB_MODES: Final = ("direct", "plan", "research")
 #: Allowed values for the optional ``research_linker`` bead data field.
 RESEARCH_LINKER_VALUES: Final = ("false", "true")
@@ -43,8 +43,8 @@ SASE_BLOCK_DIGEST_PATTERN: Final = "^sha256:[0-9a-f]{64}$"
 
 _DISPATCH_TO_TAG_MODE: Final[Mapping[str, str]] = {
     "direct": "agent",
-    "plan": "agent_plan",
-    "research": "agent_research",
+    "plan": "agent",
+    "research": "agent",
 }
 
 
@@ -54,7 +54,7 @@ def mode_size(mode: str) -> str:
 
 
 def request_tag_mode(mode: str) -> str:
-    """The Bob ``requests`` tag mode corresponding to dispatch ``mode``."""
+    """The active Bob tag for a dispatch mode (recipes carry plan/research)."""
     return _DISPATCH_TO_TAG_MODE.get(mode, "agent")
 
 

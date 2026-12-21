@@ -1,4 +1,4 @@
-"""Real-SASE proofs for plan-mode (#agent_plan) delivery and parent closure.
+"""Real-SASE proofs for recipe-armed plan delivery and parent closure.
 
 Drives real SASE (`sase.agent.host_completion`, `sase.plan_gate_turn`,
 `sase.gate_turn`, `sase.agent.names`, `sase.bead.cli_work_from_plan`, and
@@ -688,7 +688,7 @@ def _dispatch_plan_task(
     live_procs: _LiveProcesses | None = None,
     workspace_num: int = 7,
 ) -> dict[str, Any]:
-    """Dispatch an `#agent_plan` Bob task through real LaunchApproval and launch."""
+    """Dispatch a recipe-armed `#agent` plan through real approval and launch."""
     from sase.bead.cli_work_task import launch_task_bead_work
     from sase.bead.store_locator import open_bead_project_for_beads_dir
 
@@ -699,7 +699,7 @@ def _dispatch_plan_task(
 
     note_path = mixed.vault / "areas" / "sase-lab.md"
     note_path.parent.mkdir(parents=True, exist_ok=True)
-    line = f"- [ ] #task {title} #agent_plan\n"
+    line = f"- [ ] #task {title} #agent\n  ```sase\n  #plan\n  ```\n"
     if note_path.exists():
         note_path.write_text(
             note_path.read_text(encoding="utf-8") + line,
@@ -1193,7 +1193,7 @@ def _close_bead(
 def run_tale_delivery_scenario(
     world_root: Path, bob_bin: Path
 ) -> tuple[dict[str, Any], MixedSaseWorld]:
-    """Prove `#agent_plan` launch, PlanApproval, `--code`, and gated Review."""
+    """Prove recipe-armed plan launch, PlanApproval, `--code`, and Review."""
     ctx = _setup_plans_world(world_root, bob_bin, gateway_gate_id=True)
     mixed: MixedSaseWorld = ctx["mixed"]
     clock: _MonotonicClock = ctx["clock"]

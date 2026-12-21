@@ -117,7 +117,7 @@ class ModesConfig:
 
 @dataclass(frozen=True)
 class ResearchConfig:
-    """The ``bob_sase.research:`` block: ``#agent_research`` swarm options."""
+    """The ``bob_sase.research:`` block: ``#research_swarm`` recipe options."""
 
     linker: bool = False
 

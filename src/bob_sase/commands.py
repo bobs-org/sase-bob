@@ -47,6 +47,7 @@ from bob_sase.scan import (
     ScanItem,
     ScanReport,
     qualify_exposure,
+    retired_tag_refusal,
     route_request,
     scan,
     task_refusals,
@@ -484,10 +485,10 @@ def run_preview(
 
 #: ``sase``-block refusal codes about the derived mode's prerequisites: they
 #: only belong on the derived mode's preview row, while block-level breakage
-#: (dual-read, invalid blocks, bad overrides, bad composition) marks every row.
+#: (retired tags, invalid blocks, bad overrides, bad composition) marks every row.
 _MODE_PREREQUISITE_CODES: Final = frozenset(
     {
-        "later_epic",
+        "mode_disabled",
         "plan_enforcement_required",
         "enforcement_required",
         "enforcement_support_unavailable",
@@ -811,6 +812,7 @@ def run_mirror(
         return _mirror_failure(fmt, out, err)
 
     resolver = VisibilityResolver(repos, env=env)
+    retired = retired_tag_refusal(request)
     try:
         report = _preview_request(request, projects, resolver, config)
     except (BobSaseError, ValueError):
@@ -824,6 +826,8 @@ def run_mirror(
         mode = block["mode"]
     if not mode:
         mode = dispatch_mode(request.mode or "direct")
+    if retired is not None:
+        mode = "refused"
     audience = visibility if visibility in ("public", "private") else "unknown"
 
     private_sources = frozenset(
@@ -836,7 +840,7 @@ def run_mirror(
         private_sources=private_sources,
         bound_beads=bound,
     )
-    if render.attachments and not render.holds:
+    if render.attachments and not render.holds and retired is None:
         from bob_sase.draft import load_task_attachments, prepare_bead_projection
         from bob_sase.store import StoreError
 
@@ -857,19 +861,25 @@ def run_mirror(
         digest = mirror_digest(render)
     stored = _read_only_stored_digest(request, env)
 
-    planned = [
-        {
-            "label": item.label,
-            "kind": item.source.kind,
-            "size_bytes": item.source.size_bytes,
-            "audience": audience,
-        }
-        for item in render.attachments
-    ]
+    planned = (
+        []
+        if retired is not None
+        else [
+            {
+                "label": item.label,
+                "kind": item.source.kind,
+                "size_bytes": item.source.size_bytes,
+                "audience": audience,
+            }
+            for item in render.attachments
+        ]
+    )
     holds = [
         {"code": code, "message": HOLD_MESSAGES.get(code, code)}
         for code in render.holds
     ]
+    if retired is not None:
+        holds.append({"code": retired.code, "message": retired.message})
     parity: dict[str, dict[str, str]] = {
         "rows": dict(render.parity.rows),
         "attachments": {

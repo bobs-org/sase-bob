@@ -36,7 +36,7 @@ DEV_BUILD_VERSION = "bob 0.9.1+17.g2a10fd6"
 
 #: ``bob agents requests --help`` including the image-export flags.
 REQUESTS_HELP = """\
-List live tasks tagged #agent, #agent_plan, or #agent_research
+List live #agent requests and retired-tag refusal candidates
 
 Usage: bob agents requests [OPTIONS]
 
@@ -51,7 +51,7 @@ Options:
 
 #: An older requests help that cannot export images.
 REQUESTS_HELP_NO_IMAGE = """\
-List live tasks tagged #agent, #agent_plan, or #agent_research
+List live #agent requests and retired-tag refusal candidates
 
 Usage: bob agents requests [OPTIONS]
 
@@ -65,7 +65,7 @@ Options:
 _AGENTS_HELP_VERBS = {
     "bind": "Bind an agent run to its task: one guarded task-line write",
     "list": "List agent notes with state, task, project, and run (default)",
-    "requests": "List live tasks tagged #agent, #agent_plan, or #agent_research",
+    "requests": "List live #agent requests and retired-tag refusal candidates",
     "show": "Show one agent note's facts, evidence, and timeline",
     "update": "Record an agent run's state, return, and events",
 }

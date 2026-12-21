@@ -703,11 +703,7 @@ def _write_private_life_area_fixtures(
     image_root.mkdir(parents=True, exist_ok=True)
     image_paths: dict[str, Path] = {}
     bodies = []
-    for mode, tag in (
-        ("direct", "#agent"),
-        ("plan", "#agent_plan"),
-        ("research", "#agent_research"),
-    ):
+    for mode in ("direct", "plan", "research"):
         title = PRIVATE_TITLE_MARKERS[mode]
         requirement = PRIVATE_REQUIREMENT_MARKERS[mode]
         note_marker = PRIVATE_NOTE_MARKERS[mode]
@@ -715,11 +711,17 @@ def _write_private_life_area_fixtures(
         image_path = image_root / image
         image_path.write_bytes(_png_bytes((64, 120, 180)))
         image_paths[mode] = image_path
-        bodies.append(
-            f"- [ ] #task private {mode} {title} {tag}\n"
-            f"  - [ ] preserve this open requirement {requirement}\n"
-            f"  - context: preserve private note {note_marker}\n"
-            f"  - ![[img/{image}]]\n"
+        bodies.append(f"- [ ] #task private {mode} {title} #agent\n")
+        if mode == "plan":
+            bodies.extend(("  ```sase\n", "  #plan\n", "  ```\n"))
+        elif mode == "research":
+            bodies.extend(("  ```sase\n", "  #research_swarm\n", "  ```\n"))
+        bodies.extend(
+            (
+                f"  - [ ] preserve this open requirement {requirement}\n",
+                f"  - context: preserve private note {note_marker}\n",
+                f"  - ![[img/{image}]]\n",
+            )
         )
     body_note = _write_area_note(
         mixed,
@@ -1126,11 +1128,7 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         if len(public_requests) != 1 or public_requests[0].mode != "direct":
             raise AssertionError("public control task did not dispatch")
         body_residence = fixtures["body_note"].relative_to(mixed.vault).as_posix()
-        bob_modes = {
-            "direct": "agent",
-            "plan": "agent_plan",
-            "research": "agent_research",
-        }
+        bob_modes = {"direct": "agent", "plan": "agent", "research": "agent"}
         for request in private_requests:
             mode = str(request.mode)
             identity = (str(request.residence), str(request.intent_digest))

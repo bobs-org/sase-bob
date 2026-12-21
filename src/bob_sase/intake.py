@@ -88,9 +88,9 @@ _GONE_CODES: Final = frozenset(
 )
 #: Row copy for refusals whose scan message has no `` · <fix>`` part.
 _ROW_COPY: Final[Mapping[str, tuple[str, str]]] = {
-    "later_epic": (
-        "plan and research requests come in a later epic",
-        "use the plain agent tag, or remove the tag",
+    "mode_disabled": (
+        "the recipe mode is disabled",
+        "enable its bob_sase.modes setting, or remove the recipe",
     ),
     "enforcement_required": (
         "research mode needs enforcement enabled",
@@ -126,10 +126,6 @@ _ROW_COPY: Final[Mapping[str, tuple[str, str]]] = {
     "sase_project_unknown": (
         "its sase_project is not an enabled SASE project",
         "fix sase_project in the note, or remove the tag",
-    ),
-    "legacy_tag_with_sase_block": (
-        "a sase block cannot be combined with #agent_plan/#agent_research",
-        "use #agent instead, or remove the sase block",
     ),
     "unclosed_sase_block": (
         "its sase block is not closed",
@@ -307,6 +303,10 @@ def refusal_row(
     refusal: Refusal, request: AgentRequest | None = None
 ) -> tuple[str, str]:
     """The ``(reason, fix)`` of the one ``⚠️ AGENT:`` row a refusal writes."""
+    if refusal.code == "retired_agent_tag":
+        reason, sep, fix = refusal.message.partition(" · ")
+        if sep and reason.strip() and fix.strip():
+            return reason.strip(), fix.strip()
     if refusal.code == "blocked":
         if request is not None and request.lane != "blocked":
             return (
@@ -316,16 +316,15 @@ def refusal_row(
         key = (request.blocked_reason if request else None) or "unknown"
         return (f"the task is blocked ({key})", "unblock it, or remove the tag")
     if (
-        refusal.code == "later_epic"
+        refusal.code == "mode_disabled"
         and request is not None
         and request.sase_block.is_present
     ):
         # A block task already uses the plain tag; the block's own plan or
         # research step is what this host has not enabled.
         return (
-            _ROW_COPY["later_epic"][0],
-            "drop the plan or research step from the sase block, or remove "
-            "the sase block",
+            _ROW_COPY["mode_disabled"][0],
+            "enable the requested bob_sase.modes setting, or remove the sase block",
         )
     copy = _ROW_COPY.get(refusal.code)
     if copy is not None:

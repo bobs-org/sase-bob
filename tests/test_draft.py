@@ -1180,6 +1180,31 @@ def test_an_edited_line_holds_before_the_draft(h: Harness) -> None:
     assert h.beads.all() == []
 
 
+@pytest.mark.parametrize(
+    ("mode", "recipe"),
+    [("plan", "#plan"), ("research", "#research_swarm")],
+)
+def test_historical_recipe_mode_without_a_pinned_block_is_held(
+    h: Harness, mode: str, recipe: str
+) -> None:
+    request = h.reserve(tagged("Historical recipe request"))
+    h.ledger._conn.execute(
+        "UPDATE requests SET mode = ? WHERE request_id = ?",
+        (mode, request.request_id),
+    )
+
+    counts = Counter(h.draft())
+
+    held = h.request()
+    assert counts["held"] == 1
+    assert held.state is S.HELD
+    assert held.reason == (
+        f"recipe required: keep #agent and restore a bare sase block with {recipe} "
+        "before retrying"
+    )
+    assert h.beads.creates() == 0
+
+
 @pytest.mark.parametrize("gone", ["closed", "deleted"])
 def test_a_closed_or_vanished_task_holds(h: Harness, gone: str) -> None:
     request = h.reserve(tagged("Water"))
@@ -1354,12 +1379,17 @@ def test_research_mode_intake_draft_and_claim_default_and_linker(
         "bob_sase.enforcement.detect_research_swarm_macro", lambda: True
     )
     h.intake(advance=0)
-    # Default off -> refuses with later_epic after settle.
-    h.vault.add("bob.md", tagged("Compare storage engines", mode="agent_research"))
+    h.vault.add(
+        "bob.md",
+        tagged(
+            "Compare storage engines",
+            sase_block=present_block("#research_swarm\n"),
+        ),
+    )
     h.intake()
     h.intake()
     assert h.vault.task("bob.md").row is not None
-    assert "later epic" in h.vault.task("bob.md").row
+    assert "recipe mode is disabled" in h.vault.task("bob.md").row
 
     # modes.research=true without enforcement -> refuses enforcement_required.
     h.block["modes"] = {"research": True}
@@ -1390,9 +1420,15 @@ def test_research_mode_intake_draft_and_claim_default_and_linker(
     assert claim["mode"] == "research"
     assert claim["size"] == "medium"
 
-    # Linker-enabled config stamps research_linker="true" on new research beads.
+    # Linker-enabled recipe stamps research_linker="true" on its research bead.
     h.block["research"] = {"linker": True}
-    h.vault.add("bob.md", tagged("Audit backup strategy", mode="agent_research"))
+    h.vault.add(
+        "bob.md",
+        tagged(
+            "Audit backup strategy",
+            sase_block=present_block("#research_swarm(linker=true)\n"),
+        ),
+    )
     h.tick()
     h.tick()
     claimed = [req for req in h.ledger.requests(S.CLAIMED) if req.bead_id != bead.id]
@@ -1404,7 +1440,7 @@ def test_research_mode_intake_draft_and_claim_default_and_linker(
     assert not leaks_links(linker_bead.description)
 
 
-def test_research_reclaim_recognizes_restored_research_tag(
+def test_research_reclaim_recognizes_restored_agent_recipe(
     h: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
@@ -1413,16 +1449,19 @@ def test_research_reclaim_recognizes_restored_research_tag(
     h.block["enforcement"] = {"enabled": True}
     h.block["modes"] = {"research": True}
     h.intake(advance=0)
-    task = h.vault.add("bob.md", tagged("Compare caches", mode="agent_research"))[0]
+    task = h.vault.add(
+        "bob.md",
+        tagged("Compare caches", sase_block=present_block("#research_swarm\n")),
+    )[0]
     h.tick()
     h.tick()
     request = h.request()
     assert request.state is S.CLAIMED
     assert task.mode is None
     assert h.tick()["forgotten"] == 1
-    # Sync restores pre-claim #agent_research line -> joins and reclaims cleanly.
+    # Sync restores the pre-claim #agent line and recipe -> reclaims cleanly.
     task.mode, task.lane, task.links, task.pickups = (
-        "agent_research",
+        "agent",
         "ready",
         [],
         0,

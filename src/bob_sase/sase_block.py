@@ -1,7 +1,7 @@
 """Two-pass static analysis of a task-owned ``sase`` block.
 
 One shared code path for ``scan``, ``intake``, ``commands`` (scan/preview),
-and ``claim``: dual-read exclusivity, fail-closed invalid blocks, Pass 1
+and ``claim``: retired-tag refusal, fail-closed invalid blocks, Pass 1
 ``+project`` override resolution, Pass 2 semantic checks, and derived
 execution metadata (mode, size, output stores, ``$(...)`` gate flag).
 
@@ -28,6 +28,7 @@ from bob_sase.scan import (
     ambiguous_route,
     find_projects,
     residence_stem,
+    retired_tag_refusal,
     route_request,
 )
 from bob_sase.task_types import BOB_DEFAULT_SIZE, BOB_PLAN_SIZE, mode_size
@@ -153,8 +154,8 @@ def _mode_prerequisite_refusals(
         if not config.modes.research:
             refusals.append(
                 Refusal(
-                    "later_epic",
-                    "#agent_research is supported in a later epic",
+                    "mode_disabled",
+                    "research recipes are disabled in bob_sase.modes.research",
                 )
             )
         elif not config.enforcement.enabled:
@@ -168,8 +169,8 @@ def _mode_prerequisite_refusals(
         if not config.modes.plan:
             refusals.append(
                 Refusal(
-                    "later_epic",
-                    "#agent_plan is supported in a later epic",
+                    "mode_disabled",
+                    "plan recipes are disabled in bob_sase.modes.plan",
                 )
             )
         elif not config.enforcement.enabled and not any(
@@ -310,18 +311,11 @@ def decide_sase_block(
     """The full :class:`SaseBlockDecision` for ``request`` (fail closed)."""
     from bob_sase.sase_api import SaseApiError, SaseBlockAnalyzerUnavailableError
 
-    # Dual-read guard: legacy tags never combine with a non-absent block.
-    if request.mode in ("agent_plan", "agent_research") and (
-        not request.sase_block.is_absent
-    ):
-        return _refused(
-            None,
-            Refusal(
-                "legacy_tag_with_sase_block",
-                "cannot combine #agent_plan/#agent_research with a sase "
-                "block · use #agent instead, or remove the sase block",
-            ),
-        )
+    # Retired spellings refuse before block analysis or mode overrides. Keep
+    # the authored block intact so a person can resolve any conflict.
+    retired = retired_tag_refusal(request)
+    if retired is not None:
+        return _refused(None, retired)
     # Invalid block guard: never fall back to bare ``#agent``.
     if request.sase_block.is_invalid:
         code: str | None = None

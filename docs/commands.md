@@ -221,7 +221,7 @@ uses ([docs/dispatch.md](dispatch.md)), so with the shipped defaults (no project
 ROUTE            MODE            SIZE    TASK                          REFUSAL
 🔒 sase-spotify  agent           medium  Clean playlists               ✓ would launch
 🌐 bob-cli       agent           medium  Fix images from Google Keep!  public bead store bobs-org/bob-cli--beads · add bob-cli to bob_sase.public_ok
-🌐 bob-cli       agent_plan      large   Ship the bridge               derived Blocked (unknown) (+2 more)
+🌐 bob-cli       plan            large   Ship the bridge (#plan recipe) derived Blocked (unknown) (+2 more)
 —                agent           medium  Fix the sink                  no SASE project for home · add project_name_aliases or sase_project:
 
 4 tagged · 1 would launch · 3 refused · dry run: nothing was written or launched
@@ -277,7 +277,8 @@ JSON lists them all.
 | Code                    | Message                                                        |
 | ----------------------- | -------------------------------------------------------------- |
 | `blocked`               | `derived Blocked (<reason>)`                                   |
-| `later_epic`            | a disabled `#agent_plan` or `#agent_research` mode             |
+| `retired_agent_tag`     | retired tag; replace with `#agent` plus its recipe              |
+| `mode_disabled`         | the authored recipe mode is disabled in `bob_sase.modes`       |
 | `plan_enforcement_required` | plan mode needs enforcement enabled                          |
 | `enforcement_required`   | research mode needs enforcement enabled                        |
 | `gmail`                 | `Gmail-derived task`                                           |
@@ -291,7 +292,6 @@ JSON lists them all.
 | `store_unknown`         | `bead store visibility unknown: <why> · retry once its visibility can be read` |
 | `private_source`        | `<note> is a private source · route it to a 🔒 project, or remove the tag` |
 | `public_store`          | `public bead store <repo> · add <project> to bob_sase.public_ok` |
-| `legacy_tag_with_sase_block` | `cannot combine #agent_plan/#agent_research with a sase block · use #agent instead, or remove the sase block` |
 | `unclosed_sase_block` / `duplicate_sase_block` / `ambiguous_sase_block_indent` / `invalid_sase_block` | the vault block itself is malformed (bob's diagnostic code) |
 | `sase_block_unknown_project` | a `+project` override names no enabled project |
 | `multiple_projects_in_sase_block` | more than one `+project` override in one block |
@@ -305,8 +305,8 @@ routed task, and [docs/dispatch.md](dispatch.md#routing-and-exposure) explains e
 at scan time — it dispatches with a `requires_cmdsub_gate` indicator and a
 confirmation gate later.
 
-**Size** is `large` for plan (legacy `#agent_plan`, or any block requesting
-planning, including a planning swarm `#research_swarm(plan=true)`) and `medium`
+**Size** is `large` for any block requesting planning, including a planning
+swarm `#research_swarm(plan=true)`, and `medium`
 otherwise. **Mode** for a block task is the derived `direct | plan | research`, not
 the literal tag; a planning swarm stays `research` and needs both plan and research
 modes.

@@ -95,9 +95,11 @@ mode.
 
 ## Request records (`requests`)
 
-One object per live task carrying `#agent`, `#agent_plan`, or `#agent_research`.
+One object per live task carrying `#agent` or a retired tag that needs a refusal.
 `requests --task L` answers one such object under `request`, whatever locator form `L`
 takes (`note:block-id`, `[[note#^block-id]]`, `note#^block-id`, or a stable key).
+The retired values remain in `mode` only as refusal signals; they never select a live
+dispatch mode.
 
 - **Required:** `locator` (the stable task key, `path#^id` or `path@hex8`), `digest`,
   `lane`, `residence`, and `snapshot.title`.

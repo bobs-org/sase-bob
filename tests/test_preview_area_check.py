@@ -678,12 +678,14 @@ def test_preview_planning_swarm_refuses_when_plan_mode_is_disabled(
     assert block["output_stores"] == PLANNING_STORES
     research = report["modes"]["research"]
     assert research["allowed"] is False
-    assert research["refusal"]["code"] == "later_epic"
+    assert research["refusal"]["code"] == "mode_disabled"
     assert research["size"] == "large"
     body = _preview_text(report)
     block_line = next(line for line in body.splitlines() if "sase block" in line)
     assert block_line.startswith("  sase block · research · large")
-    assert block_line.endswith("· ✗ refused · #agent_plan is supported in a later epic")
+    assert block_line.endswith(
+        "· ✗ refused · plan recipes are disabled in bob_sase.modes.plan"
+    )
 
 
 def test_preview_non_planning_swarm_ignores_disabled_plan_mode(
@@ -723,7 +725,7 @@ def test_preview_disabled_plan_block_never_reads_as_plain_agent(
     assert block["size"] == "large"
     plan = report["modes"]["plan"]
     assert plan["allowed"] is False
-    assert plan["refusal"]["code"] == "later_epic"
+    assert plan["refusal"]["code"] == "mode_disabled"
     body = _preview_text(report)
     block_line = next(line for line in body.splitlines() if "sase block" in line)
     assert "✗ refused" in block_line

@@ -51,6 +51,8 @@ from bob_sase.block_reservation import (
     bead_recipe_matches,
     live_block_matches,
     recheck_mode,
+    recipe_recovery_reason,
+    recipe_required,
     reservation_drift,
 )
 from bob_sase.config import BobSaseConfig
@@ -600,7 +602,7 @@ def prepare_dispatch_mirror(
 
 
 def _research_delivery_instructions(*, research_linker: bool = False) -> list[str]:
-    """Bead-bound delivery reminders for ``#agent_research`` swarms.
+    """Bead-bound delivery reminders for ``#research_swarm`` recipes.
 
     Deliberately free of Markdown/wikilink/autolink syntax so ``leaks_links``
     stays clean.
@@ -686,9 +688,9 @@ def _draft_links(snapshot: MirrorRender) -> tuple[BeadDraftLink, ...]:
 
 def _creation_reason(mode: str) -> str:
     if mode == "research":
-        return "Bob #agent_research request"
+        return "Bob #agent request (research recipe)"
     if mode == "plan":
-        return "Bob #agent_plan request"
+        return "Bob #agent request (plan recipe)"
     return "Bob #agent request"
 
 
@@ -893,6 +895,8 @@ class Drafter:
             return False
         if not request.digest_ok:
             return self._hold(request, ID_COLLISION)
+        if recipe_required(request):
+            return self._hold(request, recipe_recovery_reason(request))
         line, drifted = self._check(request)
         enforced = self.config.enforcement.enabled
         from bob_sase.store import (
@@ -1111,6 +1115,8 @@ class Drafter:
             # Attachments bind in the claiming run, redos in reactions.
             return False
         assert request.bead_id is not None
+        if recipe_required(request):
+            return self._hold(request, recipe_recovery_reason(request))
         if request.reason == UNPUBLISHED and not self._published(request):
             return False
         line, drifted = self._check(request)
@@ -1180,6 +1186,8 @@ class Drafter:
             self._guarded(self._reclaim, request)
 
     def _reclaim(self, request: Request) -> bool:
+        if recipe_required(request):
+            return self._hold(request, recipe_recovery_reason(request))
         line = self.bob.request_for_task(request.anchor)
         if (
             line.mode

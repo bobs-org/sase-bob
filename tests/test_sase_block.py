@@ -165,7 +165,7 @@ def test_wires_mirror_the_enabled_catalog() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Absent blocks and the dual-read guard
+# Absent blocks and retired-tag refusal
 # --------------------------------------------------------------------------- #
 
 
@@ -189,19 +189,19 @@ def test_absent_block_keeps_legacy_routing_and_stores() -> None:
     assert resolved.explicit_project is None
 
 
-def test_absent_agent_plan_tag_still_resolves() -> None:
+def test_absent_retired_agent_plan_tag_is_refused() -> None:
     _, resolved, refusals = analyze_request_sase_block(
         _request(mode="agent_plan"),
         projects=_projects(),
         config=_config(),
         analyzer=FakeSaseBlockAnalyzer(),
     )
-    assert refusals == []
-    assert resolved is not None and resolved.mode == "plan"
-    assert resolved.size == "large"
+    assert resolved is None
+    assert [r.code for r in refusals] == ["retired_agent_tag"]
+    assert "#plan" in refusals[0].message
 
 
-def test_legacy_tag_with_a_present_block_refuses() -> None:
+def test_retired_tag_with_a_present_block_refuses_without_rewriting_it() -> None:
     route, resolved, refusals = analyze_request_sase_block(
         _request(mode="agent_plan", sase_block=present_block("#plan\n")),
         projects=_projects(),
@@ -209,10 +209,11 @@ def test_legacy_tag_with_a_present_block_refuses() -> None:
         analyzer=FakeSaseBlockAnalyzer(),
     )
     assert route is None and resolved is None
-    assert [r.code for r in refusals] == ["legacy_tag_with_sase_block"]
+    assert [r.code for r in refusals] == ["retired_agent_tag"]
+    assert "block was left unchanged" in refusals[0].message
 
 
-def test_legacy_tag_with_an_invalid_block_refuses_dual_read_first() -> None:
+def test_retired_tag_with_an_invalid_block_refuses_before_block_analysis() -> None:
     route, resolved, refusals = analyze_request_sase_block(
         _request(
             mode="agent_research",
@@ -223,7 +224,7 @@ def test_legacy_tag_with_an_invalid_block_refuses_dual_read_first() -> None:
         analyzer=FakeSaseBlockAnalyzer(),
     )
     assert route is None and resolved is None
-    assert [r.code for r in refusals] == ["legacy_tag_with_sase_block"]
+    assert [r.code for r in refusals] == ["retired_agent_tag"]
 
 
 # --------------------------------------------------------------------------- #
@@ -653,7 +654,7 @@ def test_plan_requested_without_plan_mode_refuses() -> None:
         analyzer=analyzer,
         capabilities=READY_ALL,
     )
-    assert [r.code for r in refusals] == ["later_epic"]
+    assert [r.code for r in refusals] == ["mode_disabled"]
 
 
 def test_command_substitution_flag_survives() -> None:
@@ -841,8 +842,8 @@ def test_planning_swarm_refuses_when_plan_mode_is_disabled() -> None:
         capabilities=READY_ALL,
     )
     assert decision.resolved is None
-    assert [r.code for r in decision.refusals] == ["later_epic"]
-    assert "#agent_plan" in decision.refusals[0].message
+    assert [r.code for r in decision.refusals] == ["mode_disabled"]
+    assert "bob_sase.modes.plan" in decision.refusals[0].message
     # The refused recipe still reports its own derived decision.
     assert decision.derived is not None
     assert decision.facts is decision.derived
@@ -861,8 +862,8 @@ def test_planning_swarm_refuses_when_research_mode_is_disabled() -> None:
         capabilities=READY_ALL,
     )
     assert resolved is None
-    assert [r.code for r in refusals] == ["later_epic"]
-    assert "#agent_research" in refusals[0].message
+    assert [r.code for r in refusals] == ["mode_disabled"]
+    assert "bob_sase.modes.research" in refusals[0].message
 
 
 def test_planning_swarm_refuses_both_disabled_modes() -> None:
@@ -874,9 +875,9 @@ def test_planning_swarm_refuses_both_disabled_modes() -> None:
         capabilities=READY_ALL,
     )
     messages = [r.message for r in refusals]
-    assert [r.code for r in refusals] == ["later_epic", "later_epic"]
-    assert any("#agent_research" in m for m in messages)
-    assert any("#agent_plan" in m for m in messages)
+    assert [r.code for r in refusals] == ["mode_disabled", "mode_disabled"]
+    assert any("bob_sase.modes.research" in m for m in messages)
+    assert any("bob_sase.modes.plan" in m for m in messages)
 
 
 def test_planning_swarm_without_enforcement_refuses_once() -> None:
@@ -999,14 +1000,13 @@ def test_decision_has_no_derived_facts_before_pass_two() -> None:
     assert [r.code for r in decision.refusals] == ["unclosed_sase_block"]
 
 
-def test_absent_block_sizes_stay_legacy() -> None:
-    for tag, size in (("agent", "medium"), ("agent_plan", "large")):
-        decision = decide_sase_block(
-            _request(mode=tag),
-            projects=_projects(),
-            config=_config(),
-            capabilities=READY_ALL,
-        )
-        assert decision.resolved is not None
-        assert decision.resolved.size == size
-        assert decision.derived is None
+def test_absent_block_defaults_to_medium() -> None:
+    decision = decide_sase_block(
+        _request(mode="agent"),
+        projects=_projects(),
+        config=_config(),
+        capabilities=READY_ALL,
+    )
+    assert decision.resolved is not None
+    assert decision.resolved.size == "medium"
+    assert decision.derived is None

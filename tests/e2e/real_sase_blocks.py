@@ -28,8 +28,8 @@ Proofs:
    granted; it receives an individual confirmation gate whose notes and
    preview hold the raw payload plus both the exact ``sase_block_digest`` and
    Bob's live ``block_digest``, and launches only after answering ``launch``.
-6. ``dual_read``: legacy tags still dispatch; ``#agent_plan`` and
-   ``#agent_research`` each refuse when combined with a block.
+6. ``retired_tags``: old tags refuse with and without recipes while a plain
+   ``#agent`` control remains dispatchable.
 7. ``plan_mode_required``: a planning swarm refuses with zero drafts while
    plan mode is disabled, even though research mode stays enabled.
 """
@@ -780,11 +780,11 @@ def _prove_digest_race(mixed: Any) -> dict[str, Any]:
     return {"held_state": str(fresh[0].state), "reason": fresh[0].reason}
 
 
-def _prove_dual_read(mixed: Any) -> dict[str, Any]:
-    """Legacy tags still dispatch; each tag-plus-block refuses without a bead."""
+def _prove_retired_tags(mixed: Any) -> dict[str, Any]:
+    """Retired tags refuse with or without recipes; plain #agent stays healthy."""
     note_path = _write_note(
         mixed,
-        stem="sase-dualread",
+        stem="sase-retired-tags",
         project_name=mixed.sase_name,
         lines=[
             "- [ ] #task Legacy plan errand #agent_plan\n",
@@ -795,37 +795,76 @@ def _prove_dual_read(mixed: Any) -> dict[str, Any]:
             ),
             _fenced_block(
                 "- [ ] #task Combined research tag and block errand #agent_research\n",
-                "%m:@xlarge\n",
+                "#research_swarm\n",
             ),
+            "- [ ] #task Healthy direct control #agent\n",
         ],
     )
-    before = {str(r.bead_id) for r in mixed.requests() if r.bead_id}
-    _settle(mixed, "dual read")
-    modes = {r.mode for r in mixed.requests() if r.sase_block_digest is None}
-    if "plan" not in modes or "research" not in modes:
-        raise AssertionError(f"legacy tags did not dispatch: {sorted(modes)}")
-    lines = note_path.read_text(encoding="utf-8").splitlines()
-    combined_rows: dict[str, bool] = {}
-    for label in ("Combined plan tag", "Combined research tag"):
-        start = next(i for i, text in enumerate(lines) if label in text)
-        following = []
-        for text in lines[start + 1 :]:
-            if text.startswith("- ["):
-                break
-            following.append(text)
-        combined_rows[label] = any(
-            "AGENT:" in text and "cannot be combined with" in text for text in following
+    prior_ids = {r.request_id for r in mixed.requests()}
+    prior_beads = _bead_ids(mixed)
+    prior_submits = len(mixed.submit_attempts)
+    relative = note_path.relative_to(mixed.vault).as_posix()
+    retired_requests = [
+        mixed.bob().request_for_note_line(relative, _task_line(note_path, label))
+        for label in (
+            "Legacy plan errand",
+            "Legacy research errand",
+            "Combined plan tag",
+            "Combined research tag",
         )
-    if not all(combined_rows.values()):
-        raise AssertionError(f"tag-plus-block did not refuse: {combined_rows}")
-    after = {str(r.bead_id) for r in mixed.requests() if r.bead_id}
-    new = after - before
-    if len(new) != 2:
-        raise AssertionError(f"expected exactly two legacy beads, got {len(new)}")
-    if any(r.sase_block_digest for r in mixed.requests() if str(r.bead_id) in new):
-        raise AssertionError("a combined tag-plus-block task drafted a block bead")
+    ]
+    healthy_live = mixed.bob().request_for_note_line(
+        relative, _task_line(note_path, "Healthy direct control")
+    )
+    retired_intents = {request.intent_digest for request in retired_requests}
+    if (
+        len(retired_intents) != 4
+        or any(not intent for intent in retired_intents)
+        or not healthy_live.intent_digest
+    ):
+        raise AssertionError("Bob did not return stable locators for tag controls")
+
+    _settle(mixed, "retired tags")
+    requests = mixed.requests()
+    new_requests = [r for r in requests if r.request_id not in prior_ids]
+    if (
+        len(new_requests) != 1
+        or new_requests[0].intent_digest != healthy_live.intent_digest
+    ):
+        raise AssertionError(
+            "retired tags reserved work or healthy #agent was not accepted: "
+            f"{[(r.anchor, r.mode) for r in new_requests]!r}"
+        )
+    if new_requests[0].mode != "direct":
+        raise AssertionError(
+            f"healthy #agent did not dispatch directly: {new_requests[0]}"
+        )
+    if _bead_ids(mixed) - prior_beads != {
+        (new_requests[0].destination.key, str(new_requests[0].bead_id))
+    }:
+        raise AssertionError("retired tags created an unexpected bead")
+    if len(mixed.submit_attempts) != prior_submits:
+        raise AssertionError("retired tags submitted a worker")
+    if any(r.intent_digest in retired_intents for r in new_requests):
+        raise AssertionError("a retired tag created a request generation")
+
+    lines = note_path.read_text(encoding="utf-8").splitlines()
     rows = _warning_rows(note_path)
-    return {"legacy_modes": sorted(modes), "refusal_rows": len(rows)}
+    if len(rows) != 4 or any("retired" not in row for row in rows):
+        raise AssertionError(f"expected four stable retired-tag rows, got {rows!r}")
+    if "#plan" not in "\n".join(lines) or "#research_swarm" not in "\n".join(lines):
+        raise AssertionError("a conflicting authored recipe was changed")
+    _settle(mixed, "retired tags retick")
+    if len(_warning_rows(note_path)) != 4:
+        raise AssertionError("retired-tag retick duplicated a refusal row")
+    if len([r for r in mixed.requests() if r.request_id not in prior_ids]) != 1:
+        raise AssertionError("retired-tag retick created a request")
+    return {
+        "retired_refusals": len(rows),
+        "healthy_control_mode": new_requests[0].mode,
+        "requests_created_for_retired_tags": 0,
+        "worker_submissions": len(mixed.submit_attempts) - prior_submits,
+    }
 
 
 def _prove_plan_mode_required(mixed: Any) -> dict[str, Any]:
@@ -893,7 +932,7 @@ def run_sase_blocks_proofs(
         malformed = _prove_malformed(mixed)
         race = _prove_digest_race(mixed)
         cmdsub = _prove_cmdsub_gate(mixed)
-        dual = _prove_dual_read(mixed)
+        retired = _prove_retired_tags(mixed)
         plan_mode = _prove_plan_mode_required(mixed)
         final_scan = _scan_stage(
             mixed,
@@ -911,7 +950,7 @@ def run_sase_blocks_proofs(
         "malformed": malformed,
         "cmdsub_gate": cmdsub,
         "digest_race": race,
-        "dual_read": dual,
+        "retired_tags": retired,
         "plan_mode_required": plan_mode,
         "privacy_scan": {
             "stage": final_scan["stage"],

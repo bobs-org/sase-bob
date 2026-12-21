@@ -52,8 +52,8 @@ SENTINEL = "SASE_PRIVATE_SENTINEL_SYNTHETIC"
 MODES: tuple[str, str, str] = ("direct", "plan", "research")
 TAG_FOR_MODE = {
     "direct": "#agent",
-    "plan": "#agent_plan",
-    "research": "#agent_research",
+    "plan": "#agent",
+    "research": "#agent",
 }
 SIZE_FOR_MODE = {"direct": "medium", "plan": "large", "research": "medium"}
 STORES = ("primary", "beads", "plans", "research", "agents")
@@ -400,8 +400,10 @@ def _run_preview_parity(mixed: MixedSaseWorld) -> dict[str, Any]:
     ):
         lines = [
             f"- [ ] #task Route the {stem} direct errand #agent\n",
-            f"- [ ] #task Route the {stem} plan errand #agent_plan\n",
-            f"- [ ] #task Route the {stem} research errand #agent_research\n",
+            f"- [ ] #task Route the {stem} plan errand #agent\n"
+            "  ```sase\n  #plan\n  ```\n",
+            f"- [ ] #task Route the {stem} research errand #agent\n"
+            "  ```sase\n  #research_swarm\n  ```\n",
         ]
         note_path, note_rel = _write_preview_note(
             mixed, stem=stem, project_name=project_name, lines=lines
@@ -468,13 +470,21 @@ def _run_preview_parity(mixed: MixedSaseWorld) -> dict[str, Any]:
             live = mixed.bob().request_for_task(locator)
             if live.eligible is not True:
                 raise AssertionError(f"{stem}/{mode} live request ineligible")
-            if live.mode is None or dispatch_mode(live.mode) != mode:
-                raise AssertionError(f"{stem}/{mode} live request mode {live.mode!r}")
+            effective = (
+                report.get("sase_block", {}).get("mode")
+                if report.get("sase_block", {}).get("present")
+                else dispatch_mode(live.mode)
+            )
+            if live.mode != "agent" or effective != mode:
+                raise AssertionError(
+                    f"{stem}/{mode} live tag/effective mode {live.mode!r}/{effective!r}"
+                )
             case["modes"][mode] = {
                 "line": line_no,
                 "locator": locator,
                 "eligible": live.eligible,
                 "live_mode": live.mode,
+                "effective_mode": effective,
                 "visibility": note_report["visibility"],
                 "allowed": _mode_rows(note_report)[mode]["allowed"],
                 "refusal": _mode_rows(note_report)[mode]["refusal"],
@@ -540,7 +550,7 @@ def _run_preview_parity(mixed: MixedSaseWorld) -> dict[str, Any]:
             "visibility": preview["visibility"],
             "allowed": preview["allowed"],
         }
-        if dispatch_mode(preview["live_mode"]) != request.mode:
+        if preview["effective_mode"] != request.mode:
             raise AssertionError(
                 f"{project_key}/{mode} request mode mismatch: {request}"
             )
@@ -637,8 +647,10 @@ def _run_preview_refusals(mixed: MixedSaseWorld) -> dict[str, Any]:
     """Prove disabled modes, unknown stores, and blocked tasks refuse cleanly."""
     _set_modes(mixed, plan=False, research=False)
     lines = [
-        "- [ ] #task Route the disabled plan errand #agent_plan\n",
-        "- [ ] #task Route the disabled research errand #agent_research\n",
+        "- [ ] #task Route the disabled plan errand #agent\n"
+        "  ```sase\n  #plan\n  ```\n",
+        "- [ ] #task Route the disabled research errand #agent\n"
+        "  ```sase\n  #research_swarm\n  ```\n",
         "- [?] #task The blocked errand waits on nothing #agent\n",
         "- [ ] #task The unknown store errand stays open #agent\n",
     ]
@@ -657,7 +669,7 @@ def _run_preview_refusals(mixed: MixedSaseWorld) -> dict[str, Any]:
         if rows[mode]["allowed"] is not False:
             raise AssertionError(f"{mode} preview allowed with modes off: {rows}")
         refusal = rows[mode]["refusal"] or {}
-        if "later epic" not in (refusal.get("message") or ""):
+        if "recipes are disabled" not in (refusal.get("message") or ""):
             raise AssertionError(f"{mode} refusal message mismatch: {refusal!r}")
         expected = _in_process_refusals(mixed, locator, mode=mode)
         if not expected:

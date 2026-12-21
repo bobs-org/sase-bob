@@ -1,4 +1,4 @@
-"""End-to-end proofs for plan-mode (#agent_plan) tale and epic delivery."""
+"""End-to-end proofs for #agent recipes and plan tale/epic delivery."""
 
 from __future__ import annotations
 

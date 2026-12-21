@@ -577,7 +577,8 @@ def _dispatch_research_request(
 
     note_path = mixed.vault / "areas" / "sase-lab.md"
     note_path.parent.mkdir(parents=True, exist_ok=True)
-    line = f"- [ ] #task {title} #agent_research\n"
+    recipe = "#research_swarm(linker=true)\n" if linker else "#research_swarm\n"
+    line = f"- [ ] #task {title} #agent\n  ```sase\n  {recipe}  ```\n"
     if note_path.exists():
         note_path.write_text(
             note_path.read_text(encoding="utf-8") + line,
