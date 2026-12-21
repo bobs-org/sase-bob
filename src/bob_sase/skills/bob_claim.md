@@ -76,7 +76,11 @@ Mode contract for the returned `<bead_id>`:
   `sase bead close <bead_id> --note "<summary>"`.
 - **Plan escalation (`/sase_plan`):** propose the plan normally; the child
   epic or tale links to `<bead_id>` automatically through
-  `agent_meta.json["bead_id"]`. Keep `<bead_id>` open (`bead_action: "keep"`).
+  `agent_meta.json["bead_id"]`. Keep `<bead_id>` open (`bead_action: "keep"`)
+  while proposing. Make the plan's final step record
+  `sase bead return <bead_id> -o … -s … -v … -e …` and close `<bead_id>`
+  through the coder's `/sase_final` with `bead_action: "close"` (the
+  approved coder inherits the bead).
 - **Research swarm `.final` with `.linker` enabled:** record
   `sase bead return <bead_id> -o done -s "<summary>" -v "<verify>"`
   `-e <final_explicit_ref> -e <final_label>` and keep `<bead_id>` open

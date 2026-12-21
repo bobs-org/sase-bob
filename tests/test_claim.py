@@ -552,6 +552,9 @@ def test_direct_attach_full_lifecycle_and_idempotent_replay(
     assert res.worker_agent == "worker-1"
     assert res.delivery_instructions is not None
     assert "sase bead return bob-cli-1" in res.delivery_instructions
+    assert "If escalating to `/sase_plan`" in res.delivery_instructions
+    assert "sase bead return bob-cli-1 -o … -s … -v … -e …" in res.delivery_instructions
+    assert "approved coder inherits" in res.delivery_instructions
     assert "SECRET_NOTE_TEXT" not in json.dumps(res.to_json())
 
     # Ledger state: LAUNCHED, 0 daily_cap debit, note_state=running.

@@ -1931,7 +1931,11 @@ def _delivery_instructions(
         f"If no repo edits were made, close {bead_id} with "
         f'`sase bead close {bead_id} --note "<summary>"`. '
         f"If escalating to `/sase_plan`, keep {bead_id} open "
-        '(`bead_action: "keep"`).',
+        '(`bead_action: "keep"`) while proposing. Make the plan\'s '
+        f"final step record `sase bead return {bead_id} -o … -s … "
+        f"-v … -e …` and close {bead_id} through the coder's "
+        "`/sase_final` with "
+        '`bead_action: "close"` (the approved coder inherits the bead).',
     ]
     return "\n".join(lines)
 
