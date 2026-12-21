@@ -235,6 +235,7 @@ def _harvest_stage(ctx: TickContext) -> Mapping[str, int]:
         admission=ctx.admission,
         directory=ctx.directory,
         launcher=ctx.launcher,
+        sase=SaseClient(),
     )
 
 

@@ -58,6 +58,14 @@ from bob_sase.enforcement import (
     research_lead_name,
 )
 from bob_sase.errors import BobCommandError, BobSaseError
+from bob_sase.evidence_links import (
+    DEFAULT_CALL_TIMEOUT_SECONDS,
+    EnrichmentBudget,
+    PreparedEvidence,
+    is_evidence_invalid,
+    mark_downgraded,
+    prepare_evidence,
+)
 from bob_sase.gateway import (
     GatewaySupport,
     detect_gateway_support,
@@ -113,6 +121,7 @@ from bob_sase.sase_api import (
     SaseHostCompletion,
     SaseResearchClan,
 )
+from bob_sase.sase_client import SaseClient
 from bob_sase.task_types import BOB_TASK_TYPE
 
 S = LedgerState
@@ -230,11 +239,16 @@ class Harvest:
     research_support: ResearchSupport | None = None
     plan_support: PlanSupport | None = None
     gateway_support: GatewaySupport | None = None
+    sase: SaseClient | None = None
     counts: Counter[str] = field(default_factory=Counter)
     _tripped: bool = False
     _grant_decisions: dict[tuple[str, str], dict[str, object]] | None = None
+    _enrichment_budget: EnrichmentBudget | None = field(default=None, repr=False)
 
     def run(self) -> Mapping[str, int]:
+        self._enrichment_budget = EnrichmentBudget(
+            self.config.evidence_links.budget_seconds
+        )
         self._notify_stale_refusals()
         self._recover_owned_grants()
         self._grant_decisions = self._evaluate_waiting_grants()
@@ -2272,12 +2286,13 @@ class Harvest:
             "reason": reason,
         }
         kwargs.update(payload)
+        prepared = self._enriched_evidence(request, evidence)
         kwargs.update(
             {
                 "outcome": outcome,
                 "summary": summary,
                 "verify": verify,
-                "evidence": evidence,
+                "evidence": prepared.enriched,
             }
         )
         if progress is not None:
@@ -2296,18 +2311,15 @@ class Harvest:
                 reason=reason,
             )
         except BobCommandError as exc:
-            if exc.error_code == "not_writer":
-                raise NotWriterError(exc.message, hint=exc.hint) from exc
-            if exc.error_code == "agent_note_missing":
-                self.ledger.annotate(
-                    request.request_id,
-                    expect=request.state,
-                    note_state=None,
-                    note_reason=None,
-                )
-                return True
-            self.counts["deferred"] += 1
-            return False
+            if prepared.was_enriched and is_evidence_invalid(exc):
+                mark_downgraded()
+                kwargs["evidence"] = prepared.plain
+                try:
+                    result = self.bob.dispatch_update(**kwargs)  # type: ignore[arg-type]
+                except BobCommandError as retry_exc:
+                    return self._write_note_error(request, retry_exc)
+            else:
+                return self._write_note_error(request, exc)
         if result.raw.get("stale_run") is True:
             self.counts["deferred"] += 1
             return False
@@ -2334,6 +2346,42 @@ class Harvest:
         self.counts["notes"] += 1
         return True
 
+    def _enriched_evidence(
+        self, request: Request, evidence: object | None
+    ) -> PreparedEvidence:
+        """The evidence payload with host-resolved links, failing open to plain.
+
+        Resolution runs before ``dispatch_update`` (never inside it, whose
+        ``TypeError`` retry would drop the return fields) and only for the
+        run's own project key. Research-mode's exact-string evidence check in
+        ``map_research_note`` already ran on the raw strings upstream.
+        """
+        if evidence is None or self.sase is None:
+            return PreparedEvidence(evidence, evidence, False)
+        if not self.config.evidence_links.enabled:
+            return PreparedEvidence(evidence, evidence, False)
+        return prepare_evidence(
+            evidence,
+            project_key=request.destination.key,
+            resolver=self.sase,
+            timeout=DEFAULT_CALL_TIMEOUT_SECONDS,
+            budget=self._enrichment_budget,
+        )
+
+    def _write_note_error(self, request: Request, exc: BobCommandError) -> bool:
+        if exc.error_code == "not_writer":
+            raise NotWriterError(exc.message, hint=exc.hint) from exc
+        if exc.error_code == "agent_note_missing":
+            self.ledger.annotate(
+                request.request_id,
+                expect=request.state,
+                note_state=None,
+                note_reason=None,
+            )
+            return True
+        self.counts["deferred"] += 1
+        return False
+
     def _refresh_binds(self) -> None:
         try:
             notes = self.bob.list_agents().agents
@@ -2346,7 +2394,13 @@ class Harvest:
         ]
         if not names:
             return
-        report = refresh(names, bob=self.bob, sase=None, agents=self.agents)
+        report = refresh(
+            names,
+            bob=self.bob,
+            sase=self.sase,
+            agents=self.agents,
+            evidence_enabled=self.config.evidence_links.enabled,
+        )
         self.counts["refreshed"] += report.count("updated")
 
     def _notify_stale_refusals(self) -> None:
@@ -2998,8 +3052,13 @@ def run_harvest(
     admission: Admission | None = None,
     directory: Directory | None = None,
     launcher: Launcher | None = None,
+    sase: SaseClient | None = None,
 ) -> Mapping[str, int]:
-    """One harvest pass; raises :class:`NotWriterError` on bob's writer pin."""
+    """One harvest pass; raises :class:`NotWriterError` on bob's writer pin.
+
+    ``sase`` is the host resolver for evidence links; without one (tests),
+    evidence writes stay today's plain strings.
+    """
     return Harvest(
         ledger=ledger,
         bob=bob,
@@ -3017,6 +3076,7 @@ def run_harvest(
         admission=admission,
         directory=directory,
         launcher=launcher,
+        sase=sase,
     ).run()
 
 

@@ -34,6 +34,7 @@ KNOWN_KEYS = (
     "modes",
     "research",
     "gateway",
+    "evidence_links",
 )
 #: Retired enrollment lists: accepted for back-compat, ignored, one issue each.
 RETIRED_KEYS: tuple[str, ...] = (
@@ -59,6 +60,8 @@ MODES_KEYS = ("plan", "research")
 RESEARCH_KEYS = ("linker",)
 #: Keys of the ``bob_sase.gateway:`` block, in ``default_config.yml`` order.
 GATEWAY_KEYS = ("gate_id",)
+#: Keys of the ``bob_sase.evidence_links:`` block, in ``default_config.yml`` order.
+EVIDENCE_LINKS_KEYS = ("enabled", "budget_seconds")
 
 
 def _empty_routes() -> Mapping[str, str]:
@@ -143,6 +146,24 @@ class GatewayConfig:
 
 
 @dataclass(frozen=True)
+class EvidenceLinksConfig:
+    """The ``bob_sase.evidence_links:`` block: host-resolved evidence links.
+
+    Default on: evidence writes ask ``sase artifact resolve`` for pinned
+    links and send ``{text, link}`` objects to bob, failing open to plain
+    strings on any resolver or bob refusal.
+    """
+
+    #: Master kill switch: ``False`` keeps every evidence write plain strings.
+    enabled: bool = True
+    #: Total resolver seconds per harvest pass; notes past it stay plain.
+    budget_seconds: int = 30
+
+    def summary(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class BobSaseConfig:
     """Effective ``bob_sase:`` settings plus any problems found reading them."""
 
@@ -155,6 +176,7 @@ class BobSaseConfig:
     modes: ModesConfig = field(default_factory=ModesConfig)
     research: ResearchConfig = field(default_factory=ResearchConfig)
     gateway: GatewayConfig = field(default_factory=GatewayConfig)
+    evidence_links: EvidenceLinksConfig = field(default_factory=EvidenceLinksConfig)
     source: str = "defaults"
     issues: tuple[str, ...] = ()
 
@@ -171,6 +193,7 @@ class BobSaseConfig:
             "modes": self.modes.summary(),
             "research": self.research.summary(),
             "gateway": self.gateway.summary(),
+            "evidence_links": self.evidence_links.summary(),
             "issues": list(self.issues),
         }
 
@@ -207,6 +230,7 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
     modes = _read_modes(block.get("modes"), issues)
     research = _read_research(block.get("research"), issues)
     gateway = _read_gateway(block.get("gateway"), issues)
+    evidence_links = _read_evidence_links(block.get("evidence_links"), issues)
     return BobSaseConfig(
         bob_bin=bob_bin,
         allow_public=allow_public,
@@ -217,6 +241,7 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
         modes=modes,
         research=research,
         gateway=gateway,
+        evidence_links=evidence_links,
         source=source,
         issues=tuple(issues),
     )
@@ -317,6 +342,32 @@ def _read_gateway(block: object, issues: list[str]) -> GatewayConfig:
             issues.append(_unknown_key_issue(str(key), GATEWAY_KEYS, where))
     gate_id = _read(block, "gate_id", defaults.gate_id, _as_bool, issues, where=where)
     return replace(defaults, gate_id=gate_id)
+
+
+def _read_evidence_links(block: object, issues: list[str]) -> EvidenceLinksConfig:
+    """Validate ``bob_sase.evidence_links:``; a bad key keeps its default."""
+    defaults = EvidenceLinksConfig()
+    if block is None:
+        return defaults
+    where = f"{CONFIG_KEY}.evidence_links"
+    if not isinstance(block, Mapping):
+        issues.append(
+            f"{where}: expected a mapping, got {_type_name(block)}; using the defaults"
+        )
+        return defaults
+    for key in block:
+        if key not in EVIDENCE_LINKS_KEYS:
+            issues.append(_unknown_key_issue(str(key), EVIDENCE_LINKS_KEYS, where))
+    enabled = _read(block, "enabled", defaults.enabled, _as_bool, issues, where=where)
+    budget_seconds = _read(
+        block,
+        "budget_seconds",
+        defaults.budget_seconds,
+        _as_count(0),
+        issues,
+        where=where,
+    )
+    return replace(defaults, enabled=enabled, budget_seconds=budget_seconds)
 
 
 def load_config(root: Mapping[str, Any] | None = None) -> BobSaseConfig:

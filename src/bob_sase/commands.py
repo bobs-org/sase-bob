@@ -83,7 +83,14 @@ def run_bind(
     bob = BobClient(config.bob_bin, env=env)
     sase = SaseClient(env=env)
     try:
-        report = bind_agent(locator, agent, bob=bob, sase=sase, run=run)
+        report = bind_agent(
+            locator,
+            agent,
+            bob=bob,
+            sase=sase,
+            run=run,
+            evidence_enabled=config.evidence_links.enabled,
+        )
     except BobSaseError as exc:
         return _fail("bind", exc, fmt, out, err)
     if fmt == "json":
@@ -282,7 +289,13 @@ def run_refresh(
     bob = BobClient(config.bob_bin, env=env)
     sase = SaseClient(env=env)
     try:
-        report = refresh(names, bob=bob, sase=sase, env=env)
+        report = refresh(
+            names,
+            bob=bob,
+            sase=sase,
+            env=env,
+            evidence_enabled=config.evidence_links.enabled,
+        )
     except BobSaseError as exc:
         return _fail("refresh", exc, fmt, out, err)
     if fmt == "json":

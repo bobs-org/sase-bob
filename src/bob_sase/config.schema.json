@@ -175,6 +175,24 @@
               "default": false
             }
           }
+        },
+        "evidence_links": {
+          "type": "object",
+          "description": "Host-resolved evidence links in agent notes.",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Enrich evidence strings with host-resolved links; false keeps plain strings.",
+              "default": true
+            },
+            "budget_seconds": {
+              "type": "integer",
+              "description": "Total resolver seconds per harvest pass.",
+              "minimum": 0,
+              "default": 30
+            }
+          }
         }
       }
     }

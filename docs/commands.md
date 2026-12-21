@@ -85,6 +85,12 @@ A still-running agent stays `running`. Run `sase bob refresh` once it finishes.
 Rebinding the same agent and run is a no-op: bob's bind is idempotent, and so is the
 update.
 
+When the agent already finished, the end update sends host-resolved
+[evidence objects](bob-contracts.md#evidence-links) instead of plain strings:
+each string is verified through `sase artifact resolve` in the agent's own
+project key first, and any resolver or bob refusal falls back to plain strings.
+`bob_sase.evidence_links.enabled: false` keeps every evidence write plain.
+
 **JSON:** `agent` (`name`, `run`, `status`, `phase`, `project`, `model`,
 `started_at`), `bind` (`changed`, `task`, `stem`, `path`, `link`, `replaced`,
 `lane_before`, `lane`, `lane_raised`, `block_id`, `block_id_minted`, `work_log`), and
@@ -186,6 +192,10 @@ else the hostname), the same one bob stamps on the note at bind time.
 the list becomes `unknown` rather than guessed at. Check its chat and settle the task
 in Bob by hand. refresh never touches a terminal note, so a recorded return is never
 overwritten. It runs by hand, and harvest also runs it for `origin: bind` notes each tick.
+Recorded ends send host-resolved [evidence objects](bob-contracts.md#evidence-links)
+(the agent's project key, or the `agent_meta.json` project for notes matched by run),
+failing open to plain strings; `bob_sase.evidence_links.enabled: false` keeps every
+evidence write plain.
 
 **JSON:** `host`, `counts` (`updated`, `running`, `skipped`, `error`), `agents[]`
 (`stem`, `agent`, `run`, `host`, `state_before`, `state`, `action`, `reason`, `hint`,

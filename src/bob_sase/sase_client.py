@@ -271,6 +271,58 @@ class SaseClient:
             SaseRepo.from_json(item, f"repos[{i}]") for i, item in enumerate(items)
         )
 
+    def resolve_evidence(
+        self,
+        project_key: str,
+        items: Sequence[str],
+        *,
+        timeout: float = 10.0,
+    ) -> Mapping[str, Any] | None:
+        """``sase artifact resolve``: host-verify evidence strings, or ``None``.
+
+        Read-only batch call: it checks each item against the project's
+        recorded remotes and existing local clones, never creates clones,
+        and never reads artifact bodies. Any failure fails open to ``None``
+        (the caller keeps today's plain strings): a missing ``sase``, an
+        unknown project, a timeout, a missing subcommand (old sase), bad
+        JSON, or any ``schema_version`` but ``1``.
+        """
+        key = project_key.strip() if isinstance(project_key, str) else ""
+        strings = [item for item in items if isinstance(item, str) and item]
+        if not key or not strings:
+            return None
+        try:
+            executable = self.executable()
+        except SaseNotFoundError:
+            return None
+        argv = [executable, "artifact", "resolve", "-p", key, "-j", "--", *strings]
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=max(float(timeout), 0.1),
+                env=self.env,
+                stdin=subprocess.DEVNULL,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return None
+        if proc.returncode != 0:
+            return None
+        try:
+            data = json.loads(proc.stdout)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        if not isinstance(data, Mapping):
+            return None
+        version = data.get("schema_version")
+        if isinstance(version, bool) or version != 1:
+            return None
+        if not isinstance(data.get("items"), list):
+            return None
+        return data
+
     def _run_json(self, args: Sequence[str]) -> Any:
         argv = [self.executable(), *args]
         command = f"sase {' '.join(args)}"

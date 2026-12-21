@@ -43,12 +43,18 @@ from bob_sase.errors import (
     BobNotFoundError,
     BobSaseError,
 )
+from bob_sase.evidence_links import (
+    is_evidence_invalid,
+    mark_downgraded,
+    prepare_evidence,
+)
 from bob_sase.launch import LaunchFacts, resolve_launch
 from bob_sase.models import AgentRequest, BindResult, normalize_locator
 from bob_sase.paths import vault_dir
 from bob_sase.prompt import render_prompt_part
 from bob_sase.returns import read_return, settle
 from bob_sase.run_end import FAILED_EVENT
+from bob_sase.sase_client import SaseClient
 
 #: Each ``bob`` call a macro step makes gets this long before it gives up.
 BOB_TIMEOUT_SECONDS: Final = 30.0
@@ -545,12 +551,15 @@ def record_step(
     origin: str = "bind",
     env: Mapping[str, str] | None = None,
     client: BobClient | None = None,
+    sase: SaseClient | None = None,
     out: TextIO | None = None,
 ) -> dict[str, Any]:
     """Record the agent's ``bob-return`` block on its agent note.
 
     A ``origin == "dispatch"`` note is owned by harvest, so this step is a
-    defensive no-op there (``bob.yml`` already gates it off).
+    defensive no-op there (``bob.yml`` already gates it off). ``sase`` is the
+    host resolver for evidence links; without one the evidence stays today's
+    plain strings (``bob.yml`` passes the real client).
     """
     source = dict(os.environ if env is None else env)
     if origin == "dispatch":
@@ -562,7 +571,7 @@ def record_step(
         _emit(payload, out)
         return payload
     payload = _guarded(
-        lambda: _record(stem, run, locator, response, source, client),
+        lambda: _record(stem, run, locator, response, source, client, sase),
         lambda exc: _update_crash("record", stem, run, locator, source, exc),
         minimal=_UNRECORDED,
     )
@@ -577,24 +586,77 @@ def _record(
     response: str,
     env: dict[str, str],
     client: BobClient | None,
+    sase: SaseClient | None = None,
 ) -> dict[str, Any]:
     if not stem or not run:
         return {"recorded": False, "state": "", "reason": "the agent was not bound"}
     facts = resolve_launch(env)
     settlement = settle(read_return(response))
     block = settlement.block
+    bob = client or _client(env)
+    prepared = prepare_evidence(
+        block.evidence_payload() if block else None,
+        project_key=facts.project_key,
+        resolver=sase,
+        enabled=_evidence_enabled(),
+    )
     try:
-        (client or _client(env)).update(
+        bob.update(
             agent=stem,
             run=run,
             state=settlement.state,
             outcome=block.outcome if block else None,
             summary=block.summary if block else None,
             verify=block.verify if block else None,
-            evidence=block.evidence_payload() if block else None,
+            evidence=prepared.enriched,
             event=settlement.event,
         )
     except BobSaseError as exc:
+        if prepared.was_enriched and is_evidence_invalid(exc):
+            mark_downgraded()
+            try:
+                bob.update(
+                    agent=stem,
+                    run=run,
+                    state=settlement.state,
+                    outcome=block.outcome if block else None,
+                    summary=block.summary if block else None,
+                    verify=block.verify if block else None,
+                    evidence=prepared.plain,
+                    event=settlement.event,
+                )
+            except BobSaseError as retry_exc:
+                problem = _problem(retry_exc)
+                _journal(
+                    "record",
+                    "error",
+                    problem,
+                    facts,
+                    locator,
+                    env=env,
+                    stem=stem,
+                    run=run,
+                )
+                return {
+                    "recorded": False,
+                    "state": settlement.state,
+                    "reason": problem.message,
+                }
+            _journal(
+                "record",
+                "ok",
+                _Problem("recorded", f"recorded {settlement.state} (plain evidence)"),
+                facts,
+                locator,
+                env=env,
+                stem=stem,
+                run=run,
+            )
+            return {
+                "recorded": True,
+                "state": settlement.state,
+                "reason": settlement.event or "",
+            }
         problem = _problem(exc)
         _journal(
             "record", "error", problem, facts, locator, env=env, stem=stem, run=run
@@ -733,6 +795,16 @@ def _client(env: Mapping[str, str]) -> BobClient:
     from bob_sase.config import load_config
 
     return BobClient(load_config().bob_bin, env=env, timeout=BOB_TIMEOUT_SECONDS)
+
+
+def _evidence_enabled() -> bool:
+    """The ``evidence_links`` kill switch, failing open when config is unreadable."""
+    try:
+        from bob_sase.config import load_config
+
+        return load_config().evidence_links.enabled
+    except Exception:  # pragma: no cover - load_config fails open itself
+        return True
 
 
 def _problem(exc: BobSaseError) -> _Problem:

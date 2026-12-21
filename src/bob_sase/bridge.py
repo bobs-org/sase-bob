@@ -27,11 +27,17 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final, Literal, Protocol
 
 from bob_sase.bob_client import BobClient
 from bob_sase.errors import BobSaseError
-from bob_sase.launch import host_slug
+from bob_sase.evidence_links import (
+    is_evidence_invalid,
+    mark_downgraded,
+    prepare_evidence,
+)
+from bob_sase.launch import host_slug, read_agent_meta
 from bob_sase.macro_steps import normalize_locator
 from bob_sase.models import AgentList, AgentNote, BindResult, UpdateResult
 from bob_sase.run_end import end_update, read_run_end
@@ -112,6 +118,7 @@ def bind_agent(
     bob: BobClient,
     sase: SaseClient,
     run: str | None = None,
+    evidence_enabled: bool = True,
 ) -> BindReport:
     """Bind ``agent_name`` to the task at ``locator``; record its end if over."""
     task = normalize_locator(locator)
@@ -131,7 +138,14 @@ def bind_agent(
     record = None
     if agent.phase != "live":
         note = result.agent
-        record = _record_end(bob, note.stem, note.run or agent.run, agent)
+        record = _record_end(
+            bob,
+            note.stem,
+            note.run or agent.run,
+            agent,
+            sase=sase,
+            evidence_enabled=evidence_enabled,
+        )
     return BindReport(agent=agent, bind=result, record=record)
 
 
@@ -200,6 +214,7 @@ def refresh(
     sase: SaseClient | None = None,
     agents: Agents | None = None,
     env: Mapping[str, str] | None = None,
+    evidence_enabled: bool = True,
 ) -> RefreshReport:
     """Reconcile non-terminal agent notes with the agents this host can see."""
     host = host_slug(env if env is not None else getattr(bob, "env", None))
@@ -224,19 +239,39 @@ def refresh(
         for note in pending:
             items.append(
                 _reconcile_named(
-                    note, agents.lookup(note.agent or note.stem), host, bob
+                    note,
+                    agents.lookup(note.agent or note.stem),
+                    host,
+                    bob,
+                    sase=sase,
+                    evidence_enabled=evidence_enabled,
                 )
             )
     elif pending:
         client = sase or SaseClient(env=env)
         rows = client.agents()
         for note in pending:
-            items.append(_reconcile(note, rows, host, bob))
+            items.append(
+                _reconcile(
+                    note,
+                    rows,
+                    host,
+                    bob,
+                    sase=client,
+                    evidence_enabled=evidence_enabled,
+                )
+            )
     return RefreshReport(host=host, items=tuple(items), unmatched=unmatched)
 
 
 def _reconcile(
-    note: AgentNote, rows: Sequence[SaseAgent], host: str, bob: RefreshBob
+    note: AgentNote,
+    rows: Sequence[SaseAgent],
+    host: str,
+    bob: RefreshBob,
+    *,
+    sase: SaseClient | None = None,
+    evidence_enabled: bool = True,
 ) -> RefreshItem:
     """Legacy list-based reconcile; tests that still pass ``sase.agents()`` rows."""
     if note.host and note.host != host:
@@ -248,11 +283,26 @@ def _reconcile(
         )
     agent = match_note(note, rows)
     lookup = _lookup_from_sase(agent)
-    return _reconcile_named(note, lookup, host, bob)
+    return _reconcile_named(
+        note,
+        lookup,
+        host,
+        bob,
+        sase=sase,
+        project_key=agent.project if agent is not None else None,
+        evidence_enabled=evidence_enabled,
+    )
 
 
 def _reconcile_named(
-    note: AgentNote, lookup: AgentLookup, host: str, bob: RefreshBob
+    note: AgentNote,
+    lookup: AgentLookup,
+    host: str,
+    bob: RefreshBob,
+    *,
+    sase: SaseClient | None = None,
+    project_key: str | None = None,
+    evidence_enabled: bool = True,
 ) -> RefreshItem:
     if note.host and note.host != host:
         return _item(
@@ -297,6 +347,13 @@ def _reconcile_named(
             note.run or (agent.artifacts_dir.name if agent.artifacts_dir else None),
             agent.artifacts_dir,
             status=agent.outcome,
+            project_key=(
+                project_key
+                if project_key is not None
+                else _meta_project_key(agent.artifacts_dir)
+            ),
+            sase=sase,
+            evidence_enabled=evidence_enabled,
         )
     except BobSaseError as exc:
         return _item(note, "error", exc.message, hint=exc.hint, status=agent.outcome)
@@ -411,8 +468,29 @@ def _item(
 # --------------------------------------------------------------------------- #
 
 
+def _meta_project_key(artifacts_dir: Path | None) -> str | None:
+    """The SASE project key that ran in ``artifacts_dir``, or ``None``.
+
+    The display-name project stored in the note is never a key: only the
+    ``project_file`` stem ``agent_meta.json`` records (``read_agent_meta``)
+    names the project ``sase artifact resolve`` needs.
+    """
+    if artifacts_dir is None:
+        return None
+    project_file = read_agent_meta(artifacts_dir).get("project_file")
+    if not isinstance(project_file, str) or not project_file.strip():
+        return None
+    return Path(project_file.strip()).stem or None
+
+
 def _record_end(
-    bob: RefreshBob, stem: str, run: str | None, agent: SaseAgent
+    bob: RefreshBob,
+    stem: str,
+    run: str | None,
+    agent: SaseAgent,
+    *,
+    sase: SaseClient | None = None,
+    evidence_enabled: bool = True,
 ) -> Recorded:
     """Make the post-step update for a finished run (``unknown`` without an end)."""
     return _record_end_from_dir(
@@ -421,6 +499,9 @@ def _record_end(
         run or agent.run or agent.name,
         agent.artifacts_dir,
         status=agent.status,
+        project_key=agent.project,
+        sase=sase,
+        evidence_enabled=evidence_enabled,
     )
 
 
@@ -431,9 +512,10 @@ def _record_end_from_dir(
     artifacts_dir: object,
     *,
     status: str | None,
+    project_key: str | None = None,
+    sase: SaseClient | None = None,
+    evidence_enabled: bool = True,
 ) -> Recorded:
-    from pathlib import Path
-
     directory = artifacts_dir if isinstance(artifacts_dir, Path) else None
     end = read_run_end(directory)
     key = run or stem
@@ -443,7 +525,24 @@ def _record_end_from_dir(
     else:
         update = end_update(end, status=status)
         event = update.event
-        result = bob.update(agent=stem, run=key, **update.update_kwargs())
+        plain_kwargs = update.update_kwargs()
+        prepared = prepare_evidence(
+            plain_kwargs.get("evidence"),
+            project_key=project_key,
+            resolver=sase,
+            enabled=evidence_enabled,
+        )
+        try:
+            result = bob.update(
+                agent=stem, run=key, **{**plain_kwargs, "evidence": prepared.enriched}
+            )
+        except BobSaseError as exc:
+            if not (prepared.was_enriched and is_evidence_invalid(exc)):
+                raise
+            mark_downgraded()
+            result = bob.update(
+                agent=stem, run=key, **{**plain_kwargs, "evidence": prepared.plain}
+            )
     return Recorded(
         state=result.agent.state,
         state_before=result.state_before,

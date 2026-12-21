@@ -389,8 +389,27 @@ def test_refresh_reconciles_every_waiting_note(
         "no longer running on athena; no end was recorded"
     )
     assert _option(updates["renamed"], "--state") == "review_thin"
-    # One sase read for the whole refresh.
-    assert fake_sase.argvs() == [["agent", "list", "-j", "-a"]]
+    # One sase list read for the whole refresh, plus one resolve per note
+    # whose end carries a return: the agent's project key, failing open.
+    assert [argv[:2] for argv in fake_sase.argvs()] == [
+        ["agent", "list"],
+        ["artifact", "resolve"],
+    ]
+    (resolve,) = [
+        argv for argv in fake_sase.argvs() if argv[:2] == ["artifact", "resolve"]
+    ]
+    assert resolve[resolve.index("-p") + 1] == "gh_bobs-org__bob-cli"
+    evidenced = [
+        call
+        for call in fake_bob.calls()
+        if call["argv"][:2] == ["agents", "update"] and "evidence" in call
+    ]
+    (done_call,) = [
+        call
+        for call in evidenced
+        if call["argv"][call["argv"].index("--run") + 1] == "r2"
+    ]
+    assert done_call["evidence"] == ["abc1234"]
 
 
 def test_refresh_text_output(

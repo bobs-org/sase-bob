@@ -15,12 +15,14 @@ from bob_sase import config as config_mod
 from bob_sase.config import (
     DISPATCH_KEYS,
     ENFORCEMENT_KEYS,
+    EVIDENCE_LINKS_KEYS,
     GATEWAY_KEYS,
     KNOWN_KEYS,
     MODES_KEYS,
     RESEARCH_KEYS,
     DispatchConfig,
     EnforcementConfig,
+    EvidenceLinksConfig,
     GatewayConfig,
     ModesConfig,
     ResearchConfig,
@@ -43,6 +45,7 @@ INERT_ENFORCEMENT = {"enabled": False}
 INERT_MODES = {"plan": False, "research": False}
 INERT_RESEARCH = {"linker": False}
 INERT_GATEWAY = {"gate_id": False}
+INERT_EVIDENCE_LINKS = {"enabled": True, "budget_seconds": 30}
 
 
 def test_packaged_defaults_are_clean_and_fail_closed() -> None:
@@ -72,6 +75,9 @@ def test_packaged_dispatch_defaults_are_inert() -> None:
     assert defaults.gateway == GatewayConfig()
     assert defaults.gateway.gate_id is False
     assert defaults.gateway.summary() == INERT_GATEWAY
+    assert defaults.evidence_links == EvidenceLinksConfig()
+    assert defaults.evidence_links.enabled is True
+    assert defaults.evidence_links.summary() == INERT_EVIDENCE_LINKS
 
 
 def test_default_config_declares_exactly_the_known_keys() -> None:
@@ -87,6 +93,7 @@ def test_default_config_declares_exactly_the_known_keys() -> None:
     assert tuple(raw["bob_sase"]["modes"]) == MODES_KEYS
     assert tuple(raw["bob_sase"]["research"]) == RESEARCH_KEYS
     assert tuple(raw["bob_sase"]["gateway"]) == GATEWAY_KEYS
+    assert tuple(raw["bob_sase"]["evidence_links"]) == EVIDENCE_LINKS_KEYS
 
 
 def test_packaged_config_schema_matches_the_config_contract() -> None:
@@ -107,6 +114,7 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
     assert set(properties["modes"]["properties"]) == set(MODES_KEYS)
     assert set(properties["research"]["properties"]) == set(RESEARCH_KEYS)
     assert set(properties["gateway"]["properties"]) == set(GATEWAY_KEYS)
+    assert set(properties["evidence_links"]["properties"]) == set(EVIDENCE_LINKS_KEYS)
     allow_description = properties["allow_public"]["description"].casefold()
     assert "public" in allow_description
     assert properties["allow_public"]["type"] == "boolean"
@@ -128,6 +136,7 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
             "modes": {"plan": True, "research": False},
             "research": {"linker": True},
             "gateway": {"gate_id": True},
+            "evidence_links": {"enabled": False, "budget_seconds": 5},
         }
     )
     # Retired lists still validate when well-formed (back-compat).
@@ -154,6 +163,9 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
         (("dispatch", "max_failed_launches"), 0),
         (("gateway",), True),
         (("gateway", "gate_id"), "yes"),
+        (("evidence_links",), True),
+        (("evidence_links", "enabled"), "yes"),
+        (("evidence_links", "budget_seconds"), -1),
     ],
 )
 def test_config_schema_rejects_invalid_plugin_values(
@@ -172,6 +184,7 @@ def test_config_schema_rejects_invalid_plugin_values(
         "modes": dict(INERT_MODES),
         "research": dict(INERT_RESEARCH),
         "gateway": dict(INERT_GATEWAY),
+        "evidence_links": dict(INERT_EVIDENCE_LINKS),
     }
     target = config
     for key in path[:-1]:
@@ -207,6 +220,7 @@ def test_custom_values() -> None:
         "modes": INERT_MODES,
         "research": INERT_RESEARCH,
         "gateway": INERT_GATEWAY,
+        "evidence_links": INERT_EVIDENCE_LINKS,
         "issues": [],
     }
 
@@ -340,6 +354,36 @@ def test_custom_gateway_values() -> None:
     assert flat.gateway == GatewayConfig()
     assert flat.issues == (
         "bob_sase.gateway: expected a mapping, got bool; using the defaults",
+    )
+
+
+def test_custom_evidence_links_values() -> None:
+    config = parse_config(
+        {"evidence_links": {"enabled": False, "budget_seconds": 5}}, source="test"
+    )
+    assert config.issues == ()
+    assert config.evidence_links == EvidenceLinksConfig(enabled=False, budget_seconds=5)
+    assert config.summary()["evidence_links"] == {
+        "enabled": False,
+        "budget_seconds": 5,
+    }
+    bad = parse_config({"evidence_links": {"enabled": "yes"}}, source="test")
+    assert bad.evidence_links.enabled is True
+    assert bad.issues[0].startswith(
+        "bob_sase.evidence_links.enabled: expected true or false"
+    )
+    bad_budget = parse_config({"evidence_links": {"budget_seconds": -1}}, source="test")
+    assert bad_budget.evidence_links.budget_seconds == 30
+    assert bad_budget.issues[0].startswith(
+        "bob_sase.evidence_links.budget_seconds: expected a whole number"
+    )
+    typo = parse_config({"evidence_links": {"enabeld": True}}, source="test")
+    assert typo.evidence_links.enabled is True
+    assert "bob_sase.evidence_links.enabeld" in typo.issues[0]
+    flat = parse_config({"evidence_links": True}, source="test")
+    assert flat.evidence_links == EvidenceLinksConfig()
+    assert flat.issues == (
+        "bob_sase.evidence_links: expected a mapping, got bool; using the defaults",
     )
 
 

@@ -65,12 +65,14 @@ steps:
       import json
       try:
           from bob_sase.macro_steps import record_step
+          from bob_sase.sase_client import SaseClient
           record_step(
               stem={{ bind.stem | tojson }},
               run={{ bind.run | tojson }},
               locator={{ bind.locator | tojson }},
               response={{ _response[-8000:] | tojson }},
               origin={{ bind.origin | tojson }},
+              sase=SaseClient(),
           )
       except Exception as exc:
           print(json.dumps({"recorded": False, "state": "",

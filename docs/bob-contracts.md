@@ -270,8 +270,39 @@ bob agents bind --task <path#^id> --agent <bead> --run <request-id> \
 
 The macro passes `--agent`, `--run`, `--state`, and, when the return block has them,
 `--outcome`, `--summary`, `--verify`, `--evidence-json @file` (a list of strings or
-`{"no_evidence": "<reason>"}`), and `--event`. bob allows a terminal state to move to
-another terminal state, and refuses a move back to an active one (`state_regression`).
+evidence objects, or `{"no_evidence": "<reason>"}`), and `--event`. bob allows a
+terminal state to move to another terminal state, and refuses a move back to an
+active one (`state_regression`).
+
+### Evidence links
+
+Before every evidence write (dispatch harvest, the `#bob` macro post-step, and
+`sase bob bind` / `refresh`), sase-bob asks the host's `sase artifact resolve`
+to verify each string against the run's own project key and sends the verified
+items as objects:
+
+```json
+{"text": "<agent text>", "link": {"url": "…", "status": "linked", "target": "document", "project": "demo"}}
+```
+
+Only a host-resolved URL that passes bob's policy becomes a link; the agent's
+text stays first and inert, and bob alone chooses the rendered label:
+
+| Resolver status | Sent as | bob renders |
+| --- | --- | --- |
+| `linked` | object | `· [open ↗](<url>)` |
+| `linked_other` | object | `· [open in <project> ↗](<url>)` |
+| `unverified` | object | `· [current ↗](<url>)` (document) or `· [unverified ↗](<url>)` (commit) |
+| `missing` | object (no URL) | `` · `not found` `` |
+| anything else (`local_only`, `text`, …) | plain string | the text |
+
+`{"no_evidence": "<reason>"}` payloads pass through untouched. Every failure
+fails open to today's plain strings: any resolver error, timeout (10 s per
+write, 30 s total per harvest pass), unknown project, old sase, or an old bob.
+When bob refuses the objects (`evidence_invalid`), the write is retried once
+with plain strings and the rest of the process stays plain. Run state never
+changes because of a link status. `bob_sase.evidence_links.enabled: false`
+keeps every evidence write plain strings.
 
 ### Dispatch updates
 
@@ -300,8 +331,10 @@ bob agents update --agent <bead> --run <request-id> --state <state> \
   (`completed` / `failed` / `unknown`), `--host-commits`, and `--host-artifacts`
   (comma-separated non-dot names from the artifacts dir). The launch gate omits them.
   For an enforced generation with a recorded bead return, harvest also passes
-  `--outcome`, `--summary`, `--verify`, and `--evidence-json @file` (a list of
-  strings or `{"no_evidence": "<reason>"}`), the same flags the `#bob` macro uses.
+  `--outcome`, `--summary`, `--verify`, and `--evidence-json @file` (strings or
+  [evidence objects](#evidence-links), or `{"no_evidence": "<reason>"}`), the same
+  flags the `#bob` macro uses. Resolution runs before the update, in the run's
+  own project key, and inside the harvest pass's resolver budget.
 
 The launch gate also probes the writer pin with a no-op `bob agents anchor` replay of
 the claimed line, passing the line's current `intent_digest`, `note_revision`, and

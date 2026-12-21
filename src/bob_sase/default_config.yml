@@ -57,6 +57,16 @@ bob_sase:
   # matches epic 4 byte for byte: harvest never passes `--gate-id`.
   gateway:
     gate_id: false
+  # Host-resolved evidence links in agent notes. On: every evidence write
+  # asks `sase artifact resolve` for pinned GitHub links and sends
+  # `{text, link}` objects to bob, failing open to today's plain strings on
+  # any resolver error, timeout, or old bob. `sase bob evidence relink`
+  # repairs notes written while the budget ran out.
+  evidence_links:
+    # Master kill switch: false keeps every evidence write plain strings.
+    enabled: true
+    # Total resolver seconds per harvest pass; notes past it stay plain.
+    budget_seconds: 30
 
 # The `#agent` dispatch tick, an axe routine for athena only. Its job ships
 # disabled: enabling it (and bob_sase.dispatch.enabled) is a rollout step.
