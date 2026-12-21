@@ -232,6 +232,12 @@ def test_each_refusal(changes: dict[str, Any], code: str) -> None:
     assert _classify(_request(**changes)) == [code]
 
 
+def test_mixed_tag_order_mode_from_bob_is_a_retired_refusal_signal() -> None:
+    """Bob reports a retired tag as mode even when #agent comes first."""
+    assert _classify(_request(mode="agent_plan")) == ["retired_agent_tag"]
+    assert _classify(_request(mode="agent_research")) == ["retired_agent_tag"]
+
+
 def test_retired_tag_refuses_before_mode_override_and_recipe_analysis() -> None:
     text = "#plan\n"
     analyzer = FakeSaseBlockAnalyzer(
