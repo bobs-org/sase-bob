@@ -294,6 +294,52 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
         help="drain this bridge's grants and switch back to launch gates",
     )
     handoff.set_defaults(handoff_action="check")
+    evidence = commands.add_parser(
+        "evidence",
+        help="Backfill and repair host-resolved evidence links",
+        description=(
+            "Re-resolve stored evidence links in agent notes and rewrite "
+            "only the renderer-owned link suffixes. Takes one subcommand: "
+            "`relink`."
+        ),
+    )
+    evidence_commands = evidence.add_subparsers(
+        dest="evidence_command", metavar="<command>"
+    )
+    relink = evidence_commands.add_parser(
+        "relink",
+        help="Re-resolve stored evidence and rewrite only link suffixes",
+        description=(
+            "Backfill and repair host-resolved evidence links: re-resolve "
+            "each target note's stored evidence strings through "
+            "`sase artifact resolve` in the note's own project key, and "
+            "rewrite only the renderer-owned link suffixes through "
+            "`bob agents relink` with expect guards. Agent text, state, "
+            "timeline, and evidence count never change. Idempotent: a second "
+            "run reports no changes. With --dry-run, print the per-note "
+            "diff and write nothing."
+        ),
+    )
+    target = relink.add_mutually_exclusive_group(required=True)
+    target.add_argument(
+        "-a",
+        "--agent",
+        metavar="STEM",
+        help="relink one agent note (the agent name)",
+    )
+    target.add_argument(
+        "-A",
+        "--all",
+        action="store_true",
+        help="relink every agent note, dispatch and manual binds alike",
+    )
+    relink.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="print the per-note diff and write nothing",
+    )
+    _add_format(relink)
     return parser
 
 
@@ -326,6 +372,11 @@ def main(argv: Sequence[str] | None = None, prog: str = "sase bob") -> int:
     if command in ("bind", "claim", "mirror", "refresh", "scan"):
         return _run_bridge(parser, args, command, fmt, load_config())
 
+    if command == "evidence":
+        if args.evidence_command is None:
+            parser.error("evidence needs a subcommand: relink")
+        return _run_evidence_relink(args, fmt, load_config())
+
     from bob_sase.health import collect
 
     report = collect(load_config(), deep=command == "doctor")
@@ -340,6 +391,23 @@ def main(argv: Sequence[str] | None = None, prog: str = "sase bob") -> int:
     if command == "doctor" and report.worst == "error":
         return 1
     return 0
+
+
+def _run_evidence_relink(
+    args: argparse.Namespace, fmt: str, config: BobSaseConfig
+) -> int:
+    from bob_sase import commands
+
+    return commands.run_evidence_relink(
+        args.agent,
+        all_notes=args.all,
+        dry_run=args.dry_run,
+        fmt=fmt,
+        config=config,
+        out=sys.stdout,
+        err=sys.stderr,
+        env=None,
+    )
 
 
 def _run_dispatch(args: argparse.Namespace, fmt: str, config: BobSaseConfig) -> int:

@@ -29,25 +29,27 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from bob_sase.errors import BobCommandError
 from bob_sase.models import (
     AgentList,
+    AgentNote,
     AgentRequest,
     AnchorResult,
     BindResult,
     ImagePosition,
     RefuseResult,
+    RelinkResult,
     RequestAttachment,
     RequestImage,
     RequestsReport,
     UpdateResult,
 )
 
-WRITE_VERBS = frozenset({"anchor", "refuse", "claim", "update"})
+WRITE_VERBS = frozenset({"anchor", "refuse", "claim", "update", "relink"})
 #: The agents folder and year every fake agent link lives under.
 AGENTS_DIR = "agents/2026"
 _IMAGE_BYTES = base64.b64decode(
@@ -201,6 +203,10 @@ class FakeVault:
         self.image_export = True
         #: Claimed agent notes by agent (bead) name: request, bead, and task.
         self.claims: dict[str, dict[str, Any]] = {}
+        #: Standalone agent notes for relink tests, by stem: full note rows
+        #: with ``evidence_items`` (list of strings) and ``evidence_links``
+        #: (index -> ``{status, url, label, project}``).
+        self.agent_notes: dict[str, dict[str, Any]] = {}
         #: When True, a dispatch update reports a closed task lane (trip).
         self.closed_lane = False
         #: Extra ``bob agents list`` rows (bind-refresh tests set origin).
@@ -353,9 +359,140 @@ class FakeVault:
             self.record(note, tasks[line - 1]), schema_version=2
         )
 
+    def add_agent_note(
+        self,
+        stem: str,
+        *,
+        state: str = "done",
+        origin: str = "dispatch",
+        run: str | None = None,
+        agent: str | None = None,
+        task: str | None = None,
+        project: str | None = None,
+        evidence_items: Sequence[str] = (),
+        evidence_links: Sequence[dict[str, Any]] = (),
+    ) -> dict[str, Any]:
+        """Plant a standalone agent note with stored evidence for relink."""
+        row: dict[str, Any] = {
+            "stem": stem,
+            "state": state,
+            "origin": origin,
+            "run": run if run is not None else f"{stem}-run",
+            "agent": agent if agent is not None else stem,
+            "task": task,
+            "project": project,
+            "evidence_items": list(evidence_items),
+            "evidence_links": {
+                int(link["index"]): dict(link) for link in evidence_links
+            },
+        }
+        self.agent_notes[stem] = row
+        return row
+
+    def show_agent(self, stem: str) -> AgentNote:
+        """``bob agents show --agent <stem>``: one note's facts and evidence."""
+        self.calls.append(("show", stem))
+        row = self.agent_notes.get(stem)
+        if row is None:
+            raise self._error("show", "agent_note_missing", f"no agent note {stem}")
+        return AgentNote.from_json(
+            {
+                "stem": row["stem"],
+                "state": row["state"],
+                "origin": row.get("origin"),
+                "run": row.get("run"),
+                "agent": row.get("agent"),
+                "task": row.get("task"),
+                "project": row.get("project"),
+                "evidence_items": list(row.get("evidence_items", [])),
+                "evidence_links": [
+                    {
+                        "index": index,
+                        "status": link.get("status"),
+                        "url": link.get("url"),
+                        "label": link.get("label"),
+                        "project": link.get("project"),
+                    }
+                    for index, link in sorted(row.get("evidence_links", {}).items())
+                ],
+            },
+            "agent_note",
+        )
+
+    def relink(
+        self, *, agent: str, entries: Sequence[Mapping[str, Any]]
+    ) -> RelinkResult:
+        """``bob agents relink``: rewrite only one note's evidence links.
+
+        Every entry carries the exact stored ``expect`` text; stale,
+        out-of-range, or repeated indexes are skipped, like bob-cli. A replay
+        with the same links is a byte-identical no-op.
+        """
+        entries = list(entries)
+        self.calls.append(("relink", agent, str(len(entries))))
+        row = self.agent_notes.get(agent)
+        if row is None:
+            raise self._error("relink", "agent_note_missing", f"no agent note {agent}")
+        items: list[str] = list(row.get("evidence_items", []))
+        before = {index: dict(link) for index, link in row["evidence_links"].items()}
+        skipped: list[int] = []
+        seen: set[int] = set()
+        for entry in entries:
+            mapping = entry if isinstance(entry, Mapping) else {}
+            index = mapping.get("index")
+            expect = mapping.get("expect")
+            if (
+                isinstance(index, bool)
+                or not isinstance(index, int)
+                or index in seen
+                or not isinstance(expect, str)
+                or index < 0
+                or index >= len(items)
+                or items[index] != expect
+            ):
+                if isinstance(index, int) and not isinstance(index, bool):
+                    skipped.append(index)
+                continue
+            seen.add(index)
+            link = mapping.get("link")
+            if link is None:
+                row["evidence_links"].pop(index, None)
+            elif isinstance(link, Mapping):
+                row["evidence_links"][index] = {
+                    "index": index,
+                    "status": link.get("status"),
+                    "url": link.get("url"),
+                    "label": link.get("label"),
+                    "project": link.get("project"),
+                }
+            else:
+                skipped.append(index)
+        changed = row["evidence_links"] != before
+        return RelinkResult.from_json(
+            {
+                "changed": changed,
+                "skipped": skipped,
+                "warnings": [],
+                "path": f"agents/2026/{agent}.md",
+            },
+            1,
+        )
+
     def list_agents(self) -> AgentList:
         self.calls.append(("list",))
         agents = list(self.listed)
+        for stem, row in self.agent_notes.items():
+            agents.append(
+                {
+                    "stem": stem,
+                    "state": row.get("state", "done"),
+                    "origin": row.get("origin"),
+                    "run": row.get("run"),
+                    "agent": row.get("agent"),
+                    "task": row.get("task"),
+                    "project": row.get("project"),
+                }
+            )
         agents.extend(
             {"stem": f"note-{i}", "state": state}
             for i, state in enumerate(self.agent_states)

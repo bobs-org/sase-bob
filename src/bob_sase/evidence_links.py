@@ -174,10 +174,15 @@ def _is_no_evidence(payload: object) -> bool:
     return isinstance(payload, Mapping) and isinstance(payload.get("no_evidence"), str)
 
 
-def _enrich_items(
+def links_for_answer(
     items: Sequence[str], answer: Mapping[str, Any]
-) -> list[str | dict[str, object]]:
-    """Map one resolver answer onto the input strings, failing open per item."""
+) -> list[dict[str, object] | None]:
+    """The bob ``link`` object wanted for each input string, or ``None``.
+
+    ``None`` keeps (or clears back to) the agent's plain text. This is the
+    same per-item mapping :func:`prepare_evidence` sends on writes; relink
+    reuses it to diff the stored ``evidence_links[]`` without touching text.
+    """
     by_index: dict[int, Mapping[str, Any]] = {}
     raw_items = answer.get("items")
     if isinstance(raw_items, list):
@@ -188,10 +193,15 @@ def _enrich_items(
             if isinstance(index, bool) or not isinstance(index, int):
                 continue
             by_index.setdefault(index, entry)
+    return [_link_for(by_index.get(position)) for position in range(len(items))]
+
+
+def _enrich_items(
+    items: Sequence[str], answer: Mapping[str, Any]
+) -> list[str | dict[str, object]]:
+    """Map one resolver answer onto the input strings, failing open per item."""
     enriched: list[str | dict[str, object]] = []
-    for position, text in enumerate(items):
-        entry = by_index.get(position)
-        link = _link_for(entry)
+    for text, link in zip(items, links_for_answer(items, answer), strict=True):
         if link is None:
             enriched.append(text)
         else:
@@ -232,6 +242,7 @@ __all__ = [
     "PreparedEvidence",
     "downgraded",
     "is_evidence_invalid",
+    "links_for_answer",
     "mark_downgraded",
     "prepare_evidence",
     "reset_downgraded",

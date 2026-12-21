@@ -39,6 +39,7 @@ from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobAgentsUnavailableError, BobCommandError, BobSaseError
 from bob_sase.harvest import DispatchStatus, pause_dispatch, resume_dispatch
 from bob_sase.models import AgentRequest
+from bob_sase.relink import RelinkReport, relink_notes
 from bob_sase.sase_api import Admission
 from bob_sase.sase_client import SaseClient
 from bob_sase.scan import (
@@ -363,6 +364,122 @@ def _print_refresh(report: RefreshReport, out: TextIO) -> None:
     if report.count("error"):
         counts.append(f"{report.count('error')} failed")
     out.write("\n" + " · ".join(counts) + "\n")
+
+
+# --------------------------------------------------------------------------- #
+# evidence relink
+# --------------------------------------------------------------------------- #
+
+
+def run_evidence_relink(
+    agent: str | None,
+    *,
+    all_notes: bool,
+    dry_run: bool,
+    fmt: str,
+    config: BobSaseConfig,
+    out: TextIO,
+    err: TextIO,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Re-resolve stored evidence and rewrite only link suffixes.
+
+    ``agent`` relinks one note; ``all_notes`` relinks every note ``list``
+    returns. With ``dry_run``, print the per-note diff and write nothing.
+    """
+    if not config.evidence_links.enabled:
+        return _fail(
+            "evidence relink",
+            BobSaseError(
+                "host-resolved evidence links are disabled",
+                hint="set bob_sase.evidence_links.enabled: true in your sase.yml",
+            ),
+            fmt,
+            out,
+            err,
+        )
+    bob = BobClient(config.bob_bin, env=env)
+    sase = SaseClient(env=env)
+    if bob.agents_relink_help() is None:
+        return _fail(
+            "evidence relink",
+            BobSaseError(
+                "this bob has no `bob agents relink` verb",
+                hint="wait for the daily bob-cli train past note-links, "
+                "or build bob from the bob-cli checkout's main",
+            ),
+            fmt,
+            out,
+            err,
+        )
+    try:
+        report = relink_notes(
+            bob=bob,
+            sase=sase,
+            env=env,
+            stems=None if all_notes else [agent or ""],
+            dry_run=dry_run,
+        )
+    except BobSaseError as exc:
+        return _fail("evidence relink", exc, fmt, out, err)
+    if fmt == "json":
+        _dump(_relink_json(report, dry_run), out)
+    else:
+        _print_relink(report, out)
+    return 0
+
+
+def _relink_json(report: RelinkReport, dry_run: bool) -> dict[str, Any]:
+    return {
+        "schema_version": COMMANDS_SCHEMA_VERSION,
+        "command": "evidence relink",
+        "ok": True,
+        "dry_run": dry_run,
+        "notes": [
+            {
+                "stem": item.stem,
+                "status": item.status,
+                "reason": item.reason,
+                "changed_indexes": list(item.changed_indexes),
+                "skipped": list(item.skipped),
+                "warnings": list(item.warnings),
+            }
+            for item in report.notes
+        ],
+    }
+
+
+_RELINK_GLYPHS: Final = {"changed": "✓", "unchanged": "=", "skipped": "·"}
+
+
+def _print_relink(report: RelinkReport, out: TextIO) -> None:
+    if report.dry_run:
+        out.write("Relink dry run: resolving stored evidence, writing nothing.\n")
+    if not report.notes:
+        out.write("No agent notes to relink.\n")
+        return
+    width = max((len(item.stem) for item in report.notes), default=0)
+    for item in report.notes:
+        glyph = _RELINK_GLYPHS[item.status]
+        if item.status == "changed":
+            indexes = ", ".join(str(index) for index in item.changed_indexes)
+            detail = (
+                f"relinked items {indexes}"
+                if not report.dry_run
+                else f"would relink items {indexes}"
+            )
+        elif item.status == "unchanged":
+            detail = "already up to date"
+        else:
+            detail = f"skipped: {item.reason}"
+        out.write(f"{glyph} {item.stem.ljust(width)}  {detail}\n")
+        for skipped in item.skipped:
+            out.write(f"  {' ' * width}  bob skipped item {skipped}\n")
+        for warning in item.warnings:
+            out.write(f"  {' ' * width}  bob warning: {warning}\n")
+    changed = sum(1 for item in report.notes if item.status == "changed")
+    skipped = sum(1 for item in report.notes if item.status == "skipped")
+    out.write(f"\n{changed} relinked · {skipped} skipped\n")
 
 
 # --------------------------------------------------------------------------- #

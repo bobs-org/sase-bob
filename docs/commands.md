@@ -1,4 +1,4 @@
-# `sase bob bind`, `claim`, `refresh`, `preview`, `area-check`, `scan`, and `dispatch`
+# `sase bob bind`, `claim`, `refresh`, `preview`, `area-check`, `scan`, `dispatch`, and `evidence`
 
 Commands that work alongside the [`#bob` macro](macro.md) and the
 [`#agent` dispatch loop](dispatch.md):
@@ -201,6 +201,32 @@ evidence write plain.
 (`stem`, `agent`, `run`, `host`, `state_before`, `state`, `action`, `reason`, `hint`,
 `sase_status`), and `unmatched` (named agents with no note). Exits 1 when any update
 failed.
+
+## `sase bob evidence relink (-a STEM | -A) [-n] [-f json]`
+
+Backfills and repairs host-resolved [evidence links](bob-contracts.md#evidence-links):
+re-resolves each target note's stored evidence strings through `sase artifact resolve`
+in the note's own project key, and rewrites only the renderer-owned link suffixes
+through `bob agents relink` with expect guards. Agent text, state, timeline, and
+evidence count never change. Idempotent: a second run reports no changes.
+
+```bash
+sase bob evidence relink -A -n    # dry run first: print the per-note diff
+sase bob evidence relink -A       # backfill every agent note
+sase bob evidence relink -a bob-cli-k3
+```
+
+The project key comes from the ledger request for the note's run (dispatch notes),
+else from the `agent_meta.json` `project_file` of the agent's artifacts directory
+(manual binds). The note's display-name project is never a key. A note with no key,
+no evidence, or an unusable resolver answer is skipped with its reason (`no_project_key`,
+`no_evidence`, `resolve_failed`); a failed resolve never clears a stored suffix.
+Requires a bob that ships `bob agents relink` (post note-links daily train), and
+refuses while `bob_sase.evidence_links.enabled: false`.
+
+**JSON:** `command`, `ok`, `dry_run`, and `notes[]` (`stem`, `status`
+(`changed`/`unchanged`/`skipped`), `reason`, `changed_indexes`, `skipped` (bob's
+stale-expect indexes), `warnings`).
 
 ## `sase bob dispatch [status|pause|resume] [-f json]`
 

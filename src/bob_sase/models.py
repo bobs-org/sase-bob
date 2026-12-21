@@ -1063,6 +1063,58 @@ class ChangeRequest:
 
 
 @dataclass(frozen=True)
+class EvidenceLink:
+    """One renderer-owned evidence suffix (``evidence_links[]``)."""
+
+    index: int
+    status: str
+    url: str | None = None
+    label: str | None = None
+    project: str | None = None
+
+    @classmethod
+    def from_json(cls, value: object, context: str) -> EvidenceLink | None:
+        """Parse one entry, or ``None`` when it is not a well-formed link.
+
+        Malformed entries are skipped (not errors): a newer bob may widen
+        the shape, and one odd suffix must not hide the whole note.
+        """
+        if not isinstance(value, Mapping):
+            return None
+        index = value.get("index")
+        status = value.get("status")
+        if (
+            isinstance(index, bool)
+            or not isinstance(index, int)
+            or not isinstance(status, str)
+            or not status
+        ):
+            return None
+        url = value.get("url")
+        label = value.get("label")
+        project = value.get("project")
+        return cls(
+            index=index,
+            status=status,
+            url=url if isinstance(url, str) and url else None,
+            label=label if isinstance(label, str) and label else None,
+            project=project if isinstance(project, str) and project else None,
+        )
+
+
+def _evidence_links(data: Json, context: str) -> tuple[EvidenceLink, ...]:
+    """Parse ``evidence_links[]``, skipping malformed entries."""
+    links: list[EvidenceLink] = []
+    for position, item in enumerate(_list(data, "evidence_links", context)):
+        link = EvidenceLink.from_json(
+            item, f"{_where(context, 'evidence_links')}[{position}]"
+        )
+        if link is not None:
+            links.append(link)
+    return tuple(links)
+
+
+@dataclass(frozen=True)
 class AgentNote:
     """The facts of one ``agents/<YYYY>/<stem>.md`` agent note."""
 
@@ -1086,6 +1138,7 @@ class AgentNote:
     evidence: int | None
     terminal: bool | None = None
     evidence_items: tuple[str, ...] = ()
+    evidence_links: tuple[EvidenceLink, ...] = ()
     no_evidence: str | None = None
     raw: Json = field(default_factory=dict, repr=False, compare=False)
     #: A dispatch claim's request ID and bead (``origin: dispatch`` only).
@@ -1150,6 +1203,7 @@ class AgentNote:
                 else _opt_bool(data, "terminal", context, False)
             ),
             evidence_items=_str_list(data, "evidence_items", context),
+            evidence_links=_evidence_links(data, context),
             no_evidence=_opt_str(data, "no_evidence", context),
             raw=data,
             request=_opt_str(data, "request", context),
@@ -1219,6 +1273,39 @@ class UpdateResult:
             stale_run=_opt_bool(data, "stale_run", "", False),
             events_added=_opt_int(data, "events_added", "") or 0,
             agent=AgentNote.from_json(data.get("agent_note"), "agent_note"),
+            raw=data,
+        )
+
+
+def _int_list(data: Json, key: str, context: str) -> tuple[int, ...]:
+    """Parse a list of whole numbers, skipping anything else."""
+    skipped: list[int] = []
+    for item in _list(data, key, context):
+        if isinstance(item, bool) or not isinstance(item, int):
+            continue
+        skipped.append(item)
+    return tuple(skipped)
+
+
+@dataclass(frozen=True)
+class RelinkResult:
+    """``bob agents relink -f json``: what the links-only rewrite did."""
+
+    schema_version: int
+    changed: bool
+    skipped: tuple[int, ...] = ()
+    warnings: tuple[str, ...] = ()
+    path: str | None = None
+    raw: Json = field(default_factory=dict, repr=False, compare=False)
+
+    @classmethod
+    def from_json(cls, data: Json, schema_version: int) -> RelinkResult:
+        return cls(
+            schema_version=schema_version,
+            changed=_opt_bool(data, "changed", "", False),
+            skipped=_int_list(data, "skipped", ""),
+            warnings=_str_list(data, "warnings", ""),
+            path=_opt_str(data, "path", ""),
             raw=data,
         )
 
@@ -1379,12 +1466,14 @@ __all__ = [
     "AgentRequest",
     "AnchorResult",
     "BindResult",
+    "EvidenceLink",
     "ImagePosition",
     "InlinePart",
     "LinkTarget",
     "ParentChainEntry",
     "RefuseResult",
     "RelationTarget",
+    "RelinkResult",
     "RequestAttachment",
     "RequestFlags",
     "RequestImage",

@@ -39,6 +39,7 @@ from bob_sase.models import (
     AnchorResult,
     BindResult,
     RefuseResult,
+    RelinkResult,
     RequestAttachment,
     RequestImage,
     RequestsReport,
@@ -107,12 +108,25 @@ DISPATCH_CONTRACTS: Final[Mapping[str, Contract]] = {
     )
 }
 
+#: The links-only rewrite contract. Kept apart from :data:`CONTRACTS` for the
+#: same reason: ``status`` and ``doctor`` must stay green on a bob from before
+#: the daily train that ships ``agents relink``; only
+#: ``sase bob evidence relink`` probes for it.
+RELINK_CONTRACTS: Final[Mapping[str, Contract]] = {
+    contract.verb: contract
+    for contract in (Contract("agents relink", (1,), writes=True),)
+}
+
 #: The ``--origin`` every dispatch write passes (bob checks its writer pin).
 DISPATCH_ORIGIN: Final = "dispatch"
 #: The agent-note state a dispatch claim writes (``bind --state``).
 CLAIMED_STATE: Final = "claimed"
 
-_ALL_CONTRACTS: Final[Mapping[str, Contract]] = {**CONTRACTS, **DISPATCH_CONTRACTS}
+_ALL_CONTRACTS: Final[Mapping[str, Contract]] = {
+    **CONTRACTS,
+    **DISPATCH_CONTRACTS,
+    **RELINK_CONTRACTS,
+}
 
 _HELP_COMMANDS_HEADER = re.compile(r"^(?:sub)?commands:\s*$", re.IGNORECASE)
 _HELP_COMMAND = re.compile(r"^\s+([A-Za-z][\w-]*)")
@@ -247,6 +261,16 @@ class BobClient:
         """``bob agents requests --help``; ``None`` when the verb is missing."""
         try:
             proc = self._run(("agents", "requests", "--help"))
+        except BobSaseError:
+            return None
+        if proc.returncode == 0:
+            return proc.stdout
+        return None
+
+    def agents_relink_help(self) -> str | None:
+        """``bob agents relink --help``; ``None`` when the verb is missing."""
+        try:
+            proc = self._run(("agents", "relink", "--help"))
         except BobSaseError:
             return None
         if proc.returncode == 0:
@@ -502,6 +526,31 @@ class BobClient:
             data, version = self._run_json("agents update", args)
         return UpdateResult.from_json(data, version)
 
+    def relink(
+        self, *, agent: str, entries: Sequence[Mapping[str, Any]]
+    ) -> RelinkResult:
+        """``bob agents relink``: rewrite only one note's evidence links.
+
+        Each entry carries ``index``, the exact stored ``expect`` text, and
+        the wanted ``link`` (or ``null`` to clear the suffix). bob skips
+        stale or out-of-range entries and reports them in ``skipped``; a
+        replay is a byte-identical no-op. Entries travel over stdin (``-L -``)
+        so no links file lands in the vault or tmp.
+        """
+        payload = json.dumps(
+            [
+                {
+                    "index": entry["index"],
+                    "expect": entry["expect"],
+                    "link": entry.get("link"),
+                }
+                for entry in entries
+            ]
+        )
+        args = ["--agent", agent, "-L", "-"]
+        data, version = self._run_json_stdin("agents relink", args, payload)
+        return RelinkResult.from_json(data, version)
+
     # ------------------------------------------------------------------ #
     # Dispatch writes (``--origin dispatch``; bob checks agents.writer)
     # ------------------------------------------------------------------ #
@@ -646,6 +695,47 @@ class BobClient:
         contract = _ALL_CONTRACTS[verb]
         args = (*contract.args, *extra, "-f", "json")
         proc = self._run(args)
+        if proc.returncode != 0:
+            raise self._command_error(args, proc, _try_json(proc.stdout))
+        if not proc.stdout.strip():
+            raise BobContractError(
+                f"`bob {verb} -f json` printed no JSON object",
+                hint="run it by hand; bob may be too old for this contract",
+            )
+        data = require_mapping(_parse_json(proc.stdout), f"`bob {verb} -f json`")
+        if data.get("ok") is False:
+            raise self._command_error(args, proc, data)
+        return data, check_schema_version(contract, data)
+
+    def _run_json_stdin(
+        self, verb: str, extra: Sequence[str], payload: str
+    ) -> tuple[Mapping[str, Any], int]:
+        """Like :meth:`_run_json`, but the JSON ``payload`` rides on stdin."""
+        contract = _ALL_CONTRACTS[verb]
+        args = (*contract.args, *extra, "-f", "json")
+        argv = [self.executable(), *args]
+        try:
+            proc = subprocess.run(
+                argv,
+                input=payload,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+                env=self.env,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise BobNotFoundError(
+                f"could not run `{argv[0]}`: {exc}",
+                hint="check bob_sase.bob_bin in your sase.yml",
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise BobCommandError(
+                f"`bob {' '.join(args)}` timed out after {self.timeout:g}s",
+                argv=list(args),
+                returncode=None,
+                hint="rerun it by hand to see where bob stalls",
+            ) from exc
         if proc.returncode != 0:
             raise self._command_error(args, proc, _try_json(proc.stdout))
         if not proc.stdout.strip():
@@ -864,6 +954,7 @@ __all__ = [
     "CONTRACTS",
     "DISPATCH_CONTRACTS",
     "DISPATCH_ORIGIN",
+    "RELINK_CONTRACTS",
     "BobClient",
     "BobVersion",
     "Contract",

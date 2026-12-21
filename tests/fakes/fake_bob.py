@@ -102,6 +102,12 @@ if "--evidence-json" in argv:
     if ref.startswith("@"):
         with open(ref[1:], encoding="utf-8") as handle:
             entry["evidence"] = json.load(handle)
+if "-L" in argv and argv[argv.index("-L") + 1 : argv.index("-L") + 2] == ["-"]:
+    raw = sys.stdin.read()
+    try:
+        entry["links_stdin"] = json.loads(raw)
+    except (ValueError, TypeError):
+        entry["links_stdin"] = raw
 with open({log_path!r}, "a", encoding="utf-8") as log:
     log.write(json.dumps(entry) + "\n")
 
@@ -335,6 +341,13 @@ class FakeBob(FakeCli):
         self.respond(["agents", "bind"], fixture="agents_bind.json")
         self.respond(["agents", "update"], fixture="agents_update.json")
         return self
+
+    def with_relink(self) -> FakeBob:
+        """A bob new enough to ship ``bob agents relink`` (post note-links)."""
+        return self.respond(
+            ["agents", "relink", "--help"],
+            stdout="Rewrite only the evidence links in one agent note\n",
+        )
 
     def requests_v1(self) -> FakeBob:
         """Answer ``agents requests`` at the retired ``schema_version: 1`` wire."""
