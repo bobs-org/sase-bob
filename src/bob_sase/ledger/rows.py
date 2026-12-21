@@ -277,6 +277,8 @@ class Request:
     research_linker: bool = False
     #: Content-bound task-mirror digest recorded at draft/redo (schema v11).
     mirror_digest: str | None = None
+    #: This request can only launch through its recovered individual gate (v12).
+    gate_only: bool = False
 
     @property
     def is_terminal(self) -> bool:
@@ -286,6 +288,11 @@ class Request:
     def grant_backed(self) -> bool:
         """This generation recorded a grant intent or journal grant fact."""
         return self.grant_state is not None
+
+    @property
+    def requires_individual_gate(self) -> bool:
+        """Whether launch authority requires a one-request human gate."""
+        return self.requires_cmdsub_gate or self.gate_only
 
     @property
     def has_note(self) -> bool:
@@ -376,6 +383,7 @@ class Request:
             bead_size=_maybe_column(row, "bead_size"),
             research_linker=bool(_maybe_column_int(row, "research_linker", 0)),
             mirror_digest=_maybe_column(row, "mirror_digest"),
+            gate_only=bool(_maybe_column_int(row, "gate_only", 0)),
         )
 
 

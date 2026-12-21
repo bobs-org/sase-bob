@@ -19,7 +19,7 @@ from bob_sase.draft import run_claim, run_draft
 from bob_sase.enforcement import EnforcementSupport, PlanSupport
 from bob_sase.gateway import GatewaySupport
 from bob_sase.harvest import UNPROVEN, run_harvest
-from bob_sase.intake import CHANGED, run_intake
+from bob_sase.intake import run_intake
 from bob_sase.launch_gate import (
     APPROVED_REFUSED_DETAIL,
     GRANT_INTENT,
@@ -679,10 +679,207 @@ def test_generation_drift_withdraws_the_waiting_grant(h: Harness) -> None:
     h.harvest()
     held = h.request()
     assert held.state is S.HELD
-    assert held.reason == CHANGED
+    assert held.reason == "bead changed"
     assert held.grant_state == "revoked"
     assert h.admission.grants[(BOB_CLI, held.request_id)]["state"] == "revoked"
     assert h.launcher.submits == []
+
+
+@pytest.mark.parametrize(
+    ("drift", "reason"),
+    [
+        ("public", "public output off"),
+        ("unknown", "store visibility unknown"),
+        ("route", "destination changed"),
+        ("bead", "bead changed"),
+    ],
+)
+def test_specific_nontransient_refusals_withdraw_waiting_grants(
+    h: Harness, drift: str, reason: str
+) -> None:
+    (request,) = h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    if drift == "public":
+        h.directory.visibility = lambda project: StoreVisibility("o/r", "public", "gh")
+    elif drift == "unknown":
+        h.directory.visibility = lambda project: StoreVisibility(
+            None, "unknown", "none"
+        )
+    elif drift == "route":
+        h.vault.chains["bob.md"][0]["sase_project"] = "sase"
+    else:
+        h.beads.get("bob-cli-1").fields["generation"] = "2"
+
+    h.harvest()
+
+    held = h.request()
+    assert held.state is S.HELD and held.reason == reason
+    assert held.grant_state == "revoked"
+    assert h.admission.grants[(BOB_CLI, request.request_id)]["state"] == "revoked"
+    assert h.launcher.submits == []
+
+
+def test_cleared_revoked_hold_returns_through_one_launch_gate(h: Harness) -> None:
+    (request,) = h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.directory.visibility = lambda project: StoreVisibility("o/r", "public", "gh")
+    h.harvest()
+    held = h.request()
+    assert held.state is S.HELD and held.reason == "public output off"
+    h.directory.visibility = lambda project: PRIVATE
+    h.admission.seed_reservation(
+        project=BOB_CLI,
+        request_id=request.request_id,
+        bead_id=request.bead_id or "",
+        state="released",
+    )
+
+    counts = h.gates_stage()
+
+    recovered = h.request()
+    assert counts["gated"] == 1
+    assert recovered.state is S.GATED and recovered.gate_only
+    assert recovered.grant_state is None and recovered.granted_at is None
+    assert h.gates.pending() == [GATE]
+    assert h.gates.specs[GATE]["presentation"]["title"] == "Launch bob-cli-1?"
+    assert len([call for call in h.admission.calls if call[0] == "grant"]) == 1
+    h.gates.answer(GATE)
+    outcome = h.desk().answer("launch", GATE)
+    assert outcome.status == "ok"
+    assert h.launcher.submits == [(BOB_CLI, "bob-cli-1")]
+    assert h.request().launch_submitted_at is not None
+    assert h.request().gate_only
+
+
+def test_legacy_changed_revoked_hold_recovers_after_the_task_is_fixed(
+    h: Harness,
+) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.directory.visibility = lambda project: StoreVisibility("o/r", "public", "gh")
+    h.harvest()
+    held = h.request()
+    h.ledger.transition(held.request_id, expect=S.HELD, to=S.HELD, reason="changed")
+    h.directory.visibility = lambda project: PRIVATE
+
+    h.gates_stage()
+
+    assert h.request().state is S.GATED
+    assert h.request().gate_only
+    assert h.gates.pending() == [GATE]
+    assert len([call for call in h.admission.calls if call[0] == "grant"]) == 1
+
+
+def test_drop_from_a_recovered_gate_closes_the_bead(h: Harness) -> None:
+    (request,) = h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.admission.revoke(BOB_CLI, request.request_id)
+    h.gates_stage()
+
+    h.gates.answer(GATE)
+    outcome = h.desk().answer("drop", GATE)
+
+    assert outcome.status == "ok"
+    assert h.request().state is S.DROPPED
+    assert h.beads.get("bob-cli-1").status == "closed"
+    assert h.launcher.submits == []
+
+
+def test_unresolved_revoked_hold_keeps_held_since_until_triage(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.directory.visibility = lambda project: StoreVisibility("o/r", "public", "gh")
+    h.harvest()
+    first = h.request().held_since
+    assert first is not None
+
+    h.gates_stage(advance=23 * 3600)
+    assert h.request().state is S.HELD
+    assert h.request().reason == "public output off"
+    assert h.request().held_since == first
+    h.gates_stage(advance=3600)
+    assert h.request().state is S.REVOKED
+    assert h.request().reason == TRIAGE_REASON
+
+
+@pytest.mark.parametrize("blocker", ["reservation", "submitted", "dropped"])
+def test_revoked_grant_recovery_respects_launch_and_drop_evidence(
+    h: Harness, blocker: str
+) -> None:
+    (request,) = h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.admission.revoke(BOB_CLI, request.request_id)
+    if blocker == "reservation":
+        h.admission.seed_reservation(
+            project=BOB_CLI,
+            request_id=request.request_id,
+            bead_id=request.bead_id or "",
+            state="reserved",
+        )
+    elif blocker == "submitted":
+        h.ledger.annotate(
+            request.request_id,
+            expect=S.CLAIMED,
+            launch_submitted_at=h.clock(),
+        )
+    else:
+        h.vault.claims["bob-cli-1"]["state"] = "dropped"
+
+    h.gates_stage()
+
+    assert h.gates.creates == []
+    assert h.launcher.submits == []
+    assert h.request().gate_only is False
+    assert len([call for call in h.admission.calls if call[0] == "grant"]) == 1
+
+
+def test_revoked_grant_journal_failure_skips_recovery(h: Harness) -> None:
+    (request,) = h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.admission.revoke(BOB_CLI, request.request_id)
+
+    def unavailable() -> dict[str, Any]:
+        raise SaseApiError("admission_status", RuntimeError("unavailable"))
+
+    h.admission.status = unavailable  # type: ignore[method-assign]
+    h.gates_stage()
+
+    assert h.gates.creates == []
+    assert h.request().state is S.CLAIMED
+    assert h.request().gate_only is False
+
+
+def test_recovered_gate_only_claim_survives_crash_before_gate_stage(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (request,) = h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.admission.revoke(BOB_CLI, request.request_id)
+    real_stage = LaunchDesk._stage_cmdsub_gates
+
+    def crash_before_stage(desk: LaunchDesk) -> None:
+        raise RuntimeError("injected crash before gate creation")
+
+    monkeypatch.setattr(LaunchDesk, "_stage_cmdsub_gates", crash_before_stage)
+    with pytest.raises(RuntimeError, match="injected crash"):
+        h.gates_stage()
+    assert h.request().state is S.CLAIMED and h.request().gate_only
+
+    monkeypatch.setattr(LaunchDesk, "_stage_cmdsub_gates", real_stage)
+    h.gates_stage()
+    h.gates_stage()
+    assert h.request().state is S.GATED
+    assert h.gates.pending() == [GATE]
+    assert len(h.gates.creates) == 1
+    assert len([call for call in h.admission.calls if call[0] == "grant"]) == 1
 
 
 def test_waiting_grants_collect_project_issues_with_dependencies(h: Harness) -> None:

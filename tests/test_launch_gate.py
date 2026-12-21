@@ -7,11 +7,13 @@ from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from bob_sase import launch_gate
+from bob_sase.block_reservation import refusal_hold_reason
 from bob_sase.config import BobSaseConfig, parse_config
 from bob_sase.draft import run_claim, run_draft
 from bob_sase.gateway import GatewaySupport
@@ -402,8 +404,8 @@ def test_a_claimed_request_whose_bead_vanished_is_held(h: Harness) -> None:
     h.beads.get("bob-cli-1").status = "closed"
     counts = h.gates_stage()
     assert counts["held"] == 1 and counts["gated"] == 0
-    assert h.request().reason == CHANGED
-    assert h.vault.note("bob-cli-1") == ("held", CHANGED)
+    assert h.request().reason == "bead changed"
+    assert h.vault.note("bob-cli-1") == ("held", "bead changed")
 
 
 def test_a_bead_store_outage_defers_staging(h: Harness) -> None:
@@ -458,7 +460,8 @@ def test_cmdsub_digest_drift_holds_gate_launch(h: Harness, drift: str) -> None:
         h.beads.stores[BOB_CLI][0].fields["sase_block"] = "echo $(changed)\n"
     outcome = h.answer("launch")
     assert outcome.status == "refused"
-    assert outcome.detail == "nothing launched: bob-cli-1 held (changed)"
+    reason = CHANGED if drift == "vault" else "bead changed"
+    assert outcome.detail == f"nothing launched: bob-cli-1 held ({reason})"
     assert h.launcher.submits == []
 
 
@@ -547,9 +550,10 @@ def test_block_drift_prevents_gate_submission(h: Harness, drift: str) -> None:
         assert h.launcher.submits == [(BOB_CLI, "bob-cli-1")]
         return
     assert outcome.status == "refused"
-    assert outcome.detail == "nothing launched: bob-cli-1 held (changed)"
+    reason = "bead changed" if drift.startswith("bead") else CHANGED
+    assert outcome.detail == f"nothing launched: bob-cli-1 held ({reason})"
     assert h.launcher.submits == []
-    assert h.request().reason == CHANGED
+    assert h.request().reason == reason
 
 
 @pytest.mark.parametrize(
@@ -569,7 +573,8 @@ def test_block_drift_prevents_an_approved_grant(h: Harness, drift: str) -> None:
         assert (BOB_CLI, request.request_id) in h.admission.grants
         return
     assert h.admission.grants == {}
-    assert request.state is S.HELD and request.reason == CHANGED
+    reason = "bead changed" if drift.startswith("bead") else CHANGED
+    assert request.state is S.HELD and request.reason == reason
 
 
 def test_launch_rechecks_then_submits_and_queues_the_note(h: Harness) -> None:
@@ -669,6 +674,12 @@ def _drift(h: Harness, kind: str) -> None:
         h.directory.stores["bob-cli"] = UNKNOWN
     elif kind == "went_public":
         h.directory.stores["bob-cli"] = PUBLIC
+    elif kind == "private_source":
+        h.block["private_sources"] = ["bob"]
+        h.directory.stores["bob-cli"] = PUBLIC
+    elif kind == "visibility_changed":
+        h.block["allow_public"] = True
+        h.directory.stores["bob-cli"] = PUBLIC
     elif kind == "blocked":
         task.lane = "blocked"
     elif kind == "not_writer":
@@ -693,14 +704,16 @@ def _drift(h: Harness, kind: str) -> None:
         ("closed", TASK_CLOSED),
         ("unlinked", CHANGED),
         ("vanished", CHANGED),
-        ("rerouted", CHANGED),
-        ("not_dispatchable", CHANGED),
-        ("went_public", CHANGED),
-        ("blocked", CHANGED),
+        ("rerouted", "destination changed"),
+        ("not_dispatchable", "store visibility unknown"),
+        ("went_public", "public output off"),
+        ("private_source", "private source"),
+        ("visibility_changed", "visibility changed"),
+        ("blocked", "not dispatchable: blocked"),
         ("not_writer", NOT_WRITER),
-        ("bead_closed", CHANGED),
-        ("bead_running", CHANGED),
-        ("bead_fields", CHANGED),
+        ("bead_closed", "bead changed"),
+        ("bead_running", "bead changed"),
+        ("bead_fields", "bead changed"),
     ],
 )
 def test_each_drift_class_holds_and_launches_nothing(
@@ -719,18 +732,33 @@ def test_each_drift_class_holds_and_launches_nothing(
         assert h.vault.note("bob-cli-1") == ("held", reason)
 
 
+def test_refusal_hold_reason_uses_only_a_bounded_code() -> None:
+    refusal = SimpleNamespace(code="x" * 100, message="private vault text")
+    item = SimpleNamespace(refusals=(refusal,))
+
+    reason = refusal_hold_reason(item)
+
+    assert reason == "not dispatchable: " + "x" * 42
+    assert len(reason) <= 60
+    assert "private vault text" not in reason
+
+
 def test_a_tampered_request_digest_holds(h: Harness) -> None:
     h.gated("Water the plants")
     conn = h.ledger._conn  # test-only: corrupt the stored digest
     conn.execute("UPDATE requests SET digest12 = 'ffffffffffff'")
-    assert h.answer("launch").detail == "nothing launched: bob-cli-1 held (changed)"
+    assert h.answer("launch").detail == (
+        "nothing launched: bob-cli-1 held (task changed)"
+    )
     assert h.launcher.submits == []
 
 
 def test_a_writer_probe_race_holds_as_changed(h: Harness) -> None:
     h.gated("Water the plants")
     h.vault.fail_next["anchor"] = "digest_mismatch"
-    assert h.answer("launch").detail == "nothing launched: bob-cli-1 held (changed)"
+    assert h.answer("launch").detail == (
+        "nothing launched: bob-cli-1 held (task changed)"
+    )
 
 
 def test_a_busy_vault_at_the_recheck_leaves_the_launch_for_the_tick(

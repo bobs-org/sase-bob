@@ -79,7 +79,7 @@ DIRECT_MODE: Final = "direct"
 #: The bead ``size`` for a ``#agent`` request (``large`` for plan, else medium).
 DIRECT_SIZE: Final = "medium"
 #: The reason a request is held when its line no longer matches it.
-CHANGED: Final = "changed"
+CHANGED: Final = "task changed"
 #: Agent-note states that count as returns awaiting Bryan's review.
 UNREVIEWED_STATES: Final = frozenset({"review", "review_thin"})
 #: bob refusals that mean the task line is gone for good (forget it).
@@ -728,7 +728,7 @@ class Intake:
         return "twin", None
 
     def _hold(self, request: Request) -> None:
-        """Hold a live request as ``changed`` (only from a holdable state)."""
+        """Hold a live request as ``task changed`` (only from a holdable state)."""
         if request.claim_source != "intake" or request.state not in HOLDABLE:
             return
         self.ledger.transition(

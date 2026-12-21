@@ -148,18 +148,20 @@ unknown, `public` if any is public, `private` only when all are private. A
 refuses as `private_source` with zero leakage to any public store, ledger row,
 log, or notification.
 
-**The ledger (schema v10)** carries `sase_block_digest` (`sha256:…`), the
+**The ledger (schema v12)** carries `sase_block_digest` (`sha256:…`), the
 `requires_cmdsub_gate` flag, `bead_size`, and `research_linker`. The request
 fingerprint mixes in the digest and gate flag, so a block change is a new
 request. Drafted `bob` beads persist the exact `sase_block` text plus
 `sase_block_digest` (paired and digest-verified), the derived size, and the
-linker flag; creation reason reads `Bob #agent request (sase block)`.
+linker flag; creation reason reads `Bob #agent request (sase block)`. Schema v12
+also records `gate_only` for an approved grant recovered through an individual
+Launch/Drop gate.
 
 **Exact digest admission.** Every draft re-check, claim, gate launch, and
 approved-grant admission re-reads the live vault line and the bead and requires
 `line.sase_block.revision == request.sase_block_digest` (or absent on both
 sides when the request has none). Adding a block after reserve is drift
-(`changed`); nothing launches.
+(`task changed`); nothing launches.
 
 **Recovery keeps the reservation.** A reserved block is the recipe of record.
 Before redo or claim recovery reuses a draft, adopts a recovered bead, or binds
@@ -170,7 +172,7 @@ on both sides, and the derived mode, size, linker, gate flag, destination, and
 exposure must all agree. A new redo captures the current recipe once at
 reservation and checks later passes against that capture. Any drift — an edited,
 removed, or added block, or a tampered bead text or digest — holds the request
-as `changed` with no duplicate bead and no budget debit; an interrupted claim
+as `task changed` with no duplicate bead and no budget debit; an interrupted claim
 returns a safe conflict instead of a raw error. Claim delivery uses the
 reserved linker flag for block requests (legacy claims keep the configured
 default), so a linker-disabled swarm never asks its lead for a linker report.
@@ -187,7 +189,7 @@ resource with the raw block fenced inside. Batch gates never include such a
 request, and `approved` answers only gates whose members all require
 confirmation. When the gate's recheck defers (for example, dispatch is paused),
 the request keeps that real reason and stays retryable instead of holding as
-`changed`; after any recovery it still needs its own individual gate.
+`task changed`; after any recovery it still needs its own individual gate.
 
 Real-binary coverage lives in `tests/e2e/test_real_sase_blocks.py` (mode
 `sase_blocks`): modifier, plan, research-swarm, and planning-swarm dispatch
@@ -307,13 +309,13 @@ A Done or Cancelled task keeps its row: bob never edits a closed task.
 
 - A line whose block already has a **live** generation joins it, with no routing, no
   refusal row, and no new debit. If its intent changed, the request is held as
-  `changed`.
+  `task changed`.
 - A line whose block's generation is **terminal** starts the next generation only when
   it still links that generation's agent (Bryan's explicit re-tag). Otherwise it gets
   the re-tag refusal row.
 - An id-less line whose residence and intent match a live request whose anchored line
   has vanished (`bob agents requests --task` answers `task_not_found`) is an older
-  copy a sync restored. It holds that request as `changed` and never reserves a new
+  copy a sync restored. It holds that request as `task changed` and never reserves a new
   generation. A twin whose anchored sibling still exists is its own request.
 - Intake holds only from `reserved`, `drafted`, `claimed`, or `gated`, and records the
   hold in the ledger.
@@ -336,7 +338,7 @@ sase-bob's one adapter for sase's Python surface (`bob_sase.sase_api`):
 1. **Re-check.** `bob agents requests --task <anchor>` re-reads the line. It must still
    carry the tag with the intent it was reserved with, still route to the same project
    key and pass [exposure](#routing-and-exposure), and its bead store must still have
-   the visibility it was reserved with. Drift holds the request as `changed` (after
+   the visibility it was reserved with. Drift holds the request as `task changed` (after
    recording any bead a lost earlier draft left behind; see below), and nothing is
    created.
 2. **Dedupe first.** A machine-owned writable store for the project is leased (never
@@ -437,14 +439,14 @@ bob agents bind --task <path#^id> --agent <bead> --run <request-id> \
   `[[agents/<YYYY>/<bead>|🤖 <bead>]]` in an In Progress lane with one Work Log pickup.
 - A stale digest (exit 3) leaves the request `drafted` for the next tick (`raced`).
 - `request_conflict` holds it as `request conflict`; a closed or vanished task holds
-  it as `changed`; `not_writer` stops the stage (outcome `refused`); any other bob
+  it as `task changed`; `not_writer` stops the stage (outcome `refused`); any other bob
   refusal defers it to the next tick.
 
 **Re-claim.** When a claimed request's tag reappears on its anchored line, intake hands
 the line back to its live generation (`joined`). Claim re-runs the same bind only when
 the line reads exactly as the request did (a sync restored the pre-claim copy), and bob
 heals it with one link and one pickup (`reclaimed`). Any other reappearance no longer
-matches the request, and intake holds it as `changed`.
+matches the request, and intake holds it as `task changed`.
 
 Holds from draft and claim are ledger-only: a request held before its claim has no
 agent note yet. Once a request is claimed, the [launch gate](#notes) keeps its note in
@@ -479,7 +481,7 @@ When one tick finds more than `dispatch.batch_gate_over` new claims, they share 
 The ledger records the gate **before** creating it (`claimed -> gated`), so a crash in
 between leaves a `gated` request whose gate is missing, and the next tick creates it.
 The agent note moves to `needs_you` with reason `launch` (the chip's **Needs you**).
-A claimed request whose bead is gone or closed is held `changed` instead.
+A claimed request whose bead is gone or closed is held `bead changed` instead.
 
 ### Launch
 
@@ -506,14 +508,16 @@ a no-op. Then, for each, it **re-checks at execution**, cheap checks first:
 | Check                                                                                  | Hold reason       |
 | -------------------------------------------------------------------------------------- | ----------------- |
 | `dispatch.enabled` is on and no trip is set                                            | `dispatch paused` |
-| the request ID still maps to its `digest12`                                            | `changed`         |
+| the request ID still maps to its `digest12`                                            | `task changed`    |
 | the request's New York day is still within `daily_cap`                                 | `daily cap`       |
 | fewer than `unreviewed_hold` notes await review                                        | `review backlog`  |
-| `bob agents requests --task` still finds the task, and its lane is not done or cancelled | `changed` / `task closed` |
-| the line still carries this request's own agent link                                   | `changed`         |
-| it still routes to the persisted destination, which still passes exposure (a readable store, `private_sources`, `allow_public`) with the visibility it was reserved with | `changed` |
+| `bob agents requests --task` still finds the task, and its lane is not done or cancelled | `task changed` / `task closed` |
+| the line still carries this request's own agent link and reserved `sase` block          | `task changed`    |
+| it still routes to the persisted destination                                           | `destination changed` |
+| destination exposure still passes                                                     | `public output off`, `store visibility unknown`, `private source`, or `not dispatchable: <code>` |
+| store visibility still matches the reservation                                         | `visibility changed` |
 | this host is bob's `agents.writer` (a no-op `bob agents anchor` replay)                | `not writer`      |
-| the bead is still open, `bob`, and this generation's (`external_ref`, `request_digest`, `generation`) | `changed` |
+| the bead is still open, `bob`, and this generation's (`external_ref`, `request_digest`, `generation`) | `bead changed` |
 
 Any failed check holds the request (`launching -> held`) and nothing launches. A check
 that bob or the bead store could not answer decides nothing: the request stays approved
@@ -542,6 +546,13 @@ A request `held` for `dispatch.held_revoke_hours`, or `gated` or `held` with
 `Held · handed to triage`, and an `open` bead moves to `ready`, so TaskTriage raises
 its normal gate. This is the only path that sets `ready`, and the bridge never acts on
 that bead again. A request held before it was drafted has no bead or note to hand over.
+
+An approved grant revoked because its live task no longer passes a launch check stays
+held with the current reason and its original `held_since`. If the reason clears before
+the 24-hour handoff, and the launch was never submitted and has no reservation other
+than a released one, the next tick clears its local grant state and stages one
+individual `Launch <bead>?` gate. It does not ask core for another grant. Launch runs
+the full check again; Drop closes the bead through the normal gate path.
 
 ### Gates that close without effect
 
@@ -747,6 +758,16 @@ the bridge reconciles grant, reservation, and launch-proof facts during harvest.
 change by itself never switches ledger authority. If the flag is off, grant admission
 pauses while harvest continues.
 
+When harvest withdraws a grant after a non-transient refusal, the gate stage keeps
+checking the revoked request. Once its check passes and the journal has no unresolved
+reservation, it sets `gate_only`, clears the local grant fields, returns a held request
+to `claimed`, and stages an individual `Launch <bead>?` gate in that tick. `gate_only`
+keeps it out of grant admission and batch gates. A still-failing hold keeps its original
+`held_since`, so the existing 24-hour triage handoff remains in force. If the status
+journal is unreadable, or the request was submitted or has an unreleased reservation,
+the bridge waits without staging a gate. A crash after restoring `claimed` is safe:
+`gate_only` persists and the next tick stages the same request's gate.
+
 The bridge keeps a grant-backed claim separate from a gate-approved `launching` row.
 It records grant intent before contacting core and stores the journal timestamp before
 writing the note as `queued`. Only core's launched reservation or independent host
@@ -873,7 +894,7 @@ refuses to open rather than be written by code that does not know its shape.
 | --------------- | --------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state     |
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
-| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake) |
+| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only` |
 | `budget`        | New York day                                  | reservations debited that day                                                         |
 | `notifications` | failure notification posted                   | its dedupe key                                                                        |
 | `trips`         | automatic intake trip                         | reason, tripped and cleared times                                                     |
@@ -961,6 +982,7 @@ changes a state, a reason, or an identity:
 | `launch_proc_id`, `launch_acked_at`   | the acknowledgement                                                  |
 | `note_state`, `note_reason`           | the agent note's last-written state (a claim writes `claimed`)       |
 | `bead_settled`                        | `closed` after Drop, `ready` after a revoke                          |
+| `gate_only`                           | recovered revoked grant must return through an individual gate       |
 
 ### Identity and generations
 

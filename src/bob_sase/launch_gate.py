@@ -22,7 +22,7 @@ the two paths never launch the same request:
    a no-op), then re-checks every request at execution: its generation and
    bead, its route and destination, store visibility and exposure, the
    caps, that the task is still open, and that this host is bob's writer (a
-   no-op ``anchor`` replay). Drift holds it (``Held · changed``) and nothing
+   no-op ``anchor`` replay). Drift holds it with the specific reason and nothing
    launches; otherwise it calls ``submit_task_launch_for_project`` and
    records the proc as the acknowledgement. At most
    ``dispatch.tick_launch_cap`` start at once; the rest stay approved
@@ -61,6 +61,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, Protocol
 
 from bob_sase.block_reservation import (
+    BEAD_CHANGED,
     bead_recipe_matches,
     live_block_matches,
     recheck_mode,
@@ -128,7 +129,7 @@ DROPPED_NOTE: Final = "dropped"
 LAUNCH_REASON: Final = "launch"
 TRIAGE_REASON: Final = "handed to triage"
 DROP_CLOSE_REASON: Final = "dropped from the launch gate"
-#: Hold reasons the launch re-check writes (``changed`` is drift).
+#: Hold reasons the launch re-check writes (``task changed`` is task drift).
 TASK_CLOSED: Final = "task closed"
 REVIEW_BACKLOG: Final = "review backlog"
 DAILY_CAP: Final = "daily cap"
@@ -466,6 +467,7 @@ class LaunchDesk:
             if self._note_states is None:
                 self.counts["deferred"] += 1
             else:
+                self._recover_revoked_grants()
                 self._resume_cmdsub_holds()
                 self._stage_cmdsub_gates()
                 self._repair_gated()
@@ -599,11 +601,11 @@ class LaunchDesk:
         self._resume_transient_holds(cmdsub=False)
 
     def _resume_cmdsub_holds(self) -> None:
-        """Retry a temporary ``$(...)`` hold; it then needs an individual gate.
+        """Retry a gate-only hold; it then needs an individual gate.
 
         Runs under both authorities. A resumed request is ``claimed`` again,
-        never grant-eligible, so only a fresh individual human gate (with the
-        exact block re-read) can launch it.
+        never grant-eligible, so only a fresh individual human gate can launch
+        it. Command-substitution requests also re-read the exact block.
         """
         self._resume_transient_holds(cmdsub=True)
 
@@ -611,7 +613,7 @@ class LaunchDesk:
         for request in self._intake_requests(S.HELD):
             if request.held_from is not S.CLAIMED:
                 continue
-            if request.requires_cmdsub_gate != cmdsub:
+            if request.requires_individual_gate != cmdsub:
                 continue
             if request.grant_state in GRANT_STATES:
                 continue
@@ -627,13 +629,95 @@ class LaunchDesk:
             if reason is None:
                 self.ledger.transition(request.request_id, expect=S.HELD, to=S.CLAIMED)
 
+    def _recover_revoked_grants(self) -> None:
+        """Return cleared revoked grants through one individual human gate."""
+        if self.admission is None:
+            return
+        candidates = [
+            request
+            for request in self._intake_requests(S.CLAIMED, S.HELD)
+            if (request.state is S.CLAIMED or request.held_from is S.CLAIMED)
+            and request.launch_submitted_at is None
+            and request.launch_proc_id is None
+            and request.launch_acked_at is None
+            and not self._note_dropped(request)
+        ]
+        if not candidates:
+            return
+        grants, reservations, issue = journal_rows(
+            read_admission_status(self.admission)
+        )
+        if issue:
+            self.counts["deferred"] += 1
+            return
+        for request in candidates:
+            lookup = lookup_owned_grant(request, grants)
+            if lookup.conflict:
+                continue
+            grant = lookup.row
+            if grant is None or grant.get("state") != "revoked":
+                continue
+            matching_reservations = [
+                row
+                for row in reservations
+                if row.get("project") == request.destination.key
+                and row.get("request_id") == request.request_id
+            ]
+            if len(matching_reservations) > 1:
+                self.counts["deferred"] += 1
+                continue
+            if matching_reservations:
+                reservation = matching_reservations[0]
+                if (
+                    reservation.get("bead_id") != request.bead_id
+                    or reservation.get("state") != "released"
+                ):
+                    continue
+            try:
+                reason = self.recheck(request)
+            except (BobCommandError, SaseApiError):
+                self.counts["deferred"] += 1
+                continue
+            if reason is not None:
+                if request.grant_state != "revoked":
+                    request = self.ledger.annotate(
+                        request.request_id,
+                        expect=request.state,
+                        grant_state="revoked",
+                    )
+                if request.state is S.HELD:
+                    self.ledger.transition(
+                        request.request_id,
+                        expect=S.HELD,
+                        to=S.HELD,
+                        reason=reason,
+                    )
+                else:
+                    self.ledger.transition(
+                        request.request_id,
+                        expect=S.CLAIMED,
+                        to=S.HELD,
+                        reason=reason,
+                    )
+                    self.counts["held"] += 1
+                continue
+            self.ledger.annotate(
+                request.request_id,
+                expect=request.state,
+                gate_only=True,
+                grant_state=None,
+                granted_at=None,
+            )
+            if request.state is S.HELD:
+                self.ledger.transition(request.request_id, expect=S.HELD, to=S.CLAIMED)
+
     @staticmethod
     def _grant_eligible(request: Request) -> bool:
         if (
             request.claim_source != "intake"
             or request.state is not S.CLAIMED
             or request.bead_id is None
-            or request.requires_cmdsub_gate
+            or request.requires_individual_gate
         ):
             return False
         if request.launch_submitted_at is not None:
@@ -714,7 +798,7 @@ class LaunchDesk:
                 continue
             member = self._member(request)
             if member is not None:
-                if request.requires_cmdsub_gate:
+                if request.requires_individual_gate:
                     self._stage(gate_id_for(member.bead_id), [(request, member)])
                 else:
                     ordinary.append((request, member))
@@ -728,10 +812,10 @@ class LaunchDesk:
             self._stage(gate_id_for(member.bead_id), [(request, member)])
 
     def _stage_cmdsub_gates(self) -> None:
-        """Give every command-substitution request an individual human gate."""
+        """Give every request requiring individual review its own gate."""
         for request in self._intake_requests(S.CLAIMED):
             if (
-                not request.requires_cmdsub_gate
+                not request.requires_individual_gate
                 or request.grant_backed
                 or self._note_dropped(request)
             ):
@@ -782,7 +866,7 @@ class LaunchDesk:
             self.counts["deferred"] += 1
             return None
         if bead is None or bead.is_closed:
-            self._hold(request, CHANGED)
+            self._hold(request, BEAD_CHANGED)
             return None
         member = GateMember.of(request, bead)
         if not request.requires_cmdsub_gate:
@@ -806,12 +890,11 @@ class LaunchDesk:
                 self._hold(request, reason)
             return None
         assert line is not None
-        if (
-            not live_block_matches(request, line)
-            or line.sase_block.text is None
-            or not self._bead_matches(request, bead)
-        ):
+        if not live_block_matches(request, line) or line.sase_block.text is None:
             self._hold(request, CHANGED)
+            return None
+        if not self._bead_matches(request, bead):
+            self._hold(request, BEAD_CHANGED)
             return None
         return replace(
             member,
@@ -1080,15 +1163,18 @@ class LaunchDesk:
             raise
         if line.lane in CLOSED_LANES:
             return TASK_CLOSED
-        if request.bead_id not in line.link_stems or self._route_drifted(request, line):
+        if request.bead_id not in line.link_stems:
             return CHANGED
+        route_reason = self._route_drift_reason(request, line)
+        if route_reason is not None:
+            return route_reason
         writer = self._writer_check(request, line)
         if writer is not None:
             return writer
         bead = self.beads.bead(request.destination.key, request.bead_id)
-        return None if self._bead_matches(request, bead) else CHANGED
+        return None if self._bead_matches(request, bead) else BEAD_CHANGED
 
-    def _route_drifted(self, request: Request, line: AgentRequest) -> bool:
+    def _route_drift_reason(self, request: Request, line: AgentRequest) -> str | None:
         from bob_sase.scan import classify
 
         item = classify(
@@ -1100,7 +1186,7 @@ class LaunchDesk:
             capabilities=getattr(self, "_mode_capabilities", None),
             analyzer=self.analyzer,
         )
-        return reservation_drift(request, item) is not None
+        return reservation_drift(request, item)
 
     def _writer_check(self, request: Request, line: AgentRequest) -> str | None:
         """bob's writer pin, probed by replaying the anchor (a no-op write)."""
@@ -1167,7 +1253,7 @@ class LaunchDesk:
             if request.claim_source == "intake" and request.state is S.GATED
         ]
         if approved and (
-            not gated or not all(request.requires_cmdsub_gate for request in gated)
+            not gated or not all(request.requires_individual_gate for request in gated)
         ):
             return GateOutcome("refused", APPROVED_REFUSED_DETAIL)
         if not gated:

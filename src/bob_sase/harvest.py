@@ -71,7 +71,7 @@ from bob_sase.gateway import (
     detect_gateway_support,
     resolve_pending_gate_id,
 )
-from bob_sase.intake import CHANGED, Directory, NotWriterError
+from bob_sase.intake import Directory, NotWriterError
 from bob_sase.launch import host_slug, read_agent_meta
 from bob_sase.launch_gate import (
     CLOSED_LANES,
@@ -79,6 +79,7 @@ from bob_sase.launch_gate import (
     NOT_WRITER,
     QUEUED,
     TASK_CLOSED,
+    TRANSIENT_HOLDS,
     GateBob,
     LaunchDesk,
     journal_rows,
@@ -735,11 +736,13 @@ class Harvest:
                 return None
             self._drop_closed(self._fresh(request))
             return None
-        if reason == CHANGED:
+        if reason not in TRANSIENT_HOLDS and reason != TASK_CLOSED:
             if not self._withdraw_grant(request):
                 return None
             request = self._fresh(request)
-        if reason in {CHANGED, NOT_WRITER}:
+            self._reflect_core_hold(request, reason)
+            return None
+        if reason == NOT_WRITER:
             self._reflect_core_hold(request, reason)
             return None
         return request

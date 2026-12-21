@@ -207,6 +207,10 @@ _V9: Final = ("ALTER TABLE requests ADD COLUMN plan_question TEXT",)
 #: draft and redo time, for future one-way sync comparisons.
 _V11: Final = ("ALTER TABLE requests ADD COLUMN mirror_digest TEXT",)
 
+#: v12 (recovered human gate): a revoked approved grant that later passes its
+#: live checks returns through an individual Launch/Drop gate.
+_V12: Final = ("ALTER TABLE requests ADD COLUMN gate_only INTEGER NOT NULL DEFAULT 0",)
+
 #: v10 (task-owned SASE blocks): retain only the opaque content digest and
 #: launch policy facts; raw block text stays on the live vault task/bead.
 _V10: Final = (
@@ -228,6 +232,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (9, _V9),
     (10, _V10),
     (11, _V11),
+    (12, _V12),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 

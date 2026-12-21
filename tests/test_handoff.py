@@ -258,6 +258,31 @@ def test_revert_finds_lost_grant_ack_revokes_only_this_bridge_and_clears_claim(
     assert refreshed.grant_state is None and refreshed.granted_at is None
 
 
+def test_handoff_accepts_revoked_journal_grant_with_empty_local_state(
+    setup_handoff: Any,
+) -> None:
+    env, h = setup_handoff
+    request = _claimed(h)[0]
+    h.admission.seed_grant(
+        project=request.destination.key,
+        bead_id=request.bead_id,
+        request_id=request.request_id,
+        generation=request.generation,
+        state="revoked",
+    )
+    admission = _ready_admission(h)
+
+    checked = dispatch_handoff("check", env=env, admission=admission)
+    applied = dispatch_handoff("apply", env=env, admission=admission)
+    reverted = dispatch_handoff("revert", env=env, admission=admission)
+
+    assert checked["status"] == "ok"
+    assert applied["status"] == "ok" and applied["authority"] == "approved"
+    assert reverted["status"] == "ok" and reverted["authority"] == "gate"
+    local = h.ledger.request(request.request_id)
+    assert local is not None and local.grant_state is None
+
+
 def test_unresolved_reservation_keeps_rollback_fence_and_blocks_new_grants(
     setup_handoff: Any,
 ) -> None:

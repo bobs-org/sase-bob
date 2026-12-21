@@ -5,7 +5,7 @@ block's absence), its derived mode, bead size, research linker, ``$(...)``
 gate flag, destination, and exposure. Every later step that reuses a draft,
 adopts a recovered bead, binds a pending generation, or launches compares the
 live task and the stored bead against that reservation through these shared
-checks, so drift holds as ``changed`` instead of raising or silently shipping
+checks, so drift holds as ``task changed`` instead of raising or silently shipping
 a different recipe.
 
 These checks only hash block text; nothing here returns, logs, or quotes it.
@@ -13,6 +13,7 @@ These checks only hash block text; nothing here returns, logs, or quotes it.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
 
@@ -25,9 +26,35 @@ if TYPE_CHECKING:
     from bob_sase.scan import ScanItem
 
 #: Hold reasons for a live re-check that no longer qualifies the reservation.
-NOT_DISPATCHABLE: Final = "destination not dispatchable"
+NOT_DISPATCHABLE: Final = "not dispatchable: route unavailable"
 DESTINATION_CHANGED: Final = "destination changed"
 VISIBILITY_CHANGED: Final = "visibility changed"
+PUBLIC_OUTPUT_OFF: Final = "public output off"
+STORE_VISIBILITY_UNKNOWN: Final = "store visibility unknown"
+PRIVATE_SOURCE: Final = "private source"
+BEAD_CHANGED: Final = "bead changed"
+
+_REFUSAL_REASONS: Final = {
+    "public_store": PUBLIC_OUTPUT_OFF,
+    "store_unknown": STORE_VISIBILITY_UNKNOWN,
+    "private_source": PRIVATE_SOURCE,
+    "destination_changed": DESTINATION_CHANGED,
+    "visibility_changed": VISIBILITY_CHANGED,
+}
+
+
+def refusal_hold_reason(item: ScanItem) -> str:
+    """Return a short refusal reason without using its possibly private text."""
+    if not item.refusals:
+        return NOT_DISPATCHABLE
+    code = item.refusals[0].code
+    known = _REFUSAL_REASONS.get(code)
+    if known is not None:
+        return known
+    # Refusal codes are machine identifiers, but bound and normalize them so
+    # even a malformed extension cannot exceed Bob's note-reason limit.
+    safe_code = re.sub(r"[^a-z0-9_-]", "_", str(code).lower())[:42] or "unknown"
+    return f"not dispatchable: {safe_code}"
 
 
 def recipe_required(request: Request) -> bool:
@@ -106,17 +133,19 @@ def reservation_drift(request: Request, item: ScanItem) -> str | None:
 
     ``None`` means the live task still qualifies for exactly the reserved
     recipe, destination, and exposure. A changed recipe (edited, removed, or
-    added block, or any derived fact) is ``changed``; a route or exposure
+    added block, or any derived fact) is ``task changed``; a route or exposure
     change keeps its specific reason.
     """
     if recipe_required(request):
         return recipe_recovery_reason(request)
     if not live_block_matches(request, item.request):
         return CHANGED
-    if item.refusals or item.route is None or item.store is None:
-        return NOT_DISPATCHABLE
-    if item.route.project.key != request.destination.key:
+    if item.route is not None and item.route.project.key != request.destination.key:
         return DESTINATION_CHANGED
+    if item.refusals:
+        return refusal_hold_reason(item)
+    if item.route is None or item.store is None:
+        return NOT_DISPATCHABLE
     if item.store.visibility != request.visibility:
         return VISIBILITY_CHANGED
     if (
@@ -131,14 +160,19 @@ def reservation_drift(request: Request, item: ScanItem) -> str | None:
 
 
 __all__ = [
+    "BEAD_CHANGED",
     "DESTINATION_CHANGED",
     "NOT_DISPATCHABLE",
+    "PRIVATE_SOURCE",
+    "PUBLIC_OUTPUT_OFF",
+    "STORE_VISIBILITY_UNKNOWN",
     "VISIBILITY_CHANGED",
     "bead_recipe_matches",
     "live_block_matches",
     "recheck_mode",
     "recipe_recovery_reason",
     "recipe_required",
+    "refusal_hold_reason",
     "reservation_drift",
     "stored_block_matches",
 ]

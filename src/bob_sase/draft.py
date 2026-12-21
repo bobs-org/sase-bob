@@ -30,7 +30,7 @@ line is re-read and re-checked: it must still carry the tag with the intent
 it was reserved with (or already carry this request's own link), still route
 to the persisted destination, still pass exposure, and its store must still
 have the visibility it was reserved with. Drift holds the request as
-``changed``, and a request never gets a second bead: a route that moves
+``task changed``, and a request never gets a second bead: a route that moves
 after draft keeps the original bead.
 
 **Re-claim.** A claimed request whose tag reappears on its anchored line (a
@@ -1188,7 +1188,7 @@ class Drafter:
 
         Intake hands such a line back to its live generation; only a line
         that still reads as the request did is re-claimed (intake holds the
-        rest as ``changed``).
+        rest as ``task changed``).
         """
         for obs in self.ledger.observations(S.RESERVED):
             if obs.request_id is None or obs.request_id in skip:

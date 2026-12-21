@@ -38,6 +38,7 @@ from bob_sase.block_reservation import (
     recheck_mode,
     recipe_recovery_reason,
     recipe_required,
+    refusal_hold_reason,
     reservation_drift,
 )
 from bob_sase.config import BobSaseConfig
@@ -549,10 +550,12 @@ class Reactor:
             )
         except Exception:
             return None, None, "route unavailable"
-        if item.refusals or item.route is None or item.store is None:
-            return line, item, NOT_DISPATCHABLE
-        if item.route.project.key != request.destination.key:
+        if item.route is not None and item.route.project.key != request.destination.key:
             return line, item, DESTINATION_CHANGED
+        if item.refusals:
+            return line, item, refusal_hold_reason(item)
+        if item.route is None or item.store is None:
+            return line, item, NOT_DISPATCHABLE
         if item.store.visibility != request.visibility:
             return line, item, VISIBILITY_CHANGED
         return line, item, None
@@ -562,11 +565,11 @@ class Reactor:
 
         Beyond the route and exposure, the live recipe must be exactly the
         reserved one (or still absent) with the same derived mode, size,
-        linker, and ``$(...)`` gate flag; any drift holds as ``changed``.
+        linker, and ``$(...)`` gate flag; task drift holds as ``task changed``.
         """
         line, item, reason = self._redo_check(made, check_caps=False)
         if item is not None:
-            # A drifted recipe reads as ``changed`` ahead of any route reason.
+            # A drifted recipe reads as ``task changed`` ahead of any route reason.
             reason = reservation_drift(made, item)
         return (line if reason is None else None), reason
 
