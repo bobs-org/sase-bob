@@ -253,7 +253,7 @@ class Harvest:
         self._recover_owned_grants()
         self._grant_decisions = self._evaluate_waiting_grants()
         for request in self.ledger.requests():
-            if request.is_terminal:
+            if request.is_terminal and not self._failed_card_correction_due(request):
                 continue
             try:
                 self._harvest_one(self._fresh(request))
@@ -267,8 +267,13 @@ class Harvest:
         return dict(self.counts)
 
     def _harvest_one(self, request: Request) -> None:
+        correcting_failed = request.state is S.FAILED
         # An interrupted attach belongs to the claiming worker until LAUNCHED.
-        if request.claim_source != "intake" and request.state is not S.LAUNCHED:
+        if (
+            request.claim_source != "intake"
+            and request.state is not S.LAUNCHED
+            and not correcting_failed
+        ):
             return
         # Drop is a card action. Reactions retries any required cancellation
         # or revocation and settles the ledger; harvest must leave the card's
@@ -281,8 +286,16 @@ class Harvest:
                 self._drop_closed(request)
             return
 
-        if request.mode == "research":
+        bead: BeadRecord | None = None
+        if correcting_failed:
+            if not self._failed_card_correction_due(request):
+                return
             bead = self.beads.bead(request.destination.key, bead_id)
+            if not _has_correctable_failed_return(bead):
+                return
+
+        if request.mode == "research":
+            bead = bead or self.beads.bead(request.destination.key, bead_id)
             lead_name = _research_lead_for(request, bead)
             if request.lead_agent != lead_name:
                 request = self.ledger.annotate(
@@ -297,7 +310,6 @@ class Harvest:
             lookup = self.agents.lookup(_worker_agent_for(request))
             if lookup.unavailable:
                 return
-            bead = None
 
         if request.state is S.REVOKED:
             self._notify(
@@ -308,7 +320,7 @@ class Harvest:
             )
 
         if request.mode != "research":
-            bead = self.beads.bead(request.destination.key, bead_id)
+            bead = bead or self.beads.bead(request.destination.key, bead_id)
             if not _agent_matches_generation(request, lookup.agent):
                 if self._privacy_leak(request, bead):
                     self._trip(TRIP_PRIVACY)
@@ -340,13 +352,17 @@ class Harvest:
             if lookup.unavailable:
                 return
 
-        if _is_unproven(request):
+        if not correcting_failed and _is_unproven(request):
             self._resolve_unproven(request, lookup, bead)
             return
 
         live = bool(lookup.agent and (lookup.agent.is_live or lookup.agent.is_done))
-        if self._closed_before_launch(request, live=live):
+        if not correcting_failed and self._closed_before_launch(request, live=live):
             self._drop_closed(request)
+            return
+
+        if correcting_failed and request.mode != "research" and not request.enforced:
+            self._correct_failed_from_host(request, lookup, bead)
             return
 
         if request.state is S.REVOKED and lookup.agent and lookup.agent.is_live:
@@ -354,6 +370,61 @@ class Harvest:
             request = self._fresh(request)
 
         self._map_note(request, lookup, bead)
+
+    def _failed_card_correction_due(self, request: Request) -> bool:
+        if (
+            request.state is not S.FAILED
+            or request.reason not in {"ended without a return", "run failed"}
+            or request.note_state == "dropped"
+        ):
+            return False
+        age = self.ledger.now() - request.state_since
+        if age < timedelta(0) or age > timedelta(days=7):
+            return False
+        current = self.ledger.current_request(request.anchor)
+        return current is not None and current.request_id == request.request_id
+
+    def _correct_failed_from_host(
+        self,
+        request: Request,
+        lookup: AgentLookup,
+        bead: BeadRecord | None,
+    ) -> None:
+        if bead is None:
+            return
+        completion = self._host().lookup(_worker_agent_for(request))
+        mapped = map_enforced_note(completion, bead)
+        if mapped.checking or mapped.state not in REVIEW_NOTES | {"declined"}:
+            return
+        assert mapped.state is not None
+        facts = _completion_facts(
+            completion,
+            lookup.agent,
+            host=host_slug(),
+            now=iso(self.ledger.now()),
+            include_terminal=True,
+        )
+        returning = _return_write(bead.return_record, write=mapped.write_return)
+        if not self._write_note(
+            request,
+            mapped.state,
+            mapped.reason,
+            facts=facts,
+            outcome=returning.outcome,
+            summary=returning.summary,
+            verify=returning.verify,
+            evidence=returning.evidence,
+            completion=completion,
+        ):
+            return
+        target = _ledger_state(mapped.state)
+        if target is not None:
+            self.ledger.transition(
+                request.request_id,
+                expect=S.FAILED,
+                to=target,
+            )
+        self.counts["harvested"] += 1
 
     def _recover_owned_grants(self) -> None:
         """Persist matching journal grants before close, evaluate, or drop."""
@@ -1566,6 +1637,15 @@ class Harvest:
         refresh_observation: bool = True,
         plan_questions: Mapping[str, str] | None = None,
     ) -> None:
+        if self._hold_failure_for_recovery(request, state, reason, completion):
+            state = QUEUED
+            reason = None
+        if request.state is S.FAILED and state not in {
+            "review",
+            "review_thin",
+            "declined",
+        }:
+            return
         if state in REVIEW_NOTES and (
             completion is None
             or completion.verdict != "settled"
@@ -1618,8 +1698,9 @@ class Harvest:
                     return
         target = _ledger_state(state)
         if (
-            request.state in (S.LAUNCHED, S.REVOKED, S.LAUNCHING)
+            request.state in (S.LAUNCHED, S.REVOKED, S.LAUNCHING, S.FAILED)
             and target in TERMINAL_FROM
+            and not (request.state is S.FAILED and target is S.FAILED)
         ):
             self.ledger.transition(
                 request.request_id,
@@ -1630,12 +1711,7 @@ class Harvest:
             request = self._fresh(request)
         self.counts["harvested"] += 1
         if state == "failed":
-            self._notify(
-                f"launch_failed:{request.request_id}",
-                f"Launch of {request.bead_id} failed",
-                reason or "plan delivery failed",
-                request_id=request.request_id,
-            )
+            self._notify_failed_card(request, reason or "plan delivery failed")
 
     def _plan_ready(self) -> bool:
         if self.plan_support is None:
@@ -1838,6 +1914,9 @@ class Harvest:
         if mapped.checking:
             return
         assert mapped.state is not None
+        was_failed = request.state is S.FAILED
+        if was_failed and mapped.state not in {"review", "review_thin", "declined"}:
+            return
         if mapped.state in REVIEW_NOTES and (
             completion is None
             or completion.verdict != "settled"
@@ -1892,7 +1971,7 @@ class Harvest:
         bead: BeadRecord | None,
     ) -> None:
         if (
-            not request.enforced
+            (not request.enforced and request.state is not S.FAILED)
             or not self._enforcement_ready()
             or not self._research_ready()
         ):
@@ -1946,6 +2025,9 @@ class Harvest:
             self._write_checking(request)
             return
         assert mapped.state is not None
+        was_failed = request.state is S.FAILED
+        if was_failed and mapped.state not in {"review", "review_thin", "declined"}:
+            return
         if mapped.state in REVIEW_NOTES and (
             clan is None
             or publisher is None
@@ -1957,8 +2039,28 @@ class Harvest:
             self._trip(TRIP_FALSE_REVIEW)
             return
         request = self._ensure_launched(request)
+        if self._hold_failure_for_recovery(
+            request,
+            mapped.state,
+            mapped.reason,
+            publisher,
+        ):
+            facts = _research_facts(
+                clan,
+                publisher,
+                lookup.agent,
+                active=False,
+                host=host_slug(),
+                now=iso(self.ledger.now()),
+            )
+            if self._write_note(request, QUEUED, None, facts=facts):
+                self.counts["harvested"] += 1
+            return
         target = _ledger_state(mapped.state)
-        if request.state in (S.LAUNCHED, S.REVOKED, S.LAUNCHING) and target is not None:
+        if (
+            request.state in (S.LAUNCHED, S.REVOKED, S.LAUNCHING)
+            or request.state is S.FAILED
+        ) and target is not None:
             self.ledger.transition(
                 request.request_id,
                 expect=request.state,
@@ -2001,13 +2103,8 @@ class Harvest:
             unique_ids=unique_ids,
         )
         self.counts["harvested"] += 1
-        if mapped.state == "failed":
-            self._notify(
-                f"launch_failed:{request.request_id}",
-                f"Launch of {request.bead_id} failed",
-                mapped.reason or REASON_NO_RETURN,
-                request_id=request.request_id,
-            )
+        if mapped.state == "failed" and not was_failed:
+            self._notify_failed_card(request, mapped.reason or REASON_NO_RETURN)
 
     def _enforcement_ready(self) -> bool:
         if self.support is None:
@@ -2120,7 +2217,7 @@ class Harvest:
         target = _ledger_state(update.state)
         reason = update.event if target is S.FAILED else None
         request = self._ensure_launched(request)
-        if request.state in (S.LAUNCHED, S.REVOKED) and target is not None:
+        if request.state in (S.LAUNCHED, S.REVOKED, S.FAILED) and target is not None:
             self.ledger.transition(
                 request.request_id,
                 expect=request.state,
@@ -2141,10 +2238,31 @@ class Harvest:
             request = self._fresh(request)
         self._write_note(request, "failed", reason)
         self.counts["harvested"] += 1
+        self._notify_failed_card(request, reason)
+
+    def _hold_failure_for_recovery(
+        self,
+        request: Request,
+        state: str,
+        reason: str | None,
+        completion: HostCompletionRecord | None,
+    ) -> bool:
+        if (
+            state != "failed"
+            or reason not in {"ended without a return", "run failed"}
+            or completion is None
+            or completion.recovery not in {"pending", "active", "unknown"}
+            or completion.ended_at is None
+        ):
+            return False
+        age = self.ledger.now().timestamp() - completion.ended_at
+        return 0 <= age <= 30 * 60
+
+    def _notify_failed_card(self, request: Request, reason: str) -> None:
         self._notify(
             f"launch_failed:{request.request_id}",
-            f"Launch of {request.bead_id} failed",
-            reason,
+            f"{request.bead_id} failed: {reason}",
+            f"Agent Card: {request.bead_id}",
             request_id=request.request_id,
         )
 
@@ -2717,6 +2835,12 @@ def _return_write(recorded: BeadReturnFacts | None, *, write: bool) -> _ReturnWr
         verify=recorded.verify or None,
         evidence=recorded.evidence_payload(),
     )
+
+
+def _has_correctable_failed_return(bead: BeadRecord | None) -> bool:
+    if bead is None or bead.return_record is None:
+        return False
+    return bead.closed_done or bead.return_record.outcome == "declined"
 
 
 def _ledger_state(note_state: str) -> LedgerState | None:

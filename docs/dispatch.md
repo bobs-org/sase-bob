@@ -643,6 +643,7 @@ fresh timestamp.
 | `settled` | closed `done`, return with evidence | Review |
 | `settled` | closed `done`, return `no_evidence` | Review · thin (reason from `no_evidence`, inert, ≤ 60 characters) |
 | `settled` | return outcome `declined` | Declined · reason |
+| `settled` or `failed` | no return / `run failed`, recovery `pending`, `active` or `unknown`, ended ≤ 30 minutes ago | Queued while strand recovery can still act; ledger stays `launched` |
 | `settled` | not closed, or no return | Failed · ended without a return |
 | `finalizer_failed` | any | Failed · finalizer failed |
 | `failed` | any | Failed · run failed (or the host reason) |
@@ -674,8 +675,10 @@ the other run's end; `sase bob refresh` by hand still matches its own run while 
 lists it. Dispatch-owned notes are skipped there: harvest already owns them.
 
 **Notifications.** One per failure, deduped in the ledger `notifications` table:
-launch failed, launch unproven, revoked, a refusal held more than a day, and
-`not_writer` while intake is enabled. Successes stay quiet.
+`<bead> failed: <reason>`, with one detail line pointing to the bead's Agent Card;
+launch unproven, revoked, a refusal held more than a day, and `not_writer` while
+intake is enabled. A held strand-recovery failure and a late correction from Failed to
+Review, Review · thin, or Declined post nothing. Successes stay quiet.
 
 **Trips.** Duplicate live agents (or two open beads for one request), a Review write
 without `done.json` (or, for an enforced generation, without `settled` plus a return),
@@ -901,6 +904,9 @@ stateDiagram-v2
   launched --> review_thin
   launched --> declined
   launched --> failed
+  failed --> review
+  failed --> review_thin
+  failed --> declined
 ```
 
 _The main path of one request, from a tag's first sighting to its return. Every request
@@ -924,7 +930,7 @@ legal move._
 | `review`    | `accepted`, `dropped`                                                         |
 | `review_thin` | `accepted`, `dropped`                                                       |
 | `declined`  | `dropped`                                                                    |
-| `failed`    | `dropped`                                                                    |
+| `failed`    | `review`, `review_thin`, `declined` (late return correction), `dropped`      |
 | terminal    | nothing: `dropped`, `accepted`                                               |
 
 The rules the moves enforce:

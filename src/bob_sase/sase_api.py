@@ -1299,6 +1299,7 @@ class HostCompletionRecord:
     pending_gate_id: str | None = None
     pending_notification_id: str | None = None
     pending_gate_kind: str | None = None
+    recovery: Literal["pending", "active", "none", "unknown"] | None = None
 
 
 class HostCompletionLookup(Protocol):
@@ -1334,6 +1335,12 @@ def _copy_host_completion(
             getattr(found, "pending_notification_id", None)
         ),
         pending_gate_kind=_optional_text(getattr(found, "pending_gate_kind", None)),
+        recovery=(
+            getattr(found, "recovery", None)
+            if getattr(found, "recovery", None)
+            in {"pending", "active", "none", "unknown"}
+            else None
+        ),
     )
 
 

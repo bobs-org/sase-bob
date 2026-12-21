@@ -904,6 +904,7 @@ def test_sase_host_completion_copies_the_sase_record(
         launched_at="2026-12-14T18:33:00+00:00",
         ended_at=1_766_000_000.0,
         latest_turn="sase-x",
+        recovery="pending",
     )
     monkeypatch.setattr(host_completion, "lookup", lambda name: record)
     found = SaseHostCompletion().lookup("bob-cli-1")
@@ -917,6 +918,7 @@ def test_sase_host_completion_copies_the_sase_record(
         launched_at="2026-12-14T18:33:00+00:00",
         ended_at=1_766_000_000.0,
         latest_turn="sase-x",
+        recovery="pending",
     )
 
 
@@ -960,6 +962,7 @@ def test_copy_host_completion_reads_pending_gate_fields() -> None:
         pending_gate_id = "g-1"
         pending_notification_id = "n-bob-1"
         pending_gate_kind = "question"
+        recovery = "active"
 
     found = _copy_host_completion(New(), New)
     assert found == HostCompletionRecord(
@@ -968,6 +971,7 @@ def test_copy_host_completion_reads_pending_gate_fields() -> None:
         pending_gate_id="g-1",
         pending_notification_id="n-bob-1",
         pending_gate_kind="question",
+        recovery="active",
     )
 
 
@@ -983,6 +987,7 @@ def test_copy_host_completion_tolerates_older_sase_without_pending_fields() -> N
     assert found.pending_gate_id is None
     assert found.pending_notification_id is None
     assert found.pending_gate_kind is None
+    assert found.recovery is None
 
 
 def test_named_agent_waiting_sees_pending_question_json(tmp_path: Path) -> None:

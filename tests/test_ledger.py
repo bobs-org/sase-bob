@@ -1185,7 +1185,9 @@ def test_terminal_states_never_move() -> None:
     assert REQUEST_FLOW[S.REVIEW] == frozenset({S.ACCEPTED, S.DROPPED})
     assert REQUEST_FLOW[S.REVIEW_THIN] == frozenset({S.ACCEPTED, S.DROPPED})
     assert REQUEST_FLOW[S.DECLINED] == frozenset({S.DROPPED})
-    assert REQUEST_FLOW[S.FAILED] == frozenset({S.DROPPED})
+    assert REQUEST_FLOW[S.FAILED] == frozenset(
+        {S.REVIEW, S.REVIEW_THIN, S.DECLINED, S.DROPPED}
+    )
 
 
 def test_the_happy_path(ledger: Ledger, clock: Clock) -> None:

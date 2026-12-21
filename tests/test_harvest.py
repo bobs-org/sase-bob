@@ -446,6 +446,164 @@ def test_a_failed_run_without_an_end_is_failed(h: Harness, tmp_path: Path) -> No
     assert any(
         post["key"] == f"launch_failed:{req.request_id}" for post in h.notifier.posts
     )
+    assert (
+        h.notifier.posts[0]["title"]
+        == f"{req.bead_id} failed: run ended without a return"
+    )
+    assert h.notifier.posts[0]["notes"] == [f"Agent Card: {req.bead_id}"]
+
+
+def test_enforced_strand_recovery_holds_then_harvests_a_return(h: Harness) -> None:
+    req = _enforced(h)
+    ended_at = h.clock.now.timestamp()
+    h.host_completion.seed(
+        req.bead_id,
+        "settled",
+        outcome="completed",
+        ended_at=ended_at,
+        recovery="pending",
+    )
+
+    h.harvest()
+
+    assert h._req(req.request_id).state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == ("queued", "")
+    assert h.notifier.posts == []
+
+    h.host_completion.seed(req.bead_id, "running")
+    h.harvest()
+    assert h._req(req.request_id).state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == ("running", "")
+
+    h.beads.close_done(req.bead_id, return_record=DONE_RETURN)
+    h.host_completion.seed(req.bead_id, "settled", recovery="none")
+    h.harvest()
+    assert h._req(req.request_id).state is S.REVIEW
+    assert h.vault.note(req.bead_id) == ("review", "")
+    assert h.notifier.posts == []
+
+
+def test_strand_recovery_hold_expires_after_30_minutes(h: Harness) -> None:
+    req = _enforced(h)
+    h.host_completion.seed(
+        req.bead_id,
+        "settled",
+        ended_at=h.clock.now.timestamp() - 30 * 60 - 1,
+        recovery="pending",
+    )
+    h.harvest()
+    assert h._req(req.request_id).state is S.FAILED
+    assert h.vault.note(req.bead_id) == ("failed", REASON_NO_RETURN)
+    assert len(h.notifier.posts) == 1
+
+
+def test_finalizer_failure_is_never_held_for_strand_recovery(h: Harness) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    h.host_completion.seed(
+        request.bead_id,
+        "finalizer_failed",
+        ended_at=h.clock.now.timestamp(),
+        recovery="pending",
+    )
+    h.harvest()
+    assert h._req(request.request_id).state is S.FAILED
+    assert h.vault.note(request.bead_id) == ("failed", "finalizer failed")
+    assert h.notifier.posts[0]["title"] == (
+        f"{request.bead_id} failed: finalizer failed"
+    )
+
+
+def test_late_failed_card_correction_is_silent(h: Harness) -> None:
+    req = _enforced(h)
+    h.host_completion.seed(req.bead_id, "settled", recovery="none")
+    h.harvest()
+    assert h._req(req.request_id).state is S.FAILED
+    assert len(h.notifier.posts) == 1
+
+    h.beads.close_done(req.bead_id, return_record=DONE_RETURN)
+    h.host_completion.seed(req.bead_id, "settled", recovery="none")
+    h.harvest()
+
+    assert h._req(req.request_id).state is S.REVIEW
+    assert h.vault.note(req.bead_id) == ("review", "")
+    assert len(h.notifier.posts) == 1
+
+
+def test_late_failed_card_correction_skips_ineligible_rows(h: Harness) -> None:
+    req = _enforced(h)
+    h.host_completion.seed(req.bead_id, "settled", recovery="none")
+    h.harvest()
+    h.beads.close_done(req.bead_id, return_record=DONE_RETURN)
+    original = h.vault.note(req.bead_id)
+
+    h.clock.advance(days=8)
+    h.host_completion.seed(req.bead_id, "settled", recovery="none")
+    h.harvest()
+    assert h._req(req.request_id).state is S.FAILED
+    assert h.vault.note(req.bead_id) == original
+
+
+def test_late_failed_card_correction_skips_a_dropped_note(h: Harness) -> None:
+    req = _enforced(h)
+    h.host_completion.seed(req.bead_id, "settled", recovery="none")
+    h.harvest()
+    h.ledger.annotate(req.request_id, expect=S.FAILED, note_state="dropped")
+    h.beads.close_done(req.bead_id, return_record=DONE_RETURN)
+
+    h.harvest()
+
+    assert h._req(req.request_id).state is S.FAILED
+    assert h.notifier.posts
+
+
+def test_late_failed_card_correction_leaves_an_open_bead_alone(h: Harness) -> None:
+    req = _enforced(h)
+    h.host_completion.seed(req.bead_id, "settled", recovery="none")
+    h.harvest()
+    h.beads.get(req.bead_id).return_record = DONE_RETURN
+
+    h.harvest()
+
+    assert h._req(req.request_id).state is S.FAILED
+    assert h.vault.note(req.bead_id) == ("failed", REASON_NO_RETURN)
+
+
+def test_late_failed_card_correction_leaves_a_superseded_generation_alone(
+    h: Harness,
+) -> None:
+    req = _enforced(h)
+    h.host_completion.seed(req.bead_id, "settled", recovery="none")
+    h.harvest()
+    h.beads.close_done(req.bead_id, return_record=DONE_RETURN)
+    h.ledger.reserve_attached(
+        anchor=req.anchor,
+        block_id=req.block_id,
+        residence=req.residence,
+        intent_digest=req.intent_digest,
+        destination=req.destination,
+        visibility=req.visibility,
+        claim_source="cli",
+        worker_agent="new-worker",
+        worker_run="new-run",
+        supersedes=req.request_id,
+    )
+
+    h.harvest()
+
+    assert h._req(req.request_id).state is S.FAILED
+    assert h.vault.note(req.bead_id) == ("failed", REASON_NO_RETURN)
+
+
+def test_late_failed_card_correction_accepts_a_declined_return(h: Harness) -> None:
+    req = _enforced(h)
+    h.host_completion.seed(req.bead_id, "settled", recovery="none")
+    h.harvest()
+    h.beads.get(req.bead_id).return_record = DECLINED_RETURN
+
+    h.harvest()
+
+    assert h._req(req.request_id).state is S.DECLINED
+    assert h.vault.note(req.bead_id) == ("declined", "out of scope")
 
 
 def test_a_revoked_live_agent_moves_to_launched_then_running(

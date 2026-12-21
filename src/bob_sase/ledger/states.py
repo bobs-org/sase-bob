@@ -94,7 +94,7 @@ REQUEST_FLOW: Final[Mapping[LedgerState, frozenset[LedgerState]]] = MappingProxy
         S.REVIEW: frozenset({S.ACCEPTED, S.DROPPED}),
         S.REVIEW_THIN: frozenset({S.ACCEPTED, S.DROPPED}),
         S.DECLINED: frozenset({S.DROPPED}),
-        S.FAILED: frozenset({S.DROPPED}),
+        S.FAILED: frozenset({S.REVIEW, S.REVIEW_THIN, S.DECLINED, S.DROPPED}),
     }
 )
 #: States an observation row can hold. ``RESERVED`` marks an observation
