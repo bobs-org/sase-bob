@@ -92,7 +92,6 @@ def test_dispatch_tick_cannot_double_launch_while_claim_holds_ledger(
     h = ClaimHarness(tmp_path, Clock(datetime(2026, 12, 18, 17, 0, tzinfo=UTC)))
     task = h.vault.add("bob.md", tagged("One worker only", block_id="race1"))[0]
     locator = h.vault.locator("bob.md", task)
-    pass  # dispatch_ok retired
     h.block["dispatch"] = {"enabled": True, "daily_cap": 4, "settle_seconds": 0}
 
     held = threading.Event()
@@ -240,7 +239,6 @@ def test_simulated_crashes_at_reserved_drafted_claimed_raced_with_tick(
     from bob_sase.sase_api import SaseApiError
 
     h = ClaimHarness(tmp_path, Clock(datetime(2026, 12, 18, 17, 0, tzinfo=UTC)))
-    pass  # dispatch_ok retired
     h.block["dispatch"] = {"enabled": True, "daily_cap": 4, "settle_seconds": 0}
     h.vault.add(
         "bob.md",

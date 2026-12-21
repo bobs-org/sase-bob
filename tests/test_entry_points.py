@@ -282,7 +282,7 @@ print(json.dumps({"schema_has_bob_sase": True, "errors": []}))
     }
 
     schema_path = subprocess.run(
-        ["sase", "path", "config-schema"],
+        [sys.executable, "-m", "sase", "path", "config-schema"],
         check=True,
         capture_output=True,
         text=True,

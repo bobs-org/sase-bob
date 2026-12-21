@@ -303,7 +303,7 @@ def test_a_public_store_refuses_unless_the_project_is_allowed() -> None:
     ]
 
 
-def test_unknown_visibility_holds_even_when_public_ok() -> None:
+def test_unknown_visibility_holds_even_when_allow_public() -> None:
     item = classify(
         _request(),
         projects=_projects(),
@@ -1006,7 +1006,7 @@ def test_qualify_exposure_and_recheck_destination_respect_mode_visibility() -> N
         )
         == ()
     )
-    # Direct fails because primary is public and life-area is not in public_ok.
+    # Direct fails because primary is public and allow_public is off.
     direct_refusals = qualify_exposure(
         _request(mode="agent", chain=[("life", (), "life-area")]),
         route,
@@ -1057,7 +1057,7 @@ def test_research_mode_gating_off_without_enforcement_and_enabled() -> None:
     research_req = _request(mode="agent", chain=[("life", (), "life-area")])
 
     # Explicit manual mode still obeys the configured mode switch.
-    off_cfg = parse_config({"dispatch_ok": ["life-area"]}, source="test")
+    off_cfg = parse_config({}, source="test")
     off_item = classify(
         research_req,
         projects=[project],
@@ -1069,7 +1069,7 @@ def test_research_mode_gating_off_without_enforcement_and_enabled() -> None:
 
     # modes.research=true without enforcement -> enforcement_required refusal.
     no_enf_cfg = parse_config(
-        {"dispatch_ok": ["life-area"], "modes": {"research": True}},
+        {"modes": {"research": True}},
         source="test",
     )
     no_enf = classify(
@@ -1114,7 +1114,7 @@ def test_plan_mode_is_default_off_requires_enforcement_and_uses_large_size() -> 
         plan_req,
         projects=[project],
         visibility=lambda _p, _mode: PRIVATE,
-        config=parse_config({"dispatch_ok": ["life-area"]}, source="test"),
+        config=parse_config({}, source="test"),
         mode="plan",
     )
     assert [refusal.code for refusal in off.refusals] == ["mode_disabled"]
@@ -1124,7 +1124,7 @@ def test_plan_mode_is_default_off_requires_enforcement_and_uses_large_size() -> 
         projects=[project],
         visibility=lambda _p, _mode: PRIVATE,
         config=parse_config(
-            {"dispatch_ok": ["life-area"], "modes": {"plan": True}},
+            {"modes": {"plan": True}},
             source="test",
         ),
         mode="plan",
@@ -1318,9 +1318,7 @@ def test_scan_resolves_enabled_capabilities_once_and_skips_disabled_probes(
         "detect_enforcement_support",
         lambda: (_ for _ in ()).throw(AssertionError("disabled mode was probed")),
     )
-    disabled = parse_config(
-        {"dispatch_ok": ["life-area"], "modes": {"plan": True}}, source="test"
-    )
+    disabled = parse_config({"modes": {"plan": True}}, source="test")
     held = scan(
         [plan_req],
         projects=[project],

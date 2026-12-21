@@ -280,6 +280,34 @@ def test_missing_plan_capability_defers_without_anchor_or_debit(
 # --------------------------------------------------------------------------- #
 
 
+def test_area_and_child_project_tags_each_reserve_once_without_enrollment(
+    h: Harness,
+) -> None:
+    """No project list: an area note and a project note under it both dispatch.
+
+    The destination is public here, so the one owner switch is the only opt-in.
+    """
+    h.block["allow_public"] = True
+    h.directory.stores["sase-spotify"] = StoreVisibility("o/r", "public", "gh")
+    h.start()
+    area = h.vault.add("spotify.md", tagged("Area task"), project="sase-spotify")
+    child = h.vault.add("playlists.md", tagged("Child task"), project="sase-spotify")
+    # The child names no project itself and inherits its parent area's route.
+    h.vault.chains["playlists.md"][0]["sase_project"] = None
+    h.vault.chains["playlists.md"].append(dict(h.vault.chains["spotify.md"][0]))
+
+    h.settle()
+    for _ in range(3):
+        h.tick()
+
+    reserved = h.ledger.requests(S.RESERVED)
+    assert len(reserved) == len(h.ledger.requests()) == 2
+    assert {request.destination.name for request in reserved} == {"sase-spotify"}
+    assert {request.visibility for request in reserved} == {"public"}
+    assert len({request.anchor for request in reserved}) == 2
+    assert all(task.row is None for task in (*area, *child))
+
+
 def test_a_refused_tag_is_anchored_then_gets_one_row_without_churn(
     h: Harness,
 ) -> None:

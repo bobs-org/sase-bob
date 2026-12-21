@@ -35,6 +35,8 @@ from fakes.sase_data import PROJECTS
 S = LedgerState
 NOON = datetime(2026, 12, 15, 17, 0, tzinfo=UTC)
 PRIVATE = StoreVisibility("o/r", "private", "gh")
+PUBLIC = StoreVisibility("o/r", "public", "gh")
+UNKNOWN = StoreVisibility(None, "unknown", "none", "no remote")
 
 
 class Clock:
@@ -49,7 +51,10 @@ class Clock:
 
 
 class Directory:
+    """Every fixture project, each with a private store unless told otherwise."""
+
     def __init__(self) -> None:
+        self.stores: dict[str, StoreVisibility] = {}
         self.projects_list = [
             SaseProject.from_json(row, f"p[{i}]") for i, row in enumerate(PROJECTS)
         ]
@@ -58,7 +63,7 @@ class Directory:
         return self.projects_list
 
     def visibility(self, project: SaseProject) -> StoreVisibility:
-        return PRIVATE
+        return self.stores.get(project.name, PRIVATE)
 
 
 class Harness:
@@ -886,9 +891,7 @@ def test_redo_rechecks_route_before_retrying_failed_draft(h: Harness) -> None:
     assert made is not None and made.state is S.RESERVED
     payloads_before_hold = len(h.beads.payloads)
     budget_after_reserve = h.ledger.budget_used(made.budget_day)
-    from bob_sase.visibility import StoreVisibility as _SV
-
-    h.directory.stores["bob-cli"] = _SV(None, "unknown", "none", "no remote")
+    h.directory.stores["bob-cli"] = UNKNOWN
 
     held = h.react()
 
@@ -1175,7 +1178,7 @@ def test_redo_of_claimed_generation_holds_when_not_dispatchable(h: Harness) -> N
     request = _stamp_attached(h, request, agent="worker-1", run="20261215170000")
     h.vault.set_note_state(request.bead_id, "review")
     h.vault.set_change_request(request.bead_id, "change-claimed", "please fix")
-    h.block["routes"] = {"bob": "sase"}  # retired list -> genuine drift
+    h.directory.stores["bob-cli"] = UNKNOWN
     counts = h.react()
     assert counts.get("held") == 1
     current = h.ledger.current_request(request.anchor)
@@ -1183,6 +1186,25 @@ def test_redo_of_claimed_generation_holds_when_not_dispatchable(h: Harness) -> N
     assert current.request_id == request.request_id
     assert current.generation == 1
     assert current.state is S.REVIEW
+    assert h.launcher.submits == []
+
+
+@pytest.mark.parametrize("fresh", [PUBLIC, UNKNOWN], ids=["public", "unknown"])
+def test_text_only_redo_never_drafts_a_private_scope_on_fresh_public_beads(
+    h: Harness, fresh: StoreVisibility
+) -> None:
+    """The cached mode stays private while the actual bead store moved."""
+    prior = _prepare_redo(h)
+    h.block["allow_public"] = True
+    h.directory.beads_store = lambda _project: fresh  # type: ignore[attr-defined]
+
+    h.react()
+
+    # Only the prior bead exists: the redo created and uploaded nothing.
+    assert [bead.id for bead in h.beads.all()] == [prior.bead_id]
+    assert h.image_uploader.uploads == 0
+    current = h.ledger.current_request(prior.anchor)
+    assert current is not None and current.state is not S.CLAIMED
     assert h.launcher.submits == []
 
 

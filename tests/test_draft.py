@@ -54,6 +54,7 @@ S = LedgerState
 NOON = datetime(2026, 12, 15, 17, 0, tzinfo=UTC)
 PRIVATE = StoreVisibility("o/r", "private", "gh")
 PUBLIC = StoreVisibility("o/r", "public", "gh")
+UNKNOWN = StoreVisibility(None, "unknown", "none", "no remote")
 BOB_CLI = "gh_bobs-org__bob-cli"
 SASE = "gh_sase-org__sase"
 
@@ -888,6 +889,51 @@ def test_public_mode_visibility_does_not_publish_images_for_private_bead_store(
     assert Counter(h.draft())["drafted"] == 1
     (bead,) = h.beads.all()
     assert bead.attachments[0]["visibility"] == "private"
+
+
+@pytest.mark.parametrize("images", [[], ["img/secret.png"]], ids=["text", "image"])
+@pytest.mark.parametrize("allow_public", [False, True])
+@pytest.mark.parametrize("fresh", [PUBLIC, UNKNOWN], ids=["public", "unknown"])
+def test_a_private_reservation_never_drafts_on_fresh_nonprivate_beads(
+    h: Harness, fresh: StoreVisibility, allow_public: bool, images: list[str]
+) -> None:
+    """The mode-wide answer stays private while the actual bead store moved.
+
+    A text-only draft still publishes the mirror text, so it takes the same
+    boundary as one with attachments, even with an injected uploader.
+    """
+    h.block["allow_public"] = allow_public
+    request = h.reserve(tagged("Water", images=images))
+    assert request.visibility == "private"
+    h.directory.beads_store = lambda _project: fresh
+
+    for _ in range(2):  # a retry takes the same boundary
+        h.draft()
+        h.claim()
+
+    assert h.beads.all() == []
+    assert h.image_uploader.uploads == 0
+    assert h.vault.claims == {}
+    current = h.request()
+    assert current.bead_id is None
+    assert current.state in (S.RESERVED, S.HELD)
+
+
+def test_a_private_draft_is_not_adopted_once_its_beads_turn_public(
+    h: Harness,
+) -> None:
+    h.block["allow_public"] = True
+    h.reserve(tagged("Water"))
+    h.beads.crash_after_create = True
+    h.draft()
+    assert len(h.beads.all()) == 1 and h.request().bead_id is None
+
+    h.directory.beads_store = lambda _project: PUBLIC
+    h.draft()
+    h.claim()
+
+    assert h.request().bead_id is None
+    assert h.vault.claims == {}
 
 
 def test_a_crash_after_claim_then_a_retry_gives_one_note_and_pickup(

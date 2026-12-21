@@ -384,9 +384,7 @@ raise SystemExit(1)
         if block.get("bob_bin") != str(self.bob_bin):
             raise AssertionError("mixed Bob dispatch config is not active")
         dispatch = block.get("dispatch", {})
-        from collections.abc import Mapping as _Mapping
-
-        if not isinstance(dispatch, _Mapping) or dispatch.get("enabled") is not True:
+        if not isinstance(dispatch, Mapping) or dispatch.get("enabled") is not True:
             raise AssertionError("mixed Bob dispatch config is not active")
 
     @contextmanager

@@ -92,7 +92,7 @@ class ClaimHarness:
             "SASE_AGENT_PROJECT_FILE": f"/tmp/{BOB_CLI}.gp",
             "HOSTNAME": "athena",
         }
-        # Note: dispatch_ok is intentionally empty and dispatch.enabled is False!
+        # Note: dispatch.enabled is intentionally False!
         self.block: dict[str, Any] = {
             "enforcement": {"enabled": True},
             "modes": {"plan": True, "research": True},
@@ -462,7 +462,7 @@ def test_routing_and_same_project_key_check(h: ClaimHarness) -> None:
     h.assert_zero_mutations()
 
 
-def test_privacy_and_exposure_gates_bypass_dispatch_ok(h: ClaimHarness) -> None:
+def test_privacy_and_exposure_gates_apply_with_intake_off(h: ClaimHarness) -> None:
     sentinel = "PRIVATE_VAULT_SENTINEL_LEAK_CHECK"
     h.vault.add(
         "health.md",
@@ -471,20 +471,20 @@ def test_privacy_and_exposure_gates_bypass_dispatch_ok(h: ClaimHarness) -> None:
     )
     h.block["private_sources"] = ["health"]
 
-    # Unknown store refuses even when public_ok includes bob-cli.
+    # Unknown store refuses even when allow_public is on.
     h.block["allow_public"] = True
     h.directory.stores["bob-cli"] = UNKNOWN
     res_unknown = h.claim("health.md#^h1")
     assert res_unknown.status == "refused" and res_unknown.reason == "store_unknown"
     assert sentinel not in json.dumps(res_unknown.to_json())
 
-    # Private source targeting public store refuses even with public_ok.
+    # Private source targeting public store refuses even with allow_public.
     h.directory.stores["bob-cli"] = PUBLIC
     res_priv = h.claim("health.md#^h1")
     assert res_priv.status == "refused" and res_priv.reason == "private_source"
     assert sentinel not in json.dumps(res_priv.to_json())
 
-    # Public store without private_source still refuses unless in public_ok.
+    # Public store without private_source still refuses without allow_public.
     h.vault.add("bob.md", tagged(sentinel, block_id="b1"), project="bob-cli")
     h.block["allow_public"] = False
     res_pub = h.claim("bob.md#^b1")
@@ -492,7 +492,7 @@ def test_privacy_and_exposure_gates_bypass_dispatch_ok(h: ClaimHarness) -> None:
     assert sentinel not in json.dumps(res_pub.to_json())
     h.assert_zero_mutations()
 
-    # Adding bob-cli to public_ok succeeds even though dispatch_ok is empty!
+    # allow_public authorizes the claim even though intake is off.
     h.block["allow_public"] = True
     ok = h.claim("bob.md#^b1")
     assert ok.status == "attached" and ok.bead_id == "bob-cli-1"
@@ -1351,7 +1351,7 @@ class _FlipStore:
 
 
 @pytest.mark.parametrize("source", ["cli", "skill", "macro"])
-def test_public_ok_claim_attaches_public_images_without_publish_gate(
+def test_allow_public_claim_attaches_public_images_without_publish_gate(
     h: ClaimHarness, source: str
 ) -> None:
     from bob_sase.store import MemoryUploader
@@ -1753,7 +1753,7 @@ def test_private_authorization_with_public_beads_refuses_in_all_modes(
         root.mkdir(parents=True, exist_ok=True)
 
         iso = ClaimHarness(root, Clock())
-        h.block["allow_public"] = False
+        iso.block["allow_public"] = False
         iso.directory.stores["bob-cli"] = PRIVATE
         # Fresh beads probes report public; mode-wide stays private.
         iso.directory.beads_store = lambda _project: PUBLIC  # type: ignore[method-assign]
@@ -1803,7 +1803,7 @@ def test_private_reservation_retry_with_public_scope_refuses_then_recovers(
     assert len(h.beads.all()) == 1
     assert uploader.uploads == 1
 
-    # Retry with mode and beads public plus public_ok must still refuse.
+    # Retry with mode and beads public plus allow_public must still refuse.
     h.block["allow_public"] = True
     h.directory.stores["bob-cli"] = PUBLIC
     h.directory.beads_store = lambda _project: PUBLIC  # type: ignore[method-assign]
@@ -2008,7 +2008,7 @@ def test_sase_directory_cache_pollution_still_refuses_private_claim(
     iso_root = tmp_path / "sase-dir-iso"
     iso_root.mkdir(parents=True, exist_ok=True)
     iso = ClaimHarness(iso_root, Clock())
-    h.block["allow_public"] = False
+    iso.block["allow_public"] = False
     iso.directory = SaseDirectory(load_projects, load_visibility)  # type: ignore[assignment]
     task = tagged("Shot", block_id="sd1", sase_block=present_block(block_text))
     task.images = ["img/a.png"]

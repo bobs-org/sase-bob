@@ -76,7 +76,7 @@ def _request(**changes: Any) -> AgentRequest:
 
 
 def _config(**changes: Any) -> Any:
-    base: dict[str, Any] = {"dispatch_ok": ["bob-cli", "sase", "dev"]}
+    base: dict[str, Any] = {}
     base.update(changes)
     return parse_config(base, source="test")
 
@@ -470,7 +470,7 @@ def test_multiple_swarms_refuse() -> None:
     _, _, refusals = analyze_request_sase_block(
         _request(sase_block=present_block(text)),
         projects=_projects(),
-        config=_config(dispatch_ok=["bob-cli"], modes={"research": True}),
+        config=_config(modes={"research": True}),
         analyzer=analyzer,
         capabilities=READY_RESEARCH,
     )
@@ -493,7 +493,7 @@ def test_swarm_with_worker_refuses() -> None:
     _, _, refusals = analyze_request_sase_block(
         _request(sase_block=present_block(text)),
         projects=_projects(),
-        config=_config(dispatch_ok=["bob-cli"], modes={"research": True}),
+        config=_config(modes={"research": True}),
         analyzer=analyzer,
         capabilities=READY_RESEARCH,
     )

@@ -78,6 +78,7 @@ from fakes.sase_data import PROJECTS, write_done
 S = LedgerState
 NOON = datetime(2026, 12, 15, 17, 0, tzinfo=UTC)
 PRIVATE = StoreVisibility("o/r", "private", "gh")
+PUBLIC = StoreVisibility("o/r", "public", "gh")
 READY = EnforcementSupport(bead_return=True, host_completion=True)
 PLAN_READY = PlanSupport(delegated_parent_close=True)
 RESEARCH_READY = ResearchSupport(lookup_clan=True, lookup_report=True)
@@ -1088,7 +1089,8 @@ def test_one_notification_per_failure(h: Harness) -> None:
 
 
 def test_a_stale_refusal_posts_once(h: Harness) -> None:
-    h.block["routes"] = {"bob": "sase"}  # retired list -> genuine drift
+    # A public destination without bob_sase.allow_public refuses.
+    h.directory.visibility = lambda _project: PUBLIC  # type: ignore[method-assign]
     h.intake(advance=0)
     h.vault.add("bob.md", tagged("Nope"))
     h.intake()

@@ -412,7 +412,7 @@ def test_preview_reports_an_absent_block_without_changing_the_route(
             for i, row in enumerate(_repos("bob-cli", key))
         ]
     )
-    use_config({"dispatch_ok": ["bob-cli"]})
+    use_config({})
     from bob_sase.config import load_config
 
     item = v2_envelope(fixture_json("agents_requests.json"))["requests"][0]
@@ -726,7 +726,7 @@ def test_preview_disabled_plan_block_never_reads_as_plain_agent(
         monkeypatch,
         text,
         _plan_analyzer(text),
-        block={"dispatch_ok": ["bob-cli"]},
+        block={"modes": {"plan": False}},
     )
     block = report["sase_block"]
     assert block["present"] is True

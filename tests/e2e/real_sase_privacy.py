@@ -2189,11 +2189,6 @@ def _set_allow_public(mixed: Any, allow: bool) -> None:
     clear_config_cache()
 
 
-def _set_public_ok(mixed: Any, names: list[str]) -> None:
-    # Back-compat shim: retired lists are ignored; public output follows allow_public.
-    _set_allow_public(mixed, True)
-
-
 def _jpeg_bytes() -> bytes:
     from io import BytesIO
 
@@ -2686,8 +2681,10 @@ def run_mirror_acceptance_proofs(mixed: Any) -> dict[str, Any]:
         if _public_store_fingerprints(public_roots) != before:
             raise AssertionError("unknown visibility wrote a public store")
 
+        # Restored visibility also re-qualifies the unknown task above: with public
+        # output off, neither task may reach a public store.
+        _set_allow_public(mixed, False)
         _apply_mirror_visibility(mixed, slug_map)
-        _set_allow_public(mixed, True)
         refused_png = _png_bytes((9, 8, 7))
         (image_root / "mirror-refused.png").write_bytes(refused_png)
         _write_area_note(
