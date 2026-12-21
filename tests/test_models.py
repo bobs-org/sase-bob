@@ -24,16 +24,18 @@ from bob_sase.models import (
     UpdateResult,
     sase_block_digest,
 )
-from fakes.fake_bob import fixture_json
+from fakes.fake_bob import fixture_json, v2_envelope
 
 
 def _request(index: int = 0) -> dict[str, Any]:
-    data: dict[str, Any] = fixture_json("agents_requests.json")["requests"][index]
+    data: dict[str, Any] = v2_envelope(fixture_json("agents_requests.json"))[
+        "requests"
+    ][index]
     return copy.deepcopy(data)
 
 
 def test_requests_report_parses_the_fixture() -> None:
-    report = RequestsReport.from_json(fixture_json("agents_requests.json"), 1)
+    report = RequestsReport.from_json(fixture_json("agents_requests_v2.json"), 2)
     gkeep, blocked, gmail, research = report.requests
     assert report.warnings == ()
 
@@ -237,12 +239,12 @@ def test_contract_violations_name_the_field(mutate: Any, message: str) -> None:
     data = _request()
     mutate(data)
     with pytest.raises(BobContractError, match=message):
-        RequestsReport.from_json({"requests": [data]}, 1)
+        RequestsReport.from_json({"requests": [data]}, 2)
 
 
 def test_requests_must_be_a_list() -> None:
     with pytest.raises(BobContractError, match="requests: expected a list"):
-        RequestsReport.from_json({"requests": {}}, 1)
+        RequestsReport.from_json({"requests": {}}, 2)
 
 
 def test_agent_list_and_states() -> None:
@@ -500,6 +502,7 @@ def test_sase_block_contract_violations_fail_closed(block: Any, message: str) ->
 
 def test_a_v2_request_requires_its_sase_block() -> None:
     data = _request()
+    del data["sase_block"]
     with pytest.raises(
         BobContractError, match=r"request\.sase_block: schema_version 2"
     ):
@@ -513,17 +516,21 @@ def test_a_v2_request_requires_its_sase_block() -> None:
     assert request.sase_block.is_absent
 
 
-def test_a_v1_request_may_omit_or_carry_a_sase_block() -> None:
-    data = _request()
-    assert AgentRequest.from_json(data).sase_block.is_absent
-    assert AgentRequest.from_json(data).schema_version == 1
+def test_a_request_may_not_omit_sase_block_even_at_schema_1() -> None:
+    data = fixture_json("agents_requests.json")["requests"][0]
+    with pytest.raises(BobContractError, match="must report sase_block"):
+        AgentRequest.from_json(data)
+    with pytest.raises(BobContractError, match="must report sase_block"):
+        AgentRequest.from_json(data, schema_version=1)
     data["sase_block"] = None
-    assert AgentRequest.from_json(data, schema_version=1).sase_block.is_absent
+    with pytest.raises(BobContractError, match="must report sase_block"):
+        AgentRequest.from_json(data, schema_version=1)
     data["sase_block"] = _present()
-    assert AgentRequest.from_json(data, schema_version=1).sase_block.is_present
+    request = AgentRequest.from_json(data, schema_version=2)
+    assert request.sase_block.is_present
     data["sase_block"] = _present(revision="sha256:" + "0" * 64)
     with pytest.raises(BobContractError, match="does not match"):
-        AgentRequest.from_json(data, schema_version=1)
+        AgentRequest.from_json(data)
 
 
 def test_the_v2_fixture_matches_bobs_wire_format() -> None:
@@ -538,16 +545,17 @@ def test_the_v2_fixture_matches_bobs_wire_format() -> None:
     assert {r.sase_block.state for r in report.requests} == SASE_BLOCK_STATES
     invalid = report.requests[2].sase_block
     assert {d.code for d in invalid.diagnostics} <= SASE_BLOCK_DIAGNOSTIC_CODES
-    # The v1 fields parse exactly as before.
-    v1 = RequestsReport.from_json(fixture_json("agents_requests.json"), 1)
-    assert [r.locator for r in report.requests] == [r.locator for r in v1.requests]
+    # The v1 fields parse exactly as before (compared on the recorded v1 wire,
+    # which this sase-bob no longer accepts as a successful envelope).
+    v1 = fixture_json("agents_requests.json")["requests"]
+    assert [r.locator for r in report.requests] == [r["locator"] for r in v1]
     # Bob frames the block bytes into both digests: tasks that own a present or
     # invalid block hash differently from their block-free v1 twins, while the
     # block-free tasks keep their v1 digests exactly.
-    for v2_request, v1_request in zip(report.requests, v1.requests, strict=True):
+    for v2_request, v1_raw in zip(report.requests, v1, strict=True):
         same = v2_request.sase_block.is_absent
-        assert (v2_request.digest == v1_request.digest) is same
-        assert (v2_request.intent_digest == v1_request.intent_digest) is same
+        assert (v2_request.digest == v1_raw["digest"]) is same
+        assert (v2_request.intent_digest == v1_raw["intent_digest"]) is same
     present = report.requests[0].sase_block
     assert present.text is not None
     assert present.revision == sase_block_digest(present.text)

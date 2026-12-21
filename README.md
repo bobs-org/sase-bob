@@ -127,8 +127,8 @@ that path.
 
 ## The bob contracts
 
-sase-bob reads five `bob agents` JSON contracts: `requests` at `schema_version: 1` or
-`2` (version 2 adds the structured `sase_block`), and `list`, `show`, `bind`, and
+sase-bob reads five `bob agents` JSON contracts: `requests` at `schema_version: 2`
+(the structured `sase_block` on every request), and `list`, `show`, `bind`, and
 `update` at `1`. Every answer's `schema_version` is
 checked; an unsupported one raises an error that names the release to install. See
 [docs/bob-contracts.md](docs/bob-contracts.md) for the fields sase-bob reads, and

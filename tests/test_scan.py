@@ -45,7 +45,7 @@ from bob_sase.visibility import (
     github_slug,
     resolve_store_visibility,
 )
-from fakes.fake_bob import FakeBob, FakeCli, fixture_json
+from fakes.fake_bob import FakeBob, FakeCli, fixture_json, v2_envelope
 from fakes.fake_vault import invalid_block, present_block
 from fakes.sase_data import PROJECTS, REPOS, project_row, repo_row
 
@@ -66,7 +66,9 @@ def _projects(*rows: dict[str, Any]) -> list[SaseProject]:
 
 def _request(**changes: Any) -> AgentRequest:
     """The gkeep-images request, changed: ``chain=[...]`` replaces parent_chain."""
-    data = copy.deepcopy(fixture_json("agents_requests.json")["requests"][0])
+    data = copy.deepcopy(
+        v2_envelope(fixture_json("agents_requests.json"))["requests"][0]
+    )
     chain = changes.pop("chain", None)
     if chain is not None:
         data["parent_chain"] = [
@@ -789,7 +791,7 @@ def test_scan_with_nothing_tagged_skips_sase(
     fake_bob: FakeBob, fake_sase: FakeCli, capsys: pytest.CaptureFixture[str]
 ) -> None:
     fake_bob.modern()
-    empty = copy.deepcopy(fixture_json("agents_requests.json"))
+    empty = copy.deepcopy(fixture_json("agents_requests_v2.json"))
     empty["requests"] = []
     fake_bob.respond(["agents", "requests"], json_data=empty)
     code = main(["scan", "--dry-run"], prog="sase bob")
@@ -1285,7 +1287,9 @@ def test_scan_resolves_enabled_capabilities_once_and_skips_disabled_probes(
 
 def _block_request(text: str, **changes: Any) -> AgentRequest:
     """The gkeep-images request carrying a present ``sase`` block."""
-    data = copy.deepcopy(fixture_json("agents_requests.json")["requests"][0])
+    data = copy.deepcopy(
+        v2_envelope(fixture_json("agents_requests.json"))["requests"][0]
+    )
     chain = changes.pop("chain", None)
     if chain is not None:
         data["parent_chain"] = [
@@ -1454,7 +1458,9 @@ def test_classify_private_source_uses_derived_stores() -> None:
 
 def test_classify_invalid_block_never_consults_the_analyzer() -> None:
     analyzer = FakeSaseBlockAnalyzer()
-    data = copy.deepcopy(fixture_json("agents_requests.json")["requests"][0])
+    data = copy.deepcopy(
+        v2_envelope(fixture_json("agents_requests.json"))["requests"][0]
+    )
     data["sase_block"] = invalid_block("duplicate_sase_block")
     item = classify(
         AgentRequest.from_json(data),

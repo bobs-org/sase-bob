@@ -26,10 +26,11 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 
 | Verb                   | Version | Writes | Envelope keys sase-bob reads           | Model            |
 | ---------------------- | ------- | ------ | -------------------------------------- | ---------------- |
-| `bob agents requests`  | 1, 2    | no     | `requests[]`, `warnings[]`             | `RequestsReport` |
-| `… requests --task L`  | 1, 2    | no     | `request`, `warnings[]`                | `AgentRequest`   |
-| `… requests --task L --image-index N --expect D` | 1, 2 | no | `request`, `image`, `warnings[]` | `RequestImage` |
-| `… requests --task L --attachment-index N --expect D` | 1, 2 | no | `request`, `attachment`, `warnings[]` | `RequestAttachment` |
+| `bob agents requests`  | 2       | no     | `requests[]`, `warnings[]`             | `RequestsReport` |
+| `… requests --task L`  | 2       | no     | `request`, `warnings[]`                | `AgentRequest`   |
+| `… requests --note N --line L` | 2 | no | `request`, `warnings[]` | `AgentRequest` |
+| `… requests --task L --image-index N --expect D` | 2 | no | `request`, `image`, `warnings[]` | `RequestImage` |
+| `… requests --task L --attachment-index N --expect D` | 2 | no | `request`, `attachment`, `warnings[]` | `RequestAttachment` |
 | `bob agents list`      | 1       | no     | `agents[]`, `warnings[]`               | `AgentList`      |
 | `bob agents show`      | 1       | no     | `agent_note`                           | `AgentNote`      |
 | `bob agents bind`      | 1       | yes    | top level + `agent_note`               | `BindResult`     |
@@ -39,13 +40,14 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 
 ### Requests `schema_version` 2 and `sase_block`
 
-`bob agents requests` answers `schema_version: 2` once bob reports each task's direct
-`sase` fence as a structured `sase_block` on every request. sase-bob reads both
-versions (`CONTRACTS["agents requests"].supported == (1, 2)`) and fails closed:
+`bob agents requests` answers `schema_version: 2`: every request carries a structured
+`sase_block` for that task's direct `sase` fence. sase-bob reads only that version
+(`CONTRACTS["agents requests"].supported == (2,)`) and fails closed before any write:
 
-- At version 2 every request must carry `sase_block`; a missing or `null` one raises
-  `BobContractError`, as does any version other than 1 or 2 (`BobSchemaVersionError`).
-  A version 1 request may omit it, and then reads as `SaseBlock.absent()`.
+- A missing `schema_version`, or any version other than 2 (including 0, 1, and future
+  versions), raises `BobSchemaVersionError` on the collection, `--task`, `--note` /
+  `--line`, `--image-index`, and `--attachment-index` paths. A missing or `null`
+  `sase_block` raises `BobContractError`; it is never decoded as an absent recipe.
 - `sase_block.state` is `absent`, `present`, or `invalid`. `present` carries non-empty
   exact `text`, a one-based `line`, and `revision: "sha256:<64 hex>"`; sase-bob
   recomputes the SHA-256 over the UTF-8 text (`models.sase_block_digest`) and refuses a
@@ -54,7 +56,7 @@ versions (`CONTRACTS["agents requests"].supported == (1, 2)`) and fails closed:
   `ambiguous_sase_block_indent`). `absent` carries nothing.
 - The block text is vault text: it stays out of `repr` and out of every error message.
 
-`sase bob doctor` warns while bob still answers `schema_version: 1` (it cannot report
+`sase bob doctor` errors while bob still answers `schema_version: 1` (it cannot report
 `sase` blocks) and reports whether the installed sase has
 `sase.macro.sase_block.analyze_sase_block`.
 

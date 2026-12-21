@@ -17,6 +17,7 @@ bob.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import stat
@@ -144,6 +145,59 @@ def fixture_json(name: str) -> Any:
     return json.loads(fixture_text(name))
 
 
+#: The v2 wire for a task with no direct ``sase`` fence (matches bob's recording).
+ABSENT_SASE_BLOCK: dict[str, Any] = {
+    "diagnostics": [],
+    "line": None,
+    "revision": None,
+    "state": "absent",
+    "text": None,
+}
+
+
+def ensure_sase_block(request: dict[str, Any]) -> dict[str, Any]:
+    """A request dict that carries ``sase_block`` (absent if the field was omitted)."""
+    if request.get("sase_block") is None:
+        request = dict(request)
+        request["sase_block"] = dict(ABSENT_SASE_BLOCK)
+    return request
+
+
+def v2_envelope(data: Mapping[str, Any]) -> dict[str, Any]:
+    """A successful ``agents requests`` envelope at ``schema_version: 2``."""
+    payload = copy.deepcopy(dict(data))
+    payload["schema_version"] = 2
+    raw_request = payload.get("request")
+    if isinstance(raw_request, dict):
+        payload["request"] = ensure_sase_block(raw_request)
+    requests = payload.get("requests")
+    if isinstance(requests, list):
+        payload["requests"] = [
+            ensure_sase_block(item) if isinstance(item, dict) else item
+            for item in requests
+        ]
+    return payload
+
+
+def attachment_export_envelope(
+    image_fixture: str = "agents_requests_image_v2.json",
+) -> dict[str, Any]:
+    """A v2 ``--attachment-index`` envelope derived from the image recording."""
+    payload = v2_envelope(fixture_json(image_fixture))
+    image = payload.pop("image")
+    payload["attachment"] = {
+        "index": image["index"],
+        "kind": "image",
+        "ext": "png",
+        "size": image["size"],
+        "sha256": image["sha256"],
+        "base64": image["base64"],
+        "positions": image["positions"],
+        "note": image["note"],
+    }
+    return payload
+
+
 class FakeCli:
     """A recorded-output CLI named ``name`` on a private ``PATH`` entry."""
 
@@ -267,19 +321,24 @@ class FakeBob(FakeCli):
         super().__init__(root, "bob")
 
     def modern(self) -> FakeBob:
-        """A bob that ships every ``bob agents`` verb at schema_version 1."""
+        """A bob that ships every ``bob agents`` verb; requests at schema 2."""
         self.respond(["--version"], stdout=f"{MODERN_VERSION}\n")
         self.respond(["agents", "--help"], stdout="Usage: bob agents <COMMAND>\n")
-        self.respond(["agents", "requests"], fixture="agents_requests.json")
+        self.respond(["agents", "requests"], fixture="agents_requests_migrated.json")
         self.respond(["agents", "requests", "--help"], stdout=REQUESTS_HELP)
         self.respond(
-            ["agents", "requests", "--task"], fixture="agents_requests_task.json"
+            ["agents", "requests", "--task"],
+            fixture="agents_requests_task_migrated.json",
         )
         self.respond(["agents", "list"], fixture="agents_list.json")
         self.respond(["agents", "show"], fixture="agents_show.json")
         self.respond(["agents", "bind"], fixture="agents_bind.json")
         self.respond(["agents", "update"], fixture="agents_update.json")
         return self
+
+    def requests_v1(self) -> FakeBob:
+        """Answer ``agents requests`` at the retired ``schema_version: 1`` wire."""
+        return self.respond(["agents", "requests"], fixture="agents_requests.json")
 
     def requests_v2(self) -> FakeBob:
         """Answer ``agents requests`` at ``schema_version: 2`` (with ``sase_block``)."""

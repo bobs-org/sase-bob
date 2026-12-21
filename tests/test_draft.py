@@ -45,7 +45,7 @@ from bob_sase.sase_client import SaseProject
 from bob_sase.store import MemoryUploader
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_beads import FakeBeads, StoredBead
-from fakes.fake_bob import FakeBob, fixture_json
+from fakes.fake_bob import FakeBob, attachment_export_envelope, fixture_json
 from fakes.fake_vault import FakeVault, Task, calls_of, present_block, tagged
 from fakes.sase_data import PROJECTS
 
@@ -625,11 +625,9 @@ def test_load_task_attachments_streams_each_index(fake_bob: FakeBob) -> None:
             "bob.md#^gkeep-images",
             "--attachment-index",
         ],
-        fixture="agents_requests_image.json",
+        json_data=attachment_export_envelope(),
     )
-    request = AgentRequest.from_json(
-        fixture_json("agents_requests_image.json")["request"]
-    )
+    request = AgentRequest.from_json(attachment_export_envelope()["request"])
     images = load_task_attachments(BobClient("bob"), request)
     assert len(images) == 1
     assert images[0].index == 1

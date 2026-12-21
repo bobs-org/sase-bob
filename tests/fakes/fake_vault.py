@@ -78,8 +78,8 @@ class Task:
     notes: list[dict[str, Any]] = field(default_factory=list)
     images: list[str] = field(default_factory=list)
     mirror: dict[str, Any] | None = None
-    #: Raw ``sase_block`` wire dict (``state``/``text``/``revision``/...); when
-    #: None the record omits ``sase_block`` and the request parses as absent.
+    #: Raw ``sase_block`` wire dict (``state``/``text``/``revision``/...).
+    #: ``None`` records an absent block; the wire always includes the field.
     sase_block: dict[str, Any] | None = None
 
     @property
@@ -289,8 +289,9 @@ class FakeVault:
             | task.flags,
             "agent_links": [{"target": link} for link in task.links],
         }
-        if task.sase_block is not None:
-            wire["sase_block"] = task.sase_block
+        wire["sase_block"] = (
+            task.sase_block if task.sase_block is not None else absent_block()
+        )
         return wire
 
     # ------------------------------------------------------------------ #
@@ -305,12 +306,12 @@ class FakeVault:
             for task in tasks
             if task.mode is not None and not task.closed
         ]
-        return RequestsReport.from_json({"requests": records}, 1)
+        return RequestsReport.from_json({"requests": records}, 2)
 
     def request_for_task(self, locator: str) -> AgentRequest:
         self.calls.append(("requests", "--task", locator))
         path, task = self.resolve(locator)
-        return AgentRequest.from_json(self.record(path, task))
+        return AgentRequest.from_json(self.record(path, task), schema_version=2)
 
     def image_export_available(self) -> bool:
         return self.image_export
@@ -348,7 +349,9 @@ class FakeVault:
         tasks = self.notes.get(note)
         if not tasks or line < 1 or line > len(tasks):
             raise self._error("requests", "task_not_found", f"no task {note}:{line}")
-        return AgentRequest.from_json(self.record(note, tasks[line - 1]))
+        return AgentRequest.from_json(
+            self.record(note, tasks[line - 1]), schema_version=2
+        )
 
     def list_agents(self) -> AgentList:
         self.calls.append(("list",))
@@ -762,6 +765,17 @@ class FakeVault:
 
 def tagged(title: str, **changes: Any) -> Task:
     return Task(title=title, **changes)
+
+
+def absent_block() -> dict[str, Any]:
+    """The v2 wire for a task with no direct ``sase`` fence."""
+    return {
+        "state": "absent",
+        "text": None,
+        "line": None,
+        "revision": None,
+        "diagnostics": [],
+    }
 
 
 def present_block(text: str, *, line: int = 1) -> dict[str, Any]:

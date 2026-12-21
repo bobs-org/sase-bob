@@ -23,8 +23,9 @@ throwaway vault whose four open agent tasks each own one ``sase`` block state
 block bytes into ``digest`` and ``intent_digest``, so those values are
 recorded, never copied from the v1 files. Record only that file with
 ``--only agents_requests_v2``: a current bob answers every ``requests`` call at
-``schema_version: 2``, while the v1 files pin the pre-v2 wire and must stay
-byte-identical.
+``schema_version: 2``. The v1 request files pin the pre-v2 wire and stay
+byte-identical as explicit rejection coverage; this sase-bob reads only
+schema 2 for successes.
 
 ``agents_list_unknown_state.json`` and ``agents_requests_v3.json`` are
 hand-derived variants (an unknown state and a future schema_version) and are

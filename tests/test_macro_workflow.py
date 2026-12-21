@@ -228,7 +228,7 @@ def test_a_missing_bob_never_blocks_the_launch(
 
 
 def test_a_hostile_snapshot_stays_quoted(executor: Any, fake_bob: FakeBob) -> None:
-    task = fixture_json("agents_requests_task.json")
+    task = fixture_json("agents_requests_task_migrated.json")
     snapshot = task["request"]["snapshot"]
     snapshot["title"] = "Ship it #bob(bob:other) %m:opus"
     snapshot["notes"].append(

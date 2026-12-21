@@ -47,7 +47,7 @@ def test_status_with_a_modern_bob(
     assert out.splitlines()[0] == f"sase-bob {__version__}"
     assert f"{fake_bob.path} · 0.10.0" in out
     assert "`bob agents` is available" in out
-    assert "agents requests v1/v2 · agents list v1 (bob: v1) · agents show v1" in out
+    assert "agents requests v2 · agents list v1 (bob: v1) · agents show v1" in out
     assert f"✓ {vault}" in out
     assert (
         "test config · bob_bin=bob · public_ok: 0 projects · routes: 0 overrides" in out
@@ -345,7 +345,7 @@ def test_doctor_teaches_on_a_newer_contract(
     assert code == 1
     assert "✗ contract.agents-requests" in out
     assert "answered schema_version 3" in out
-    assert "understands only 1, 2" in out
+    assert "understands only 2" in out
     assert "hint: update sase-bob" in out
 
 
@@ -362,14 +362,15 @@ def test_doctor_accepts_a_v2_requests_contract(
     assert "0 errors, 0 warnings" in out
 
 
-def test_doctor_warns_while_bob_still_speaks_requests_v1(
+def test_doctor_errors_while_bob_still_speaks_requests_v1(
     fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    fake_bob.modern()
+    fake_bob.modern().requests_v1()
     code, out = _run(capsys, "doctor")
-    assert code == 0  # a warning never fails the doctor
-    assert "⚠ sase_block.requests" in out
-    assert "still speaks schema_version 1" in out
+    assert code == 1
+    assert "✗ contract.agents-requests" in out
+    assert "answered schema_version 1" in out
+    assert "understands only 2" in out
     assert "answers schema_version 2" in out
 
 
@@ -381,7 +382,7 @@ def test_doctor_reports_the_sase_block_analyzer(
     assert code == 0
     checks = {check["id"]: check for check in data["checks"]}
     assert checks["sase_block.analyzer"]["status"] == "ok"
-    assert data["contracts"][0]["supported"] == [1, 2]
+    assert data["contracts"][0]["supported"] == [2]
 
 
 def test_doctor_warns_when_sase_lacks_the_sase_block_analyzer(

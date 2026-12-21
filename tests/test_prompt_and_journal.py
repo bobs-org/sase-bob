@@ -16,7 +16,7 @@ from fakes.fake_vault import Task, mirror_fields
 
 
 def _request(**snapshot: Any) -> AgentRequest:
-    data = copy.deepcopy(fixture_json("agents_requests_task.json")["request"])
+    data = copy.deepcopy(fixture_json("agents_requests_task_migrated.json")["request"])
     values = data["snapshot"]
     values.update(snapshot)
     if snapshot:

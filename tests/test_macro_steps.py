@@ -287,7 +287,7 @@ def test_bind_retry_stops_when_the_task_vanishes(
     fake_bob.respond_sequence(
         ["agents", "requests", "--task"],
         [
-            {"fixture": "agents_requests_task.json"},
+            {"fixture": "agents_requests_task_migrated.json"},
             {"fixture": "error_task_not_found.json", "exit": 2},
         ],
     )

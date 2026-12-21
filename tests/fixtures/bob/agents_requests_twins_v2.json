@@ -1,0 +1,161 @@
+{
+  "count": 3,
+  "eligible": 2,
+  "ok": true,
+  "requests": [
+    {
+      "agent_links": [],
+      "block_id": "bridge",
+      "blocked_reason": "unknown",
+      "digest": "d3d0f324c37d",
+      "eligible": false,
+      "flags": {
+        "gmail": false,
+        "prj_line": false,
+        "recurring": false
+      },
+      "intent_digest": "7365047d61db",
+      "lane": "blocked",
+      "line": 18,
+      "locator": "bob.md#^bridge",
+      "mode": "agent_plan",
+      "note_revision": "e5f9cc586f506322",
+      "occurrence": 0,
+      "parent_chain": [
+        {
+          "kind": "project",
+          "path": "bob.md",
+          "project_name_aliases": [
+            "bob-cli"
+          ],
+          "sase_project": "bob-cli",
+          "stem": "bob"
+        },
+        {
+          "kind": "project",
+          "path": "dev.md",
+          "project_name_aliases": [],
+          "sase_project": null,
+          "stem": "dev"
+        }
+      ],
+      "residence": "bob.md",
+      "snapshot": {
+        "images": [],
+        "notes": [],
+        "reqs": [],
+        "title": "Ship the bridge"
+      },
+      "status_symbol": "?",
+      "sase_block": {
+        "diagnostics": [],
+        "line": null,
+        "revision": null,
+        "state": "absent",
+        "text": null
+      }
+    },
+    {
+      "agent_links": [],
+      "block_id": null,
+      "blocked_reason": null,
+      "digest": "04939dd36c9b",
+      "eligible": true,
+      "flags": {
+        "gmail": false,
+        "prj_line": false,
+        "recurring": false
+      },
+      "intent_digest": "04939dd36c9b",
+      "lane": "ready",
+      "line": 9,
+      "locator": "garden.md@267d06a2",
+      "mode": "agent",
+      "note_revision": "5e157353198f9422",
+      "occurrence": 0,
+      "parent_chain": [
+        {
+          "kind": "project",
+          "path": "garden.md",
+          "project_name_aliases": [],
+          "sase_project": "bob-cli",
+          "stem": "garden"
+        },
+        {
+          "kind": "project",
+          "path": "dev.md",
+          "project_name_aliases": [],
+          "sase_project": null,
+          "stem": "dev"
+        }
+      ],
+      "residence": "garden.md",
+      "snapshot": {
+        "images": [],
+        "notes": [],
+        "reqs": [],
+        "title": "Water the plants"
+      },
+      "status_symbol": " ",
+      "sase_block": {
+        "diagnostics": [],
+        "line": null,
+        "revision": null,
+        "state": "absent",
+        "text": null
+      }
+    },
+    {
+      "agent_links": [],
+      "block_id": "water-plants",
+      "blocked_reason": null,
+      "digest": "e20d91aa28ae",
+      "eligible": true,
+      "flags": {
+        "gmail": false,
+        "prj_line": false,
+        "recurring": false
+      },
+      "intent_digest": "04939dd36c9b",
+      "lane": "ready",
+      "line": 10,
+      "locator": "garden.md#^water-plants",
+      "mode": "agent",
+      "note_revision": "5e157353198f9422",
+      "occurrence": 1,
+      "parent_chain": [
+        {
+          "kind": "project",
+          "path": "garden.md",
+          "project_name_aliases": [],
+          "sase_project": "bob-cli",
+          "stem": "garden"
+        },
+        {
+          "kind": "project",
+          "path": "dev.md",
+          "project_name_aliases": [],
+          "sase_project": null,
+          "stem": "dev"
+        }
+      ],
+      "residence": "garden.md",
+      "snapshot": {
+        "images": [],
+        "notes": [],
+        "reqs": [],
+        "title": "Water the plants"
+      },
+      "status_symbol": " ",
+      "sase_block": {
+        "diagnostics": [],
+        "line": null,
+        "revision": null,
+        "state": "absent",
+        "text": null
+      }
+    }
+  ],
+  "schema_version": 2,
+  "warnings": []
+}

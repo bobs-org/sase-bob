@@ -2,8 +2,9 @@
 
 The fake `bob` (`tests/fakes/fake_bob.py`) replays these files.
 
-Every file except `agents_requests_v2.json` (recorded separately, below) and the
-hand-derived variants was recorded from a real `bob` (a debug build of bob-cli `02f9dc36`, which has `bob agents refuse` and the
+Every file except the `agents_requests_*v2.json` request envelopes (recorded
+or derived for schema 2, below) and the hand-derived variants was recorded
+from a real `bob` (a debug build of bob-cli `02f9dc36`, which has `bob agents refuse` and the
 dispatch claim mode) against a throwaway fixture vault by:
 
 ```bash
@@ -20,8 +21,10 @@ whenever bob-cli changes a `bob agents` contract, then reconcile
 
 | File                         | bob call                                     | Exit |
 | ---------------------------- | -------------------------------------------- | ---- |
-| `agents_requests.json`       | `requests`                                   | 0    |
-| `agents_requests_task.json`  | `requests -t bob:gkeep-images`               | 0    |
+| `agents_requests.json`       | `requests` (v1 wire; rejection coverage)     | 0    |
+| `agents_requests_task.json`  | `requests -t bob:gkeep-images` (v1 wire)     | 0    |
+| `agents_requests_migrated.json` | v1 `requests` identity + absent `sase_block` at schema 2 | 0 |
+| `agents_requests_task_migrated.json` | v1 `--task` identity + absent `sase_block` at schema 2 | 0 |
 | `agents_bind.json`           | `bind -t bob:gkeep-images -a bob-cli-k3 …`   | 0    |
 | `agents_bind_replay.json`    | the same bind again (`changed: false`)       | 0    |
 | `agents_show.json`           | `show -a bob-cli-k3`                         | 0    |
@@ -40,7 +43,7 @@ whenever bob-cli changes a `bob agents` contract, then reconcile
 | `error_anchor_digest_mismatch.json` | `anchor … -e 000000000000`            | 3    |
 | `agents_anchor.json`         | `anchor` of the second of two twins          | 0    |
 | `agents_anchor_replay.json`  | the same anchor again (`changed: false`)     | 0    |
-| `agents_requests_twins.json` | `requests` after that anchor                 | 0    |
+| `agents_requests_twins.json` | `requests` after that anchor (v1 wire)       | 0    |
 | `agents_refuse.json`         | `refuse -t garden.md#^water-plants -r … -F …`| 0    |
 | `agents_refuse_replay.json`  | the same refuse again (`unchanged`)          | 0    |
 | `agents_refuse_clear.json`   | `refuse … -c`                                | 0    |
@@ -50,9 +53,11 @@ whenever bob-cli changes a `bob agents` contract, then reconcile
 | `agents_update_dispatch.json` | `update -a sase-q1 … -s needs_you -R launch -q … -O dispatch` | 0 |
 | `agents_update_dispatch_older.json` | the same note updated for another request (`stale_run`) | 0 |
 
-`agents_requests_v2.json` is recorded separately, because a current bob answers
-every `requests` call at `schema_version: 2` and the v1 files above must keep the
-pre-v2 wire byte-identical:
+Successful `agents requests` answers this sase-bob reads are schema 2. The v1
+files above stay byte-identical as explicit rejection coverage (missing, 0, 1,
+and future versions fail closed). `agents_requests_v2.json` is recorded
+separately, because a current bob answers every `requests` call at
+`schema_version: 2`:
 
 ```bash
 python3 tools/record_bob_fixtures.py --bob /path/to/bob --only agents_requests_v2
@@ -71,10 +76,19 @@ block-owning tasks hash differently from their v1 twins while the block-free
 tasks keep their v1 digests. Two recordings against the same bob are
 byte-identical.
 
+`agents_requests_migrated.json` and `agents_requests_task_migrated.json` are
+the recorded v1 collection and `--task` envelopes lifted to schema 2 with an
+absent `sase_block` on every request, so FakeBob.modern() keeps the v1
+identity fields (locators, digests, launchable counts) while answering the
+required wire. `agents_requests_task_v2.json` is the mixed-state present-block
+task as a targeted `--task` envelope. `agents_requests_twins_v2.json` and
+`agents_requests_image_v2.json` keep the recorded identity fields and add the
+v2 `sase_block` (absent) plus `schema_version: 2`.
+
 Hand-derived variants (edit by hand, keep the real envelope):
 
 - `agents_list_unknown_state.json`: one note in a state this sase-bob does not know.
 - `agents_requests_v3.json`: a future `schema_version: 3` answer, for the
   "update sase-bob" teaching error.
-- `agents_requests_image.json`: `requests -t … -f json --image-index 1 --expect …`
-  with a synthetic 1×1 PNG (never a vault screenshot).
+- `agents_requests_image.json`: v1 `requests -t … -f json --image-index 1 --expect …`
+  with a synthetic 1×1 PNG (never a vault screenshot); rejection coverage.

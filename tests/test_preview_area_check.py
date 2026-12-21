@@ -18,7 +18,7 @@ from bob_sase.enforcement import (
 )
 from bob_sase.sase_api import SaseNotifier
 from bob_sase.scan import Refusal
-from fakes.fake_bob import FakeBob, FakeCli, fixture_json
+from fakes.fake_bob import FakeBob, FakeCli, fixture_json, v2_envelope
 from fakes.sase_data import project_row, repo_row
 
 pytestmark = pytest.mark.usefixtures("use_config")
@@ -63,8 +63,8 @@ def _sase_world(
 
 
 def _request_reply() -> dict[str, Any]:
-    item = fixture_json("agents_requests.json")["requests"][0]
-    return {"schema_version": 1, "request": item}
+    item = v2_envelope(fixture_json("agents_requests.json"))["requests"][0]
+    return {"schema_version": 2, "request": item}
 
 
 def test_preview_shows_all_modes_without_task_text_or_project_keys(
@@ -377,7 +377,9 @@ def _block_request(text: str) -> Any:
     from bob_sase.models import AgentRequest
     from fakes.fake_vault import present_block
 
-    data = copy.deepcopy(fixture_json("agents_requests.json")["requests"][0])
+    data = copy.deepcopy(
+        v2_envelope(fixture_json("agents_requests.json"))["requests"][0]
+    )
     data["sase_block"] = present_block(text)
     return AgentRequest.from_json(data)
 
@@ -400,7 +402,7 @@ def test_preview_reports_an_absent_block_without_changing_the_route(
     use_config({"dispatch_ok": ["bob-cli"]})
     from bob_sase.config import load_config
 
-    item = fixture_json("agents_requests.json")["requests"][0]
+    item = v2_envelope(fixture_json("agents_requests.json"))["requests"][0]
     request = AgentRequest.from_json(item)
     report = commands._preview_request(
         request, projects, resolver, load_config(), analyzer=None

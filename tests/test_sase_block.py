@@ -34,7 +34,7 @@ from bob_sase.sase_block import (
 )
 from bob_sase.sase_client import SaseProject
 from bob_sase.visibility import MODE_STORES
-from fakes.fake_vault import invalid_block, present_block
+from fakes.fake_vault import absent_block, invalid_block, present_block
 from fakes.sase_data import PROJECTS, project_row
 
 FIXTURE = Path(__file__).parent / "fixtures" / "bob" / "agents_requests.json"
@@ -71,8 +71,7 @@ def _request(**changes: Any) -> AgentRequest:
             for entry in chain
         ]
     data.update(changes)
-    if block is not None:
-        data["sase_block"] = block
+    data["sase_block"] = absent_block() if block is None else block
     return AgentRequest.from_json(data)
 
 

@@ -83,7 +83,7 @@ class Contract:
 CONTRACTS: Final[Mapping[str, Contract]] = {
     contract.verb: contract
     for contract in (
-        Contract("agents requests", (1, 2), writes=False),
+        Contract("agents requests", (2,), writes=False),
         Contract("agents list", (1,), writes=False),
         Contract("agents show", (1,), writes=False),
         Contract("agents bind", (1,), writes=True),
@@ -705,7 +705,11 @@ def check_schema_version(contract: Contract, data: Mapping[str, Any]) -> int:
             f"`bob {contract.verb}`"
         )
     else:
-        hint = f"update bob-cli to {BOB_AGENTS_RELEASE} or newer"
+        needed = min(contract.supported)
+        hint = (
+            f"update bob-cli to {BOB_AGENTS_RELEASE} or newer so "
+            f"`bob {contract.verb}` answers schema_version {needed}"
+        )
     raise BobSchemaVersionError(
         f"`bob {contract.verb}` answered schema_version {version}, but this "
         f"sase-bob understands only {supported}",

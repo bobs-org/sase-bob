@@ -907,10 +907,10 @@ class AgentRequest:
     note_revision: str | None = None
     #: ``digest`` without managed refusal rows, the block ID, and agent links.
     intent_digest: str | None = None
-    #: The task's direct ``sase`` fence (``schema_version: 2``; absent in v1).
+    #: The task's direct ``sase`` fence (required on every request record).
     sase_block: SaseBlock = field(default_factory=SaseBlock.absent)
     #: The ``bob agents requests`` ``schema_version`` this record was read at.
-    schema_version: int = 1
+    schema_version: int = SASE_BLOCK_SCHEMA_VERSION
 
     @property
     def mirror_capable(self) -> bool:
@@ -950,7 +950,7 @@ class AgentRequest:
         value: object,
         context: str = "request",
         *,
-        schema_version: int = 1,
+        schema_version: int = SASE_BLOCK_SCHEMA_VERSION,
     ) -> AgentRequest:
         data = require_mapping(value, context)
         sase_block = _request_sase_block(data, context, schema_version)
@@ -997,15 +997,13 @@ class AgentRequest:
 
 
 def _request_sase_block(data: Json, context: str, schema_version: int) -> SaseBlock:
-    """The request's ``sase_block``: required from v2, optional (absent) at v1."""
+    """Require ``sase_block``; a missing field is not an absent recipe."""
     value = data.get("sase_block")
     if value is None:
-        if schema_version >= SASE_BLOCK_SCHEMA_VERSION:
-            raise BobContractError(
-                f"{_where(context, 'sase_block')}: schema_version {schema_version} "
-                "requests must report sase_block",
-            )
-        return SaseBlock.absent()
+        raise BobContractError(
+            f"{_where(context, 'sase_block')}: schema_version {schema_version} "
+            "requests must report sase_block",
+        )
     return SaseBlock.from_json(value, _where(context, "sase_block"))
 
 

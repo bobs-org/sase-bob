@@ -1,0 +1,87 @@
+{
+  "ok": true,
+  "request": {
+    "agent_links": [],
+    "block_id": "gkeep-images",
+    "blocked_reason": null,
+    "digest": "91e46dd4eeec",
+    "eligible": true,
+    "flags": {
+      "gmail": false,
+      "prj_line": false,
+      "recurring": false
+    },
+    "intent_digest": "060c5011acb9",
+    "lane": "ready",
+    "line": 10,
+    "locator": "bob.md#^gkeep-images",
+    "mode": "agent",
+    "note_revision": "2fed4d1040064781",
+    "occurrence": 0,
+    "parent_chain": [
+      {
+        "kind": "project",
+        "path": "bob.md",
+        "project_name_aliases": [
+          "bob-cli"
+        ],
+        "sase_project": "bob-cli",
+        "stem": "bob"
+      },
+      {
+        "kind": "project",
+        "path": "dev.md",
+        "project_name_aliases": [],
+        "sase_project": null,
+        "stem": "dev"
+      }
+    ],
+    "residence": "bob.md",
+    "sase_block": {
+      "diagnostics": [],
+      "line": 15,
+      "revision": "sha256:bd8cc7588058b9b8f851a7fd473c4b390c03bdb51d94e991da80a78e9459de2e",
+      "state": "present",
+      "text": "%m:@xlarge\n#plan Render Keep images inline\n  keep the indented detail"
+    },
+    "snapshot": {
+      "images": [
+        "img/gkeep-20261214-1.png"
+      ],
+      "notes": [
+        {
+          "depth": 1,
+          "signer": null,
+          "stamp": null,
+          "text": "The image should be rendered (like `%c` does)! ![[img/gkeep-20261214-1.png]]"
+        },
+        {
+          "depth": 1,
+          "signer": null,
+          "stamp": "2026-12-14 18:20",
+          "text": "Seen on the Mac too"
+        }
+      ],
+      "reqs": [
+        {
+          "depth": 1,
+          "n": 1,
+          "path": "1",
+          "state": "pending",
+          "text": "render the image inline"
+        },
+        {
+          "depth": 1,
+          "n": 2,
+          "path": "2",
+          "state": "pending",
+          "text": "make `Z` work on that line"
+        }
+      ],
+      "title": "Fix images from Google Keep!"
+    },
+    "status_symbol": " "
+  },
+  "schema_version": 2,
+  "warnings": []
+}

@@ -1102,6 +1102,13 @@ def _synthetic_sentinel_check(
         },
         "flags": {},
         "agent_links": [],
+        "sase_block": {
+            "state": "absent",
+            "text": None,
+            "line": None,
+            "revision": None,
+            "diagnostics": [],
+        },
     }
     with tempfile.TemporaryDirectory(prefix="sase-bob-area-check-") as directory:
         fixture_path = Path(directory) / "request.json"

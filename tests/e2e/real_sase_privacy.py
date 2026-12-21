@@ -420,7 +420,9 @@ def _shared_blobs(
         if kind == "bulk":
             RequestsReport.from_json(response, version)
         else:
-            AgentRequest.from_json(response.get("request"), "request")
+            AgentRequest.from_json(
+                response.get("request"), "request", schema_version=version
+            )
         return True
 
     bob_blobs, bob_allowed, bob_coverage = collect_bob_request_blobs(

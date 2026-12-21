@@ -347,7 +347,7 @@ per-mode preview. Project
 labels use display names; project keys are omitted. A failure returns a generic
 `preview_unavailable` error so subprocess diagnostics cannot echo task text.
 
-`sase bob doctor` warns while bob still answers `agents requests` schema 1 (it
+`sase bob doctor` errors while bob still answers `agents requests` schema 1 (it
 cannot report blocks) and reports whether the installed sase provides
 `sase.macro.sase_block.analyze_sase_block`, since block tasks hold as
 `sase_block_analyzer_unavailable` without it.
