@@ -250,7 +250,8 @@ class Request:
     redo_change_id: str | None = None
     #: Dispatch mode (``direct``, ``plan``, ``research``; schema v6).
     mode: str = "direct"
-    #: Bound lead agent name for research clans (``research.<slug>.final``; v6).
+    #: The bead-owning swarm member of a research clan: its ``.final`` lead, or
+    #: its ``.plan`` planner when it has one (v6).
     lead_agent: str | None = None
     #: Sparse progress text last written to the agent note (schema v6).
     note_progress: str | None = None
@@ -328,6 +329,22 @@ class Request:
         from bob_sase.task_types import mode_size
 
         return mode_size(self.mode)
+
+    @property
+    def planner_owned(self) -> bool:
+        """This research request's block asked for a planner.
+
+        A present block stores ``BOB_PLAN_SIZE`` exactly when it plans, so the
+        reserved size answers without a column of its own. A request without a
+        block never qualifies: a claim's planner is known only from its swarm.
+        """
+        from bob_sase.task_types import BOB_PLAN_SIZE
+
+        return (
+            self.mode == "research"
+            and self.sase_block_digest is not None
+            and self.effective_size == BOB_PLAN_SIZE
+        )
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Request:

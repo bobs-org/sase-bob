@@ -453,6 +453,11 @@ def _compile_proof(mixed: Any, name: str, request: Any) -> dict[str, Any]:
             raise AssertionError(f"{name}: swarm did not compile to a clan prompt")
         if (plan.linker_name is not None) is not linker:
             raise AssertionError(f"{name}: compiled linker {plan.linker_name!r}")
+        # The planner owns a planning swarm's bead; otherwise its lead does.
+        slug = str(request.bead_id).replace(".", "_")
+        owner = f"research.{slug}.{'plan' if name == 'planning_swarm' else 'final'}"
+        if plan.lead_name != owner:
+            raise AssertionError(f"{name}: compiled bead owner {plan.lead_name!r}")
         return {"segments": len(plan.segments), "linker": plan.linker_name}
     if f"%id(!{request.bead_id}" not in compiled.query:
         raise AssertionError(f"{name}: compiled prompt lacks the bead identity")

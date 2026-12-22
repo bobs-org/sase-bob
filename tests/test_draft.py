@@ -258,17 +258,81 @@ def test_a_rules_description_points_at_the_task_field() -> None:
     ("mode", "linker"),
     [("direct", False), ("plan", False), ("research", False), ("research", True)],
 )
+@pytest.mark.parametrize("planner", [False, True])
 def test_a_rules_description_keeps_the_delivery_and_return_text(
-    mode: str, linker: bool, enforced: bool
+    mode: str, linker: bool, planner: bool, enforced: bool
 ) -> None:
     """Only the task moves out: everything after its fence stays the same."""
-    rules = bead_rules_description(enforced=enforced, mode=mode, research_linker=linker)
+    rules = bead_rules_description(
+        enforced=enforced,
+        mode=mode,
+        research_linker=linker,
+        research_planner=planner,
+    )
     legacy = bead_description(
-        MirrorRender("Water"), enforced=enforced, mode=mode, research_linker=linker
+        MirrorRender("Water"),
+        enforced=enforced,
+        mode=mode,
+        research_linker=linker,
+        research_planner=planner,
     )
     contract = legacy.split("```text\nWater\n```\n\n", 1)[1]
     assert rules == f"{VAULT_INSTRUCTIONS}\n\n{SECTION_LEAD_IN}\n\n{contract}"
     assert not leaks_links(rules)
+
+
+def _assert_planning_swarm_text(text: str) -> None:
+    flat = " ".join(text.split())
+    assert "The planner (.plan) owns this bead" in flat
+    assert "Neither records a return on this bead or closes it." in flat
+    assert "propose the implementation plan through `/sase_plan`" in flat
+    assert "its land agent must record `sase bead return" in flat
+    assert "No plan: when the report recommends not building, record a done" in flat
+    assert "Missing or ambiguous report: record no done return" in flat
+    # Registration no longer decides the result of a planner-owned swarm.
+    assert "report not registered" not in flat
+    assert "keeps this bead open" not in flat
+
+
+def test_a_planning_swarm_bead_text_follows_the_reserved_block_or_the_claim(
+    h: Harness,
+) -> None:
+    from bob_sase.models import sase_block_digest
+
+    request = replace(h.reserve(tagged("Compare caches")), mode="research")
+    line = h.vault.request_for_task(request.anchor)
+
+    def reserved(recipe: str, size: str) -> tuple[Request, AgentRequest]:
+        digest = sase_block_digest(recipe)
+        block = SaseBlock.from_json(present_block(recipe), "request.sase_block")
+        return (
+            replace(request, sase_block_digest=digest, bead_size=size),
+            replace(line, sase_block=block),
+        )
+
+    # Dispatch and redo read the reservation.
+    planned, planned_line = reserved("#research_swarm(plan=true)\n", "large")
+    assert planned.planner_owned
+    _assert_planning_swarm_text(
+        bead_draft(planned, planned_line, enforced=True).description
+    )
+    _assert_planning_swarm_text(
+        bead_redo_draft(
+            planned, planned_line, "p-1", "again", enforced=True
+        ).description
+    )
+    plain, plain_line = reserved("#research_swarm\n", "medium")
+    assert not plain.planner_owned
+    unplanned = bead_draft(plain, plain_line, enforced=True).description
+    assert "report not registered" in unplanned and "(.plan)" not in unplanned
+
+    # A blockless claim says so itself, from the swarm it resolved.
+    assert not request.planner_owned
+    _assert_planning_swarm_text(
+        bead_draft(request, line, enforced=True, research_planner=True).description
+    )
+    claimed = bead_draft(request, line, enforced=True).description
+    assert "report not registered" in claimed
 
 
 def test_without_section_fields_the_bead_is_exactly_the_old_one(

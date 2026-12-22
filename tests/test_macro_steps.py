@@ -49,6 +49,7 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_config: Any) -> 
         clan: str | None = None,
         tribe: str | None = None,
         run: str = RUN,
+        members: list[str] | None = None,
     ) -> Path:
         artifacts = tmp_path / "artifacts" / run
         artifacts.mkdir(parents=True, exist_ok=True)
@@ -59,6 +60,8 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_config: Any) -> 
             meta["agent_clan"] = clan
         if tribe is not None:
             meta["clan_tribe"] = tribe
+        if members is not None:
+            meta["agent_clan_members"] = members
         (artifacts / "agent_meta.json").write_text(json.dumps(meta))
         monkeypatch.setenv("SASE_ARTIFACTS_DIR", str(artifacts))
         monkeypatch.setenv(
@@ -308,7 +311,7 @@ def test_a_research_swarm_binds_exactly_once(
     fake_bob.modern()
     clan = "research.6t"
     bound = []
-    for index, member in enumerate(["cdx", "cld", "grk", "mus", "final", "plan"]):
+    for index, member in enumerate(["cdx", "cld", "grk", "mus", "final", "linker"]):
         launch(f"{clan}.{member}", clan=clan, tribe=tribe, run=f"2026121418330{index}")
         payload = _run(bind_step, "bob:gkeep-images")
         if payload["bound"]:
@@ -321,6 +324,54 @@ def test_a_research_swarm_binds_exactly_once(
     skipped = [entry for entry in _entries() if entry.code == "fanout_member"]
     assert len(skipped) == 5
     assert all(entry.level == "info" for entry in skipped)
+
+
+@pytest.mark.parametrize("enforced_off_writer", [False, True])
+def test_a_planning_swarm_binds_exactly_once_through_its_planner(
+    fake_bob: FakeBob,
+    launch: Launch,
+    monkeypatch: pytest.MonkeyPatch,
+    enforced_off_writer: bool,
+) -> None:
+    """Both legacy bind paths follow the claim engine's owner rule."""
+    from bob_sase.claim import ClaimResult
+
+    if enforced_off_writer:
+        monkeypatch.setattr(macro_steps, "_enforcement_enabled", lambda *_a: True)
+        monkeypatch.setattr(
+            "bob_sase.claim.claim_for_running_agent",
+            lambda *_a, **_k: ClaimResult(status="skipped", reason="not_writer"),
+        )
+    fake_bob.modern()
+    clan = "research.6t"
+    members = [f"{clan}.{name}" for name in ("cdx", "final", "linker", "plan")]
+    bound = []
+    for index, member in enumerate(members):
+        launch(
+            member,
+            clan=clan,
+            tribe="research",
+            run=f"2026121418330{index}",
+            members=members,
+        )
+        # The planner is known from the launch, before any index sees it.
+        payload = _run(bind_step, "bob:gkeep-images", agents=FakeAgents())
+        if payload["bound"]:
+            bound.append(payload["agent"])
+    assert bound == [f"{clan}.plan"]
+    skipped = [entry for entry in _entries() if entry.code == "fanout_member"]
+    assert len(skipped) == 3
+    assert all("its planner research.6t.plan binds" in e.message for e in skipped)
+
+
+def test_a_legacy_bind_stays_fail_open_when_the_planner_lookup_is_unavailable(
+    fake_bob: FakeBob, launch: Launch
+) -> None:
+    fake_bob.modern()
+    clan = "research.6t"
+    launch(f"{clan}.final", clan=clan, tribe="research")
+    payload = _run(bind_step, "bob:gkeep-images", agents=FakeAgents(unavailable=True))
+    assert payload["bound"] is True and payload["agent"] == f"{clan}.final"
 
 
 @pytest.mark.parametrize(
@@ -603,6 +654,7 @@ class _MacroClaimHarness:
         clan: str | None = None,
         tribe: str | None = None,
         run: str = RUN,
+        members: list[str] | None = None,
     ) -> Path:
         artifacts = self.root / "artifacts" / f"{agent}-{run}"
         artifacts.mkdir(parents=True, exist_ok=True)
@@ -611,6 +663,8 @@ class _MacroClaimHarness:
             meta["agent_clan"] = clan
         if tribe is not None:
             meta["clan_tribe"] = tribe
+        if members is not None:
+            meta["agent_clan_members"] = members
         (artifacts / "agent_meta.json").write_text(json.dumps(meta))
         self.agents.seed(agent, artifacts_dir=artifacts, is_live=True)
         self.monkeypatch.setenv("SASE_ARTIFACTS_DIR", str(artifacts))
@@ -792,6 +846,31 @@ def test_research_swarm_claims_once_for_the_lead(
     linker_payload = claim_harness.bind_step("bob.md#^t1", env=dict(os.environ))
     assert "Publish canonical" in linker_payload["prompt"]
     assert json.loads((cdx / "agent_meta.json").read_text()).get("bead_id") is None
+
+
+def test_planning_swarm_claims_once_for_the_planner(
+    claim_harness: _MacroClaimHarness,
+) -> None:
+    claim_harness.vault.add("bob.md", tagged("Swarm report", block_id="t1"))
+    clan = "research.s1"
+    members = [f"{clan}.{name}" for name in ("cdx", "final", "linker", "plan")]
+    prompts: dict[str, str] = {}
+    for member in members:
+        claim_harness.run_as(member, clan=clan, tribe="research", members=members)
+        payload = claim_harness.bind_step("bob.md#^t1", env=dict(os.environ))
+        assert payload["bound"] is True and payload["origin"] == "dispatch"
+        assert "Swarm report" in payload["prompt"]
+        prompts[member] = payload["prompt"]
+
+    owner = f"{clan}.plan"
+    assert [name for name, text in prompts.items() if "Attached bead" in text] == [
+        owner
+    ]
+    assert "No plan: when the report recommends not building" in prompts[owner]
+    bound = [name for name in members if claim_harness.read_meta(name).get("bead_id")]
+    assert bound == [owner]
+    assert claim_harness.beads.creates() == 1
+    assert claim_harness.beads.get("bob-cli-1").assignee == owner
 
 
 def test_record_and_failure_steps_noop_on_dispatch(

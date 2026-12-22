@@ -10,6 +10,7 @@ import subprocess
 import sys
 import uuid
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1530,6 +1531,26 @@ def _attach(ledger: Ledger, **changes: Any) -> Request:
     result = ledger.reserve_attached(**(options | changes))
     assert result.created
     return result.request
+
+
+@pytest.mark.parametrize("plans", [False, True])
+def test_planner_owned_reads_the_size_a_block_stores_exactly_when_it_plans(
+    ledger: Ledger, plans: bool
+) -> None:
+    from bob_sase.sase_block import block_size
+
+    recipe: dict[str, Any] = {
+        "mode": "research",
+        "sase_block_digest": "sha256:" + "a" * 64,
+        "bead_size": block_size(plan_requested=plans),
+    }
+    request = _attach(ledger, **recipe)
+    assert request.planner_owned is plans
+    # The size alone proves nothing: other modes and blockless claims never plan
+    # through a swarm.
+    assert not replace(request, mode="plan").planner_owned
+    assert not replace(request, sase_block_digest=None).planner_owned
+    assert not replace(request, bead_size=None).planner_owned
 
 
 def test_attach_uses_no_observation_or_budget_and_chains_terminal_generation(

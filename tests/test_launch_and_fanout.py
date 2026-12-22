@@ -14,9 +14,17 @@ from bob_sase.fanout import (
     is_fanout,
     lead_of,
     linker_of,
+    planner_of,
     role_of,
 )
-from bob_sase.launch import project_label, resolve_launch, run_key_for
+from bob_sase.launch import (
+    LaunchFacts,
+    project_label,
+    resolve_launch,
+    run_key_for,
+)
+from bob_sase.swarm_owner import swarm_has_planner
+from fakes.fake_agents import FakeAgents
 
 PROJECT_FILE = "/p/gh_bobs-org__bob-cli/gh_bobs-org__bob-cli.sase"
 
@@ -58,6 +66,24 @@ def test_facts_from_env_and_agent_meta(tmp_path: Path) -> None:
     assert facts.clan_tribe == "research"
     assert facts.artifacts_dir == artifacts
     assert facts.meta["workspace_num"] == 3
+    assert facts.clan_members == ()
+
+
+@pytest.mark.parametrize(
+    ("stored", "members"),
+    [
+        (["research.6t.cdx", "research.6t.plan"],) * 2,
+        ("research.6t.plan", []),
+        (["research.6t.plan", 3], []),
+        (None, []),
+    ],
+)
+def test_clan_members_are_read_only_as_a_whole_list(
+    tmp_path: Path, stored: object, members: list[str]
+) -> None:
+    artifacts = _artifacts(tmp_path, {"name": "a", "agent_clan_members": stored})
+    facts = resolve_launch({"SASE_ARTIFACTS_DIR": str(artifacts)})
+    assert facts.clan_members == tuple(members)
 
 
 def test_agent_name_falls_back_to_agent_meta(tmp_path: Path) -> None:
@@ -118,7 +144,7 @@ def test_a_research_swarm_binds_exactly_once_through_its_final(
     tribe: str | None,
 ) -> None:
     clan = "research.6t"
-    members = ["cdx", "cld", "grk", "mus", "final", "image", "linker", "plan"]
+    members = ["cdx", "cld", "grk", "mus", "final", "image", "linker"]
     decisions = [decide(f"{clan}.{member}", clan, tribe) for member in members]
     binders = [d for d in decisions if d.binds]
     assert len(binders) == 1
@@ -127,6 +153,80 @@ def test_a_research_swarm_binds_exactly_once_through_its_final(
     skipped = [d for d in decisions if not d.binds]
     assert all(d.lead == "research.6t.final" for d in skipped)
     assert "fan-out member of swarm research.6t" in skipped[0].reason
+
+
+def test_a_planning_swarm_binds_exactly_once_through_its_planner() -> None:
+    clan = "research.6t"
+    members = ["cdx", "final", "image", "audio", "linker", "plan"]
+    decisions = [
+        decide(f"{clan}.{member}", clan, "research", planner=True) for member in members
+    ]
+    assert [d.binds for d in decisions] == [False] * 5 + [True]
+    assert {d.lead for d in decisions} == {planner_of(clan)} == {"research.6t.plan"}
+    assert "its planner research.6t.plan binds" in decisions[1].reason
+    # A clan that is not a swarm never defers to a planner.
+    assert decide("beads-2.land", "beads-2", "epic", planner=True).binds
+
+
+def _facts(
+    agent: str,
+    *,
+    members: tuple[str, ...] = (),
+    generation: str | None = "G1",
+) -> LaunchFacts:
+    meta = {} if generation is None else {"agent_clan_generation": generation}
+    return LaunchFacts(
+        agent=agent,
+        run="r",
+        model=None,
+        project=None,
+        clan="research.6t",
+        artifacts_dir=None,
+        clan_tribe="research",
+        meta=meta,
+        clan_members=members,
+    )
+
+
+def test_the_launch_member_list_answers_before_any_planner_is_indexed() -> None:
+    agents = FakeAgents()
+    with_planner = ("research.6t.cdx", "research.6t.final", "research.6t.plan")
+    assert swarm_has_planner(_facts("research.6t.cdx", members=with_planner), agents)
+    assert (
+        swarm_has_planner(_facts("research.6t.cdx", members=with_planner[:2]), agents)
+        is False
+    )
+    assert swarm_has_planner(_facts("research.6t.plan"), agents) is True
+    assert agents.finds == []
+
+
+@pytest.mark.parametrize(
+    ("found", "caller_generation", "expected"),
+    [
+        ({"agent_clan": "research.6t", "agent_clan_generation": "G1"}, "G1", True),
+        ({"agent_clan": "research.6t", "agent_clan_generation": "G0"}, "G1", False),
+        ({"agent_clan": "research.6t"}, "G1", False),
+        ({"agent_clan": "research.6t", "agent_clan_generation": "G1"}, None, False),
+        (None, "G1", False),
+    ],
+)
+def test_without_a_member_list_only_a_same_generation_planner_counts(
+    tmp_path: Path,
+    found: dict[str, str] | None,
+    caller_generation: str | None,
+    expected: bool,
+) -> None:
+    agents = FakeAgents()
+    if found is not None:
+        (tmp_path / "agent_meta.json").write_text(json.dumps(found))
+        agents.seed("research.6t.plan", artifacts_dir=tmp_path, is_done=True)
+    facts = _facts("research.6t.final", generation=caller_generation)
+    assert swarm_has_planner(facts, agents) is expected
+
+
+def test_an_unavailable_planner_lookup_is_unknown_not_absent() -> None:
+    agents = FakeAgents(unavailable=True)
+    assert swarm_has_planner(_facts("research.6t.final"), agents) is None
 
 
 @pytest.mark.parametrize(
@@ -182,7 +282,7 @@ def test_linker_suffix_names_the_canonical_report_publisher() -> None:
         ("research.6t.linker", "research.6t", "research", "linker"),
         ("research.6t.linker", "research.6t", None, "linker"),
         ("research.6t.cdx", "research.6t", "research", "member"),
-        ("research.6t.plan", "research.6t", "research", "member"),
+        ("research.6t.plan", "research.6t", "research", "planner"),
         ("research.6t.cdx", "research.6t", "epic", "single"),
     ],
 )

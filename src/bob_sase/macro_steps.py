@@ -194,7 +194,7 @@ def _bind(
         _journal("bind", "error", nameless, facts, request.locator, env=env)
         return _bind_payload(facts, request.locator, request, nameless, vault)
 
-    decision = fanout.decide(facts.agent, facts.clan, facts.clan_tribe)
+    decision = _fanout_decision(facts, agents)
     if not decision.binds:
         skipped = _Problem("fanout_member", decision.reason)
         _journal("bind", "info", skipped, facts, request.locator, env=env)
@@ -240,6 +240,22 @@ def _bind(
     }
 
 
+def _fanout_decision(facts: LaunchFacts, agents: Any | None) -> fanout.FanoutDecision:
+    """Whether this launch binds for its swarm, by the claim engine's own rule.
+
+    Unlike a claim, this bind never blocks: when the planner cannot be looked
+    up, the lead binds as it did before planners owned beads.
+    """
+    assert facts.agent is not None
+    planner = False
+    if fanout.is_fanout(facts.clan, facts.clan_tribe):
+        from bob_sase.sase_api import SaseAgents
+        from bob_sase.swarm_owner import swarm_has_planner
+
+        planner = swarm_has_planner(facts, agents or SaseAgents()) is True
+    return fanout.decide(facts.agent, facts.clan, facts.clan_tribe, planner=planner)
+
+
 def _enforcement_enabled(config: Any | None = None) -> bool:
     """Whether the writer-host claim engine owns ``#bob`` binds."""
     if config is not None:
@@ -269,8 +285,8 @@ def _bind_via_claim(
 ) -> dict[str, Any]:
     """Route a ``#bob`` bind through ``claim_for_running_agent``.
 
-    The first swarm segment claims idempotently for the lead so the Obsidian
-    chip flips to running while researchers run. ``not_writer`` and
+    The first swarm segment claims idempotently for the bead owner so the
+    Obsidian chip flips to running while researchers run. ``not_writer`` and
     ``wrong_machine`` degrade fail-open to the Epic 1 bind; every other
     refusal or conflict logs to the journal and falls back to an unbound
     quoted-task prompt without blocking the launch or overwriting foreign
@@ -323,7 +339,7 @@ def _bind_via_claim(
         )
         degraded = _Problem(result.reason, copy)
         _journal("bind", "warn", degraded, facts, locator, env=env)
-        return _bind_epic1(locator, facts, vault, env, client, mode=mode)
+        return _bind_epic1(locator, facts, vault, env, client, mode=mode, agents=agents)
     refused = _Problem(
         result.reason or result.status,
         result.message or f"the claim engine {result.status} this task",
@@ -415,6 +431,7 @@ def _bind_epic1(
     client: BobClient | None,
     *,
     mode: str = "auto",
+    agents: Any | None = None,
 ) -> dict[str, Any]:
     """Epic 1 ``bob agents bind`` flow, used off-writer and unenforced."""
     reader = client or _client(env)
@@ -424,7 +441,7 @@ def _bind_epic1(
         return _bind_payload(facts, locator, None, request, vault, unread=request)
 
     assert facts.agent is not None
-    decision = fanout.decide(facts.agent, facts.clan, facts.clan_tribe)
+    decision = _fanout_decision(facts, agents)
     if not decision.binds:
         skipped = _Problem("fanout_member", decision.reason)
         _journal("bind", "info", skipped, facts, request.locator, env=env)

@@ -208,14 +208,48 @@ def research_lead_name(bead_id: str) -> str:
     return f"{research_clan_name(bead_id)}.final"
 
 
+def research_planner_name(bead_id: str) -> str:
+    """Bound planner agent name ``research.<slug>.plan`` for a planning swarm."""
+    return f"{research_clan_name(bead_id)}.plan"
+
+
+def is_research_planner(owner_name: str) -> bool:
+    """Whether a research bead's owner is its swarm's planner, not its lead."""
+    return owner_name.strip().endswith(".plan")
+
+
 def research_clan_from_lead(lead_name: str, bead_id: str) -> str:
-    """Derive the clan name from a populated ``bead.assignee``, else ``bead_id``."""
+    """Derive the clan name from a populated ``bead.assignee``, else ``bead_id``.
+
+    The assignee is the swarm's bead owner: its ``.final`` lead or its ``.plan``
+    planner.
+    """
     cleaned = lead_name.strip()
-    if cleaned.startswith("research.") and cleaned.endswith(".final"):
-        clan = cleaned.removesuffix(".final")
-        if clan != "research":
+    if cleaned.startswith("research."):
+        clan, _, member = cleaned.rpartition(".")
+        if member in {"final", "plan"} and clan != "research":
             return clan
     return research_clan_name(bead_id)
+
+
+def research_stage_clan(clan: ResearchClanRecord) -> ResearchClanRecord:
+    """Only the members a planning swarm's planner waits for.
+
+    ``lookup_research_clan`` files every unrecognized member under
+    ``researchers``, so the planner and the image and audio companions are
+    dropped along with the linker. None of them says how the research is going.
+    """
+    companions = {f"{clan.clan}.{name}" for name in ("plan", "image", "audio")}
+    return ResearchClanRecord(
+        clan=clan.clan,
+        lead_name=clan.lead_name,
+        lead=clan.lead,
+        researchers={
+            name: record
+            for name, record in clan.researchers.items()
+            if name not in companions
+        },
+    )
 
 
 def is_canonical_research_label(label: str | None) -> bool:
@@ -509,10 +543,13 @@ __all__ = [
     "inert_reason",
     "is_canonical_research_label",
     "is_explicit_artifact_ref",
+    "is_research_planner",
     "map_enforced_note",
     "map_research_note",
     "research_clan_from_lead",
     "research_clan_name",
     "research_clan_slug",
     "research_lead_name",
+    "research_planner_name",
+    "research_stage_clan",
 ]

@@ -112,15 +112,21 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
 
 1. **Caller checks:** requires a live local root SASE agent (`SASE_AGENT_NAME` +
    `SASE_ARTIFACTS_DIR/agent_meta.json`), refuses native subagent helpers
-   (`SASE_NATIVE_HELPER`) and conflicting bead bindings, and skips non-lead
-   `#research_swarm` members cleanly when `--source skill` is set (used by the
-   `/bob_claim` fallback skill).
+   (`SASE_NATIVE_HELPER`) and conflicting bead bindings, and resolves which
+   `#research_swarm` member owns the bead: the `.plan` planner when the swarm has one,
+   else the `.final` lead. With `--source skill` (used by the `/bob_claim` fallback
+   skill), every other member skips cleanly (`research_swarm_non_lead`). If the planner
+   cannot be looked up on a SASE that does not record swarm members, the claim refuses
+   with `agent_lookup_unavailable`.
 2. **Task, route & privacy checks:** refuses closed lanes, `^prj`, Gmail, recurring,
    and blocked tasks (permitting `[?]` tasks blocked only by `date` or `priority`),
    verifies `route.project.key == LaunchFacts.project_key` (never comparing display
    names), and enforces `store_unknown`, `private_source`, and `public_store` while
    bypassing `dispatch.enabled`. Same-project running-agent claims still bypass
-   intake.
+   intake. A planning swarm needs what its dispatch would: plan and research modes,
+   enforcement, research lookup, and delegated parent close. Without a `sase` block it
+   checks the stores of both modes. A block that disagrees with the running swarm about
+   having a planner is refused (`swarm_recipe_conflict`).
 3. **Machine check, task mirroring & atomic attach:** verifies via `bob agents anchor`
    that this host owns the task before mutating the ledger or bead store (`not_writer`
    and `wrong_machine` return `status: "skipped"`, exit 0 with `--if-writer` and exit 2

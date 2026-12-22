@@ -22,12 +22,15 @@ from bob_sase.enforcement import (
     inert_reason,
     is_canonical_research_label,
     is_explicit_artifact_ref,
+    is_research_planner,
     map_enforced_note,
     map_research_note,
     research_clan_from_lead,
     research_clan_name,
     research_clan_slug,
     research_lead_name,
+    research_planner_name,
+    research_stage_clan,
 )
 from bob_sase.health import _modes_checks
 from bob_sase.sase_api import (
@@ -257,6 +260,15 @@ def test_research_naming_and_canonical_label_helpers() -> None:
         research_clan_from_lead("research.custom_slug.final", "sase-1")
         == "research.custom_slug"
     )
+    assert research_planner_name("sase-1yx.8.1") == "research.sase-1yx_8_1.plan"
+    assert (
+        research_clan_from_lead("research.custom_slug.plan", "sase-1")
+        == "research.custom_slug"
+    )
+    assert is_research_planner("research.custom_slug.plan")
+    assert not is_research_planner("research.custom_slug.final")
+    assert not is_research_planner("sase-1")
+    assert research_clan_from_lead("research.plan", "sase-1") == "research.sase-1"
     assert research_clan_from_lead("research.final", "sase-1") == "research.sase-1"
     assert research_clan_from_lead("other", "sase-1") == "research.sase-1"
 
@@ -572,3 +584,38 @@ def test_map_research_note_linker_path_requires_linker_owned_artifact() -> None:
     )
     assert right.state == "review"
     assert right.report_artifact == "file:explicit:linkrep"
+
+
+def test_research_stage_keeps_only_the_lead_and_the_researchers() -> None:
+    """A planning swarm's companions never speak for its research."""
+
+    def verdict(name: str) -> HostCompletionRecord:
+        return HostCompletionRecord(verdict=name)
+
+    clan = ResearchClanRecord(
+        clan="research.s1",
+        lead_name="research.s1.final",
+        lead=HostCompletionRecord(verdict="unknown", waiting=True),
+        linker_name="research.s1.linker",
+        linker=verdict("needs_you"),
+        researchers={
+            "research.s1.cdx": verdict("settled"),
+            "research.s1.plan": verdict("needs_you"),
+            "research.s1.image": verdict("failed"),
+            "research.s1.audio": verdict("running"),
+        },
+        canonical_report=ResearchReportFacts(
+            artifact_id="r1",
+            ref="file:explicit:r1",
+            label="research:202612/a/a.md",
+            agent_name="research.s1.linker",
+        ),
+    )
+    stage = research_stage_clan(clan)
+    assert set(stage.researchers) == {"research.s1.cdx"}
+    assert stage.lead is clan.lead
+    assert stage.linker is None and stage.linker_name is None
+    assert stage.canonical_report is None
+    # Unfiltered, a companion decided the note; filtered, the lead is pending.
+    assert map_research_note(clan, None).state == "needs_you"
+    assert map_research_note(stage, None).checking

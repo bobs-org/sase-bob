@@ -138,7 +138,7 @@ def _diagnostic_refusal(code: str | None) -> Refusal:
     )
 
 
-def _mode_prerequisite_refusals(
+def mode_prerequisite_refusals(
     *,
     effective_mode: str,
     is_research_swarm: bool,
@@ -147,7 +147,7 @@ def _mode_prerequisite_refusals(
     config: BobSaseConfig,
     capabilities: Any | None,
 ) -> list[Refusal]:
-    """Capability refusals for a ``sase``-block-derived mode (vault-text-free).
+    """Capability refusals for a derived mode (vault-text-free).
 
     Planning and research are checked independently: a planning swarm
     (``#research_swarm(plan=true)``) keeps research delivery but needs both
@@ -494,7 +494,7 @@ def decide_sase_block(
     dispatch_resolved = bool(dispatch_macros) and all(
         macro.resolved_name is not None for macro in dispatch_macros
     )
-    mode_refusals = _mode_prerequisite_refusals(
+    mode_refusals = mode_prerequisite_refusals(
         effective_mode=effective_mode,
         is_research_swarm=is_research_swarm,
         plan_requested=plan_requested,
@@ -557,5 +557,6 @@ __all__ = [
     "analyze_request_sase_block",
     "block_size",
     "decide_sase_block",
+    "mode_prerequisite_refusals",
     "project_target_wires",
 ]

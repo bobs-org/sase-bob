@@ -4,9 +4,10 @@ One entry point, :func:`claim_for_running_agent`, shared by ``sase bob claim``,
 the ``/bob_claim`` skill, and the upgraded ``#bob(<locator>)`` macro:
 
 1. **Caller verification:** verify a live, root SASE agent on this host with
-   no existing launch-time or incompatible turn bead association. A non-lead
-   ``#research_swarm`` caller from ``skill`` skips cleanly without mutating
-   anything.
+   no existing launch-time or incompatible turn bead association. In a
+   ``#research_swarm``, resolve the member that owns the bead: the planner when
+   the swarm has one, else the ``.final`` lead. Any other member from ``skill``
+   skips cleanly without mutating anything.
 2. **Task read & eligibility:** read the task via ``bob agents requests --task``
    and refuse closed lanes, ``^prj``, Gmail, recurring, and ineligible/blocked
    tasks (permitting ``[?]`` tasks blocked only by ``date`` or ``priority``).
@@ -44,6 +45,7 @@ from bob_sase.bob_client import BobClient
 from bob_sase.config import BobSaseConfig, load_config
 from bob_sase.draft import (
     GONE_CODES,
+    _no_plan_delivery_instructions,
     _plan_delivery_instructions,
     _research_delivery_instructions,
     bead_draft,
@@ -89,9 +91,14 @@ from bob_sase.sase_api import (
     bind_turn_bead,
 )
 from bob_sase.scan import Route, qualify_exposure, retired_tag_refusal
+from bob_sase.swarm_owner import swarm_has_planner
 from bob_sase.task_types import BOB_MODES, BOB_TASK_TYPE, mode_size
 from bob_sase.tick import default_directory
-from bob_sase.visibility import StoreVisibility, resolve_store_visibility
+from bob_sase.visibility import (
+    MODE_STORES,
+    StoreVisibility,
+    resolve_store_visibility,
+)
 
 if TYPE_CHECKING:
     from bob_sase.draft import TaskProjection
@@ -263,10 +270,27 @@ class ClaimResult:
 
 @dataclass(frozen=True)
 class _CallerContext:
+    """The verified caller. ``lead_agent`` is its swarm's bead owner.
+
+    ``planner_owns`` says that owner is the planner. ``launched_planner`` says
+    the swarm has one at all; they differ only for a claim made before planners
+    owned beads.
+    """
+
     facts: LaunchFacts
     is_fanout: bool
     lead_agent: str | None
     linker_agent: str | None
+    planner_owns: bool = False
+    launched_planner: bool = False
+
+    @property
+    def owner_candidates(self) -> tuple[str, ...]:
+        """Every name this swarm's bead could be claimed under."""
+        clan = self.facts.clan
+        if not self.is_fanout or clan is None:
+            return ()
+        return (fanout.lead_of(clan), fanout.planner_of(clan))
 
 
 @dataclass(frozen=True)
@@ -341,6 +365,7 @@ def claim_for_running_agent(
     if isinstance(line, ClaimResult):
         return line
 
+    caller = _keep_claimed_owner(caller, line=line, env=source_env)
     dir_client = directory or default_directory(source_env)
     target = _resolve_route_and_privacy(
         line=line,
@@ -489,17 +514,30 @@ def _verify_caller(
     is_fanout_clan = fanout.is_fanout(facts.clan, facts.clan_tribe)
     lead_agent: str | None = None
     linker_agent: str | None = None
+    planner = False
     if is_fanout_clan:
         assert facts.clan is not None
-        lead_agent = fanout.lead_of(facts.clan)
-        linker_agent = f"{facts.clan}.linker"
+        launched = swarm_has_planner(facts, agents)
+        if launched is None:
+            return ClaimResult(
+                status="refused",
+                reason="agent_lookup_unavailable",
+                message=(
+                    "local SASE agent lookup is unavailable, so the member that "
+                    f"owns research swarm {facts.clan}'s bead is unknown"
+                ),
+            )
+        planner = launched
+        lead_agent = fanout.owner_of(facts.clan, planner=planner)
+        linker_agent = fanout.linker_of(facts.clan)
         if source == "skill" and facts.agent != lead_agent:
+            role = "planner" if planner else "lead"
             return ClaimResult(
                 status="skipped",
                 reason="research_swarm_non_lead",
                 message=(
-                    f"{facts.agent} is not the lead ({lead_agent}) of research "
-                    f"swarm {facts.clan}"
+                    f"{facts.agent} does not own the bead of research swarm "
+                    f"{facts.clan}; its {role} {lead_agent} does"
                 ),
             )
 
@@ -532,6 +570,38 @@ def _verify_caller(
         is_fanout=is_fanout_clan,
         lead_agent=lead_agent,
         linker_agent=linker_agent,
+        planner_owns=planner,
+        launched_planner=planner,
+    )
+
+
+def _keep_claimed_owner(
+    caller: _CallerContext, *, line: AgentRequest, env: Mapping[str, str]
+) -> _CallerContext:
+    """Replay an active claim under the swarm member it was made for.
+
+    A swarm claimed before its planner was visible belongs to ``.final``, whose
+    prompt already carries the delivery contract. A later member that does see
+    the planner must not move that claim, so it replays as the claim stands.
+    """
+    if not caller.is_fanout or not line.block_id:
+        return caller
+    with _readonly_ledger(ledger_path(env)) as ledger:
+        current = None if ledger is None else ledger.current_request(line.locator)
+    if (
+        current is None
+        or current.is_terminal
+        or current.claim_source == "intake"
+        or current.mode != "research"
+        or current.lead_agent == caller.lead_agent
+        or current.lead_agent not in caller.owner_candidates
+    ):
+        return caller
+    assert caller.facts.clan is not None
+    return replace(
+        caller,
+        lead_agent=current.lead_agent,
+        planner_owns=current.lead_agent == fanout.planner_of(caller.facts.clan),
     )
 
 
@@ -680,7 +750,10 @@ def _resolve_route_and_privacy(
                 mode=resolved_mode,
             )
 
-    from bob_sase.sase_block import analyze_request_sase_block
+    from bob_sase.sase_block import (
+        analyze_request_sase_block,
+        mode_prerequisite_refusals,
+    )
 
     block_route, resolved, block_refusals = analyze_request_sase_block(
         line,
@@ -715,6 +788,41 @@ def _resolve_route_and_privacy(
             reason="research_requires_swarm",
             message="research mode requires a research fan-out swarm",
             mode=effective_mode,
+        )
+    if effective_mode == "research" and resolved.present:
+        # The stored recipe decides a redo's owner and the stores it exposes, so
+        # it must agree with the swarm that is actually running.
+        if resolved.plan_requested != caller.launched_planner:
+            asks = "asks for" if resolved.plan_requested else "does not ask for"
+            has = "has one" if caller.launched_planner else "has none"
+            return ClaimResult(
+                status="refused",
+                reason="swarm_recipe_conflict",
+                message=(
+                    f"the task's sase block {asks} a planner, but swarm "
+                    f"{caller.facts.clan} {has}"
+                ),
+                mode=effective_mode,
+            )
+    elif effective_mode == "research" and caller.planner_owns:
+        missing = mode_prerequisite_refusals(
+            effective_mode=effective_mode,
+            is_research_swarm=True,
+            plan_requested=True,
+            # The swarm is already running, so its macro exists.
+            dispatch_resolved=True,
+            config=config,
+            capabilities=None,
+        )
+        if missing:
+            return ClaimResult(
+                status="refused",
+                reason=missing[0].code,
+                message=missing[0].message,
+                mode=effective_mode,
+            )
+        effective_stores = tuple(
+            dict.fromkeys((*MODE_STORES["research"], *MODE_STORES["plan"]))
         )
 
     if caller.facts.project_key is None:
@@ -765,9 +873,10 @@ def _resolve_route_and_privacy(
         assert caller.lead_agent is not None
         worker_agent = caller.lead_agent
         assignee = caller.lead_agent
-        caller_owns_bead = caller.facts.agent in (
-            caller.lead_agent,
-            caller.linker_agent,
+        # The linker shares the lead's bead: it publishes and closes. A planner
+        # shares its bead with no one.
+        caller_owns_bead = caller.facts.agent == caller.lead_agent or (
+            not caller.planner_owns and caller.facts.agent == caller.linker_agent
         )
     else:
         worker_agent = caller.facts.agent
@@ -926,12 +1035,20 @@ def _inspect_ledger_state(
 
     active: Request | None = None
     if ledger is not None:
-        active = (
-            ledger.active_request_for_lead(caller.lead_agent)
-            if (target.mode == "research" and caller.lead_agent is not None)
-            else ledger.active_request_for_worker(target.worker_agent)
-        )
         current_id = current.request_id if current is not None else None
+        if target.mode == "research" and caller.lead_agent is not None:
+            # A swarm has one task, whichever member it was claimed under.
+            held = [
+                found
+                for name in caller.owner_candidates
+                if (found := ledger.active_request_for_lead(name)) is not None
+            ]
+            active = next(
+                (item for item in held if item.request_id != current_id),
+                held[0] if held else None,
+            )
+        else:
+            active = ledger.active_request_for_worker(target.worker_agent)
         if (
             not defer_identity_conflicts
             and active is not None
@@ -1581,6 +1698,7 @@ def _drive_attach_pipeline(
                 claim_line,
                 enforced=enforced,
                 research_linker=use_linker,
+                research_planner=caller.planner_owns,
                 derives_from=supersedes_stem,
                 projection=projection,
             )
@@ -1716,6 +1834,7 @@ def _drive_attach_pipeline(
             mode=req.mode,
             enforced=req.enforced,
             research_linker=_reserved_linker(req, config),
+            planner_owns=caller.planner_owns,
             is_owner=target.caller_owns_bead,
             is_linker=caller.facts.agent == caller.linker_agent,
         ),
@@ -1792,6 +1911,7 @@ def _replay_launched(
             mode=req.mode,
             enforced=req.enforced,
             research_linker=_reserved_linker(req, config),
+            planner_owns=caller.planner_owns,
             is_owner=target.caller_owns_bead,
             is_linker=caller.facts.agent == caller.linker_agent,
         ),
@@ -1899,19 +2019,22 @@ def _delivery_instructions(
     mode: str,
     enforced: bool,
     research_linker: bool,
+    planner_owns: bool,
     is_owner: bool,
     is_linker: bool,
 ) -> str | None:
     if not is_owner:
         return None
-    if mode == "plan":
+    planning_swarm = mode == "research" and planner_owns
+    if mode == "plan" or planning_swarm:
         lines = [
-            f"Attached bead: {bead_id} (mode: plan).",
+            f"Attached bead: {bead_id} (mode: {mode}).",
             (
                 'Keep this bead open (`bead_action: "keep"` in /sase_final) '
                 "while proposing your plan."
             ),
             *_plan_delivery_instructions(),
+            *(_no_plan_delivery_instructions() if planning_swarm else ()),
             *return_instructions(enforced=enforced, bead=bead_id),
         ]
         return "\n".join(lines)

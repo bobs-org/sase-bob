@@ -44,8 +44,8 @@ The macro binds the launching agent to the task with `bob agents bind` (a link o
 task's own line to a Bob-owned agent note), quotes the task into the prompt as data,
 and asks the agent to end with a `bob-return` block. After the run, it records that
 block on the agent note with `bob agents update`, or marks the note `failed` if the run
-ended without a response. A research swarm binds once, through its `.final` member;
-every other launch, an epic's or a chop's agents included, binds itself.
+ended without a response. A research swarm binds once, through its `.plan` member when
+it has a planner and its `.final` member otherwise; every other launch, an epic's or a chop's agents included, binds itself.
 
 The macro never blocks a launch: if bob is missing, the vault is absent, or the task is
 closed, the agent runs unbound and the problem goes to a local journal that

@@ -163,7 +163,10 @@ class ClaimHarness:
         clan: str = "research.s1",
         agent: str = "research.s1.final",
         tribe: str | None = "research",
+        members: tuple[str, ...] = (),
+        generation: str | None = None,
     ) -> Path:
+        """Run as ``agent``. ``members`` are suffixes SASE recorded at launch."""
         art = self.root / "artifacts" / f"{agent}-20261218120100"
         art.mkdir(parents=True, exist_ok=True)
         meta: dict[str, Any] = {
@@ -173,6 +176,10 @@ class ClaimHarness:
         }
         if tribe is not None:
             meta["clan_tribe"] = tribe
+        if members:
+            meta["agent_clan_members"] = [f"{clan}.{name}" for name in members]
+        if generation is not None:
+            meta["agent_clan_generation"] = generation
         (art / "agent_meta.json").write_text(json.dumps(meta), encoding="utf-8")
         self.agents.seed(agent, artifacts_dir=art, is_live=True)
         self.env["SASE_AGENT_NAME"] = agent
@@ -282,6 +289,23 @@ def test_skill_skips_non_lead_research_swarm_member(h: ClaimHarness) -> None:
     h.setup_swarm(clan="research.s1", agent="research.s1.cdx")
     res = h.claim("bob.md#^t1", source="skill")
     assert res.status == "skipped" and res.reason == "research_swarm_non_lead"
+    assert "its lead research.s1.final does" in (res.message or "")
+    # Only the planner is looked up, to name the owner.
+    assert h.agents.finds == ["research.s1.plan"]
+    h.assert_zero_mutations()
+
+
+@pytest.mark.parametrize("member", ["cdx", "final", "linker"])
+def test_skill_names_the_planner_as_a_planning_swarms_owner(
+    h: ClaimHarness, member: str
+) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    h.setup_swarm(
+        agent=f"research.s1.{member}", members=("cdx", "final", "linker", "plan")
+    )
+    res = h.claim("bob.md#^t1", source="skill")
+    assert res.status == "skipped" and res.reason == "research_swarm_non_lead"
+    assert "its planner research.s1.plan does" in (res.message or "")
     assert h.agents.finds == []
     h.assert_zero_mutations()
 
@@ -677,6 +701,232 @@ def test_research_swarm_cdx_claims_then_final_and_linker_attach_turn(
     )
     assert linker_res.delivery_instructions is not None
     assert "sase artifact create" in linker_res.delivery_instructions
+
+
+PLANNING = ("cdx", "final", "linker", "plan")
+
+
+def _meta_bead(artifacts: Path) -> object:
+    return json.loads((artifacts / "agent_meta.json").read_text()).get("bead_id")
+
+
+def _assert_planner_contract(text: str | None, bead_id: str) -> None:
+    assert text is not None
+    flat = " ".join(text.split())
+    assert f"Attached bead: {bead_id} (mode: research)." in flat
+    assert 'Keep this bead open (`bead_action: "keep"`' in flat
+    assert "propose the implementation plan through `/sase_plan`" in flat
+    assert "No plan: when the report recommends not building" in flat
+    assert f"sase bead return {bead_id}" in flat
+
+
+@pytest.mark.parametrize("first", ["cdx", "final"])
+def test_a_planning_swarm_is_claimed_once_for_its_unindexed_planner(
+    h: ClaimHarness, first: str
+) -> None:
+    """The first member names the planner before the agent index sees it."""
+    h.vault.add("bob.md", tagged("Compare editors", block_id="r1"))
+    members = PLANNING if first == "cdx" else ("final", "plan")
+    owner = "research.s1.plan"
+    early_art = h.setup_swarm(agent=f"research.s1.{first}", members=members)
+    assert owner not in h.agents.by_name
+    early = h.claim("bob.md#^r1", source="macro")
+    assert early.status == "attached" and early.mode == "research"
+    assert early.worker_agent == early.lead_agent == owner
+    assert early.delivery_instructions is None
+    assert _meta_bead(early_art) is None
+    bead = h.beads.get("bob-cli-1")
+    assert bead.assignee == owner
+    assert "The planner (.plan) owns this bead" in bead.description
+    request = _current(h, "bob.md#^r1")
+    assert request.lead_agent == request.worker_agent == owner
+
+    writes = list(h.vault.writes())
+    for member in members:
+        art = h.setup_swarm(agent=f"research.s1.{member}", members=members)
+        replay = h.claim("bob.md#^r1", source="macro")
+        assert replay.status == "already_attached"
+        assert replay.lead_agent == owner
+        if member == "plan":
+            assert _meta_bead(art) == "bob-cli-1"
+            _assert_planner_contract(replay.delivery_instructions, "bob-cli-1")
+        else:
+            assert _meta_bead(art) is None
+            assert replay.delivery_instructions is None
+    assert h.vault.writes() == writes
+    assert h.beads.creates() == 1
+    assert h.beads.get("bob-cli-1").assignee == owner
+
+
+def test_a_launch_without_a_planner_never_looks_one_up(h: ClaimHarness) -> None:
+    h.vault.add("bob.md", tagged("Compare editors", block_id="r1"))
+    h.setup_swarm(agent="research.s1.cdx", members=("cdx", "final"))
+    res = h.claim("bob.md#^r1", source="macro")
+    assert res.lead_agent == "research.s1.final"
+    assert h.agents.finds == ["research.s1.cdx"]
+    assert h.beads.get("bob-cli-1").assignee == "research.s1.final"
+
+
+@pytest.mark.parametrize(
+    ("generation", "owner"), [("G1", "research.s1.plan"), ("G0", "research.s1.final")]
+)
+def test_an_older_sase_claims_for_a_planner_of_the_same_generation_only(
+    h: ClaimHarness, generation: str, owner: str
+) -> None:
+    h.vault.add("bob.md", tagged("Compare editors", block_id="r1"))
+    h.setup_swarm(agent="research.s1.plan", generation=generation)
+    h.setup_swarm(agent="research.s1.cdx", generation="G1")
+    res = h.claim("bob.md#^r1", source="macro")
+    assert res.status == "attached" and res.lead_agent == owner
+    assert h.beads.get("bob-cli-1").assignee == owner
+
+
+def test_an_unavailable_planner_lookup_refuses_the_claim(h: ClaimHarness) -> None:
+    h.vault.add("bob.md", tagged("Compare editors", block_id="r1"))
+    h.setup_swarm(agent="research.s1.final", generation="G1")
+    h.agents.seed("research.s1.plan", unavailable=True)
+    for source in ("macro", "skill"):
+        res = h.claim("bob.md#^r1", source=source)
+        assert res.status == "refused" and res.reason == "agent_lookup_unavailable"
+    h.assert_zero_mutations()
+
+
+def test_an_active_lead_claim_is_replayed_never_moved_to_a_later_planner(
+    h: ClaimHarness,
+) -> None:
+    """The planner was not indexed yet when an older sase claimed for the lead."""
+    h.vault.add("bob.md", tagged("Compare editors", block_id="r1"))
+    h.setup_swarm(agent="research.s1.cdx", generation="G1")
+    first = h.claim("bob.md#^r1", source="macro")
+    assert first.lead_agent == "research.s1.final"
+
+    plan_art = h.setup_swarm(agent="research.s1.plan", generation="G1")
+    planner = h.claim("bob.md#^r1", source="macro")
+    assert planner.status == "already_attached"
+    assert planner.lead_agent == "research.s1.final"
+    assert planner.delivery_instructions is None
+    assert _meta_bead(plan_art) is None
+
+    final_art = h.setup_swarm(agent="research.s1.final", generation="G1")
+    lead = h.claim("bob.md#^r1", source="macro")
+    assert lead.status == "already_attached"
+    assert "__final.md" in (lead.delivery_instructions or "")
+    assert _meta_bead(final_art) == "bob-cli-1"
+    assert h.beads.get("bob-cli-1").assignee == "research.s1.final"
+
+
+@pytest.mark.parametrize("claimed_for_planner", [False, True])
+def test_a_second_task_never_attaches_to_the_same_swarm_under_its_other_name(
+    h: ClaimHarness, claimed_for_planner: bool
+) -> None:
+    h.vault.add(
+        "bob.md", tagged("First", block_id="r1"), tagged("Second", block_id="r2")
+    )
+    with_planner, without = ("cdx", "final", "plan"), ("cdx", "final")
+    first, second = (
+        (with_planner, without) if claimed_for_planner else (without, with_planner)
+    )
+    h.setup_swarm(agent="research.s1.cdx", members=first)
+    assert h.claim("bob.md#^r1", source="macro").status == "attached"
+    h.setup_swarm(agent="research.s1.cdx", members=second)
+    res = h.claim("bob.md#^r2", source="macro")
+    assert res.status == "conflict" and res.reason == "worker_already_attached"
+    assert h.beads.creates() == 1
+
+
+@pytest.mark.parametrize(
+    ("block", "reason"),
+    [
+        ({"modes": {"plan": False, "research": True}}, "mode_disabled"),
+        ({"modes": {"plan": True, "research": False}}, "mode_disabled"),
+        ({"enforcement": {"enabled": False}}, "enforcement_required"),
+    ],
+)
+def test_a_planning_swarm_claim_needs_both_modes(
+    h: ClaimHarness, block: dict[str, Any], reason: str
+) -> None:
+    h.vault.add("bob.md", tagged("Compare editors", block_id="r1"))
+    h.block.update(block)
+    h.setup_swarm(agent="research.s1.cdx", members=PLANNING)
+    res = h.claim("bob.md#^r1", source="macro")
+    assert res.status == "refused" and res.reason == reason
+    h.assert_zero_mutations()
+
+
+@pytest.mark.parametrize("missing", ["delegated_close", "research_lookup"])
+def test_a_planning_swarm_claim_needs_the_installed_support(
+    h: ClaimHarness, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    from bob_sase.enforcement import (
+        EnforcementSupport,
+        ModeCapabilities,
+        PlanSupport,
+        ResearchSupport,
+    )
+
+    monkeypatch.setattr(
+        "bob_sase.enforcement.detect_mode_capabilities",
+        lambda **_kwargs: ModeCapabilities(
+            enforcement=EnforcementSupport(bead_return=True, host_completion=True),
+            plan=PlanSupport(delegated_parent_close=missing != "delegated_close"),
+            research=ResearchSupport(
+                lookup_clan=missing != "research_lookup", lookup_report=True
+            ),
+            research_swarm_macro=True,
+        ),
+    )
+    h.vault.add("bob.md", tagged("Compare editors", block_id="r1"))
+    h.setup_swarm(agent="research.s1.cdx", members=PLANNING)
+    res = h.claim("bob.md#^r1", source="macro")
+    assert res.status == "refused" and res.reason == f"{missing}_unavailable"
+    h.assert_zero_mutations()
+
+
+@pytest.mark.parametrize("blocked", ["plans", "primary"])
+@pytest.mark.parametrize("planner", [False, True])
+def test_a_planning_swarm_claim_checks_the_stores_its_plan_writes(
+    h: ClaimHarness, blocked: str, planner: bool
+) -> None:
+    def visibility(
+        _project: Any, _mode: str = "direct", *, stores: Any = None
+    ) -> StoreVisibility:
+        # Research alone writes neither store, so only a planner exposes them.
+        return PUBLIC if stores is not None and blocked in stores else PRIVATE
+
+    h.directory.visibility = visibility  # type: ignore[method-assign,assignment]
+    h.directory.beads_store = lambda _project: PRIVATE  # type: ignore[method-assign]
+    h.vault.add("bob.md", tagged("Compare editors", block_id="r1"))
+    h.setup_swarm(
+        agent="research.s1.cdx", members=PLANNING if planner else ("cdx", "final")
+    )
+    res = h.claim("bob.md#^r1", source="macro")
+    if planner:
+        assert res.status == "refused" and res.reason == "public_store"
+        h.assert_zero_mutations()
+    else:
+        assert res.status == "attached"
+
+
+@pytest.mark.parametrize("block_plans", [False, True])
+def test_a_block_that_disagrees_with_its_swarm_about_a_planner_is_refused(
+    h: ClaimHarness, block_plans: bool
+) -> None:
+    text = f"#research_swarm(plan={str(block_plans).lower()}) Compare\n"
+    h.vault.add(
+        "bob.md", tagged("Swarm", block_id="sw1", sase_block=present_block(text))
+    )
+    members = ("cdx", "final") if block_plans else PLANNING
+    h.setup_swarm(agent="research.s1.cdx", members=members)
+    analyzer = _swarm_analyzer(text, plan=block_plans)
+    res = h.claim("bob.md#^sw1", source="macro", analyzer=analyzer)
+    assert res.status == "refused" and res.reason == "swarm_recipe_conflict"
+    h.assert_zero_mutations()
+
+    agreeing = PLANNING if block_plans else ("cdx", "final")
+    h.setup_swarm(agent="research.s1.cdx", members=agreeing)
+    res = h.claim("bob.md#^sw1", source="macro", analyzer=analyzer)
+    assert res.status == "attached"
+    assert _current(h, "bob.md#^sw1").planner_owned is block_plans
 
 
 def test_not_writer_from_anchor_mutates_nothing(h: ClaimHarness) -> None:
@@ -2227,6 +2477,10 @@ def test_interrupted_drafted_claim_never_binds_a_tampered_bead(
 
 
 def _linkerless_swarm_analyzer(text: str) -> Any:
+    return _swarm_analyzer(text, plan=False)
+
+
+def _swarm_analyzer(text: str, *, plan: bool) -> Any:
     from bob_sase.sase_api import (
         FakeSaseBlockAnalyzer,
         SaseBlockAnalysisFacts,
@@ -2237,14 +2491,17 @@ def _linkerless_swarm_analyzer(text: str) -> Any:
     swarm = SaseBlockMacroFacts(
         name="#research_swarm",
         is_dispatch=True,
+        plan_requested=plan,
         linker_requested=False,
         resolved_name="#research_swarm",
         task_dispatch=SaseBlockTaskDispatchFacts(delivery_kind="research"),
     )
     facts = SaseBlockAnalysisFacts(
         macros=(swarm,),
+        plan_requested=plan,
         linker_requested=False,
-        output_stores=("beads", "research", "agents"),
+        output_stores=("beads", "research", "agents")
+        + (("plans", "primary") if plan else ()),
     )
     return FakeSaseBlockAnalyzer(results={text: facts})
 

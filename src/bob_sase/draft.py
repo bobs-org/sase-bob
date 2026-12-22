@@ -633,12 +633,27 @@ def prepare_dispatch_mirror(
     )
 
 
-def _research_delivery_instructions(*, research_linker: bool = False) -> list[str]:
+def _research_delivery_instructions(
+    *, research_linker: bool = False, planner: bool = False
+) -> list[str]:
     """Bead-bound delivery reminders for ``#research_swarm`` recipes.
 
+    With ``planner``, the swarm's planner owns the bead, so the plan-mode
+    contract applies and registering a report no longer decides the result.
     Deliberately free of Markdown/wikilink/autolink syntax so ``leaks_links``
     stays clean.
     """
+    if planner:
+        return [
+            "Research mode delivery (planning swarm):",
+            "- The planner (.plan) owns this bead: it alone keeps, returns, or "
+            "closes it, and its approved plan delivers the task.",
+            "- The lead (.final) registers its report. The linker (.linker), "
+            "when it runs, publishes and registers the canonical report. Neither "
+            "records a return on this bead or closes it.",
+            *_plan_delivery_instructions(),
+            *_no_plan_delivery_instructions(),
+        ]
     lines = [
         "Research mode delivery (mandatory canonical artifact registration):",
     ]
@@ -691,12 +706,25 @@ def _plan_delivery_instructions() -> list[str]:
     ]
 
 
+def _no_plan_delivery_instructions() -> list[str]:
+    """How a planning swarm's planner finishes without proposing a plan."""
+    return [
+        "- No plan: when the report recommends not building, record a done "
+        "return that cites the report's registered `file:explicit:<id>` ref and "
+        "its `research:` label, then close this bead. Keep it open when handing "
+        "off a question.",
+        "- Missing or ambiguous report: record no done return and leave this bead "
+        "open.",
+    ]
+
+
 def bead_description(
     snapshot: MirrorRender,
     *,
     enforced: bool = False,
     mode: str = DIRECT_MODE,
     research_linker: bool = False,
+    research_planner: bool = False,
 ) -> str:
     """The description of a bead whose sase has no section fields.
 
@@ -705,7 +733,10 @@ def bead_description(
     lines = [VAULT_INSTRUCTIONS, "", QUOTE_LEAD_IN, ""]
     lines += [*quote(_require_complete(snapshot).text), ""]
     lines += _worker_contract(
-        enforced=enforced, mode=mode, research_linker=research_linker
+        enforced=enforced,
+        mode=mode,
+        research_linker=research_linker,
+        research_planner=research_planner,
     )
     return "\n".join(lines).rstrip("\n") + "\n"
 
@@ -715,6 +746,7 @@ def bead_rules_description(
     enforced: bool = False,
     mode: str = DIRECT_MODE,
     research_linker: bool = False,
+    research_planner: bool = False,
 ) -> str:
     """The description of a bead whose task is in its own section field.
 
@@ -723,16 +755,23 @@ def bead_rules_description(
     """
     lines = [VAULT_INSTRUCTIONS, "", SECTION_LEAD_IN, ""]
     lines += _worker_contract(
-        enforced=enforced, mode=mode, research_linker=research_linker
+        enforced=enforced,
+        mode=mode,
+        research_linker=research_linker,
+        research_planner=research_planner,
     )
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
-def _worker_contract(*, enforced: bool, mode: str, research_linker: bool) -> list[str]:
+def _worker_contract(
+    *, enforced: bool, mode: str, research_linker: bool, research_planner: bool
+) -> list[str]:
     """The delivery reminders and return contract every description ends with."""
     lines: list[str] = []
     if mode == "research":
-        lines += _research_delivery_instructions(research_linker=research_linker)
+        lines += _research_delivery_instructions(
+            research_linker=research_linker, planner=research_planner
+        )
         lines.append("")
     elif mode == "plan":
         lines += _plan_delivery_instructions()
@@ -762,6 +801,7 @@ def bead_draft(
     *,
     enforced: bool = False,
     research_linker: bool = False,
+    research_planner: bool = False,
     derives_from: str | None = None,
     projection: TaskProjection | None = None,
     default_model: str = "",
@@ -770,6 +810,8 @@ def bead_draft(
 
     Pass ``projection`` from :func:`prepare_bead_projection` to carry notes
     and image labels, and ``default_model`` when the bead leads to a launch.
+    ``research_planner`` marks a claim whose running swarm has a planner; a
+    reserved block already says so itself.
     """
     return _bead_draft(
         request,
@@ -777,6 +819,7 @@ def bead_draft(
         feedback=None,
         enforced=enforced,
         research_linker=research_linker,
+        research_planner=research_planner,
         derives_from=derives_from,
         projection=projection,
         default_model=default_model,
@@ -795,6 +838,7 @@ def bead_redo_description(
     enforced: bool = False,
     mode: str = DIRECT_MODE,
     research_linker: bool = False,
+    research_planner: bool = False,
 ) -> str:
     """A redo's description on a sase without section fields.
 
@@ -803,7 +847,11 @@ def bead_redo_description(
     an instruction to run), the same way the snapshot is quoted as data.
     """
     base = bead_description(
-        snapshot, enforced=enforced, mode=mode, research_linker=research_linker
+        snapshot,
+        enforced=enforced,
+        mode=mode,
+        research_linker=research_linker,
+        research_planner=research_planner,
     ).rstrip("\n")
     lines = [
         base,
@@ -834,6 +882,7 @@ def bead_redo_draft(
         feedback=feedback,
         enforced=enforced,
         research_linker=research_linker,
+        research_planner=False,
         derives_from=prior_bead_id,
         projection=projection,
         default_model=default_model,
@@ -847,6 +896,7 @@ def _bead_draft(
     feedback: str | None,
     enforced: bool,
     research_linker: bool,
+    research_planner: bool,
     derives_from: str | None,
     projection: TaskProjection | None,
     default_model: str,
@@ -865,6 +915,7 @@ def _bead_draft(
         if request.sase_block_digest is not None
         else research_linker
     )
+    use_planner = mode == "research" and (request.planner_owned or research_planner)
     block_text: str | None = None
     if request.sase_block_digest is not None:
         if (
@@ -881,11 +932,18 @@ def _bead_draft(
         if feedback is not None:
             requested_changes = _clean_feedback(feedback)
         description = bead_rules_description(
-            enforced=enforced, mode=mode, research_linker=use_linker
+            enforced=enforced,
+            mode=mode,
+            research_linker=use_linker,
+            research_planner=use_planner,
         )
     elif feedback is None:
         description = bead_description(
-            snapshot, enforced=enforced, mode=mode, research_linker=use_linker
+            snapshot,
+            enforced=enforced,
+            mode=mode,
+            research_linker=use_linker,
+            research_planner=use_planner,
         )
     else:
         description = bead_redo_description(
@@ -894,6 +952,7 @@ def _bead_draft(
             enforced=enforced,
             mode=mode,
             research_linker=use_linker,
+            research_planner=use_planner,
         )
     return BeadDraft(
         title=_cap(snapshot.text.split("\n", 1)[0], TITLE_CHARS),

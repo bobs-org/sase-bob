@@ -53,10 +53,11 @@ from bob_sase.enforcement import (
     detect_research_support,
     is_canonical_research_label,
     is_explicit_artifact_ref,
+    is_research_planner,
     map_enforced_note,
     map_research_note,
     research_clan_from_lead,
-    research_lead_name,
+    research_stage_clan,
 )
 from bob_sase.errors import BobCommandError, BobSaseError
 from bob_sase.evidence_links import (
@@ -110,6 +111,7 @@ from bob_sase.models import (
 from bob_sase.run_end import DONE_FILE, FAILED_EVENT, end_update, read_run_end
 from bob_sase.sase_api import (
     CANCELED_RESOLUTION,
+    WAITING_FILE,
     Admission,
     AgentLookup,
     Agents,
@@ -130,6 +132,7 @@ from bob_sase.sase_api import (
     SaseResearchClan,
 )
 from bob_sase.sase_client import SaseClient
+from bob_sase.swarm_owner import research_owner_name
 from bob_sase.task_types import BOB_TASK_TYPE, PROSE_FIELDS
 
 S = LedgerState
@@ -308,14 +311,14 @@ class Harvest:
 
         if request.mode == "research":
             bead = bead or self.beads.bead(request.destination.key, bead_id)
-            lead_name = _research_lead_for(request, bead)
-            if request.lead_agent != lead_name:
+            owner = research_owner_name(request, bead)
+            if request.lead_agent != owner:
                 request = self.ledger.annotate(
                     request.request_id,
                     expect=request.state,
-                    lead_agent=lead_name,
+                    lead_agent=owner,
                 )
-            lookup = self.agents.lookup(lead_name)
+            lookup = self.agents.lookup(owner)
             if lookup.unavailable:
                 return
         else:
@@ -522,12 +525,8 @@ class Harvest:
                 except SaseApiError:
                     skipped.add(project)
                     continue
-            lookup_name = (
-                (request.lead_agent or research_lead_name(request.bead_id))
-                if request.mode == "research"
-                else _worker_agent_for(request)
-            )
-            lookup = self.agents.lookup(lookup_name)
+            # Issue rows omit assignees, so a swarm's owner comes from the ledger.
+            lookup = self.agents.lookup(_worker_agent_for(request))
             matched = _agent_matches_generation(request, lookup.agent)
             proofs.append(
                 {
@@ -765,7 +764,7 @@ class Harvest:
         except Exception:
             fresh_bead = None
         lookup_name = (
-            _research_lead_for(request, fresh_bead)
+            research_owner_name(request, fresh_bead)
             if request.mode == "research"
             else _worker_agent_for(request)
         )
@@ -943,7 +942,10 @@ class Harvest:
     def _map_note(self, request: Request, lookup: AgentLookup, bead: object) -> None:
         if request.mode == "research":
             record = bead if isinstance(bead, BeadRecord) else None
-            self._map_research(request, lookup, record)
+            if is_research_planner(research_owner_name(request, record)):
+                self._map_planned_research(request, lookup, record)
+            else:
+                self._map_research(request, lookup, record)
             return
         if request.mode == "plan":
             record = bead if isinstance(bead, BeadRecord) else None
@@ -995,22 +997,19 @@ class Harvest:
         issue_rows: Sequence[Mapping[str, Any]] | None = None,
         parent_completion: HostCompletionRecord | None = None,
     ) -> None:
-        """Map a planner, tale return, or child epic without guessing delivery."""
-        if (
-            not request.enforced
-            or not self.config.modes.plan
-            or not self.config.enforcement.enabled
-            or not self._enforcement_ready()
-            or not self._plan_ready()
-            or bead is None
-            or request.bead_id is None
-        ):
+        """Map a planner, tale return, or child epic without guessing delivery.
+
+        A caller that already read the issue tree passes it together with the
+        worker's host completion, which may be a miss.
+        """
+        if not self._plan_mapping_ready(request) or bead is None:
             return
+        assert request.bead_id is not None
 
         worker_matched = request.worker_run is None or _agent_matches_generation(
             request, lookup.agent
         )
-        from_direct_upgrade = issue_rows is not None
+        already_read = issue_rows is not None
         if issue_rows is None:
             issue_rows = self._issue_tree(request)
             if issue_rows is None:
@@ -1018,8 +1017,7 @@ class Harvest:
         child_epic = _child_plan(issue_rows, request.bead_id)
         if not worker_matched and child_epic is None:
             return
-        if from_direct_upgrade:
-            # A direct upgrade already read both, including a possible miss.
+        if already_read:
             completion = parent_completion if worker_matched else None
         else:
             completion = (
@@ -1790,6 +1788,72 @@ class Harvest:
         if state == "failed":
             self._notify_failed_card(request, reason or "plan delivery failed")
 
+    def _map_planned_research(
+        self, request: Request, lookup: AgentLookup, bead: BeadRecord | None
+    ) -> None:
+        """Map a swarm whose planner owns the bead: its research, then its plan.
+
+        The plan stage always wins. Research progress shows only while the
+        planner provably has not started, and it never decides delivery.
+        """
+        if not self._plan_mapping_ready(request) or bead is None:
+            return
+        assert request.bead_id is not None
+        rows = self._issue_tree(request)
+        if rows is None:
+            return
+        owner = _worker_agent_for(request)
+        completion = self._host().lookup(owner)
+        if _child_plan(rows, request.bead_id) is None and not bead.is_closed:
+            clan_name = research_clan_from_lead(owner, request.bead_id)
+            awaits = _awaits_research(owner, f"{clan_name}.final", lookup, completion)
+            if awaits is not False:
+                clan = (
+                    self._research().lookup_clan(clan_name)
+                    if self._research_ready()
+                    else None
+                )
+                lead = None if clan is None else clan.lead
+                if lead is None or lead.verdict != "settled":
+                    if awaits:
+                        self._map_research_stage(request, bead, clan)
+                    return
+        # As in plan mode, an unrelated agent that reuses the planner's name
+        # contributes nothing; only a child epic can still be tracked.
+        matched = _agent_matches_generation(request, lookup.agent)
+        self._map_plan(
+            request,
+            lookup if matched else AgentLookup(),
+            bead,
+            issue_rows=rows,
+            parent_completion=completion,
+        )
+
+    def _map_research_stage(
+        self, request: Request, bead: BeadRecord, clan: ResearchClanRecord | None
+    ) -> None:
+        """Show a planning swarm's research while its planner waits on the lead."""
+        stage = None if clan is None else research_stage_clan(clan)
+        mapped = map_research_note(stage, bead)
+        self._write_research_note(
+            request,
+            mapped,
+            agent=None,
+            bead=bead,
+            clan=stage,
+            publisher=None if stage is None else stage.lead,
+        )
+
+    def _plan_mapping_ready(self, request: Request) -> bool:
+        return bool(
+            request.enforced
+            and self.config.modes.plan
+            and self.config.enforcement.enabled
+            and self._enforcement_ready()
+            and self._plan_ready()
+            and request.bead_id is not None
+        )
+
     def _plan_ready(self) -> bool:
         if self.plan_support is None:
             self.plan_support = detect_plan_support()
@@ -2054,7 +2118,7 @@ class Harvest:
         ):
             self._write_checking(request)
             return
-        lead_name = _research_lead_for(request, bead)
+        lead_name = research_owner_name(request, bead)
         clan_name = research_clan_from_lead(lead_name, request.bead_id or "")
         clan = self._research().lookup_clan(clan_name)
         linker_expected = bool(
@@ -2098,6 +2162,26 @@ class Harvest:
         )
         if mapped is None:
             return
+        self._write_research_note(
+            request,
+            mapped,
+            agent=lookup.agent,
+            bead=bead,
+            clan=clan,
+            publisher=publisher,
+        )
+
+    def _write_research_note(
+        self,
+        request: Request,
+        mapped: EnforcedMapping,
+        *,
+        agent: NamedAgentRecord | None,
+        bead: BeadRecord | None,
+        clan: ResearchClanRecord | None,
+        publisher: HostCompletionRecord | None,
+    ) -> None:
+        """Write one research mapping behind the shared delivery safeguards."""
         if mapped.checking:
             self._write_checking(request)
             return
@@ -2125,7 +2209,7 @@ class Harvest:
             facts = _research_facts(
                 clan,
                 publisher,
-                lookup.agent,
+                agent,
                 active=False,
                 host=host_slug(),
                 now=iso(self.ledger.now()),
@@ -2148,7 +2232,7 @@ class Harvest:
         facts = _research_facts(
             clan,
             publisher,
-            lookup.agent,
+            agent,
             active=mapped.state in ("running", "needs_you"),
             host=host_slug(),
             now=iso(self.ledger.now()),
@@ -3013,7 +3097,13 @@ def _live_facts(
 
 
 def _worker_agent_for(request: Request) -> str:
-    """The named SASE agent harvest should look up for this generation."""
+    """The named SASE agent harvest should look up for this generation.
+
+    A swarm's worker is its bead owner. ``worker_agent`` can predate it: the
+    first member to claim is often a researcher.
+    """
+    if request.mode == "research" and request.bead_id is not None:
+        return research_owner_name(request, None)
     return request.worker_agent or request.bead_id or ""
 
 
@@ -3090,13 +3180,62 @@ def _verified_skill_linker_report(
     return None
 
 
-def _research_lead_for(request: Request, bead: BeadRecord | None) -> str:
-    if bead is not None and bead.assignee and bead.assignee.strip():
-        return bead.assignee.strip()
-    if request.lead_agent and request.lead_agent.strip():
-        return request.lead_agent.strip()
-    assert request.bead_id is not None
-    return research_lead_name(request.bead_id)
+def _awaits_research(
+    owner: str,
+    lead_name: str,
+    lookup: AgentLookup,
+    completion: HostCompletionRecord | None,
+) -> bool | None:
+    """Whether a swarm's planner has not started because the research is not done.
+
+    True when no planner exists yet, or its first turn is parked on the lead.
+    False once anything shows the planner took over: a verdict, an outcome, a
+    gate, a finished or later turn, or a wait on something else. ``None`` when
+    the reads disagree: ``unknown`` or ``waiting`` does not say what the planner
+    waits for, so only its own wait marker can.
+    """
+    agent = lookup.agent
+    if completion is None and agent is None:
+        return not lookup.pending_gate
+    if completion is not None:
+        names = {owner} if agent is None else {owner, agent.name}
+        if (
+            completion.verdict not in ("", "unknown")
+            or completion.outcome is not None
+            or (completion.latest_turn and completion.latest_turn not in names)
+        ):
+            return False
+    if agent is None:
+        return None
+    if agent.is_done or lookup.pending_gate or agent.has_pending_gate:
+        return False
+    if agent.artifacts_dir is not None and agent.has_wait_marker:
+        waits = _waited_agents(agent.artifacts_dir / WAITING_FILE)
+        return None if waits is None else lead_name in waits
+    return None if completion is not None and completion.waiting else False
+
+
+def _waited_agents(marker: Path) -> frozenset[str] | None:
+    """The agent names a ``waiting.json`` parks on, or ``None`` if unreadable."""
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, Mapping):
+        return None
+    names = {name for name in _items(data.get("waiting_for")) if isinstance(name, str)}
+    for record in _items(data.get("wait_for_artifacts")):
+        if isinstance(record, Mapping):
+            names.update(
+                name
+                for name in (record.get("name"), record.get("turn_name"))
+                if isinstance(name, str)
+            )
+    return frozenset(names)
+
+
+def _items(value: object) -> Sequence[object]:
+    return value if isinstance(value, list) else ()
 
 
 def _research_facts(

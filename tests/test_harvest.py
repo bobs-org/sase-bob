@@ -2052,14 +2052,21 @@ def _launch_research(
     title: str = "Compare cache stores",
     linker: bool = False,
     assignee: str | None = None,
+    plan: bool = False,
 ) -> tuple[Request, str, str]:
+    """Launch a swarm; a planning swarm is assigned to its planner."""
     h.block["enforcement"] = {"enabled": True}
-    h.block["modes"] = {"research": True}
+    h.block["modes"] = {"research": True, "plan": plan}
     if linker:
         h.block["research"] = {"linker": True}
     with patch("bob_sase.enforcement.detect_research_swarm_macro", return_value=True):
         h.intake(advance=0)
-        recipe = "#research_swarm(linker=true)\n" if linker else "#research_swarm\n"
+        args = [
+            f"{name}=true" for name, on in (("linker", linker), ("plan", plan)) if on
+        ]
+        recipe = (
+            f"#research_swarm({', '.join(args)})\n" if args else "#research_swarm\n"
+        )
         h.vault.add("bob.md", tagged(title, sase_block=present_block(recipe)))
         h.intake()
         h.intake()
@@ -2069,7 +2076,7 @@ def _launch_research(
     assert req.bead_id is not None
     slug = req.bead_id.replace(".", "_")
     clan = f"research.{slug}"
-    lead = assignee or f"{clan}.final"
+    lead = assignee or f"{clan}.{'plan' if plan else 'final'}"
     h.beads.set_status(req.bead_id, "in_progress", assignee=lead)
     return req, clan, lead
 
@@ -2162,6 +2169,374 @@ def test_research_harvest_default_path_running_needs_you_and_verified_review(
     assert h.vault.note(req.bead_id) == ("review", "")
     assert h.vault.claims[req.bead_id]["report_artifact"] == "file:explicit:rep001"
     assert h.vault.recorded(req.bead_id)["outcome"] == "done"
+
+
+class _PlanningSwarm:
+    """A launched ``#research_swarm(plan=true)`` and what the host says of it."""
+
+    def __init__(self, h: Harness, tmp_path: Path, *, linker: bool = False) -> None:
+        self.h = h
+        self.runs = tmp_path / "runs"
+        self.request, self.clan, self.owner = _launch_research(
+            h, linker=linker, plan=True
+        )
+        assert self.request.bead_id is not None
+        self.bead_id = self.request.bead_id
+        assert self.request.planner_owned
+        assert self.owner == f"{self.clan}.plan"
+
+    def research(self, lead: str | None = "waiting", **members: Any) -> None:
+        """Seed the clan. ``lead`` and members are verdicts or whole records."""
+
+        def record(value: Any) -> HostCompletionRecord:
+            if isinstance(value, HostCompletionRecord):
+                return value
+            if value == "waiting":
+                return HostCompletionRecord(verdict="unknown", waiting=True)
+            return HostCompletionRecord(verdict=value)
+
+        linker = members.pop("linker", None)
+        self.h.research_clan.seed_clan(
+            self.clan,
+            lead_name=f"{self.clan}.final",
+            lead=None if lead is None else record(lead),
+            linker_name=None if linker is None else f"{self.clan}.linker",
+            linker=None if linker is None else record(linker),
+            researchers={
+                f"{self.clan}.{name}": record(value) for name, value in members.items()
+            },
+        )
+
+    def planner_waits(
+        self, marker: object, *, meta: dict[str, Any] | None = None
+    ) -> None:
+        """Park the planner's first turn on ``marker`` (its ``waiting.json``)."""
+        artifacts = _meta(self.runs / "plan", **(meta or {}))
+        text = marker if isinstance(marker, str) else json.dumps(marker)
+        (artifacts / "waiting.json").write_text(text)
+        self.h.agents.seed(self.owner, is_live=True, artifacts_dir=artifacts)
+        self.h.host_completion.seed(
+            self.owner, "unknown", waiting=True, latest_turn=self.owner
+        )
+
+    def waits_on_lead(self, **kwargs: Any) -> None:
+        self.planner_waits({"waiting_for": [f"{self.clan}.final"]}, **kwargs)
+
+    def planner(self, verdict: str, **fields: Any) -> None:
+        artifacts = _meta(self.runs / "plan")
+        (artifacts / "waiting.json").unlink(missing_ok=True)
+        self.h.agents.seed(self.owner, is_live=True, artifacts_dir=artifacts)
+        self.h.host_completion.seed(self.owner, verdict, **fields)
+
+    def harvest(self) -> tuple[str, str] | None:
+        self.h.harvest()
+        assert self.h.ledger.active_trip() is None
+        return self.note()
+
+    def note(self) -> tuple[str, str] | None:
+        return self.h.vault.note(self.bead_id)
+
+    def state(self) -> LedgerState:
+        return self.h.request(self.bead_id).state
+
+
+@pytest.fixture
+def swarm(h: Harness, tmp_path: Path) -> _PlanningSwarm:
+    return _PlanningSwarm(h, tmp_path)
+
+
+def test_planning_swarm_follows_its_research_while_the_planner_waits(
+    h: Harness, swarm: _PlanningSwarm
+) -> None:
+    # Before the planner appears, and once it parks on the lead.
+    h.host_completion.miss(swarm.owner)
+    for park in (lambda: None, swarm.waits_on_lead):
+        park()
+        swarm.research(
+            HostCompletionRecord(verdict="unknown", waiting=True, model="claude/opus"),
+            cdx="running",
+            # Companions share the clan map, and none of them is research.
+            plan="needs_you",
+            image="failed",
+            audio="needs_you",
+            linker="failed",
+        )
+        assert swarm.harvest() == ("running", "")
+        assert h.vault.facts(swarm.bead_id)["model"] == "claude/opus"
+    assert h.request(swarm.bead_id).lead_agent == swarm.owner
+
+    # The wait can also be pinned to the lead's artifacts instead of its name.
+    swarm.planner_waits(
+        {"waiting_for": [], "wait_for_artifacts": [{"name": f"{swarm.clan}.final"}]}
+    )
+    swarm.research("running", cdx="settled")
+    assert swarm.harvest() == ("running", "")
+
+
+def test_planning_swarm_research_question_publishes_only_its_own_notification(
+    h: Harness, swarm: _PlanningSwarm
+) -> None:
+    h.block["gateway"] = {"gate_id": True}
+    swarm.waits_on_lead()
+    swarm.research(
+        cdx=HostCompletionRecord(
+            verdict="needs_you", pending_notification_id="n-researcher"
+        ),
+        image=HostCompletionRecord(verdict="needs_you", pending_notification_id="n-x"),
+        linker=HostCompletionRecord(verdict="needs_you", pending_notification_id="n-y"),
+    )
+    assert swarm.harvest() == ("needs_you", "waiting")
+    assert h.vault.claims[swarm.bead_id]["gate_id"] == "n-researcher"
+
+
+@pytest.mark.parametrize(
+    ("lead", "researcher", "reason"),
+    [
+        ("failed", "settled", "run failed"),
+        ("finalizer_failed", "settled", REASON_FINALIZER),
+        # A failed researcher keeps the lead, and so the planner, from starting.
+        (None, "failed", "run failed"),
+    ],
+)
+def test_planning_swarm_research_failure_fails_the_card(
+    swarm: _PlanningSwarm, lead: str | None, researcher: str, reason: str
+) -> None:
+    swarm.waits_on_lead()
+    swarm.research(lead, cdx=researcher)
+    assert swarm.harvest() == ("failed", reason)
+    assert swarm.state() is S.FAILED
+
+
+def _attach_from_researcher(swarm: _PlanningSwarm) -> None:
+    """A hand-launched swarm's first claim records the researcher's own run."""
+    _stamp_attached(
+        swarm.h,
+        swarm.request,
+        agent=swarm.owner,
+        run="20261215170001",
+        source="macro",
+    )
+
+
+def test_planning_swarm_early_claim_shows_research_before_the_planner_stamps_it(
+    h: Harness, swarm: _PlanningSwarm
+) -> None:
+    _attach_from_researcher(swarm)
+    swarm.waits_on_lead()  # no bead_id in its metadata yet
+    swarm.research(cdx="running")
+    assert swarm.harvest() == ("running", "")
+
+    # Until it stamps the bead, its own progress proves nothing.
+    swarm.research("settled", cdx="settled")
+    swarm.planner("settled")
+    h.beads.close_done(swarm.bead_id, return_record=DONE_RETURN)
+    assert swarm.harvest() == ("running", "")
+    assert swarm.state() is S.LAUNCHED
+
+    # Once stamped, it is this generation's planner and its delivery counts.
+    _meta(swarm.runs / "plan", bead_id=swarm.bead_id)
+    assert swarm.harvest() == ("review", "")
+
+
+@pytest.mark.parametrize("lead", [None, "unknown", "waiting", "running"])
+@pytest.mark.parametrize(
+    ("verdict", "fields", "note"),
+    [
+        ("unknown", {"waiting": True, "latest_turn": "{owner}--2"}, ("queued", "")),
+        ("unknown", {"outcome": "gate_answered"}, ("queued", "")),
+        (
+            "unknown",
+            {"outcome": "plan_committed"},
+            ("declined", "plan committed without coder"),
+        ),
+        ("unknown", {"outcome": "monitored", "waiting": True}, ("queued", "")),
+        ("unknown", {"outcome": "gated"}, None),
+        ("running", {}, ("running", "")),
+        ("failed", {}, ("failed", "run failed")),
+    ],
+)
+def test_planning_swarm_takeover_never_reverts_to_research(
+    h: Harness,
+    swarm: _PlanningSwarm,
+    lead: str | None,
+    verdict: str,
+    fields: dict[str, Any],
+    note: tuple[str, str] | None,
+) -> None:
+    """An absent or unknown lead must not let a companion decide the note."""
+    before = swarm.note()
+    # Even the first turn's leftover wait marker does not undo a takeover.
+    swarm.waits_on_lead()
+    fields = {
+        key: value.format(owner=swarm.owner) if isinstance(value, str) else value
+        for key, value in fields.items()
+    }
+    h.host_completion.seed(swarm.owner, verdict, **fields)
+    swarm.research(lead, cdx="failed", image="running")
+    assert swarm.harvest() == (before if note is None else note)
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["{not json", {"waiting_for": "research.x.final"}],
+    ids=["unreadable", "names-nothing"],
+)
+def test_planning_swarm_writes_no_guess_when_the_wait_is_unclear(
+    h: Harness, swarm: _PlanningSwarm, marker: object
+) -> None:
+    before = swarm.note()
+    swarm.research(cdx="running")
+    if isinstance(marker, str):
+        swarm.planner_waits(marker)
+        assert swarm.harvest() == before
+    else:
+        # A readable marker without the lead is a slot wait: the plan stage.
+        swarm.planner_waits(marker)
+        assert swarm.harvest() == ("queued", "")
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+def test_planning_swarm_unknown_planner_alone_is_inconclusive(
+    h: Harness, swarm: _PlanningSwarm, waiting: bool
+) -> None:
+    before = swarm.note()
+    h.host_completion.seed(swarm.owner, "unknown", waiting=waiting)
+    swarm.research(cdx="running")
+    assert swarm.harvest() == before
+    assert swarm.state() is S.LAUNCHED
+
+
+def test_planning_swarm_publication_is_neither_failure_nor_review(
+    h: Harness, tmp_path: Path
+) -> None:
+    """The observed bug: the linker's report closed out a task with no plan."""
+    swarm = _PlanningSwarm(h, tmp_path, linker=True)
+    swarm.waits_on_lead()
+    swarm.research(cdx="running")
+    assert swarm.harvest() == ("running", "")
+
+    swarm.research("settled", cdx="settled", linker="settled")
+    assert swarm.harvest() == ("queued", "")
+    swarm.planner("running")
+    assert swarm.harvest() == ("running", "")
+    assert swarm.state() is S.LAUNCHED
+    assert h.notifier.posts == []
+
+
+def test_planning_swarm_plan_gate_then_tale_delivery(
+    h: Harness, swarm: _PlanningSwarm
+) -> None:
+    swarm.research("settled", cdx="settled")
+    swarm.planner("needs_you", pending_gate_kind="plan")
+    assert swarm.harvest() == ("needs_you", "plan approval")
+
+    # The approved coder inherits the bead, returns, and closes it.
+    h.beads.close_done(swarm.bead_id, return_record=DONE_RETURN)
+    swarm.planner("settled", latest_turn=f"{swarm.owner}--3")
+    assert swarm.harvest() == ("review", "")
+    assert swarm.state() is S.REVIEW
+    assert h.request(swarm.bead_id).report_artifact is None
+
+
+def test_planning_swarm_pending_gate_survives_a_session_miss(
+    h: Harness, swarm: _PlanningSwarm
+) -> None:
+    swarm.research(None, cdx="running")
+    h.host_completion.miss(swarm.owner)
+    h.agents.seed(
+        swarm.owner,
+        is_live=True,
+        artifacts_dir=_meta(swarm.runs / "plan"),
+        pending_gate=True,
+    )
+    assert swarm.harvest() == ("needs_you", "plan approval")
+
+
+@pytest.mark.parametrize("stamped", [True, False])
+def test_planning_swarm_child_epic_progress_then_delegated_close(
+    h: Harness, swarm: _PlanningSwarm, stamped: bool
+) -> None:
+    """An epic is tracked even when the first claimer's run no longer matches."""
+    if not stamped:
+        _attach_from_researcher(swarm)
+    swarm.planner("settled")
+    swarm.research(None, cdx="failed")
+    epic = _seed_plan_epic(h, swarm.request)
+    phase = _seed_plan_phase(h, swarm.request, epic)
+    h.host_completion.seed(phase.id, "running")
+    assert swarm.harvest() == ("running", "")
+    assert h.vault.claims[swarm.bead_id]["progress"] == "Epic · 0/1"
+
+    phase.status = epic.status = "closed"
+    phase.resolution = epic.resolution = "done"
+    h.host_completion.seed(f"{epic.id}.land", "settled")
+    h.beads.close_done(swarm.bead_id, return_record=DONE_RETURN)
+    assert swarm.harvest() == ("review", "")
+    assert h.vault.claims[swarm.bead_id]["progress"] == "Epic · 1/1"
+
+
+def test_planning_swarm_no_plan_return_is_delivered_work(
+    h: Harness, swarm: _PlanningSwarm
+) -> None:
+    """A report that says "do not build" is the result: Review, without a registry."""
+    swarm.research("settled", cdx="settled")
+    h.beads.close_done(
+        swarm.bead_id,
+        return_record=BeadReturnFacts(
+            outcome="done",
+            summary="Do not build it: the cache already covers this",
+            verify="Read the report",
+            evidence=(
+                "file:explicit:rep001",
+                "research:202612/cache/cache__final.md",
+            ),
+        ),
+    )
+    swarm.planner("settled")
+    assert swarm.harvest() == ("review", "")
+    assert h.vault.recorded(swarm.bead_id)["outcome"] == "done"
+
+
+def test_planning_swarm_planner_without_a_return_fails(swarm: _PlanningSwarm) -> None:
+    swarm.research("settled", cdx="settled", linker="settled")
+    swarm.planner("settled")
+    assert swarm.harvest() == ("failed", REASON_NO_RETURN)
+    assert swarm.state() is S.FAILED
+
+
+def test_a_planning_swarm_assigned_to_its_lead_keeps_the_research_mapping(
+    h: Harness,
+) -> None:
+    """Launched before planners owned beads: the block plans, the lead owns."""
+    req, clan, lead = _launch_research(h, plan=True, assignee="research.old.final")
+    assert req.bead_id is not None and req.planner_owned
+    assert (clan, lead) != ("research.old", "research.old.plan")
+    report = ResearchReportFacts(
+        artifact_id="rep001",
+        ref="file:explicit:rep001",
+        label="research:202612/cache/cache.md",
+        agent_name=lead,
+    )
+    h.research_clan.seed_clan(
+        "research.old",
+        lead_name=lead,
+        lead=HostCompletionRecord(verdict="settled", outcome="completed"),
+        researchers={"research.old.plan": HostCompletionRecord(verdict="settled")},
+        canonical_report=report,
+    )
+    h.beads.close_done(
+        req.bead_id,
+        return_record=BeadReturnFacts(
+            outcome="done",
+            summary="Documented",
+            verify="Read it",
+            evidence=(report.ref, report.label),
+        ),
+    )
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("review", "")
+    assert h.request(req.bead_id).report_artifact == report.ref
+    assert h.request(req.bead_id).lead_agent == lead
 
 
 def test_research_harvest_missing_or_draft_registration_fails_closed(

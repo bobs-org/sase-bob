@@ -47,10 +47,12 @@ checks these forms against the installed sase's own parser.
      `in_progress`, writes an `origin: dispatch` Agent Note in state `running`, stamps
      `agent_meta.json["bead_id"]` for the owning worker, and returns
      `origin: "dispatch"` plus enforced delivery instructions. In a `#research_swarm`,
-     the first researcher (e.g. `.cdx`) attaches the task early on behalf of `.final`
-     so the Obsidian chip flips to `● Running` immediately, while `.final` and
-     `.linker` receive their turn-bead bindings and mode-specific delivery instructions
-     on replay.
+     the first member to run (e.g. `.cdx`) attaches the task early on behalf of the
+     swarm's bead owner, so the Obsidian chip flips to `● Running` immediately. The
+     owner receives its turn-bead binding and delivery instructions on replay. Without
+     a planner, that is `.final`, and `.linker` shares its bead. With one, it is `.plan`
+     alone: `.final` and `.linker` get the task snapshot but no binding and no delivery
+     instructions.
    - Off-writer (`not_writer`), `bind_step` journals a warning and degrades fail-open
      to the Epic 1 `origin: bind` path (`bob agents bind --task <locator> --agent <name>
      --expect <digest> --run <key> [--model M] [--project P]`, retrying once on
@@ -102,6 +104,7 @@ it; the return block's `evidence` is the agent's own claim.
 | host    | left to bob (its default is this machine's hostname slug)                       |
 | clan    | `agent_clan` in `agent_meta.json` (see fan-out below)                          |
 | tribe   | `clan_tribe` in `agent_meta.json`: the clan's kind (see fan-out below)         |
+| members | `agent_clan_members` in `agent_meta.json`: every member the swarm launched     |
 
 ## The prompt part
 
@@ -168,14 +171,24 @@ so each one binds as a single launch.
 - A clan is a fan-out swarm when its `clan_tribe` is `research`. When `agent_meta.json`
   has no `clan_tribe` (older SASE), a clan named `research.<id>` is a swarm.
 - A launch outside any clan, or in a clan that is not a swarm, binds.
-- In swarm `C`, only `C.final` binds: the member that synthesizes the others' work.
+- In swarm `C`, only the bead owner binds: the planner `C.plan` when the swarm launched
+  one, else the lead `C.final`, which synthesizes the others' work. A planning swarm's
+  report is only its first stage, so the lead does not own the task.
 - Every other swarm member skips the bind and records nothing, but keeps the task
   snapshot. The macro journal records each skip as `info`, which `status` and `doctor`
   do not report.
 
 Each member decides from its own `agent_meta.json`, so the outcome does not depend on
-which member starts first. A swarm with no `.final` member never binds automatically;
-bind its lead afterwards with `sase bob bind`.
+which member starts first. `agent_clan_members` names the planner before it is indexed.
+On a SASE that does not record it, the planner counts only when it is the caller or an
+indexed agent of the same clan generation, because the index also returns dead and
+dismissed namesakes. If that lookup is unavailable, a claim refuses with
+`agent_lookup_unavailable`, while the Epic 1 bind goes ahead through `.final`.
+
+A swarm's owner never changes once it has an active claim. If `.final` claimed the task
+before the planner was visible, later members replay that claim as it stands. A swarm
+with neither member never binds automatically; bind one by hand afterwards with
+`sase bob bind`.
 
 ## Never blocking a launch
 

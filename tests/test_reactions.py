@@ -1130,11 +1130,12 @@ def test_research_redo_preserves_mode_size_linker_and_derives_from(
     assert h.vault.claims[nxt.bead_id]["size"] == "medium"
 
 
-def test_research_drop_checks_lead_agent_live_status(
-    h: Harness, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("plans", [False, True])
+def test_research_drop_checks_the_bead_owners_live_status(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, plans: bool
 ) -> None:
     h.block["enforcement"] = {"enabled": True}
-    h.block["modes"] = {"research": True}
+    h.block["modes"] = {"research": True, "plan": True}
     monkeypatch.setattr(
         "bob_sase.enforcement.detect_research_swarm_macro", lambda: True
     )
@@ -1143,7 +1144,9 @@ def test_research_drop_checks_lead_agent_live_status(
         "bob.md",
         tagged(
             "Survey vector stores",
-            sase_block=present_block("#research_swarm\n"),
+            sase_block=present_block(
+                "#research_swarm(plan=true)\n" if plans else "#research_swarm\n"
+            ),
         ),
     )
     h.intake()
@@ -1151,14 +1154,15 @@ def test_research_drop_checks_lead_agent_live_status(
     h.draft_and_claim()
     req = h.ledger.requests(S.CLAIMED)[0]
     assert req.bead_id is not None
-    lead_name = f"research.{req.bead_id.replace('.', '_')}.final"
-    h.ledger.annotate(req.request_id, expect=S.CLAIMED, lead_agent=lead_name)
-    h.agents.seed(lead_name, is_live=True)
+    # Nothing recorded an owner yet, so the reserved recipe names it.
+    assert req.lead_agent is None
+    owner = f"research.{req.bead_id.replace('.', '_')}.{'plan' if plans else 'final'}"
+    h.agents.seed(owner, is_live=True)
     h.vault.set_note_state(req.bead_id, "dropped")
     counts = h.react()
-    # A live lead leaves the bead open (`left_open`) instead of closing it.
+    # A live owner leaves the bead open (`left_open`) instead of closing it.
     assert counts["dropped"] == 1
-    assert h.agents.finds == [lead_name]
+    assert h.agents.finds == [owner]
     updated = h.ledger.request(req.request_id)
     assert updated is not None
     assert updated.state is S.DROPPED

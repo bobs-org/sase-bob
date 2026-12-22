@@ -15,7 +15,9 @@ run's ``agent_meta.json``:
 - **clan:** ``agent_meta.json`` ``agent_clan``, the launch's SASE agent clan;
 - **clan tribe:** ``agent_meta.json`` ``clan_tribe``, the clan's kind
   (``research``, ``epic``, ``chop``, …), which decides whether the clan is a
-  fan-out swarm (:mod:`bob_sase.fanout`).
+  fan-out swarm (:mod:`bob_sase.fanout`);
+- **clan members:** ``agent_meta.json`` ``agent_clan_members``, every member the
+  swarm launched. Empty when SASE did not record it, which means unknown.
 
 The host is left to bob, which stamps its own hostname slug: the macro's
 ``bob`` calls run on the launching host.
@@ -49,6 +51,7 @@ class LaunchFacts:
     agent_source: str | None = None
     meta: Mapping[str, Any] = field(default_factory=dict, repr=False)
     project_key: str | None = None
+    clan_members: tuple[str, ...] = ()
 
 
 def resolve_launch(env: Mapping[str, str] | None = None) -> LaunchFacts:
@@ -80,6 +83,7 @@ def resolve_launch(env: Mapping[str, str] | None = None) -> LaunchFacts:
         clan=_text(meta.get("agent_clan")),
         artifacts_dir=artifacts_dir,
         clan_tribe=_text(meta.get("clan_tribe")),
+        clan_members=_names(meta.get("agent_clan_members")),
         agent_source=agent_source,
         meta=meta,
     )
@@ -126,6 +130,12 @@ def _text(value: object) -> str | None:
     if isinstance(value, str) and value.strip():
         return value.strip()
     return None
+
+
+def _names(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+        return ()
+    return tuple(name for name in value if name)
 
 
 def _path(value: str | None) -> Path | None:

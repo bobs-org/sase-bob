@@ -779,8 +779,11 @@ def test_research_swarm_macro_early_claim_and_off_writer_bind_fallback(
         _client_arg: Any,
         *,
         mode: str = "auto",
+        agents: Any = None,
     ) -> dict[str, Any]:
-        return orig_epic1(locator, facts, vault, env, off_client, mode=mode)
+        return orig_epic1(
+            locator, facts, vault, env, off_client, mode=mode, agents=agents
+        )
 
     with patch.object(ms, "_bind_epic1", side_effect=_fallback_with_fake_bob):
         off_bind = bind_step(

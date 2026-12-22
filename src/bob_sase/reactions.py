@@ -48,7 +48,6 @@ from bob_sase.draft import (
     persist_mirror_digest,
     prepare_dispatch_mirror,
 )
-from bob_sase.enforcement import research_lead_name
 from bob_sase.errors import BobCommandError, BobImageUnavailableError, BobSaseError
 from bob_sase.intake import CHANGED, DIRECT_MODE
 from bob_sase.launch import read_agent_meta
@@ -66,6 +65,7 @@ from bob_sase.sase_api import Admission, Beads, Gates, NamedAgentRecord, SaseApi
 from bob_sase.sase_api import Agents as SaseAgents
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import ScanItem, classify
+from bob_sase.swarm_owner import research_owner_name
 from bob_sase.task_types import BOB_TASK_TYPE
 from bob_sase.visibility import StoreVisibility
 
@@ -304,11 +304,7 @@ class Reactor:
         if bead is not None and bead.in_progress:
             return True
         if request.mode == "research":
-            agent_name = (
-                (bead.assignee if bead is not None and bead.assignee else None)
-                or request.lead_agent
-                or research_lead_name(request.bead_id)
-            )
+            agent_name = research_owner_name(request, bead)
         else:
             agent_name = _worker_agent_for(request)
         try:

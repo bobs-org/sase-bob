@@ -869,6 +869,26 @@ approval commits the plan without starting a coder, the selected behavior is
 bead. A closed-done bead with a return instead waits in Queued until settled proof is
 available.
 
+**Planning swarms.** `#research_swarm(plan=true)` keeps research mode for its output
+stores and per-role models, but its planner, `research.<slug>.plan`, owns the bead: it is
+the assignee and the ledger's `lead_agent`. Its drafted bead tells the lead and linker to
+register or publish without returning or closing, and gives the planner the plan-mode
+contract. When the report recommends not building, the planner records a `done` return
+that cites the report, then closes the bead, which maps to Review.
+
+Harvest maps such a request in two stages:
+
+1. **Research.** While the planner has not appeared, or its first turn waits on
+   `.final`, the note follows the lead and researchers: running, a question, or a
+   failure. The linker, image, audio, and planner members never affect it.
+2. **Plan.** Once the lead settles or anything shows the planner took over, the rules
+   above apply to the planner. A published report is never a delivery, so neither the
+   lead nor the linker settling moves the note to Review or Failed.
+
+If the reads cannot tell what the planner is waiting for, harvest writes nothing. A
+planning swarm launched before planners owned beads is still assigned to `.final` and
+keeps the research mapping.
+
 ## Approved launch
 
 The approved-launch path is selected only when the local ledger records
