@@ -370,15 +370,46 @@ def test_resolve_evidence_returns_the_batch_answer(
     assert result["schema_version"] == 1
     assert result["items"][0]["status"] == "linked"
     (argv,) = fake_sase.argvs()
-    assert argv[:6] == [
+    assert argv[:8] == [
         "artifact",
         "resolve",
         "-p",
         "gh_bobs-org__bob-cli",
+        "-t",
+        "7",
         "-j",
         "--",
     ]
-    assert argv[6:] == ["research:202612/a.md"]
+    assert argv[8:] == ["research:202612/a.md"]
+
+
+def test_resolve_evidence_passes_shortened_deadline(fake_sase: Any) -> None:
+    from bob_sase.sase_client import SaseClient
+
+    answer = _answer("k", ("linked", LINK_URL, "document"))
+    fake_sase.respond(["artifact", "resolve"], json_data=answer)
+    client = SaseClient(env=fake_sase.env())
+    assert client.resolve_evidence("k", ["a"], timeout=4.0) is not None
+    (argv,) = fake_sase.argvs()
+    assert argv[4:6] == ["-t", "1"]
+
+
+def test_resolve_evidence_keeps_empty_strings_in_position(fake_sase: Any) -> None:
+    from bob_sase.sase_client import SaseClient
+
+    answer = _answer(
+        "k",
+        ("linked", LINK_URL, "document"),
+        ("text", None, None),
+        ("linked", LINK_URL, "document"),
+    )
+    fake_sase.respond(["artifact", "resolve"], json_data=answer)
+    client = SaseClient(env=fake_sase.env())
+    result = client.resolve_evidence("k", ["a", "", "b"])
+    assert result is not None
+    assert [item["index"] for item in result["items"]] == [0, 1, 2]
+    (argv,) = fake_sase.argvs()
+    assert argv[8:] == ["a", "", "b"]
 
 
 def test_resolve_evidence_fails_open(fake_sase: Any) -> None:

@@ -281,8 +281,6 @@ Before every evidence write (dispatch harvest, the `#bob` macro post-step, and
 to verify each string against the run's own project key and sends the verified
 items as objects:
 
-For design background, see the [host-resolved evidence link study](https://github.com/bbugyi200/dev--research/blob/main/202612/agent_evidence_link_resolution/agent_evidence_link_resolution.md).
-
 ```json
 {"text": "<agent text>", "link": {"url": "…", "status": "linked", "target": "document", "project": "demo"}}
 ```
@@ -301,10 +299,15 @@ text stays first and inert, and bob alone chooses the rendered label:
 `{"no_evidence": "<reason>"}` payloads pass through untouched. Every failure
 fails open to today's plain strings: any resolver error, timeout (10 s per
 write, 30 s total per harvest pass), unknown project, old sase, or an old bob.
-When bob refuses the objects (`evidence_invalid`), the write is retried once
-with plain strings and the rest of the process stays plain. Run state never
-changes because of a link status. `bob_sase.evidence_links.enabled: false`
-keeps every evidence write plain strings.
+sase-bob passes `-t` with the call timeout minus 3 s for startup (at least
+1 s), so a 10 s write gives the resolver 7 s; the harvest budget can shorten
+the call further. When bob refuses the objects (`evidence_invalid`), the write
+is retried once with plain strings and the rest of the process stays plain.
+Run state never changes because of a link status.
+`bob_sase.evidence_links.enabled: false` keeps every evidence write plain
+strings.
+
+For design background, see the [host-resolved evidence link study](https://github.com/bbugyi200/dev--research/blob/main/202612/agent_evidence_link_resolution/agent_evidence_link_resolution.md).
 
 ### Dispatch updates
 

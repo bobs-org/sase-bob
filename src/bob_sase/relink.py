@@ -191,16 +191,49 @@ def wanted_entries(
     return entries
 
 
+def _outage_pinned_indexes(
+    stored: Mapping[int, EvidenceLink],
+    answer: Mapping[str, Any],
+) -> set[int]:
+    """Indexes where a stored verified link survives an unverified answer.
+
+    A checked ``missing`` still replaces the stored suffix; only
+    ``unverified`` (the resolver could not check the repo) keeps the pinned
+    ``linked`` or ``linked_other`` suffix.
+    """
+    by_index: dict[int, str | None] = {}
+    raw_items = answer.get("items")
+    if isinstance(raw_items, list):
+        for entry in raw_items:
+            if not isinstance(entry, Mapping):
+                continue
+            index = entry.get("index")
+            if isinstance(index, bool) or not isinstance(index, int):
+                continue
+            status = entry.get("status")
+            by_index.setdefault(index, status if isinstance(status, str) else None)
+    pinned: set[int] = set()
+    for index, have_entry in stored.items():
+        if have_entry.status not in {"linked", "linked_other"}:
+            continue
+        if by_index.get(index) == "unverified":
+            pinned.add(index)
+    return pinned
+
+
 def changed_indexes(
     items: Sequence[str],
     stored: Mapping[int, EvidenceLink],
     answer: Mapping[str, Any],
 ) -> list[int]:
     """The item indexes whose stored suffix differs from the wanted one."""
+    pinned = _outage_pinned_indexes(stored, answer)
     changed: list[int] = []
     for index, (text, link) in enumerate(
         zip(items, links_for_answer(list(items), answer), strict=True)
     ):
+        if index in pinned:
+            continue
         _ = text
         want = _suffix_key(link)
         have_entry = stored.get(index)
@@ -304,7 +337,13 @@ def _relink_note(
         return NoteRelink(
             stem=note.stem, status="changed", changed_indexes=tuple(changed)
         )
-    result = bob.relink(agent=note.stem, entries=wanted_entries(items, answer))
+    pinned = _outage_pinned_indexes(stored, answer)
+    entries = [
+        entry
+        for entry in wanted_entries(items, answer)
+        if entry.get("index") not in pinned
+    ]
+    result = bob.relink(agent=note.stem, entries=entries)
     if not result.changed:
         return NoteRelink(
             stem=note.stem,

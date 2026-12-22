@@ -428,6 +428,91 @@ def test_moved_report_keeps_its_pin() -> None:
     ]
 
 
+def test_outage_leaves_pinned_link_alone_dry_run() -> None:
+    vault = FakeVault()
+    vault.add_agent_note(
+        "outage-k1",
+        run="req-1",
+        evidence_items=["research:202612/moved.md"],
+        evidence_links=[
+            {
+                "index": 0,
+                "status": "linked",
+                "url": PIN_OLD,
+                "label": "open ↗",
+                "project": None,
+            },
+        ],
+    )
+    sase = StubSase(
+        {
+            "gh_example__demo": _answer(
+                "gh_example__demo", ("unverified", PIN_OLD, "document")
+            )
+        }
+    )
+    report = relink_notes(
+        bob=vault,
+        sase=sase,
+        env=None,
+        stems=["outage-k1"],
+        dry_run=True,
+        ledger_lookup=_ledger(keys={"req-1": "gh_example__demo"}),
+    )
+    (item,) = report.notes
+    assert item.status == "unchanged"
+    assert [call[0] for call in vault.calls].count("relink") == 0
+    assert [link.url for link in vault.show_agent("outage-k1").evidence_links] == [
+        PIN_OLD
+    ]
+
+
+def test_outage_leaves_pinned_link_alone_write() -> None:
+    vault = FakeVault()
+    vault.add_agent_note(
+        "outage-k2",
+        run="req-1",
+        evidence_items=["research:202612/moved.md"],
+        evidence_links=[
+            {
+                "index": 0,
+                "status": "linked_other",
+                "url": PIN_OLD,
+                "label": "open in demo ↗",
+                "project": "demo",
+            },
+        ],
+    )
+    sase = StubSase(
+        {
+            "gh_example__demo": _answer(
+                "gh_example__demo", ("unverified", None, "commit")
+            )
+        }
+    )
+    report = relink_notes(
+        bob=vault,
+        sase=sase,
+        env=None,
+        stems=["outage-k2"],
+        ledger_lookup=_ledger(keys={"req-1": "gh_example__demo"}),
+    )
+    (item,) = report.notes
+    assert item.status == "unchanged"
+    assert [call[0] for call in vault.calls].count("relink") == 0
+
+
+def test_checked_missing_replaces_pinned_link() -> None:
+    items = ["research:202612/moved.md"]
+    stored = {
+        0: EvidenceLink(
+            index=0, status="linked", url=PIN_OLD, label="open ↗", project=None
+        )
+    }
+    answer = _answer("gh_example__demo", ("missing", None, "document"))
+    assert changed_indexes(items, stored, answer) == [0]
+
+
 # --------------------------------------------------------------------------- #
 # CLI: flags, output, and guards through script fakes
 # --------------------------------------------------------------------------- #

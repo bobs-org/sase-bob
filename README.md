@@ -133,6 +133,8 @@ checked; an unsupported one raises an error that names the release to install. S
 [docs/bob-contracts.md](docs/bob-contracts.md) for the fields sase-bob reads, and
 `tools/record_bob_fixtures.py` to re-record the test fixtures from a real bob.
 
+- Public background: [host-resolved evidence links](https://github.com/bbugyi200/dev--research/blob/main/202612/public_repositories.md#bobs-orgsase-bob).
+
 The `bob agents` noun first ships in bob-cli 0.10.0. A bob that reports an older
 version, such as a dev build, passes when `bob agents --help` lists all five verbs.
 Otherwise `sase bob doctor` warns, names the missing verbs, and names the release to

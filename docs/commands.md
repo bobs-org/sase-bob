@@ -221,6 +221,9 @@ else from the `agent_meta.json` `project_file` of the agent's artifacts director
 (manual binds). The note's display-name project is never a key. A note with no key,
 no evidence, or an unusable resolver answer is skipped with its reason (`no_project_key`,
 `no_evidence`, `resolve_failed`); a failed resolve never clears a stored suffix.
+An outage never clears a verified link either: a stored `linked` or
+`linked_other` suffix stays when the new answer is `unverified`, and that entry
+stays out of the write and the diff. A checked `missing` still replaces it.
 Requires a bob that ships `bob agents relink` (post note-links daily train), and
 refuses while `bob_sase.evidence_links.enabled: false`.
 

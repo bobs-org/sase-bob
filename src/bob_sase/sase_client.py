@@ -288,14 +288,26 @@ class SaseClient:
         JSON, or any ``schema_version`` but ``1``.
         """
         key = project_key.strip() if isinstance(project_key, str) else ""
-        strings = [item for item in items if isinstance(item, str) and item]
+        strings = [item for item in items if isinstance(item, str)]
         if not key or not strings:
             return None
         try:
             executable = self.executable()
         except SaseNotFoundError:
             return None
-        argv = [executable, "artifact", "resolve", "-p", key, "-j", "--", *strings]
+        resolve_timeout = max(float(timeout) - 3.0, 1.0)
+        argv = [
+            executable,
+            "artifact",
+            "resolve",
+            "-p",
+            key,
+            "-t",
+            f"{resolve_timeout:g}",
+            "-j",
+            "--",
+            *strings,
+        ]
         try:
             proc = subprocess.run(
                 argv,
