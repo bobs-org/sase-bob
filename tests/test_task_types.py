@@ -14,6 +14,7 @@ from bob_sase.task_types import (
     BOB_PLAN_SIZE,
     BOB_TASK_TYPE,
     BOB_TASK_TYPES,
+    PROSE_FIELDS,
     RESEARCH_LINKER_VALUES,
     SASE_BLOCK_DIGEST_PATTERN,
     bob_task_fields,
@@ -36,7 +37,8 @@ def test_the_spec_is_bridge_only_and_medium() -> None:
 
 def test_fields_hold_only_bridge_set_data() -> None:
     fields = {
-        field["name"]: field for field in task_type_spec(enforcement=False)["fields"]
+        field["name"]: field
+        for field in task_type_spec(enforcement=False, sections=False)["fields"]
     }
     assert set(fields) == {
         "request_digest",
@@ -63,10 +65,31 @@ def test_fields_hold_only_bridge_set_data() -> None:
     assert not {"path", "locator", "block_id", "title", "snapshot"} & set(fields)
 
 
+def test_section_support_adds_exactly_the_two_prose_fields() -> None:
+    legacy = task_type_spec(enforcement=False, sections=False)
+    spec = task_type_spec(enforcement=False, sections=True)
+    added = spec["fields"][len(legacy["fields"]) :]
+    assert {**spec, "fields": spec["fields"][: len(legacy["fields"])]} == legacy
+    assert [field["name"] for field in added] == list(PROSE_FIELDS)
+    assert [field["name"] for field in added] == ["bob_task", "requested_changes"]
+    assert [field["label"] for field in added] == ["Bob Task", "Feedback"]
+    for field in added:
+        assert field["type"] == "string" and field["required"] is False
+        assert field["role"] == ["data", "section"]
+        assert field["quoted_data"] is True
+        assert "pattern" not in field
+
+
+def test_the_spec_follows_the_probe(no_section_fields: None) -> None:
+    assert task_type_spec(enforcement=False) == task_type_spec(
+        enforcement=False, sections=False
+    )
+
+
 def test_each_call_returns_a_fresh_copy() -> None:
     spec = task_type_spec(enforcement=False)
     spec["fields"].clear()
-    assert len(task_type_spec(enforcement=False)["fields"]) == 6
+    assert len(task_type_spec(enforcement=False)["fields"]) == 8
 
 
 def test_the_hook_returns_the_spec() -> None:
@@ -151,6 +174,28 @@ def test_bob_task_fields_refuse_an_empty_or_mismatched_sase_block() -> None:
             sase_block_digest=sase_block_digest("#plan\n"),
         )
     assert "PRIVATE-MARKER" not in str(excinfo.value)
+
+
+def test_bob_task_fields_store_prose_exactly_and_uncapped() -> None:
+    task = "Water ```the``` plants\n\n  1. [ ] weekly \n" + "x" * 100_000 + "\n"
+    fields = bob_task_fields(
+        request_digest="0123456789ab",
+        generation=2,
+        bob_task=task,
+        requested_changes="use less water",
+    )
+    assert fields["bob_task"] == task
+    assert fields["requested_changes"] == "use less water"
+
+
+@pytest.mark.parametrize("blank", ["", " \n\t"])
+@pytest.mark.parametrize("name", PROSE_FIELDS)
+def test_bob_task_fields_refuse_blank_prose(name: str, blank: str) -> None:
+    prose = {"bob_task": "PRIVATE-MARKER", "requested_changes": "PRIVATE-MARKER"}
+    with pytest.raises(ValueError, match=f"^{name} must not be blank$"):
+        bob_task_fields(
+            request_digest="0123456789ab", generation=1, **{**prose, name: blank}
+        )
 
 
 def test_bob_task_fields() -> None:
@@ -277,6 +322,23 @@ def test_installed_sase_validates_the_bridge_fields() -> None:
     assert [name for name, _ in task_type_field_problems(spec, upper)] == [
         "sase_block_digest"
     ]
+
+
+@pytest.mark.contract
+def test_installed_sase_validates_the_prose_fields_it_declares() -> None:
+    from sase.task_types.fields import task_type_field_problems
+
+    from bob_sase.sase_api import task_type_sections_available
+
+    values = bob_task_fields(
+        request_digest="0123456789ab",
+        generation=2,
+        bob_task="Water\n\n1. [ ] weekly\n",
+        requested_changes="use less water",
+    )
+    problems = task_type_field_problems(task_type_spec(enforcement=False), values)
+    undeclared = [] if task_type_sections_available() else list(PROSE_FIELDS)
+    assert [name for name, _ in problems] == undeclared
 
 
 @pytest.mark.contract

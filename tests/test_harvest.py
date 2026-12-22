@@ -1164,6 +1164,24 @@ def test_a_privacy_leak_on_the_bead_trips(h: Harness) -> None:
     assert h.ledger.active_trip().reason == TRIP_PRIVACY
 
 
+@pytest.mark.parametrize("field", ["bob_task", "requested_changes"])
+def test_a_privacy_leak_in_a_prose_field_trips(h: Harness, field: str) -> None:
+    req = h.to_launching(h.claim("Water")[0], acked=True)
+    h.beads.get(req.bead_id).fields[field] = "Water\n\nsee [[secret-note]]"
+    counts = h.harvest()
+    assert counts["tripped"] == 1
+    assert h.ledger.active_trip().reason == TRIP_PRIVACY
+
+
+def test_macro_syntax_in_a_stored_sase_block_does_not_trip(h: Harness) -> None:
+    """`[[…]]` is how a recipe passes text; a trip here would stop all intake."""
+    req = h.to_launching(h.claim("Water")[0], acked=True)
+    h.beads.get(req.bead_id).fields["sase_block"] = "#review([[be strict]])\n"
+    counts = h.harvest()
+    assert counts["tripped"] == 0
+    assert h.ledger.active_trip() is None
+
+
 def test_a_surgical_bead_description_does_not_trip_harvest(h: Harness) -> None:
     req = h.to_launching(h.claim("Water")[0], acked=True)
     h.beads.get(req.bead_id).description = (

@@ -395,13 +395,34 @@ sase-bob's one adapter for sase's Python surface (`bob_sase.sase_api`):
    and moves to `drafted`. A request's bead never changes, so a later route change can
    never draft a second bead in another project.
 
-**What the worker reads.** The worker sees its bead through `sase bead read`, so the
-bead's stored description carries everything it needs (nothing relies on a
-`body_template`):
+**What the worker reads.** The worker sees its bead through `sase bead read`. The task
+and the rules about it are stored apart:
 
-- the vault rules: "This task lives in Bryan's Bob vault. Never edit vault files.
-  Read-only `bob query` is fine.";
-- the cleaned snapshot, as quoted data inside one text fence: the title, a locator
+- `description` holds worker rules only: the vault rules ("This task lives in Bryan's
+  Bob vault. Never edit vault files. Read-only `bob query` is fine."), a pointer to the
+  task, any plan or research delivery text, and the return contract. It never holds
+  task text or feedback.
+- `bob_task` holds the complete task mirror, unchanged and with no length cap.
+- `requested_changes` holds the feedback, on a redo only.
+
+The two fields are **sections**: sase shows them as **Bob Task** and **Feedback** above
+the description on every bead surface. People see plain text. `sase bead read` and
+swarm briefs show agents the same text inside a fence marked as data, longer than any
+backtick run in it. The pointer also names the JSON path
+(`task_type_fields.bob_task` in `sase bead read <id> -f json`), so a worker on another
+machine with an older sase still finds the task.
+
+**An older sase on the dispatch host.** `sase_api.task_type_sections_available()` checks
+once per process that the installed sase exports the section adapter and that its
+validator accepts `section` and `quoted_data`. When it does not, the two fields are not
+declared or written, and the description quotes the task (and a redo's feedback, under
+"Requested changes") as it did before the fields existed. Beads drafted that way stay
+as they are. A retry still adopts or repairs its own bead after an update or a vault
+edit, because the two prose fields never take part in that comparison.
+
+What those parts contain:
+
+- the cleaned snapshot, in `bob_task`: the title, a locator
   header (`Task: <locator> · in <residence> ‹ <ancestors…>`), metadata, a Related
   section from managed Depends-On / Blocks / Links / Linked-from lines, then
   requirements and notes in source order. The header is omitted if the residence
@@ -427,7 +448,7 @@ bead's stored description carries everything it needs (nothing relies on a
   even a same-size edit changes the computed digest. It never anchors a task,
   takes the ledger writer lock, uploads a file, or writes to the vault or stores
   (see `commands.md`).
-- the return contract. With `enforcement.enabled` off, that is a fenced
+- the return contract, in `description`. With `enforcement.enabled` off, that is a fenced
   `bob-return` block (`outcome`, `summary` ≤ 160, `verify` ≤ 240, `evidence` or
   `no_evidence: <reason>`). With it on, the fence is dropped and the worker is told
   to run `sase bead return <bead> -o … -s … -v … -e …` (or `-n '<reason>'`) before
@@ -725,8 +746,9 @@ Review, Review · thin, or Declined post nothing. Successes stay quiet.
 **Trips.** Duplicate live agents (or two open beads for one request), a Review write
 without `done.json` (or, for an enforced generation, without `settled` plus a return),
 an update that reports a closed task lane, and leftover link syntax (`[[`, `![[`,
-`mailto:`, a URL) in the bead description or a launch-gate body each set the intake
-trip and post one 🚨. Harvest keeps running. Clear a trip with
+`mailto:`, a URL) in the bead description, `bob_task`, `requested_changes`, or a
+launch-gate body each set the intake trip and post one 🚨. The stored `sase_block` is not
+scanned, because `[[…]]` is ordinary macro syntax there. Harvest keeps running. Clear a trip with
 `sase bob dispatch resume --reason`. `sase bob dispatch pause` sets a trip so intake
 stops; harvest does not.
 
@@ -1057,7 +1079,8 @@ request generation.
 | `triage`         | `min_plus_ones: 0`                                            |
 | `close`          | omitted while `enforcement.enabled` is off; `{require_evidence: true}` when it is on |
 
-Its fields hold only values the bridge sets:
+Its fields hold only values the bridge sets. Two of them carry sanitized prose, and
+exist only when the installed sase supports section fields (see [Draft](#draft)):
 
 | Field               | Type                     | Value                                              |
 | ------------------- | ------------------------ | -------------------------------------------------- |
@@ -1066,7 +1089,9 @@ Its fields hold only values the bridge sets:
 | `generation`        | integer                  | the request generation                             |
 | `sase_block`        | string                   | the exact vault block text (only when reserved with one) |
 | `sase_block_digest` | string, `^sha256:[0-9a-f]{64}$` | SHA-256 of the block text (paired with `sase_block`) |
+| `bob_task`          | string, section, quoted data | the complete sanitized task mirror              |
+| `requested_changes` | string, section, quoted data | the redo's feedback, on one line (redo only)    |
 
-The note path, the block ID, and every other piece of vault text stay out of the
-fields. The worker reads its task from the bead's stored description instead (see
-[Draft](#draft)).
+`bob_task` is the mirror text, never raw vault Markdown, because a bead store can be
+public. A blank value is refused, and no error message quotes a field's text. Apart from
+these two fields, the title, and the stored recipe, no vault text enters the bead.

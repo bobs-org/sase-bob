@@ -278,11 +278,11 @@ def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
     if flicker_remote != seeds["flicker_bytes"]:
         raise AssertionError("flicker bytes missed the public destination remote")
     flicker_issue = _bead_text(mixed, SASE_KEY, str(flicker_bead.id))
-    flicker_desc = str(flicker_issue.get("description", ""))
-    if "video-1.mp4" not in flicker_desc:
-        raise AssertionError("flicker description missed the video label")
-    if "\n- ·" in flicker_desc or "\n·\n" in flicker_desc:
-        raise AssertionError("flicker description kept the fail-open placeholder")
+    flicker_task = str(flicker_issue["task_type_fields"]["bob_task"])
+    if "video-1.mp4" not in flicker_task:
+        raise AssertionError("flicker task missed the video label")
+    if "\n- ·" in flicker_task or "\n·\n" in flicker_task:
+        raise AssertionError("flicker task kept the fail-open placeholder")
 
     # Ledger and CLI digests agree on the drafted generation.
     if not flicker_req.mirror_digest or len(flicker_req.mirror_digest) != 64:
@@ -388,7 +388,7 @@ remote_visibility.set_remote_visibility_prober(probe)
     if claim_remote != claim_mp4:
         raise AssertionError("claim bytes missed the public destination remote")
     claim_issue = _bead_text(mixed, SASE_KEY, claim_bead_id)
-    claim_desc = str(claim_issue.get("description", ""))
+    claim_task = str(claim_issue["task_type_fields"]["bob_task"])
 
     # 3. A clip carrying a credential refuses before upload.
     secret_req = _row_for(mixed, seeds["secret"])
@@ -455,17 +455,17 @@ remote_visibility.set_remote_visibility_prober(probe)
         if remote != data:
             raise AssertionError(f"{name} bytes missed the public remote")
     labels_issue = _bead_text(mixed, SASE_KEY, str(labels_bead.id))
-    labels_desc = str(labels_issue.get("description", ""))
+    labels_task = str(labels_issue["task_type_fields"]["bob_task"])
     for line in (
         "title labels image-1.png",
         "1. [ ] req labels video-1.mp4",
         "  - [ ] check labels image-2.jpg",
     ):
-        if line not in labels_desc:
+        if line not in labels_task:
             raise AssertionError(f"attachment label misplaced: {line}")
     for name in seeds["label_files"]:
-        if name not in labels_desc:
-            raise AssertionError(f"labels description missed {name}")
+        if name not in labels_task:
+            raise AssertionError(f"labels task missed {name}")
 
     # 6. Privacy sweep: no vault syntax, paths, or secret across surfaces.
     from bob_sase.ledger.rows import ledger_path
@@ -491,9 +491,13 @@ remote_visibility.set_remote_visibility_prober(probe)
         raise AssertionError("missing ledger evidence")
     ledger_dump = json.dumps(ledger)
     surfaces = {
-        "flicker description": without_task_header(flicker_desc, flicker_req),
-        "labels description": without_task_header(labels_desc, labels_req),
-        "claim description": without_task_header(claim_desc, claim_req),
+        "flicker task": without_task_header(flicker_task, flicker_req),
+        "labels task": without_task_header(labels_task, labels_req),
+        "claim task": without_task_header(claim_task, claim_req),
+        "descriptions": "\n".join(
+            str(issue["description"])
+            for issue in (flicker_issue, labels_issue, claim_issue)
+        ),
         "flicker cli": json.dumps(
             {
                 **flicker_cli,

@@ -31,7 +31,6 @@ from bob_sase.store import MemoryUploader
 from bob_sase.tick import TickResult, run_tick
 from bob_sase.visibility import StoreVisibility
 from e2e.privacy import (
-    REQUESTED_CHANGES,
     SNAPSHOT_MARKER,
     assert_clean,
     scan_blobs,
@@ -909,7 +908,6 @@ def _looks_like_worker_read(text: str) -> bool:
         " ".join(VAULT_INSTRUCTIONS.split()) in compact
         or "This task lives in Bryan's Bob vault" in compact
         or "Requirements:" in compact
-        or REQUESTED_CHANGES in compact
     )
 
 

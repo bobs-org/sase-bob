@@ -30,12 +30,18 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol
 from uuid import uuid4
 
 from bob_sase.errors import BobSaseError
-from bob_sase.task_types import BOB_DEFAULT_SIZE, BOB_TASK_TYPE, task_type_spec
+from bob_sase.task_types import (
+    BOB_DEFAULT_SIZE,
+    BOB_TASK_TYPE,
+    PROSE_FIELDS,
+    task_type_spec,
+)
 
 #: The lease workflow and publication author the bridge's bead writes carry.
 DRAFT_WORKFLOW: Final = "bob_dispatch:draft"
@@ -176,7 +182,7 @@ class BeadRecord:
     #: The bead title (a ``bob`` bead's is the snapshot title) and size.
     title: str = ""
     size: str = ""
-    #: The worker-facing description (snapshot parts only). Harvest scans it
+    #: The worker-facing description. Harvest scans it, and the prose fields,
     #: for leftover link syntax before any note write.
     description: str = ""
     #: Host-run identity stamped on a close, when sase recorded one.
@@ -474,6 +480,47 @@ class Launcher(Protocol):
 # --------------------------------------------------------------------------- #
 
 
+#: The smallest spec that needs both section features.
+_SECTION_PROBE_SPEC: Final[Mapping[str, Any]] = {
+    "schema_version": 1,
+    "task_type": "section_probe",
+    "label": "Section probe",
+    "summary": "Checks that the installed sase supports section fields.",
+    "when_to_use": "Never. sase-bob validates this spec and discards it.",
+    "agent_creatable": False,
+    "create_refusal": "This type exists only to probe the installed sase.",
+    "fields": [
+        {
+            "name": "text",
+            "required": False,
+            "type": "string",
+            "label": "Text",
+            "help": "Section text",
+            "role": ["data", "section"],
+            "quoted_data": True,
+        }
+    ],
+}
+
+
+@lru_cache(maxsize=1)
+def task_type_sections_available() -> bool:
+    """True when the installed sase can store and show section fields.
+
+    That takes both halves: the section adapter bead surfaces render with,
+    and a validator that accepts ``section`` and ``quoted_data``. The answer
+    is cached for the process, so the ``bob`` spec and the beads drafted
+    against it can never disagree. Any failure means no.
+    """
+    try:
+        from sase.task_types import render_task_type_sections, validate_task_type_spec
+
+        validate_task_type_spec(_SECTION_PROBE_SPEC)
+    except Exception:
+        return False
+    return callable(render_task_type_sections)
+
+
 def bob_field_problems(fields: Mapping[str, str]) -> list[tuple[str, str]]:
     """sase's own task-type field check for a ``bob`` bead's fields.
 
@@ -682,6 +729,15 @@ def draft_bead(
     return result
 
 
+def _bridge_facts(fields: Mapping[str, str]) -> dict[str, str]:
+    """``fields`` without the prose: what identifies one drafted generation.
+
+    A bead drafted before the prose fields existed, or before a vault edit,
+    is still the same generation.
+    """
+    return {name: value for name, value in fields.items() if name not in PROSE_FIELDS}
+
+
 def draft_in_store(
     checkout: Path,
     external_ref: str,
@@ -722,7 +778,7 @@ def draft_in_store(
                 and draft.derives_from
                 and len(matches) == 1
                 and matches[0].task_type == BOB_TASK_TYPE
-                and dict(matches[0].fields) == dict(draft.fields)
+                and _bridge_facts(matches[0].fields) == _bridge_facts(draft.fields)
             ):
                 repair_target_id = _verify_derives_from_target(
                     project, draft.derives_from
@@ -2834,6 +2890,7 @@ __all__ = [
     "task_attachment_source_provenance",
     "task_image_errors",
     "task_image_source_provenance",
+    "task_type_sections_available",
     "upload_prepared_task_attachment",
     "upload_prepared_task_image",
     "validate_gate_spec",

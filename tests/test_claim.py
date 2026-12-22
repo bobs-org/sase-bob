@@ -593,10 +593,10 @@ def test_direct_attach_full_lifecycle_and_idempotent_replay(
     bead = h.beads.get("bob-cli-1")
     assert bead.status == "in_progress"
     assert bead.assignee == "worker-1"
-    assert "Notes:\n- SECRET_NOTE_TEXT" in bead.description
-    assert "Private Note" not in bead.description
-    assert "img/a.png" not in bead.description
-    assert "step 1" in bead.description
+    assert "Notes:\n- SECRET_NOTE_TEXT" in bead.fields["bob_task"]
+    assert "Private Note" not in bead.fields["bob_task"]
+    assert "img/a.png" not in bead.fields["bob_task"]
+    assert "step 1" in bead.fields["bob_task"]
 
     # Vault state: anchored, linked, tag consumed, running chip with host/model/stamps.
     assert h.vault.note("bob-cli-1") == ("running", "")
@@ -1278,11 +1278,11 @@ def test_claim_mirrors_task_notes_and_images_and_recovers_safely(
     assert uploader.uploads == 1
     assert len(h.beads.all()) == 1
     bead = h.beads.get("bob-cli-1")
-    assert "Notes:" in bead.description
-    assert "image-1.png" in bead.description
-    assert "Keep nested detail" in bead.description
-    assert "secret-path.png" not in bead.description
-    assert "private-note" not in bead.description
+    assert "Notes:" in bead.fields["bob_task"]
+    assert "image-1.png" in bead.fields["bob_task"]
+    assert "Keep nested detail" in bead.fields["bob_task"]
+    assert "secret-path.png" not in bead.fields["bob_task"]
+    assert "private-note" not in bead.fields["bob_task"]
     assert "@attachment:image-1.png" in bead.initial_note
     assert len(bead.attachments) == 1
     assert bead.attachments[0]["name"] == "image-1.png"
@@ -2097,7 +2097,7 @@ def test_claim_mirrors_flicker_video(
     assert result.status == "attached" and result.bead_id
     bead = h.beads.get(result.bead_id)
     assert [item["name"] for item in bead.attachments] == ["video-1.mp4"]
-    assert "Notes:\n- video-1.mp4" in bead.description
+    assert "Notes:\n- video-1.mp4" in bead.fields["bob_task"]
     assert "@attachment:video-1.mp4" in bead.initial_note
     assert uploader.uploads == 1 and uploader.verify(bead.attachments[0])
     assert "private.mp4" not in json.dumps(result.to_json())

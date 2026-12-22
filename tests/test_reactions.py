@@ -822,8 +822,11 @@ def test_redo_mints_n_plus_one_with_feedback_and_link(h: Harness) -> None:
     assert current.request_id != request.request_id
     assert current.bead_id is not None
     nxt = h.beads.get(current.bead_id)
-    assert "SENTINEL-xyz" in nxt.description
-    assert "Requested changes" in nxt.description
+    prior_fields = h.beads.get(prior_bead).fields
+    assert nxt.fields["requested_changes"] == "make it blue SENTINEL-xyz"
+    assert nxt.fields["bob_task"] == prior_fields["bob_task"]
+    assert "requested_changes" not in prior_fields
+    assert "SENTINEL-xyz" not in nxt.description
     assert nxt.derives_from == prior_bead
     assert ("derives-from", prior_bead, "redo") in nxt.links
     # Prior note keeps history and points forward; task has one agent link.
@@ -831,7 +834,7 @@ def test_redo_mints_n_plus_one_with_feedback_and_link(h: Harness) -> None:
     _path, task = h.vault.resolve(request.anchor)
     assert len(task.links) == 1 and current.bead_id in task.links[0]
     # Prior bead and return are intact; only N+1 advances.
-    assert h.beads.get(prior_bead).description != nxt.description
+    assert h.beads.get(prior_bead).fields == prior_fields
     assert h.ledger.request(request.request_id).state is S.REVIEW
 
 
@@ -1074,7 +1077,7 @@ def test_research_redo_preserves_mode_size_linker_and_derives_from(
     assert bead.fields["research_linker"] == "true"
     assert bead.size == "medium"
     assert bead.derives_from == first.bead_id
-    assert "Include WAL stats" in bead.description
+    assert bead.fields["requested_changes"] == "Include WAL stats"
     assert h.vault.claims[nxt.bead_id]["mode"] == "research"
     assert h.vault.claims[nxt.bead_id]["size"] == "medium"
 
@@ -1225,7 +1228,7 @@ def test_redo_drafts_flicker_video_in_generation_two(
     assert current.bead_id and current.mirror_digest
     bead = h.beads.get(current.bead_id)
     assert [item["name"] for item in bead.attachments] == ["video-1.mp4"]
-    assert "Notes:\n- video-1.mp4" in bead.description
+    assert "Notes:\n- video-1.mp4" in bead.fields["bob_task"]
     assert "@attachment:video-1.mp4" in bead.initial_note
     assert len(h.beads.all()) == 2 and h.image_uploader.uploads == 1
 

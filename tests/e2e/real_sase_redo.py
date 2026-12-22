@@ -291,13 +291,10 @@ def run_redo_proofs(world: Any) -> dict[str, Any]:
         raise AssertionError(f"lineage origin is not supported: {edges[0]}")
     if not linked.get("close_requires_return"):
         raise AssertionError("redo generation lost its enforced return stamp")
-    if "Requested changes" not in str(linked.get("description", "")):
-        raise AssertionError("redo description omitted its Requested changes section")
-    feedback_section = str(linked.get("description", "")).split(
-        "Requested changes", maxsplit=1
-    )[-1]
-    if f"```text\n{FEEDBACK}\n```" not in feedback_section:
-        raise AssertionError("redo feedback was not quoted into the new bead")
+    if linked["task_type_fields"].get("requested_changes") != FEEDBACK:
+        raise AssertionError("redo feedback did not reach the new bead's own field")
+    if FEEDBACK in str(linked.get("description", "")):
+        raise AssertionError("redo feedback entered the new bead's description")
 
     # Gates precede reactions in a tick, so the next pass presents N+1's real
     # Launch gate under the fixture's current gate authority.

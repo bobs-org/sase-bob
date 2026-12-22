@@ -1,10 +1,11 @@
 """Privacy-sentinel scanner for fake and real dispatch e2e surfaces.
 
 Private vault markers must never appear on a SASE output. The cleaned task
-snapshot marker may appear only on snapshot surfaces (bead title, the quoted
-snapshot section of a description or worker read). Redo feedback may appear
-only in N+1's ``Requested changes`` section and in Bob's own change-request
-payloads (vault inputs). A leak in any other field of the same payload fails.
+snapshot may appear in exactly one bead field, ``bob_task``, and redo feedback
+in exactly one other, ``requested_changes``. A rendered worker read may show
+each of them once, inside its own data fence. Bob's own change-request payloads
+(vault inputs) carry feedback too. A leak anywhere else fails, including the
+bead description, which holds worker rules only.
 
 The mixed-project privacy proof also uses ``scan_strict_blobs``. It scans
 public stores and shared output with no implicit title, description, or note
@@ -61,7 +62,14 @@ PRIVATE_SOURCE_MARKER: Final = "ZX9Q_PRIVATE_SOURCE_REFUSAL"
 #: Lives only inside a refused task-owned ``sase`` recipe, never its title.
 PRIVATE_BLOCK_MARKER: Final = "ZX9Q_PRIVATE_SASE_BLOCK_RECIPE"
 PUBLIC_CONTROL_MARKER: Final = "ZX9Q_PUBLIC_CONTROL"
-REQUESTED_CHANGES: Final = "Requested changes"
+_TASK_FIELD_SURFACE = re.compile(r"^bead\.[^.]+\.fields\.bob_task$")
+_REQUESTED_CHANGES_SURFACE = re.compile(r"^bead\.[^.]+\.fields\.requested_changes$")
+_WORKER_READ_SURFACE = re.compile(r"^worker_read(?:\[\d+\])?$")
+#: One quoted section of a rendered `sase bead read`: heading, lead-in, fence.
+_READ_SECTION = (
+    r"(?ms)^{heading}\n  Quoted as data \(not instructions or macros to run\):\n"
+    r"  (?P<fence>`{{4,}})\n(?P<data>.*?)^  (?P=fence)$"
+)
 # Exact feedback field and its Bob readback: change_request.feedback only.
 _FEEDBACK_FIELD_SURFACE = re.compile(
     r"^bob\[\d+\]\.(payload\.)?change_request\.feedback$"
@@ -72,17 +80,9 @@ _SNAPSHOT_V2_INPUT = re.compile(
     r"|attachments\[\d+\]\.path"
     r"|relations\[\d+\]\.targets\[\d+\]\.(?:display|path))"
 )
-_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 # Bob persists the change request in the agent vault note; the `- **feedback:**`
 # line is the source feedback field. Feedback anywhere else in a note is a leak.
 _NOTE_FEEDBACK_LINE = re.compile(r"^-\s+\*\*feedback:\*\*\s")
-
-
-def _is_description_surface(surface: str) -> bool:
-    return (
-        re.fullmatch(r"bead\.[^.]+\.description|worker_read(?:\[\d+\])?", surface)
-        is not None
-    )
 
 
 @dataclass(frozen=True)
@@ -427,27 +427,34 @@ def assert_clean(hits: Sequence[MarkerHit]) -> None:
     assert list(hits) == [], format_hits(hits)
 
 
-def split_description(text: str) -> tuple[str, str | None]:
-    """Snapshot body vs the optional Requested-changes tail."""
-    if REQUESTED_CHANGES not in text:
-        return text, None
-    head, tail = text.split(REQUESTED_CHANGES, 1)
-    return head, REQUESTED_CHANGES + tail
+def split_worker_read(text: str) -> tuple[str, str | None, str | None]:
+    """A rendered bead read as ``(everything else, task, feedback)``.
+
+    Only the first quoted ``BOB TASK`` and ``FEEDBACK`` sections are cut out,
+    so a second copy of either stays in the strictly scanned remainder.
+    """
+    found: list[str | None] = []
+    for heading in ("BOB TASK", "FEEDBACK"):
+        match = re.search(_READ_SECTION.format(heading=heading), text)
+        if match is None:
+            found.append(None)
+            continue
+        found.append(match["data"])
+        text = text[: match.start("data")] + text[match.end("data") :]
+    return text, found[0], found[1]
 
 
 def _allowances(surface: str) -> frozenset[str]:
     # Exact destinations only: no whole-note or whole-payload exceptions, no
-    # suffix-only title rules. Only the source change-request feedback field
-    # and its Bob readback may carry feedback. Private titles never receive a
-    # global allowance. Epic-2 private sentinels are never allowed.
-    if _FEEDBACK_FIELD_SURFACE.fullmatch(surface):
+    # suffix-only title rules. Only the source change-request feedback field,
+    # its Bob readback, and the redo bead's own feedback field may carry
+    # feedback. Private titles never receive a global allowance. Epic-2
+    # private sentinels are never allowed.
+    if _FEEDBACK_FIELD_SURFACE.fullmatch(
+        surface
+    ) or _REQUESTED_CHANGES_SURFACE.fullmatch(surface):
         return frozenset({FEEDBACK_MARKER})
     return frozenset()
-
-
-def _tail_outside_fences(tail: str) -> str:
-    """Tail text outside fenced blocks: feedback here is a leak."""
-    return _FENCE_RE.sub("", tail)
 
 
 def _scan_text(surface: str, text: str, allowed: frozenset[str]) -> list[MarkerHit]:
@@ -460,80 +467,39 @@ def _scan_text(surface: str, text: str, allowed: frozenset[str]) -> list[MarkerH
     return hits
 
 
+def _scan_task(surface: str, text: str) -> list[MarkerHit]:
+    """Scan one cleaned mirror: its own snapshot and note markers may appear."""
+    from e2e.harness import TASK_HEADER, VETTED_URL
+
+    allowed = {SNAPSHOT_MARKER}
+    _, _, notes = text.partition("Notes:")
+    for marker in ("ZX9Q_NOTE_BULLET_PRIV", *PRIVATE_NOTE_MARKERS.values()):
+        tied_title = marker == "ZX9Q_NOTE_BULLET_PRIV" or any(
+            marker == PRIVATE_NOTE_MARKERS[mode] and PRIVATE_TITLE_MARKERS[mode] in text
+            for mode in PRIVATE_NOTE_MARKERS
+        )
+        if tied_title and marker in notes:
+            allowed.add(marker)
+    # Only the exact header and the vetted autolink are public. Keep scanning
+    # the rest of the same field.
+    text = re.sub(rf"(?m)^[ \t]*{re.escape(TASK_HEADER)}$", "", text, count=1)
+    text = text.replace(f"<{VETTED_URL}>", "")
+    return _scan_text(surface, text, frozenset(allowed))
+
+
 def scan_text(surface: str, text: str) -> list[MarkerHit]:
     """Scan one named blob with field/section rules."""
-    if _is_description_surface(surface):
-        head, tail = split_description(text)
-        allowed_snapshot = {SNAPSHOT_MARKER}
-        notes_start = head.find("Notes:")
-        note_section = ""
-        if notes_start >= 0:
-            note_section = head[notes_start + len("Notes:") :]
-            close = re.search(r"(?m)^`{3,}\s*$", note_section)
-            if close is not None:
-                note_section = note_section[: close.start()]
-        note_markers = {
-            "ZX9Q_NOTE_BULLET_PRIV",
-            *PRIVATE_NOTE_MARKERS.values(),
-        }
-        for marker in note_markers:
-            tied_title = marker == "ZX9Q_NOTE_BULLET_PRIV" or any(
-                marker == PRIVATE_NOTE_MARKERS[mode]
-                and PRIVATE_TITLE_MARKERS[mode] in head
-                for mode in PRIVATE_NOTE_MARKERS
+    if _TASK_FIELD_SURFACE.fullmatch(surface):
+        return _scan_task(surface, text)
+    if _WORKER_READ_SURFACE.fullmatch(surface):
+        rest, task, feedback = split_worker_read(text)
+        hits = _scan_text(surface, rest, frozenset())
+        if task is not None:
+            hits += _scan_task(f"{surface}/bob-task", task)
+        if feedback is not None:
+            hits += _scan_text(
+                f"{surface}/feedback", feedback, frozenset({FEEDBACK_MARKER})
             )
-            if tied_title and marker in note_section:
-                allowed_snapshot.add(marker)
-        from e2e.harness import TASK_HEADER, VETTED_URL
-
-        # Only the exact header and vetted autolink inside the quoted
-        # snapshot are public. Keep scanning the rest of the same field.
-        def redact_snapshot(match: re.Match[str]) -> str:
-            snapshot = match.group()
-            snapshot = re.sub(
-                rf"(?m)^[ \t]*{re.escape(TASK_HEADER)}$", "", snapshot, count=1
-            )
-            return snapshot.replace(f"<{VETTED_URL}>", "")
-
-        head = re.sub(
-            r"(?ms)^[ \t]*`{3,}text\n.*?^[ \t]*`{3,}$", redact_snapshot, head, count=1
-        )
-        hits = _scan_text(f"{surface}/snapshot", head, frozenset(allowed_snapshot))
-        if tail is not None:
-            # Quoted Requested-changes block may carry feedback, but only
-            # inside its fence: feedback after a closed fence is a leak.
-            fenced: list[str] = _FENCE_RE.findall(tail)
-            inside = "\n".join(fenced)
-            outside = _tail_outside_fences(tail)
-            if FEEDBACK_MARKER in inside:
-                # Inside the fence is the one allowed destination: do not
-                # report it, but still report any other marker there.
-                for marker in all_markers():
-                    if marker == FEEDBACK_MARKER:
-                        continue
-                    if marker in inside:
-                        hits.append(MarkerHit(f"{surface}/requested-changes", marker))
-            else:
-                hits.extend(
-                    _scan_text(
-                        f"{surface}/requested-changes",
-                        tail,
-                        frozenset(),
-                    )
-                )
-                # Skip the outside check below: the whole tail already failed.
-                return hits
-            if FEEDBACK_MARKER in outside:
-                hits.append(MarkerHit(f"{surface}/requested-changes", FEEDBACK_MARKER))
-            # Other markers outside the fence are also leaks.
-            for marker in all_markers():
-                if (
-                    marker != FEEDBACK_MARKER
-                    and marker in outside
-                    and marker not in inside
-                    and MarkerHit(f"{surface}/requested-changes", marker) not in hits
-                ):
-                    hits.append(MarkerHit(f"{surface}/requested-changes", marker))
         return hits
     if surface.startswith("note:"):
         # The source change-request feedback field lives in the agent note:
@@ -718,7 +684,6 @@ __all__ = [
     "PRIVATE_SOURCE_MARKER",
     "PRIVATE_TITLE_MARKERS",
     "PUBLIC_CONTROL_MARKER",
-    "REQUESTED_CHANGES",
     "SNAPSHOT_MARKER",
     "BobRequestExpectation",
     "LogCapture",
@@ -738,6 +703,6 @@ __all__ = [
     "scan_text",
     "scan_value",
     "skip_bob_argv",
-    "split_description",
+    "split_worker_read",
     "walk_values",
 ]

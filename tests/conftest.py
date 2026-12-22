@@ -30,6 +30,31 @@ def _isolate(
 
 
 @pytest.fixture(autouse=True)
+def _section_fields(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pin the section probe, so no test depends on which sase is installed.
+
+    Unit tests draft the way a current sase makes the bridge draft. Tests of
+    the older layout ask for ``no_section_fields``. ``contract`` and ``e2e``
+    tests keep the real probe, because they run the installed sase.
+    """
+    from bob_sase import sase_api
+
+    if any(request.node.get_closest_marker(name) for name in ("contract", "e2e")):
+        return
+    monkeypatch.setattr(sase_api, "task_type_sections_available", lambda: True)
+
+
+@pytest.fixture
+def no_section_fields(_section_fields: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Draft as if the installed sase predates section fields."""
+    from bob_sase import sase_api
+
+    monkeypatch.setattr(sase_api, "task_type_sections_available", lambda: False)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_bead_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """Never lease a real machine-owned bead store from a test.
 

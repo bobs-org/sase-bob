@@ -3,9 +3,15 @@
 sase discovers it through the ``sase_task_types`` entry point
 (``bob = "bob_sase.task_types:BOB_TASK_TYPES"``). Only the bridge creates
 ``bob`` beads, so the type is not agent-creatable, and its fields hold only
-values the bridge sets itself. The note path, the block ID, and every other
-piece of vault text stay out of the fields: a worker reads the task snapshot
-from the bead's description instead.
+values the bridge sets itself.
+
+Two fields carry sanitized prose, and only when the installed sase can show
+section fields (:func:`~bob_sase.sase_api.task_type_sections_available`):
+``bob_task`` is the complete task mirror and ``requested_changes`` is a redo's
+feedback. Both are sections marked ``quoted_data``, so people see plain text
+and agents see a data fence. ``sase_block`` keeps the exact launch recipe. No
+other vault text enters a field. On an older sase the two prose fields do not
+exist, and the description quotes the task instead.
 
 This module is loaded only by sase's task-type discovery, never by
 ``sase bob``, so importing ``pluggy`` here is fine.
@@ -40,6 +46,12 @@ RESEARCH_LINKER_VALUES: Final = ("false", "true")
 REQUEST_DIGEST_PATTERN: Final = "^[0-9a-f]{12}$"
 #: ``sase_block_digest`` is ``sha256:`` plus 64 hex over the exact block text.
 SASE_BLOCK_DIGEST_PATTERN: Final = "^sha256:[0-9a-f]{64}$"
+#: The section field holding the complete sanitized task mirror.
+BOB_TASK_FIELD: Final = "bob_task"
+#: The section field holding a redo generation's feedback.
+REQUESTED_CHANGES_FIELD: Final = "requested_changes"
+#: The fields that carry sanitized prose rather than bridge facts.
+PROSE_FIELDS: Final = (BOB_TASK_FIELD, REQUESTED_CHANGES_FIELD)
 
 _DISPATCH_TO_TAG_MODE: Final[Mapping[str, str]] = {
     "direct": "agent",
@@ -62,10 +74,20 @@ def _field(name: str, *, required: bool = True, **spec: Any) -> dict[str, Any]:
     return {"name": name, "required": required, "role": ["data"], **spec}
 
 
+def _section_field(name: str, *, label: str, help: str) -> dict[str, Any]:
+    """An optional prose field every bead surface shows as its own section."""
+    return {
+        **_field(name, required=False, type="string", label=label, help=help),
+        "role": ["data", "section"],
+        "quoted_data": True,
+    }
+
+
 def task_type_spec(
     *,
     enforcement: bool | None = None,
     delegated_parent_close: bool | None = None,
+    sections: bool | None = None,
 ) -> dict[str, Any]:
     """A fresh copy of the ``bob`` task-type spec (``TaskTypeSpecWire``).
 
@@ -75,6 +97,10 @@ def task_type_spec(
     (or explicit ``delegated_parent_close=True``) is also enabled,
     ``close.delegated_parent_close`` is included so new ``bob`` beads opt into
     delegated task-parent rollup.
+
+    ``sections`` declares the :data:`PROSE_FIELDS`. It defaults to the
+    installed sase's own answer, the one the draft uses too; without section
+    support the spec is unchanged.
     """
     spec: dict[str, Any] = {
         "schema_version": TASK_TYPE_SPEC_SCHEMA_VERSION,
@@ -145,6 +171,23 @@ def task_type_spec(
             ),
         ],
     }
+    if sections is None:
+        from bob_sase.sase_api import task_type_sections_available
+
+        sections = task_type_sections_available()
+    if sections:
+        spec["fields"] += [
+            _section_field(
+                BOB_TASK_FIELD,
+                label="Bob Task",
+                help="The Obsidian task as sanitized text: the complete mirror",
+            ),
+            _section_field(
+                REQUESTED_CHANGES_FIELD,
+                label="Feedback",
+                help="The changes Bryan asked for when this request is a redo",
+            ),
+        ]
     if enforcement is None:
         from bob_sase.config import load_config
 
@@ -172,13 +215,18 @@ def bob_task_fields(
     research_linker: bool = False,
     sase_block: str | None = None,
     sase_block_digest: str | None = None,
+    bob_task: str | None = None,
+    requested_changes: str | None = None,
 ) -> dict[str, str]:
     """The ``task_type_fields`` the bridge stores on a drafted ``bob`` bead.
 
     ``sase_block`` and ``sase_block_digest`` travel together: the digest must
     be the exact :func:`~bob_sase.models.sase_block_digest` of the block, so a
-    bead can never carry a block its digest does not vouch for. Errors never
-    quote the block text.
+    bead can never carry a block its digest does not vouch for.
+
+    ``bob_task`` and ``requested_changes`` are stored exactly as given, with
+    no length cap; pass them only when the spec declares them. A blank value
+    is refused. Errors never quote the block, the task, or the feedback.
     """
     if mode not in BOB_MODES:
         raise ValueError(f"unknown bob dispatch mode {mode!r}")
@@ -189,6 +237,10 @@ def bob_task_fields(
             raise ValueError("sase_block must not be empty")
         if _sase_block_digest(sase_block) != sase_block_digest:
             raise ValueError("sase_block_digest does not match sase_block")
+    prose = {BOB_TASK_FIELD: bob_task, REQUESTED_CHANGES_FIELD: requested_changes}
+    for name, value in prose.items():
+        if value is not None and not value.strip():
+            raise ValueError(f"{name} must not be blank")
     fields = {
         "request_digest": request_digest,
         "mode": mode,
@@ -199,6 +251,7 @@ def bob_task_fields(
     if sase_block is not None and sase_block_digest is not None:
         fields["sase_block"] = sase_block
         fields["sase_block_digest"] = sase_block_digest
+    fields.update({name: value for name, value in prose.items() if value is not None})
     return fields
 
 
@@ -217,8 +270,11 @@ __all__ = [
     "BOB_DEFAULT_SIZE",
     "BOB_MODES",
     "BOB_PLAN_SIZE",
+    "BOB_TASK_FIELD",
     "BOB_TASK_TYPE",
     "BOB_TASK_TYPES",
+    "PROSE_FIELDS",
+    "REQUESTED_CHANGES_FIELD",
     "REQUEST_DIGEST_PATTERN",
     "RESEARCH_LINKER_VALUES",
     "SASE_BLOCK_DIGEST_PATTERN",

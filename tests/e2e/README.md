@@ -72,6 +72,9 @@ through its Launch gate and completion. The privacy proof uses the mixed
 private `body` and public `sase` fixture. It dispatches real direct, plan and
 research tasks, captures `sase bead work` output with only the final spawn
 intercepted, completes and harvests the direct task, and replays redo feedback.
+Task text may appear on a bead in one field, `bob_task`, and redo feedback in one
+other, `requested_changes`. A worker read may show each once, as that field and its
+quoted section. The bead description must stay free of both.
 Its strict scan covers public repositories (working trees and reachable
 commits), shared SQLite tables and WAL bytes, gate and notification records,
 raw CLI streams, captured logging, proc/hook logs, submissions, and driver

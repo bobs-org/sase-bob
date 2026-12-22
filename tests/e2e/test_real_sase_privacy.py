@@ -85,7 +85,7 @@ def test_real_privacy_sentinels_cover_return_redo_grants_and_logs(
         "public_store",
         "approved_launch_sqlite",
         "shared_sase_cli",
-        "generation2_feedback_fence",
+        "generation2_feedback_field",
         "bob_request_warning",
         "bob_request_unrelated_field",
         "bob_public_request_row",
@@ -572,7 +572,8 @@ def test_bob_request_warning_leak_control_keeps_worker_allowances() -> None:
     worker_read = {
         "issue": {
             "title": f"private task {title}",
-            "description": f"open requirement {requirement}",
+            "description": "worker rules",
+            "task_type_fields": {"bob_task": f"open requirement {requirement}"},
         }
     }
     shared = [
@@ -585,7 +586,10 @@ def test_bob_request_warning_leak_control_keeps_worker_allowances() -> None:
     ]
     worker_allowances = {
         "shared.sase_cli[0].stdout.issue.title": (title,),
-        "shared.sase_cli[0].stdout.issue.description": (title, requirement),
+        "shared.sase_cli[0].stdout.issue.task_type_fields.bob_task": (
+            title,
+            requirement,
+        ),
         "shared.launch_captures[0].worker_query": (title, requirement),
     }
     hits = scan_strict_blobs(
@@ -603,7 +607,7 @@ def test_bob_request_warning_leak_control_keeps_worker_allowances() -> None:
     extra = {hit.surface for hit in without_worker} - {expected_surface}
     if extra != {
         "shared.sase_cli[0].stdout.issue.title",
-        "shared.sase_cli[0].stdout.issue.description",
+        "shared.sase_cli[0].stdout.issue.task_type_fields.bob_task",
         "shared.launch_captures[0].worker_query",
     }:
         raise AssertionError(

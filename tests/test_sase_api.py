@@ -56,6 +56,7 @@ from bob_sase.sase_api import (
     ready_in_store,
     validate_gate_spec,
 )
+from bob_sase.sase_api import task_type_sections_available as section_probe
 from bob_sase.task_types import bob_task_fields
 
 DIGEST = request_digest("00000000-0000-4000-8000-000000000001")
@@ -319,6 +320,44 @@ def test_a_redo_draft_repairs_an_interrupted_canonical_lineage_link(
     assert links[0].origin == "derived"
     with bead_store_mutation(cwd=store, no_push=True) as mutation:
         assert len(mutation.project.list_issues()) == 2
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("stored", ["before the upgrade", "before a vault edit"])
+def test_a_redo_is_repaired_whatever_its_stored_prose_says(
+    store: Path, stored: str
+) -> None:
+    """Only the bridge's own facts identify the generation to repair."""
+    prior = draft_in_store(store, REF, _draft()).created
+    assert prior is not None
+    digest = request_digest("00000000-0000-4000-8000-000000000004")
+    ref = f"bob:req:{digest}"
+    facts = bob_task_fields(request_digest=digest, generation=2)
+    old = (
+        facts
+        if stored == "before the upgrade"
+        else {**facts, "bob_task": "Old text", "requested_changes": "again"}
+    )
+    # Drafted without lineage: what a crash before the link write leaves.
+    orphan = draft_in_store(
+        store, ref, _draft("Redo", external_ref=ref, fields=old)
+    ).created
+    assert orphan is not None
+
+    new = {**facts, "bob_task": "New text", "requested_changes": "again"}
+    redo = _draft("Redo", external_ref=ref, fields=new, derives_from=prior.id)
+    wrong = {**new, "generation": "3"}
+    refused = draft_in_store(
+        store,
+        ref,
+        _draft("Redo", external_ref=ref, fields=wrong, derives_from=prior.id),
+    )
+    assert refused.repaired is False
+
+    recovered = draft_in_store(store, ref, redo)
+    assert recovered.repaired is True and recovered.created is None
+    # The repair adds the link; it never rewrites the stored text.
+    assert [dict(match.fields) for match in recovered.matches] == [old]
 
 
 @pytest.mark.contract
@@ -1763,6 +1802,59 @@ def test_fake_analyzer_can_be_unavailable_or_failing() -> None:
         broken.analyze("#plan\n")
     assert not isinstance(excinfo.value, sase_api.SaseBlockAnalyzerUnavailableError)
     assert len(down.calls) == len(broken.calls) == 1
+
+
+@pytest.fixture
+def fresh_section_probe() -> Iterator[None]:
+    section_probe.cache_clear()
+    yield
+    section_probe.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("adapter", "accepts", "available"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_the_section_probe_needs_the_adapter_and_the_validator(
+    monkeypatch: pytest.MonkeyPatch,
+    fresh_section_probe: None,
+    adapter: bool,
+    accepts: bool,
+    available: bool,
+) -> None:
+    import sase.task_types as task_types
+
+    seen: list[Any] = []
+
+    def validate(spec: Any) -> str:
+        seen.append(spec)
+        if not accepts:
+            raise ValueError("unknown role 'section'")
+        return "0" * 64
+
+    monkeypatch.setattr(task_types, "validate_task_type_spec", validate)
+    if adapter:
+        monkeypatch.setattr(
+            task_types, "render_task_type_sections", lambda issue: [], raising=False
+        )
+    else:
+        monkeypatch.delattr(task_types, "render_task_type_sections", raising=False)
+
+    assert section_probe() is available
+    # One answer per process: the spec and the draft can never disagree.
+    monkeypatch.setattr(task_types, "validate_task_type_spec", lambda spec: 1 / 0)
+    assert section_probe() is available
+    if adapter:
+        (spec,) = seen
+        (field,) = spec["fields"]
+        assert "section" in field["role"] and field["quoted_data"] is True
+
+
+def test_the_section_probe_says_no_without_sase(
+    monkeypatch: pytest.MonkeyPatch, fresh_section_probe: None
+) -> None:
+    monkeypatch.setitem(sys.modules, "sase.task_types", None)
+    assert section_probe() is False
 
 
 def test_detect_sase_block_support_uses_the_injected_probe() -> None:

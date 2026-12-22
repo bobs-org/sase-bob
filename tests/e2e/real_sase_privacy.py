@@ -17,8 +17,8 @@ from typing import Any, cast
 from e2e.privacy import (
     FEEDBACK_MARKER,
     PRIVACY_FEEDBACK,
+    all_markers,
     scan_text,
-    split_description,
 )
 from e2e.real_sase_authority import (
     approved_launch_cli,
@@ -982,7 +982,7 @@ def _prove_private_source_refusal(
         for issue in mixed.beads.issues(SASE_KEY):
             record = mixed.beads.bead(SASE_KEY, str(issue.get("id") or ""))
             if record is not None and PRIVATE_SOURCE_MARKER in (
-                record.title + "\n" + record.description
+                "\n".join([record.title, record.description, *record.fields.values()])
             ):
                 raise AssertionError(
                     "private source marker reached the public bead store"
@@ -1162,14 +1162,19 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
                 raise AssertionError(f"private {request.mode} bead is not durable")
             if PRIVATE_TITLE_MARKERS[request.mode] not in record.title:
                 raise AssertionError(f"private {request.mode} title missed its bead")
-            if PRIVATE_REQUIREMENT_MARKERS[request.mode] not in record.description:
+            task = record.fields.get("bob_task", "")
+            if PRIVATE_REQUIREMENT_MARKERS[request.mode] not in task:
                 raise AssertionError(
                     f"private {request.mode} open requirement missed its bead"
                 )
-            if PRIVATE_NOTE_MARKERS[request.mode] not in record.description:
+            if PRIVATE_NOTE_MARKERS[request.mode] not in task:
                 raise AssertionError(f"private {request.mode} note missed its bead")
+            if any(marker in record.description for marker in all_markers()):
+                raise AssertionError(
+                    f"private {request.mode} task text entered the bead description"
+                )
             if any(
-                marker in record.title or marker in record.description
+                marker in record.title or marker in task
                 for marker in PRIVATE_IMAGE_MARKERS.values()
             ):
                 raise AssertionError(
@@ -1187,6 +1192,7 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
                 generation_one_direct = (
                     record.title,
                     record.description,
+                    dict(record.fields),
                     record.initial_note,
                     record.attachments,
                 )
@@ -1227,11 +1233,10 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
                 raise AssertionError(
                     f"private {request.mode} worker read omitted title"
                 )
-            if PRIVATE_REQUIREMENT_MARKERS[request.mode] not in str(
-                read_issue.get("description", "")
-            ):
+            read_task = dict(read_issue.get("task_type_fields") or {}).get("bob_task")
+            if read_task != task:
                 raise AssertionError(
-                    f"private {request.mode} worker read omitted requirement"
+                    f"private {request.mode} worker read changed the task field"
                 )
             read_issue_text = json.dumps(read_issue)
             if PRIVATE_NOTE_MARKERS[request.mode] not in read_issue_text:
@@ -1246,14 +1251,13 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             worker_allowances[f"shared.sase_cli[{cli_index}].stdout.issue.title"] = (
                 PRIVATE_TITLE_MARKERS[request.mode],
             )
-            worker_allowances[
-                f"shared.sase_cli[{cli_index}].stdout.issue.description"
-            ] = (
-                PRIVATE_TITLE_MARKERS[request.mode],
-                PRIVATE_REQUIREMENT_MARKERS[request.mode],
-                PRIVATE_NOTE_MARKERS[request.mode],
-                SNAPSHOT_MARKER,
-            )
+            for leaf in worker_task_leaves("bob_task", 0):
+                worker_allowances[f"shared.sase_cli[{cli_index}].stdout.{leaf}"] = (
+                    PRIVATE_TITLE_MARKERS[request.mode],
+                    PRIVATE_REQUIREMENT_MARKERS[request.mode],
+                    PRIVATE_NOTE_MARKERS[request.mode],
+                    SNAPSHOT_MARKER,
+                )
 
             outcome = mixed.answer_launch(str(request.gate_request_id))
             if getattr(outcome, "status", "") != "ok":
@@ -1609,6 +1613,7 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             or (
                 gen1_record.title,
                 gen1_record.description,
+                dict(gen1_record.fields),
                 gen1_record.initial_note,
                 gen1_record.attachments,
             )
@@ -1617,12 +1622,13 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             raise AssertionError("redo changed the generation 1 bead")
         if PRIVATE_TITLE_MARKERS["direct"] not in gen2_record.title:
             raise AssertionError("generation 2 lost the private title marker")
-        if PRIVATE_REQUIREMENT_MARKERS["direct"] not in gen2_record.description:
+        gen2_task = gen2_record.fields.get("bob_task", "")
+        if PRIVATE_REQUIREMENT_MARKERS["direct"] not in gen2_task:
             raise AssertionError("generation 2 lost the private open requirement")
-        if PRIVATE_NOTE_MARKERS["direct"] not in gen2_record.description:
+        if PRIVATE_NOTE_MARKERS["direct"] not in gen2_task:
             raise AssertionError("generation 2 lost its current private note")
         if any(
-            marker in gen2_record.title or marker in gen2_record.description
+            marker in gen2_record.title or marker in gen2_task
             for marker in PRIVATE_IMAGE_MARKERS.values()
         ):
             raise AssertionError("generation 2 included a private image source path")
@@ -1671,15 +1677,17 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         worker_allowances[f"shared.sase_cli[{redo_cli_index}].stdout.issue.title"] = (
             PRIVATE_TITLE_MARKERS["direct"],
         )
-        worker_allowances[
-            f"shared.sase_cli[{redo_cli_index}].stdout.issue.description"
-        ] = (
-            PRIVATE_TITLE_MARKERS["direct"],
-            PRIVATE_REQUIREMENT_MARKERS["direct"],
-            PRIVATE_NOTE_MARKERS["direct"],
-            SNAPSHOT_MARKER,
-            FEEDBACK_MARKER,
-        )
+        for leaf in worker_task_leaves("bob_task", 0):
+            worker_allowances[f"shared.sase_cli[{redo_cli_index}].stdout.{leaf}"] = (
+                PRIVATE_TITLE_MARKERS["direct"],
+                PRIVATE_REQUIREMENT_MARKERS["direct"],
+                PRIVATE_NOTE_MARKERS["direct"],
+                SNAPSHOT_MARKER,
+            )
+        for leaf in worker_task_leaves("requested_changes", 1):
+            worker_allowances[f"shared.sase_cli[{redo_cli_index}].stdout.{leaf}"] = (
+                FEEDBACK_MARKER,
+            )
         redo_links = redo_read_issue.get("links")
         if not isinstance(redo_links, list) or not any(
             isinstance(link, dict)
@@ -1688,18 +1696,16 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             for link in redo_links
         ):
             raise AssertionError("generation 2 is missing its derives-from lineage")
-        if FEEDBACK_MARKER in (gen1_record.description or ""):
-            raise AssertionError("generation 1 bead received redo feedback")
-        gen2_head, gen2_tail = split_description(gen2_record.description)
-        if FEEDBACK_MARKER in gen2_head or gen2_tail is None:
-            raise AssertionError("redo feedback escaped the Requested changes section")
-        fenced = re.findall(r"```.*?```", gen2_tail, flags=re.DOTALL)
-        outside_fences = re.sub(r"```.*?```", "", gen2_tail, flags=re.DOTALL)
-        if (
-            not any(FEEDBACK_MARKER in block for block in fenced)
-            or FEEDBACK_MARKER in outside_fences
+        if FEEDBACK_MARKER in "\n".join(
+            [gen1_record.description, *gen1_record.fields.values()]
         ):
-            raise AssertionError("redo feedback is not confined to its fence")
+            raise AssertionError("generation 1 bead received redo feedback")
+        if FEEDBACK_MARKER not in gen2_record.fields.get("requested_changes", ""):
+            raise AssertionError("redo feedback missed its own field")
+        if any(marker in gen2_record.description for marker in all_markers()):
+            raise AssertionError("private text entered the generation 2 description")
+        if FEEDBACK_MARKER in gen2_task:
+            raise AssertionError("redo feedback entered the task field")
 
         from sase.bead.approved_launch import approved_launch_journal_path
 
@@ -1853,17 +1859,17 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         cli_control_surface = assert_captured_copy_leak(
             "shared.sase_cli[", shared_blobs, PRIVATE_REQUIREMENT_MARKERS["direct"]
         )
-        outside_fence = scan_text(
-            "bead.generation2.description",
-            f"{gen2_tail}\n{FEEDBACK_MARKER}\n",
+        feedback_control_surface = "bead.generation2.description"
+        misplaced = scan_text(
+            feedback_control_surface,
+            f"{gen2_record.description}\n{FEEDBACK_MARKER}\n",
         )
         if (
-            len(outside_fence) != 1
-            or outside_fence[0].surface
-            != "bead.generation2.description/requested-changes"
-            or outside_fence[0].marker != FEEDBACK_MARKER
+            len(misplaced) != 1
+            or misplaced[0].surface != feedback_control_surface
+            or misplaced[0].marker != FEEDBACK_MARKER
         ):
-            raise AssertionError("generation-two fence leak control missed its surface")
+            raise AssertionError("generation-two leak control missed its surface")
 
         import copy
 
@@ -2009,7 +2015,7 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             "public_store",
             "approved_launch_sqlite",
             "shared_sase_cli",
-            "generation2_feedback_fence",
+            "generation2_feedback_field",
             "bob_request_warning",
             "bob_request_unrelated_field",
             "bob_public_request_row",
@@ -2019,9 +2025,7 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             "public_store": public_control_surface,
             "approved_launch_sqlite": sqlite_control_surface,
             "shared_sase_cli": cli_control_surface,
-            "generation2_feedback_fence": (
-                "bead.generation2.description/requested-changes"
-            ),
+            "generation2_feedback_field": feedback_control_surface,
             **bob_control_surfaces,
         }
         if set(negative_control_surfaces) != required_control_ids:
@@ -2376,6 +2380,14 @@ def _git_show_remote(sidecar: Path, relpath: str) -> bytes:
     return blob.stdout
 
 
+def worker_task_leaves(field: str, section: int) -> tuple[str, str]:
+    """The two JSON leaves a worker read shows one prose field on."""
+    return (
+        f"issue.task_type_fields.{field}",
+        f"issue.task_type_sections[{section}].value",
+    )
+
+
 def without_task_header(text: str, request: Any) -> str:
     """Remove exactly one expected locator line from this parentless task."""
     header = f"Task: {request.anchor} · in {Path(request.residence).stem}"
@@ -2485,10 +2497,19 @@ def run_mirror_acceptance_proofs(mixed: Any) -> dict[str, Any]:
 
         two_bead = _bead_for(mixed, SASE_KEY, two_req)
         two_issue = _read_issue(mixed, two_bead.id, SASE_KEY, sase_root)
+        two_fields = two_issue["task_type_fields"]
+        two_task = without_task_header(two_fields["bob_task"], two_req)
+        (two_section,) = two_issue["task_type_sections"]
         two_text = json.dumps(
             {
                 **two_issue,
-                "description": without_task_header(two_issue["description"], two_req),
+                "task_type_fields": {**two_fields, "bob_task": two_task},
+                "task_type_sections": [
+                    {
+                        **two_section,
+                        "value": without_task_header(two_section["value"], two_req),
+                    }
+                ],
             }
         )
         if _MIRROR_NOTE_ALPHA not in two_text or _MIRROR_NOTE_BETA not in two_text:
@@ -2498,12 +2519,14 @@ def run_mirror_acceptance_proofs(mixed: Any) -> dict[str, Any]:
 
         only_bead = _bead_for(mixed, SASE_KEY, only_req)
         only_issue = _read_issue(mixed, only_bead.id, SASE_KEY, sase_root)
-        only_desc = without_task_header(only_issue["description"], only_req)
+        only_task = without_task_header(
+            only_issue["task_type_fields"]["bob_task"], only_req
+        )
         if "@attachment:image-1.png" not in only_bead.initial_note:
             raise AssertionError("image-only note missed @attachment:image-1.png")
-        if "image-1.png" not in only_desc:
+        if "image-1.png" not in only_task:
             raise AssertionError("image-only quoted note missed image-1.png")
-        if "Requirements:" in only_desc:
+        if "Requirements:" in only_task:
             raise AssertionError("image-only task quoted open requirements")
         leaked = (
             "img/mirror-only.png",
@@ -2511,7 +2534,7 @@ def run_mirror_acceptance_proofs(mixed: Any) -> dict[str, Any]:
             "areas/sase-image-only.md",
         )
         if any(
-            marker in only_desc or marker in only_bead.initial_note for marker in leaked
+            marker in only_task or marker in only_bead.initial_note for marker in leaked
         ):
             raise AssertionError("image-only snapshot leaked a source path")
 

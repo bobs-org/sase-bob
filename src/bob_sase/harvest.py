@@ -129,7 +129,7 @@ from bob_sase.sase_api import (
     SaseResearchClan,
 )
 from bob_sase.sase_client import SaseClient
-from bob_sase.task_types import BOB_TASK_TYPE
+from bob_sase.task_types import BOB_TASK_TYPE, PROSE_FIELDS
 
 S = LedgerState
 
@@ -2390,7 +2390,10 @@ class Harvest:
 
     def _privacy_leak(self, request: Request, bead: object) -> bool:
         description = str(getattr(bead, "description", "") or "")
-        if leaks_links(description):
+        fields = getattr(bead, "fields", None) or {}
+        # Never the stored recipe: `[[…]]` is ordinary macro syntax there.
+        prose = [str(fields.get(name) or "") for name in PROSE_FIELDS]
+        if any(leaks_links(text) for text in (description, *prose)):
             return True
         if not request.gate_request_id:
             return False
