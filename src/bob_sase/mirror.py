@@ -165,13 +165,31 @@ class SurgicalLinks:
             return f"{display} <{url}>".strip()
         return f"{display} [link withheld]".strip()
 
+    def _is_private(self, target: LinkTarget) -> bool:
+        return target.mail or any(
+            stem.casefold() in self.private_sources for stem in target.chain_stems
+        )
+
+    def names_target(self, display: str, target: LinkTarget) -> bool:
+        """True when a Related line would say which target it means.
+
+        Bob labels a managed link without an alias with its note's stem, which
+        does not identify a task or fragment inside that note. The target's own
+        title and locator stay off beads, so such a line has nothing to add.
+        """
+        if self._is_private(target) or target.kind in {"missing", "ambiguous"}:
+            return False
+        if _bound_bead_id(target, self.bound_beads):
+            return True
+        if target.kind == "note" and not target.fragment_kind:
+            return bool((display or target.stem or "").strip())
+        label = display.strip()
+        return bool(label) and label != (target.stem or "").strip()
+
     def render_target(
         self, display: str, target: LinkTarget, *, with_lane: bool
     ) -> str:
-        private = target.mail or any(
-            stem.casefold() in self.private_sources for stem in target.chain_stems
-        )
-        if private:
+        if self._is_private(target):
             return "[private link]"
         if target.kind in {"missing", "ambiguous"}:
             body = display or target.kind
@@ -416,12 +434,12 @@ class _Renderer:
             if bucket is None:
                 continue
             for item in relation.targets:
+                if not self.surgical.names_target(item.display, item.target):
+                    continue
                 rendered = self.surgical.render_target(
                     item.display, item.target, with_lane=True
                 )
                 bucket.append("- " + rendered)
-                if rendered.strip() == "[private link]":
-                    continue
                 bead_id = _bound_bead_id(item.target, self.surgical.bound_beads)
                 if bead_id:
                     related.append((relation.kind, bead_id))

@@ -175,14 +175,32 @@ Beads keep inline link display text. A task target with a bound bead becomes
 not `localhost` / `*.local` / `*.ts.net`, no credential-like query keys) are
 kept as `display <url>`. Other URLs keep display plus `[link withheld]`. A
 target whose `chain_stems` meets `private_sources`, or whose `mail` is true,
-becomes `[private link]`. `missing` and `ambiguous` targets keep display. The
-Related section renders each managed-line target through the same policy plus
-its lane, and the draft writes a SASE `related` link (`why`: `Bob <kind>`) to
-each bound bead that `project.show` can resolve in the destination store. Remote
-media and embedded notes get labelled placeholders. The local prompt can show
-raw locators and read-only attachment paths. The renderer accounts for each row
-ID and attachment number as rendered, placeholdered, or held. A hold stops the
-entire draft before export or upload.
+becomes `[private link]`. `missing` and `ambiguous` targets keep display. Inline
+links always keep these placeholders, because each one marks a gap in a sentence.
+
+The Related section lists a managed-line target, with its lane, only when the
+line names that target:
+
+| Target | Listed |
+| --- | --- |
+| Private source or mail | No |
+| `missing` or `ambiguous` | No |
+| Task with a bound bead | Yes, as `display (bead:<id>)` |
+| Whole note | Yes, unless its label is blank |
+| Unbound task, or a block or heading in a note | Only when its display text is not blank and differs from the note stem |
+
+The first matching row decides. Bob labels a link that has no alias with the
+note stem, so an unaliased link to an unbound task is left out rather than
+shown as a bare note name; the task's title and locator never reach the bead. A
+kind with no listed targets loses its heading, and `Related:` is omitted when
+every kind is empty. The draft writes a SASE `related` link (`why`:
+`Bob <kind>`) to each bound bead that `project.show` can resolve in the
+destination store.
+
+Remote media and embedded notes get labelled placeholders. The local prompt can
+show raw locators and read-only attachment paths. The renderer accounts for each
+row ID and attachment number as rendered, placeholdered, or held. A hold stops
+the entire draft before export or upload.
 
 | Reason | Cause |
 | --- | --- |

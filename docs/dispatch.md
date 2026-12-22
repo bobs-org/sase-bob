@@ -425,13 +425,15 @@ What those parts contain:
 - the cleaned snapshot, in `bob_task`: the title, a locator
   header (`Task: <locator> · in <residence> ‹ <ancestors…>`), metadata, a Related
   section from managed Depends-On / Blocks / Links / Linked-from lines, then
-  requirements and notes in source order. The header is omitted if the residence
-  or any ancestor is listed in `private_sources`. Inline links keep their display text. A
-  task with a bound bead becomes `display (bead:<id>)`. Vetted `https://` URLs are
-  kept as autolinks; every other scheme, private-source target, and mail link is a
-  labelled placeholder (`[link withheld]` or `[private link]`). Media embeds are
-  represented by names numbered separately by kind, such as `image-1.png` and
-  `video-1.mp4`. The initial note links to each mirrored attachment. Attachment
+  requirements and notes in source order. Related appears only when at least one
+  line names its target; a bare note name that points at some task inside the
+  note is left out ([the rule](bob-contracts.md#task-mirrors)). The header is
+  omitted if the residence or any ancestor is listed in `private_sources`. Inline
+  links keep their display text. A task with a bound bead becomes
+  `display (bead:<id>)`. Vetted `https://` URLs are kept as autolinks; every other
+  scheme, private-source target, and mail link is a labelled placeholder
+  (`[link withheld]` or `[private link]`). Media embeds are represented by names
+  numbered separately by kind, such as `image-1.png` and `video-1.mp4`. The initial note links to each mirrored attachment. Attachment
   source paths and raw bytes never enter bead text or the manifest.
   Met, dropped, or carried requirements stay under Retired requirements. Retired
   rows render as one marked historical line each under a Retired requirements
