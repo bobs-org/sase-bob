@@ -4,7 +4,8 @@ Exercises ``mode="research"`` across separate ``MixedSaseWorld`` sandboxes:
 
 - approved-launch vs compatibility Launch gate for both default
   (``research.linker=false``) and linker (``research.linker=true``) clans;
-- ``work_research`` + ``launch_task_bead_work`` macro resolution with real
+- ``launch_task_bead_work`` compiling the task's own ``#research_swarm`` recipe
+  through its declared ``task_dispatch`` contract, with real
   ``sase-research-artifacts`` installed and ``spawn_agent_subprocess``
   intercepted;
 - live clan progression (``Running`` -> ``Needs you`` on pending gate), real
@@ -835,14 +836,13 @@ def _exercise_work_research(
     from sase.agent.names._lookup_artifacts import projects_root
     from sase.bead.cli_work_task import launch_task_bead_work
     from sase.bead.store_locator import open_bead_project_for_beads_dir
-    from sase.bead.work_research import _research_clan_slug
 
     ensure_research_providers_enabled(mixed)
     assert mixed.sase_root is not None and mixed.sase_op is not None
 
-    slug = _research_clan_slug(bead_id)
-    if "." in slug:
-        raise AssertionError(f"research clan slug contains '.': {slug!r}")
+    # `#research_swarm` declares its clan as `research.<bead_id>` with dots
+    # replaced. State that contract here instead of asking the compiler for it.
+    slug = bead_id.replace(".", "_")
     clan = f"research.{slug}"
     lead_name = f"{clan}.final"
 
