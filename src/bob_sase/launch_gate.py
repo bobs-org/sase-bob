@@ -91,7 +91,14 @@ from bob_sase.ledger import (
     ledger_path,
     open_ledger,
 )
-from bob_sase.models import AgentList, AgentRequest, UpdateResult
+from bob_sase.models import (
+    AgentList,
+    AgentRequest,
+    UpdateResult,
+    is_moved_reason,
+    moved_reason,
+    owner_of,
+)
 from bob_sase.sase_api import (
     ADMISSION_VIA,
     BRIDGE_BY,
@@ -1092,11 +1099,52 @@ class LaunchDesk:
         self.counts["notes"] += 1
 
     def _hold(self, request: Request, reason: str) -> None:
+        if is_moved_reason(reason):
+            self._drop_moved(request, reason)
+            return
         if request.state in (S.CLAIMED, S.GATED, S.LAUNCHING):
             self.ledger.transition(
                 request.request_id, expect=request.state, to=S.HELD, reason=reason
             )
             self.counts["held"] += 1
+
+    def _drop_moved(self, request: Request, reason: str) -> None:
+        """Drop a pre-launch request that moved; cancel gate, grant, and bead."""
+        if request.state not in {S.CLAIMED, S.GATED, S.LAUNCHING, S.HELD}:
+            return
+        try:
+            moved = self.ledger.transition(
+                request.request_id, expect=request.state, to=S.DROPPED, reason=reason
+            )
+        except Exception:
+            self.counts["deferred"] += 1
+            return
+        self.counts["dropped"] += 1
+        gate_id = moved.gate_request_id
+        if gate_id:
+            try:
+                self.gates.cancel(str(gate_id), reason=reason)
+            except SaseApiError:
+                self.counts["deferred"] += 1
+        if (
+            moved.grant_state in GRANT_STATES
+            and moved.grant_state not in ("revoked", "retired")
+            and self.admission is not None
+        ):
+            try:
+                payload = self.admission.revoke(moved.destination.key, moved.request_id)
+            except SaseApiError:
+                self.counts["deferred"] += 1
+            else:
+                if payload.get("state") == "revoked":
+                    self.ledger.annotate(
+                        moved.request_id,
+                        expect=S.DROPPED,
+                        grant_state="revoked",
+                    )
+                    self.counts["revoked"] += 1
+        self._follow_through([moved])
+        self._settle_notes([moved])
 
     # ------------------------------------------------------------------ #
     # Launch: the re-check at execution, then the submit
@@ -1113,7 +1161,7 @@ class LaunchDesk:
             return "deferred"
         if reason is not None:
             self._hold(request, reason)
-            return "held"
+            return "deferred" if is_moved_reason(reason) else "held"
         self.ledger.annotate(
             request.request_id,
             expect=S.LAUNCHING,
@@ -1154,6 +1202,8 @@ class LaunchDesk:
             raise
         if line.lane in CLOSED_LANES:
             return TASK_CLOSED
+        if not owner_of(line).owned:
+            return moved_reason(owner_of(line))
         if request.bead_id not in line.link_stems:
             return CHANGED
         route_reason = self._route_drift_reason(request, line)
@@ -1196,6 +1246,8 @@ class LaunchDesk:
             code = exc.error_code
             if code == "not_writer":
                 return NOT_WRITER
+            if code == "wrong_machine":
+                return moved_reason(owner_of(line))
             if code == "task_closed":
                 return TASK_CLOSED
             if code == "digest_mismatch" or code in GONE_CODES:

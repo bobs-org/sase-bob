@@ -261,11 +261,11 @@ uses ([docs/dispatch.md](dispatch.md)), so with the shipped defaults (`allow_pub
 public routes refuse as `public_store` until the owner opts in. With `allow_public: true`:
 
 ```text
-ROUTE            MODE            SIZE    TASK                          REFUSAL
-🔒 sase-spotify  agent           medium  Clean playlists               ✓ would launch
-🌐 bob-cli       agent           medium  Fix images from Google Keep!  ✓ would launch
-🌐 bob-cli       plan            large   Ship the bridge (#plan recipe) derived Blocked (unknown) (+2 more)
-—                agent           medium  Fix the sink                  no SASE project for home · add project_name_aliases or sase_project:
+ROUTE            MODE            SIZE    TASK                          MACHINE  REFUSAL
+🔒 sase-spotify  agent           medium  Clean playlists               athena   ✓ would launch
+🌐 bob-cli       agent           medium  Fix images from Google Keep!  athena   ✓ would launch
+🌐 bob-cli       plan            large   Ship the bridge (#plan recipe) athena   derived Blocked (unknown) (+2 more)
+—                agent           medium  Fix the sink                  apollo   no SASE project for home · add project_name_aliases or sase_project:
 
 4 tagged · 1 would launch · 3 refused · dry run: nothing was written or launched
 ```
@@ -321,6 +321,10 @@ JSON lists them all.
 
 | Code                    | Message                                                        |
 | ----------------------- | -------------------------------------------------------------- |
+| `wrong_machine`         | `belongs to <owner> · add #agent to run there`                 |
+| `unknown_sase_machine`  | `unknown machine <name> · use one of: <configured>`            |
+| `dispatch_directive`    | `%dispatch is retired · write %sase:<machine> instead`         |
+| `old_client_machine_payload` | `write %sase:<name> instead of a bare machine name`       |
 | `blocked`               | `derived Blocked (<reason>)`                                   |
 | `retired_agent_tag`     | retired tag; replace with `#agent` plus its recipe              |
 | `mode_disabled`         | the authored recipe mode is disabled in `bob_sase.modes`       |
@@ -362,6 +366,7 @@ modes.
 `note`, `value`, or `null`), `store` (`repo`, `visibility`: `public | private | unknown`,
 `source`: `metadata | cache | gh | none`, `detail`, or `null`),
 `sase_block_digest` (or `null`), `requires_cmdsub_gate`, `output_stores[]`,
+`machine` (`name`, `source`, `known`, `owner`, `owned`),
 `launchable`, `refusal` (the first, or `null`), and `refusals[]` (`code`, `message`).
 
 ## `sase bob preview --task LOCATOR | --note PATH --line N [-f text|json]`

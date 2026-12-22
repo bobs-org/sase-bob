@@ -53,11 +53,12 @@ whenever bob-cli changes a `bob agents` contract, then reconcile
 | `agents_update_dispatch.json` | `update -a sase-q1 … -s needs_you -R launch -q … -O dispatch` | 0 |
 | `agents_update_dispatch_older.json` | the same note updated for another request (`stale_run`) | 0 |
 
-Successful `agents requests` answers this sase-bob reads are schema 2. The v1
-files above stay byte-identical as explicit rejection coverage (missing, 0, 1,
-and future versions fail closed). `agents_requests_v2.json` is recorded
-separately, because a current bob answers every `requests` call at
-`schema_version: 2`:
+Successful `agents requests` answers this sase-bob reads are schema 3. The v1
+and v2 files above stay byte-identical as explicit rejection coverage (missing,
+0, 1, 2, and future versions fail closed). Tests wrap recorded v2 envelopes with
+`v3_envelope` (adds `machines` and per-request `machine`). `agents_requests_v2.json`
+is recorded separately, because a current bob answers every `requests` call at
+`schema_version: 2` and the recorder keeps that wire:
 
 ```bash
 python3 tools/record_bob_fixtures.py --bob /path/to/bob --only agents_requests_v2
@@ -88,7 +89,8 @@ v2 `sase_block` (absent) plus `schema_version: 2`.
 Hand-derived variants (edit by hand, keep the real envelope):
 
 - `agents_list_unknown_state.json`: one note in a state this sase-bob does not know.
-- `agents_requests_v3.json`: a future `schema_version: 3` answer, for the
+- `agents_requests_v3.json`: an empty schema-3 stub without `machines` (unused).
+- `agents_requests_v4.json`: a future `schema_version: 4` answer, for the
   "update sase-bob" teaching error.
 - `agents_requests_image.json`: v1 `requests -t … -f json --image-index 1 --expect …`
   with a synthetic 1×1 PNG (never a vault screenshot); rejection coverage.

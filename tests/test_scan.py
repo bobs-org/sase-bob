@@ -45,7 +45,7 @@ from bob_sase.visibility import (
     github_slug,
     resolve_store_visibility,
 )
-from fakes.fake_bob import FakeBob, FakeCli, fixture_json, v2_envelope
+from fakes.fake_bob import FakeBob, FakeCli, fixture_json, v2_envelope, v3_envelope
 from fakes.fake_vault import invalid_block, present_block
 from fakes.sase_data import PROJECTS, REPOS, project_row, repo_row
 
@@ -747,6 +747,13 @@ def test_scan_json(
         "output_stores": ["beads", "agents", "primary"],
         "requires_cmdsub_gate": False,
         "launchable": True,
+        "machine": {
+            "name": "athena",
+            "source": "default",
+            "known": True,
+            "owner": "athena",
+            "owned": True,
+        },
         "refusal": None,
         "refusals": [],
     }
@@ -773,7 +780,7 @@ def test_scan_text(
     code, out, _ = scan_world(capsys, "--dry-run")
     assert code == 0
     lines = out.splitlines()
-    assert lines[0].split() == ["ROUTE", "MODE", "SIZE", "TASK", "REFUSAL"]
+    assert lines[0].split() == ["ROUTE", "MODE", "SIZE", "TASK", "MACHINE", "REFUSAL"]
     assert lines[1].startswith("🔒 bob-cli  agent")
     assert lines[1].endswith("✓ would launch")
     assert "#agent_plan is retired" in lines[2] and "(+1 more)" in lines[2]
@@ -814,7 +821,7 @@ def test_scan_with_nothing_tagged_skips_sase(
     fake_bob: FakeBob, fake_sase: FakeCli, capsys: pytest.CaptureFixture[str]
 ) -> None:
     fake_bob.modern()
-    empty = copy.deepcopy(fixture_json("agents_requests_v2.json"))
+    empty = v3_envelope(copy.deepcopy(fixture_json("agents_requests_v2.json")))
     empty["requests"] = []
     fake_bob.respond(["agents", "requests"], json_data=empty)
     code = main(["scan", "--dry-run"], prog="sase bob")

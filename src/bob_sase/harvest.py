@@ -99,7 +99,13 @@ from bob_sase.ledger import (
     open_ledger,
 )
 from bob_sase.ledger.rows import iso
-from bob_sase.models import AgentList, AgentRequest, UpdateResult
+from bob_sase.models import (
+    AgentList,
+    AgentRequest,
+    UpdateResult,
+    moved_reason,
+    owner_of,
+)
 from bob_sase.run_end import DONE_FILE, FAILED_EVENT, end_update, read_run_end
 from bob_sase.sase_api import (
     CANCELED_RESOLUTION,
@@ -360,6 +366,12 @@ class Harvest:
         live = bool(lookup.agent and (lookup.agent.is_live or lookup.agent.is_done))
         if not correcting_failed and self._closed_before_launch(request, live=live):
             self._drop_closed(request)
+            return
+        moved = (
+            None if correcting_failed else self._moved_before_launch(request, live=live)
+        )
+        if moved is not None:
+            self._drop_moved(request, moved)
             return
 
         if correcting_failed and request.mode != "research" and not request.enforced:
@@ -2286,6 +2298,19 @@ class Harvest:
             return exc.error_code == "task_closed"
         return line.lane in CLOSED_LANES
 
+    def _moved_before_launch(
+        self, request: Request, *, live: bool
+    ) -> AgentRequest | None:
+        if request.state is S.LAUNCHED or request.acknowledged or live:
+            return None
+        try:
+            line = self.bob.request_for_task(request.anchor)
+        except BobCommandError:
+            return None
+        if owner_of(line).owned:
+            return None
+        return line
+
     def _drop_canceled(self, request: Request) -> None:
         """Retire a stopped launch without renewing its last sighting."""
         if not self._write_note(
@@ -2326,6 +2351,32 @@ class Harvest:
         if request.has_note:
             self._write_note(request, "dropped", TASK_CLOSED, dropping=True)
         self.counts["closed_tasks"] += 1
+
+    def _drop_moved(self, request: Request, line: AgentRequest) -> None:
+        reason = moved_reason(owner_of(line))
+        if request.grant_state in GRANT_JOURNAL and request.grant_state not in (
+            "revoked",
+            "retired",
+        ):
+            if not self._withdraw_grant(request):
+                return
+            request = self._fresh(request)
+        if request.gate_request_id:
+            try:
+                self.gates.cancel(request.gate_request_id, reason=reason)
+            except SaseApiError:
+                self.counts["deferred"] += 1
+        if request.state not in TERMINAL_FROM:
+            self.ledger.transition(
+                request.request_id,
+                expect=request.state,
+                to=S.DROPPED,
+                reason=reason,
+            )
+            request = self._fresh(request)
+        if request.has_note:
+            self._write_note(request, "dropped", reason, dropping=True)
+        self.counts["dropped"] += 1
 
     def _duplicate_beads(self, request: Request) -> bool:
         try:
@@ -2492,6 +2543,9 @@ class Harvest:
     def _write_note_error(self, request: Request, exc: BobCommandError) -> bool:
         if exc.error_code == "not_writer":
             raise NotWriterError(exc.message, hint=exc.hint) from exc
+        if exc.error_code == "wrong_machine":
+            self.counts["deferred"] += 1
+            return False
         if exc.error_code == "agent_note_missing":
             self.ledger.annotate(
                 request.request_id,

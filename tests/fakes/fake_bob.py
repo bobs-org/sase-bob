@@ -185,11 +185,61 @@ def v2_envelope(data: Mapping[str, Any]) -> dict[str, Any]:
     return payload
 
 
+#: One-machine world: empty ``configured`` keeps every request owned.
+DEFAULT_MACHINES: dict[str, Any] = {
+    "current_host": "athena",
+    "default": "athena",
+    "configured": [],
+}
+
+
+def default_machine_field(
+    machines: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The implicit ``machine`` object for an unaddressed schema 3 request."""
+    record = dict(machines or DEFAULT_MACHINES)
+    owner = record.get("default") or record.get("current_host")
+    current = record.get("current_host")
+    return {
+        "name": owner,
+        "source": "default",
+        "known": True,
+        "owner": owner,
+        "owned": owner == current if owner and current else True,
+    }
+
+
+def v3_envelope(
+    data: Mapping[str, Any],
+    machines: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """A successful ``agents requests`` envelope at ``schema_version: 3``."""
+    payload = v2_envelope(data)
+    payload["schema_version"] = 3
+    payload["machines"] = dict(machines or payload.get("machines") or DEFAULT_MACHINES)
+    machine = default_machine_field(payload["machines"])
+
+    def stamp(request: object) -> object:
+        if not isinstance(request, dict) or "machine" in request:
+            return request
+        stamped = dict(request)
+        stamped["machine"] = dict(machine)
+        return stamped
+
+    raw_request = payload.get("request")
+    if isinstance(raw_request, dict):
+        payload["request"] = stamp(raw_request)
+    requests = payload.get("requests")
+    if isinstance(requests, list):
+        payload["requests"] = [stamp(item) for item in requests]
+    return payload
+
+
 def attachment_export_envelope(
     image_fixture: str = "agents_requests_image_v2.json",
 ) -> dict[str, Any]:
     """A v2 ``--attachment-index`` envelope derived from the image recording."""
-    payload = v2_envelope(fixture_json(image_fixture))
+    payload = v3_envelope(fixture_json(image_fixture))
     image = payload.pop("image")
     payload["attachment"] = {
         "index": image["index"],
@@ -282,14 +332,20 @@ class FakeCli:
     ) -> Self:
         """Answer calls matching ``argv`` with ``answers`` in order.
 
-        Each answer takes ``fixture``, ``stdout``, ``stderr``, and ``exit``;
-        the last one repeats once the list runs out.
+        Each answer takes ``fixture``, ``json_data``, ``stdout``, ``stderr``,
+        and ``exit``; the last one repeats once the list runs out.
         """
         resolved = []
         for answer in answers:
-            item = {key: value for key, value in answer.items() if key != "fixture"}
+            item = {
+                key: value
+                for key, value in answer.items()
+                if key not in {"fixture", "json_data"}
+            }
             if "fixture" in answer:
                 item["stdout"] = fixture_text(str(answer["fixture"]))
+            elif "json_data" in answer:
+                item["stdout"] = json.dumps(answer["json_data"])
             resolved.append(item)
         self._rules = [rule for rule in self._rules if rule["argv"] != list(argv)]
         self._rules.append(
@@ -327,14 +383,17 @@ class FakeBob(FakeCli):
         super().__init__(root, "bob")
 
     def modern(self) -> FakeBob:
-        """A bob that ships every ``bob agents`` verb; requests at schema 2."""
+        """A bob that ships every ``bob agents`` verb; requests at schema 3."""
         self.respond(["--version"], stdout=f"{MODERN_VERSION}\n")
         self.respond(["agents", "--help"], stdout="Usage: bob agents <COMMAND>\n")
-        self.respond(["agents", "requests"], fixture="agents_requests_migrated.json")
+        self.respond(
+            ["agents", "requests"],
+            json_data=v3_envelope(fixture_json("agents_requests_migrated.json")),
+        )
         self.respond(["agents", "requests", "--help"], stdout=REQUESTS_HELP)
         self.respond(
             ["agents", "requests", "--task"],
-            fixture="agents_requests_task_migrated.json",
+            json_data=v3_envelope(fixture_json("agents_requests_task_migrated.json")),
         )
         self.respond(["agents", "list"], fixture="agents_list.json")
         self.respond(["agents", "show"], fixture="agents_show.json")
@@ -354,8 +413,19 @@ class FakeBob(FakeCli):
         return self.respond(["agents", "requests"], fixture="agents_requests.json")
 
     def requests_v2(self) -> FakeBob:
-        """Answer ``agents requests`` at ``schema_version: 2`` (with ``sase_block``)."""
+        """Answer ``agents requests`` at the retired ``schema_version: 2`` wire."""
         return self.respond(["agents", "requests"], fixture="agents_requests_v2.json")
+
+    def requests_v3(self) -> FakeBob:
+        """Answer ``agents requests`` at ``schema_version: 3`` (with ``machine``)."""
+        return self.respond(
+            ["agents", "requests"],
+            json_data=v3_envelope(fixture_json("agents_requests_v2.json")),
+        )
+
+    def requests_v4(self) -> FakeBob:
+        """Answer ``agents requests`` at a future ``schema_version: 4`` wire."""
+        return self.respond(["agents", "requests"], fixture="agents_requests_v4.json")
 
     def dev_build(self, *, missing: Sequence[str] = ()) -> FakeBob:
         """A pre-0.10.0 dev build whose ``bob agents --help`` lacks ``missing``."""

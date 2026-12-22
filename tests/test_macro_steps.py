@@ -25,7 +25,7 @@ from bob_sase.sase_client import SaseProject
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_agents import FakeAgents
 from fakes.fake_beads import FakeBeads
-from fakes.fake_bob import FakeBob
+from fakes.fake_bob import FakeBob, fixture_json, v3_envelope
 from fakes.fake_vault import FakeVault, calls_of, tagged
 from fakes.sase_data import PROJECTS
 
@@ -287,7 +287,11 @@ def test_bind_retry_stops_when_the_task_vanishes(
     fake_bob.respond_sequence(
         ["agents", "requests", "--task"],
         [
-            {"fixture": "agents_requests_task_migrated.json"},
+            {
+                "json_data": v3_envelope(
+                    fixture_json("agents_requests_task_migrated.json")
+                )
+            },
             {"fixture": "error_task_not_found.json", "exit": 2},
         ],
     )

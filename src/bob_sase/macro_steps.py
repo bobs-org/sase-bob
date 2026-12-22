@@ -270,10 +270,11 @@ def _bind_via_claim(
     """Route a ``#bob`` bind through ``claim_for_running_agent``.
 
     The first swarm segment claims idempotently for the lead so the Obsidian
-    chip flips to running while researchers run. ``not_writer`` degrades
-    fail-open to the Epic 1 bind; every other refusal or conflict logs to the
-    journal and falls back to an unbound quoted-task prompt without blocking
-    the launch or overwriting foreign links.
+    chip flips to running while researchers run. ``not_writer`` and
+    ``wrong_machine`` degrade fail-open to the Epic 1 bind; every other
+    refusal or conflict logs to the journal and falls back to an unbound
+    quoted-task prompt without blocking the launch or overwriting foreign
+    links.
     """
     from bob_sase.claim import ClaimResult, claim_for_running_agent
 
@@ -311,11 +312,16 @@ def _bind_via_claim(
 
     if result.status in ("attached", "already_attached"):
         return _dispatch_payload(result, facts, vault, env, client)
-    if result.status == "skipped" and result.reason == "not_writer":
-        degraded = _Problem(
-            "not_writer",
-            "this host is not the Bob agents writer; bound Epic 1 style instead",
+    if result.status == "skipped" and result.reason in {
+        "not_writer",
+        "wrong_machine",
+    }:
+        copy = (
+            "this host is not the Bob agents writer; bound Epic 1 style instead"
+            if result.reason == "not_writer"
+            else "this host does not own the task; bound Epic 1 style instead"
         )
+        degraded = _Problem(result.reason, copy)
         _journal("bind", "warn", degraded, facts, locator, env=env)
         return _bind_epic1(locator, facts, vault, env, client, mode=mode)
     refused = _Problem(

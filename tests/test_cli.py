@@ -14,7 +14,7 @@ from bob_sase import __version__
 from bob_sase.cli import main
 from bob_sase.commands import _print_dispatch_status
 from bob_sase.harvest import DispatchStatus
-from fakes.fake_bob import FakeBob
+from fakes.fake_bob import FakeBob, v3_envelope
 
 pytestmark = pytest.mark.usefixtures("use_config")
 
@@ -69,18 +69,23 @@ def test_status_with_a_modern_bob(
     assert out.splitlines()[0] == f"sase-bob {__version__}"
     assert f"{fake_bob.path} · 0.10.0" in out
     assert "`bob agents` is available" in out
-    assert "agents requests v2 · agents list v1 (bob: v1) · agents show v1" in out
+    assert (
+        "agents requests v3 (bob: v3) · agents list v1 (bob: v1) · agents show v1"
+        in out
+    )
     assert f"✓ {vault}" in out
     assert "test config · bob_bin=bob · allow_public off · routes: 0 overrides" in out
     assert "intake off · private_sources: 0 notes" in out
     assert "1 agent not yet returned (running 1) · 3 agent notes" in out
+    assert "tagged 4 · 3 eligible" in out
+    assert "waiting on other machines" not in out
     assert "✓ no #bob macro problems in 7 days" in out
     assert "sase bob doctor" not in out  # nothing to report
-    # status is cheap: it never runs the vault-wide requests scan.
     assert fake_bob.argvs() == [
         ["--version"],
         ["agents", "--help"],
         ["agents", "list", "-f", "json"],
+        ["agents", "requests", "-f", "json"],
     ]
 
 
@@ -114,7 +119,10 @@ def test_status_json(
         "active": 1,
         "by_state": {"failed": 1, "review": 1, "running": 1},
     }
-    assert data["requests"] is None
+    assert data["requests"]["total"] == 4
+    assert data["requests"]["eligible"] == 3
+    assert data["requests"]["foreign"] == 0
+    assert data["requests"]["machines"]["current_host"] == "athena"
     contracts = {c["verb"]: c for c in data["contracts"]}
     assert contracts["agents list"] == {
         "verb": "agents list",
@@ -151,6 +159,7 @@ def test_status_with_a_dev_build_that_has_every_verb(
         ["--version"],
         ["agents", "--help"],
         ["agents", "list", "-f", "json"],
+        ["agents", "requests", "-f", "json"],
     ]
 
 
@@ -211,7 +220,7 @@ def test_status_shows_configured_values(
 def test_doctor_all_clear(
     fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    fake_bob.modern().requests_v2()
+    fake_bob.modern().requests_v3()
     code, out = _run(capsys, "doctor")
     assert code == 0
     assert "✓ contract.agents-requests" in out
@@ -224,11 +233,13 @@ def test_doctor_all_clear(
 def test_doctor_json_reports_requests(
     fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    fake_bob.modern().requests_v2()
+    fake_bob.modern().requests_v3()
     code, data = _json(capsys, "doctor")
     assert code == 0
     assert data["command"] == "doctor"
-    assert data["requests"] == {"total": 4, "eligible": 3}
+    assert data["requests"]["total"] == 4
+    assert data["requests"]["eligible"] == 3
+    assert data["requests"]["foreign"] == 0
     assert {c["status"] for c in data["checks"]} == {"ok"}
 
 
@@ -249,7 +260,7 @@ def test_doctor_with_todays_bob_explains_the_fix(
 def test_doctor_passes_a_dev_build_that_has_every_verb(
     fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    fake_bob.dev_build().requests_v2()
+    fake_bob.dev_build().requests_v3()
     code, out = _run(capsys, "doctor")
     assert code == 0
     assert "✓ bob.version" in out
@@ -265,7 +276,7 @@ def test_doctor_passes_a_dev_build_that_has_every_verb(
 def test_doctor_names_the_verbs_a_dev_build_lacks(
     fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    fake_bob.dev_build(missing=["bind"]).requests_v2()
+    fake_bob.dev_build(missing=["bind"]).requests_v3()
     code, out = _run(capsys, "doctor")
     assert code == 0  # a warning; `bob agents` itself is there
     assert "⚠ bob.version" in out
@@ -276,7 +287,7 @@ def test_doctor_names_the_verbs_a_dev_build_lacks(
     assert "hint: update bob-cli to 0.10.0 or newer" in out
     assert "0 errors, 1 warning" in out
 
-    fake_bob.dev_build(missing=["bind", "update"]).requests_v2()
+    fake_bob.dev_build(missing=["bind", "update"]).requests_v3()
     _code, out = _run(capsys, "doctor")
     assert "lacks the `bob agents` verbs bind, update" in out
 
@@ -335,7 +346,7 @@ def test_doctor_reports_config_issues(
     use_config: Callable[[Any], None],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    fake_bob.modern().requests_v2()
+    fake_bob.modern().requests_v3()
     use_config({"allow_publicc": True})
     code, out = _run(capsys, "doctor")
     assert code == 0  # warnings only
@@ -358,25 +369,50 @@ def test_doctor_flags_unknown_agent_states(
 def test_doctor_teaches_on_a_newer_contract(
     fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    fake_bob.modern().respond(["agents", "requests"], fixture="agents_requests_v3.json")
+    fake_bob.modern().respond(["agents", "requests"], fixture="agents_requests_v4.json")
     code, out = _run(capsys, "doctor")
     assert code == 1
     assert "✗ contract.agents-requests" in out
-    assert "answered schema_version 3" in out
-    assert "understands only 2" in out
+    assert "answered schema_version 4" in out
+    assert "understands only 3" in out
     assert "hint: update sase-bob" in out
 
 
-def test_doctor_accepts_a_v2_requests_contract(
+def test_doctor_errors_when_intake_host_is_not_configured(
+    fake_bob: FakeBob,
+    use_config: Callable[[Any], None],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    envelope = v3_envelope(
+        {"schema_version": 2, "requests": [], "warnings": []},
+        machines={
+            "current_host": "athena",
+            "default": "apollo",
+            "configured": ["apollo"],
+        },
+    )
+    fake_bob.modern().respond(["agents", "requests"], json_data=envelope)
+    use_config({"dispatch": {"enabled": True}})
+    code, data = _json(capsys, "status")
+    assert code == 0
+    assert all(check["id"] != "dispatch.host" for check in data["checks"])
+    code, data = _json(capsys, "doctor")
+    assert code == 1
+    host = next(check for check in data["checks"] if check["id"] == "dispatch.host")
+    assert host["status"] == "error"
+    assert "athena" in host["summary"]
+
+
+def test_doctor_accepts_a_v3_requests_contract(
     fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    fake_bob.modern().requests_v2()
+    fake_bob.modern().requests_v3()
     code, out = _run(capsys, "doctor")
     assert code == 0
     assert "✓ contract.agents-requests" in out
-    assert "speaks schema_version 2" in out
+    assert "speaks schema_version 3" in out
     assert "✓ sase_block.requests" in out
-    assert "reports task-owned sase blocks (schema_version 2)" in out
+    assert "reports task-owned sase blocks (schema_version 3)" in out
     assert "0 errors, 0 warnings" in out
 
 
@@ -388,8 +424,8 @@ def test_doctor_errors_while_bob_still_speaks_requests_v1(
     assert code == 1
     assert "✗ contract.agents-requests" in out
     assert "answered schema_version 1" in out
-    assert "understands only 2" in out
-    assert "answers schema_version 2" in out
+    assert "understands only 3" in out
+    assert "answers schema_version 3" in out
 
 
 def test_doctor_reports_the_sase_block_analyzer(
@@ -400,7 +436,7 @@ def test_doctor_reports_the_sase_block_analyzer(
     assert code == 0
     checks = {check["id"]: check for check in data["checks"]}
     assert checks["sase_block.analyzer"]["status"] == "ok"
-    assert data["contracts"][0]["supported"] == [2]
+    assert data["contracts"][0]["supported"] == [3]
 
 
 def test_doctor_warns_when_sase_lacks_the_sase_block_analyzer(

@@ -38,6 +38,7 @@ from bob_sase.models import (
     AgentRequest,
     AnchorResult,
     BindResult,
+    MachinesRecord,
     RefuseResult,
     RelinkResult,
     RequestAttachment,
@@ -84,7 +85,7 @@ class Contract:
 CONTRACTS: Final[Mapping[str, Contract]] = {
     contract.verb: contract
     for contract in (
-        Contract("agents requests", (2,), writes=False),
+        Contract("agents requests", (3,), writes=False),
         Contract("agents list", (1,), writes=False),
         Contract("agents show", (1,), writes=False),
         Contract("agents bind", (1,), writes=True),
@@ -304,9 +305,7 @@ class BobClient:
                 "`bob agents requests --task -f json` has no `request` object",
                 hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
             )
-        return AgentRequest.from_json(
-            data["request"], "request", schema_version=version
-        )
+        return _request_from_envelope(data, version)
 
     def request_for_note_line(self, note: str, line: int) -> AgentRequest:
         """``bob agents requests --note <note> --line <line>``: one task by line."""
@@ -320,9 +319,7 @@ class BobClient:
                 "`bob agents requests --note --line -f json` has no `request` object",
                 hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
             )
-        return AgentRequest.from_json(
-            data["request"], "request", schema_version=version
-        )
+        return _request_from_envelope(data, version)
 
     def request_image(self, locator: str, *, expect: str, index: int) -> RequestImage:
         """``bob agents requests --task --image-index --expect``: one image.
@@ -366,9 +363,7 @@ class BobClient:
                 "`bob agents requests --image-index -f json` has no `request` object",
                 hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
             )
-        request = AgentRequest.from_json(
-            data["request"], "request", schema_version=version
-        )
+        request = _request_from_envelope(data, version)
         image = RequestImage.from_json(data["image"], "image")
         _verify_exported_image(request, image, expect=expect, index=index)
         return image
@@ -413,9 +408,7 @@ class BobClient:
                 "`request` object",
                 hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
             )
-        request = AgentRequest.from_json(
-            data["request"], "request", schema_version=version
-        )
+        request = _request_from_envelope(data, version)
         attachment = RequestAttachment.from_json(data["attachment"], "attachment")
         _verify_exported_attachment(request, attachment, expect=expect, index=index)
         return attachment
@@ -774,6 +767,16 @@ class BobClient:
             stderr=stderr,
             payload=_redact_attachment_payload(mapping) if mapping else None,
         )
+
+
+def _request_from_envelope(data: Mapping[str, Any], version: int) -> AgentRequest:
+    """Parse one ``request`` object, attaching envelope ``machines`` at v3."""
+    machines = None
+    if version >= 3:
+        machines = MachinesRecord.from_json(data.get("machines"), "machines")
+    return AgentRequest.from_json(
+        data["request"], "request", schema_version=version, machines=machines
+    )
 
 
 def check_schema_version(contract: Contract, data: Mapping[str, Any]) -> int:

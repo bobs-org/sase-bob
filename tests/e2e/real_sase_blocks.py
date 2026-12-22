@@ -281,7 +281,7 @@ def _prove_blocks_dispatch(mixed: Any) -> dict[str, Any]:
     ) in _DISPATCH_CASES.items():
         line = _task_line(note_path, f"Sase block {name} errand")
         live = mixed.bob().request_for_note_line(relative, line)
-        if live.schema_version != 2 or not live.sase_block.is_present:
+        if live.schema_version < 2 or not live.sase_block.is_present:
             raise AssertionError(f"{name}: Bob did not report a present v2 block")
         if live.sase_block.text != _bob_payload(authored):
             raise AssertionError(
@@ -511,7 +511,7 @@ def _prove_project_override(
     public_line = _task_line(note_path, titles["override-public"])
     public_request = mixed.bob().request_for_note_line(relative, public_line)
     if (
-        public_request.schema_version != 2
+        public_request.schema_version < 2
         or public_request.sase_block.text != _bob_payload(recipes["override-public"])
         or not public_request.intent_digest
         or marker in public_request.snapshot.title

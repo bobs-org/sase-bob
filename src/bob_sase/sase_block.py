@@ -15,12 +15,13 @@ and nothing here ever logs or returns raw vault text or SASE directory keys.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Literal
 
 from bob_sase.config import BobSaseConfig
-from bob_sase.models import AgentRequest, sase_block_digest
+from bob_sase.models import AgentRequest, machine_suffix, sase_block_digest
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import (
     Refusal,
@@ -35,6 +36,10 @@ from bob_sase.task_types import BOB_DEFAULT_SIZE, BOB_PLAN_SIZE, mode_size
 from bob_sase.visibility import MODE_STORES, dispatch_mode
 
 SaseBlockMode = Literal["direct", "plan", "research"]
+#: A recipe that still names the retired ``%dispatch`` directive.
+_DISPATCH_TOKEN: Final = re.compile(r"(?m)(?:^|\s)%dispatch(?:\b|:)")
+#: First remaining character after a machine name that still looks like a recipe.
+_RECIPE_SIGILS: Final = frozenset("#%+{")
 
 #: Analyzer diagnostic codes that name a Pass 1 ``+project`` override problem.
 PROJECT_OVERRIDE_CODES: Final[frozenset[str]] = frozenset(
@@ -327,6 +332,21 @@ def decide_sase_block(
             code = "invalid_sase_block"
         return _refused(None, _diagnostic_refusal(code))
 
+    if request.sase_block.is_present:
+        authored = request.sase_block.text or ""
+        dispatch_refusal = _dispatch_directive_refusal(request, authored)
+        if dispatch_refusal is not None:
+            return _refused(None, dispatch_refusal)
+        old_client = _old_client_machine_payload(authored, request.configured_machines)
+        if old_client is not None:
+            return _refused(
+                None,
+                Refusal(
+                    "old_client_machine_payload",
+                    f"write %sase:{old_client} instead of a bare machine name",
+                ),
+            )
+
     # Absent block: legacy routing and mode-derived stores.
     if request.sase_block.is_absent:
         absent_mode = dispatch_mode(request.mode if mode is None else mode)
@@ -391,7 +411,8 @@ def decide_sase_block(
                 None,
                 Refusal(
                     "sase_block_unknown_project",
-                    f"unknown +project {token} in sase block · fix the "
+                    f"unknown +project {token} in sase block"
+                    f"{machine_suffix(request)} · fix the "
                     "+project override, or remove the sase block",
                 ),
             )
@@ -480,6 +501,38 @@ def decide_sase_block(
     if mode_refusals:
         return SaseBlockDecision(route, None, tuple(mode_refusals), derived)
     return SaseBlockDecision(route, derived, (), derived)
+
+
+def _dispatch_directive_refusal(request: AgentRequest, text: str) -> Refusal | None:
+    if _DISPATCH_TOKEN.search(text) is None:
+        return None
+    target = request.machine.name or request.machine.owner or "machine"
+    return Refusal(
+        "dispatch_directive",
+        f"%dispatch is retired · write %sase:{target} instead",
+    )
+
+
+def _old_client_machine_payload(text: str, configured: tuple[str, ...]) -> str | None:
+    """A bare machine name, or a machine name plus a recipe sigil.
+
+    Ordinary prose such as ``apollo disk is full`` is not an old-client payload.
+    """
+    if not configured:
+        return None
+    stripped = text.strip()
+    if not stripped:
+        return None
+    first, _, rest = stripped.partition("\n")
+    token = first.strip().split(None, 1)[0] if first.strip() else ""
+    names = {name.casefold(): name for name in configured}
+    match = names.get(token.casefold())
+    if match is None:
+        return None
+    remainder = (first.strip()[len(token) :] + "\n" + rest).strip()
+    if remainder and remainder[0] not in _RECIPE_SIGILS:
+        return None
+    return match
 
 
 def _refused(route: Route | None, refusal: Refusal) -> SaseBlockDecision:

@@ -53,6 +53,8 @@ from bob_sase.models import (
     AnchorResult,
     RefuseResult,
     RequestsReport,
+    moved_reason,
+    owner_of,
 )
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import (
@@ -262,6 +264,7 @@ Decision = Qualified | Refusal
 #: Every count intake reports, in report order.
 COUNT_KEYS: Final = (
     "tagged",
+    "foreign",
     "baselined",
     "settled",
     "anchored",
@@ -273,6 +276,7 @@ COUNT_KEYS: Final = (
     "raced",
     "deferred",
     "forgotten",
+    "dropped",
 )
 
 
@@ -377,13 +381,23 @@ class Intake:
         lines = self._observe()
         self._counts["tagged"] = len(lines)
         self._tick_locators = frozenset(line.locator for line in lines)
-        observed = [_observed_line(line) for line in lines]
+        owned: list[AgentRequest] = []
+        foreign: list[AgentRequest] = []
+        for line in lines:
+            if owner_of(line).owned:
+                owned.append(line)
+            else:
+                foreign.append(line)
+        self._counts["foreign"] = len(foreign)
+        for line in foreign:
+            self._forget_foreign(line)
+        observed = [_observed_line(line) for line in owned]
         if self.ledger.baseline_taken_at() is None:
             self.ledger.take_baseline(observed)
             self.report.baseline_taken = True
             self._counts["baselined"] = len(observed)
             return self.report
-        live = self._skip_baselined(lines)
+        live = self._skip_baselined(owned)
         from bob_sase.enforcement import detect_mode_capabilities
 
         modes = {dispatch_mode(line.mode) for line in live}
@@ -404,8 +418,9 @@ class Intake:
             ),
         )
         # Forget lines that went away first, so a line anchored this tick can
-        # never collide with a stale observation of the same key.
-        self._vanish({_key(line) for line in live})
+        # never collide with a stale observation of the same key. Foreign keys
+        # stay present so this host does not treat them as vanished (and write).
+        self._vanish({_key(line) for line in owned} | {_key(line) for line in foreign})
         for line in live:
             obs = self.ledger.observe(_observed_line(line))
             self._advance(obs, line)
@@ -449,7 +464,7 @@ class Intake:
         try:
             self._decide(obs, line)
         except BobCommandError as exc:
-            self._bob_refused(exc)
+            self._bob_refused(exc, obs)
 
     # ------------------------------------------------------------------ #
     # Qualify, anchor, refuse, reserve
@@ -471,7 +486,6 @@ class Intake:
             if current.claim_source == "intake":
                 self._join(obs, line, current)
             return
-        had_block = obs.block_id is not None
         decision = self._qualify(line, current)
         if isinstance(decision, Refusal):
             if decision.code in _CAPABILITY_REFUSALS:
@@ -487,12 +501,11 @@ class Intake:
             if anchored is None:
                 return
             obs = anchored
-        if obs.state is S.REFUSED or had_block:
-            self._clear_row(obs.locator)
-            if obs.state is S.REFUSED:
-                obs = self.ledger.transition_observation(
-                    obs.id, expect=S.REFUSED, to=S.ANCHORED
-                )
+        self._clear_row(obs.locator)
+        if obs.state is S.REFUSED:
+            obs = self.ledger.transition_observation(
+                obs.id, expect=S.REFUSED, to=S.ANCHORED
+            )
         self._reserve(obs, line, decision)
 
     def _qualify(self, line: AgentRequest, current: Request | None) -> Decision:
@@ -727,9 +740,40 @@ class Intake:
             if self.ledger.forget(obs.id, expect=obs.state):
                 self._counts["forgotten"] += 1
 
-    def _bob_refused(self, exc: BobCommandError) -> None:
+    def _forget_foreign(self, line: AgentRequest) -> None:
+        """Drop a reserved generation and forget the observation; no vault write."""
+        assert line.occurrence is not None
+        obs = self.ledger.observation_at(line.locator, line.occurrence)
+        if obs is None:
+            return
+        if obs.request_id is not None:
+            request = self.ledger.request(obs.request_id)
+            if (
+                request is not None
+                and not request.is_terminal
+                and request.claim_source == "intake"
+                and request.state is S.RESERVED
+            ):
+                self.ledger.transition(
+                    request.request_id,
+                    expect=request.state,
+                    to=S.DROPPED,
+                    reason=moved_reason(owner_of(line)),
+                )
+                self._counts["dropped"] += 1
+        if self.ledger.forget(obs.id, expect=obs.state):
+            self._counts["forgotten"] += 1
+
+    def _bob_refused(
+        self, exc: BobCommandError, obs: Observation | None = None
+    ) -> None:
         if exc.error_code == "not_writer":
             raise NotWriterError(exc.message, hint=exc.hint) from exc
+        if exc.error_code == "wrong_machine":
+            self._counts["foreign"] += 1
+            if obs is not None and self.ledger.forget(obs.id, expect=obs.state):
+                self._counts["forgotten"] += 1
+            return
         # stale_note, lock_busy, a closed or vanished task: try next tick.
         self._counts["deferred"] += 1
 

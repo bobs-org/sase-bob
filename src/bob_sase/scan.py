@@ -41,7 +41,7 @@ from pathlib import PurePosixPath
 from typing import Any, Final, Literal, cast
 
 from bob_sase.config import BobSaseConfig
-from bob_sase.models import AgentRequest, ParentChainEntry
+from bob_sase.models import AgentRequest, ParentChainEntry, machine_suffix, owner_of
 from bob_sase.sase_client import SaseProject
 from bob_sase.task_types import mode_size
 from bob_sase.visibility import (
@@ -154,6 +154,7 @@ class ScanItem:
             "output_stores": list(self.output_stores),
             "requires_cmdsub_gate": self.requires_cmdsub_gate,
             "launchable": self.launchable,
+            "machine": request.machine.to_json(),
             "refusal": self.refusals[0].to_json() if self.refusals else None,
             "refusals": [refusal.to_json() for refusal in self.refusals],
         }
@@ -225,7 +226,7 @@ def route_request(
                 return Refusal(
                     "route_unknown_project",
                     f"bob_sase.routes sends {entry.stem} to {target}, which is not "
-                    "an enabled SASE project",
+                    f"an enabled SASE project{machine_suffix(request)}",
                 )
             if len(found) > 1:
                 return ambiguous_route(target, entry.stem, found)
@@ -236,7 +237,7 @@ def route_request(
                 return Refusal(
                     "sase_project_unknown",
                     f"sase_project: {entry.sase_project} on {entry.stem} is not an "
-                    "enabled SASE project",
+                    f"enabled SASE project{machine_suffix(request)}",
                 )
             if len(found) > 1:
                 return ambiguous_route(entry.sase_project, entry.stem, found)
@@ -284,6 +285,28 @@ def task_refusals(
 ) -> list[Refusal]:
     """Refusals that come from the task itself, before any routing."""
     refusals: list[Refusal] = []
+    ownership = owner_of(request)
+    if not ownership.owned:
+        name = ownership.owner or ownership.name or "another machine"
+        refusals.append(
+            Refusal(
+                "wrong_machine",
+                f"belongs to {name} · add #agent to run there",
+            )
+        )
+    elif (
+        not ownership.known
+        and request.configured_machines
+        and (ownership.name or ownership.owner)
+    ):
+        names = ", ".join(request.configured_machines)
+        label = ownership.name or ownership.owner
+        refusals.append(
+            Refusal(
+                "unknown_sase_machine",
+                f"unknown machine {label} · use one of: {names}",
+            )
+        )
     retired = retired_tag_refusal(request)
     if retired is not None:
         refusals.append(retired)

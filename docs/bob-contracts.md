@@ -26,11 +26,11 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 
 | Verb                   | Version | Writes | Envelope keys sase-bob reads           | Model            |
 | ---------------------- | ------- | ------ | -------------------------------------- | ---------------- |
-| `bob agents requests`  | 2       | no     | `requests[]`, `warnings[]`             | `RequestsReport` |
-| `… requests --task L`  | 2       | no     | `request`, `warnings[]`                | `AgentRequest`   |
-| `… requests --note N --line L` | 2 | no | `request`, `warnings[]` | `AgentRequest` |
-| `… requests --task L --image-index N --expect D` | 2 | no | `request`, `image`, `warnings[]` | `RequestImage` |
-| `… requests --task L --attachment-index N --expect D` | 2 | no | `request`, `attachment`, `warnings[]` | `RequestAttachment` |
+| `bob agents requests`  | 3       | no     | `requests[]`, `machines`, `warnings[]` | `RequestsReport` |
+| `… requests --task L`  | 3       | no     | `request`, `machines`, `warnings[]`    | `AgentRequest`   |
+| `… requests --note N --line L` | 3 | no | `request`, `machines`, `warnings[]` | `AgentRequest` |
+| `… requests --task L --image-index N --expect D` | 3 | no | `request`, `image`, `machines`, `warnings[]` | `RequestImage` |
+| `… requests --task L --attachment-index N --expect D` | 3 | no | `request`, `attachment`, `machines`, `warnings[]` | `RequestAttachment` |
 | `bob agents list`      | 1       | no     | `agents[]`, `warnings[]`               | `AgentList`      |
 | `bob agents show`      | 1       | no     | `agent_note`                           | `AgentNote`      |
 | `bob agents bind`      | 1       | yes    | top level + `agent_note`               | `BindResult`     |
@@ -38,16 +38,20 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 | `bob agents anchor`    | 1       | yes    | top level                              | `AnchorResult`   |
 | `bob agents refuse`    | 1       | yes    | top level                              | `RefuseResult`   |
 
-### Requests `schema_version` 2 and `sase_block`
+### Requests `schema_version` 3, `sase_block`, and `machine`
 
-`bob agents requests` answers `schema_version: 2`: every request carries a structured
-`sase_block` for that task's direct `sase` fence. sase-bob reads only that version
-(`CONTRACTS["agents requests"].supported == (2,)`) and fails closed before any write:
+`bob agents requests` answers `schema_version: 3`: every request still carries a
+structured `sase_block` for that task's direct `sase` fence, plus a `machine` object,
+and the envelope carries a top-level `machines` record. sase-bob reads only that
+version (`CONTRACTS["agents requests"].supported == (3,)`) and fails closed before
+any write:
 
-- A missing `schema_version`, or any version other than 2 (including 0, 1, and future
-  versions), raises `BobSchemaVersionError` on the collection, `--task`, `--note` /
-  `--line`, `--image-index`, and `--attachment-index` paths. A missing or `null`
-  `sase_block` raises `BobContractError`; it is never decoded as an absent recipe.
+- A missing `schema_version`, or any version other than 3 (including 0, 1, 2, and
+  future versions), raises `BobSchemaVersionError` on the collection, `--task`,
+  `--note` / `--line`, `--image-index`, and `--attachment-index` paths. A missing or
+  `null` `sase_block` raises `BobContractError`; it is never decoded as an absent
+  recipe. Unit tests may still parse a request dict with
+  `AgentRequest.from_json(..., schema_version=2)` (implicit owner, no `machine`).
 - `sase_block.state` is `absent`, `present`, or `invalid`. `present` carries non-empty
   exact `text`, a one-based `line`, and `revision: "sha256:<64 hex>"`; sase-bob
   recomputes the SHA-256 over the UTF-8 text (`models.sase_block_digest`) and refuses a
@@ -56,9 +60,11 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
   `ambiguous_sase_block_indent`). `absent` carries nothing.
 - The block text is vault text: it stays out of `repr` and out of every error message.
 
-`sase bob doctor` errors while bob still answers `schema_version: 1` (it cannot report
-`sase` blocks) and reports whether the installed sase has
-`sase.macro.sase_block.analyze_sase_block`.
+`sase bob doctor` errors while bob still answers `schema_version: 1` or `2` (it cannot
+report machines) and reports whether the installed sase has
+`sase.macro.sase_block.analyze_sase_block`. Doctor also errors when intake is on and
+this host is missing from `machines.configured` (an empty `configured` list is a
+one-machine world and does not fail).
 
 `tests/fixtures/bob/agents_requests_v2.json` is a genuine recording of a debug bob
 (`tools/record_bob_fixtures.py --only agents_requests_v2`) with one task per state.
@@ -122,7 +128,15 @@ dispatch mode.
     - `occurrence`: the 0-based index among the note's identical task lines (twins);
     - `note_revision`: 16 hex of SHA-256 over the residence note's bytes;
     - `intent_digest`: `digest` without managed `⚠️ AGENT:` rows, the line's own block
-      ID, and agent links, so anchoring, binding, and refusal rows never change it.
+      ID, and agent links, so anchoring, binding, and refusal rows never change it;
+  - `machine`: `{name, source: "block"|"default", known, owner, owned}` — the owning
+    machine for this request. `source` is `block` when the recipe named a machine,
+    else `default`. `owned` is true when `owner` is this host.
+
+The envelope also carries `machines`: `{current_host, default, configured: [names]}`.
+Intake, draft, claim, and the launch gate skip or drop a request this host does not
+own. Scan refuses `wrong_machine` (owned elsewhere) and `unknown_sase_machine`
+(named but not in `configured`).
 
 ### Task mirrors
 

@@ -73,6 +73,7 @@ from bob_sase.models import (
     RequestAttachment,
     UpdateResult,
     normalize_locator,
+    owner_of,
 )
 from bob_sase.prompt import return_instructions
 from bob_sase.sase_api import (
@@ -142,6 +143,7 @@ _SAFE_BOB_MESSAGES: Final[Mapping[str, str]] = {
     "multiple_matches": "task locator matched multiple Bob tasks",
     "digest_mismatch": "task changed concurrently while claiming",
     "not_writer": "this host is not the Bob agents writer",
+    "wrong_machine": "this host does not own the task",
     "request_conflict": "task or bead has a conflicting claim",
 }
 _PROJECT_KEY_RE: Final = re.compile(r"\bgh_[A-Za-z0-9_.-]+(?:__[A-Za-z0-9_.-]+)+\b")
@@ -553,6 +555,12 @@ def _read_and_check_task(locator: str, bob: ClaimBob) -> AgentRequest | ClaimRes
             return refusal
         raise
 
+    if not owner_of(line).owned:
+        return ClaimResult(
+            status="skipped",
+            reason="wrong_machine",
+            message=_SAFE_BOB_MESSAGES["wrong_machine"],
+        )
     if not line.dispatch_ready:
         raise BobContractError(
             "`bob agents requests --task` lacks occurrence, note_revision, or "
@@ -1958,11 +1966,11 @@ def _bob_refusal_result(
     code = exc.error_code
     if code is None:
         return None
-    if code == "not_writer":
+    if code in {"not_writer", "wrong_machine"}:
         return ClaimResult(
             status="skipped",
-            reason="not_writer",
-            message=_SAFE_BOB_MESSAGES["not_writer"],
+            reason=code,
+            message=_SAFE_BOB_MESSAGES[code],
             mode=mode,
             project=target.route.project.name if target else None,
             visibility=target.store.visibility if target else None,

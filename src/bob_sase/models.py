@@ -55,6 +55,11 @@ ACTIVE_AGENT_STATES: Final[frozenset[str]] = frozenset(
 #: ``bob agents requests`` first reports a structured ``sase_block`` at
 #: ``schema_version: 2``.
 SASE_BLOCK_SCHEMA_VERSION: Final = 2
+#: ``bob agents requests`` first reports ``machine`` / ``machines`` at
+#: ``schema_version: 3``.
+REQUESTS_SCHEMA_VERSION: Final = 3
+#: ``machine.source`` values bob emits on a schema 3 request.
+MACHINE_SOURCES: Final = frozenset({"block", "default"})
 
 #: The states of a task's direct ``sase`` fence (``bob agents requests`` v2).
 SaseBlockState = Literal["absent", "present", "invalid"]
@@ -111,6 +116,15 @@ def _opt_bool(data: Json, key: str, context: str, default: bool) -> bool:
     value = data.get(key, default)
     if value is None:
         return default
+    if not isinstance(value, bool):
+        raise BobContractError(
+            f"{_where(context, key)}: expected true or false, got {value!r}"
+        )
+    return value
+
+
+def _req_bool(data: Json, key: str, context: str) -> bool:
+    value = data.get(key)
     if not isinstance(value, bool):
         raise BobContractError(
             f"{_where(context, key)}: expected true or false, got {value!r}"
@@ -884,6 +898,105 @@ class RequestFlags:
 
 
 @dataclass(frozen=True)
+class MachineOwnership:
+    """The owning machine Bob reported for one request (schema 3 ``machine``)."""
+
+    name: str | None
+    source: str
+    known: bool
+    owner: str | None
+    owned: bool
+
+    @classmethod
+    def implicit(cls) -> MachineOwnership:
+        """Pre-schema-3: this host is the only writer."""
+        return cls(name=None, source="default", known=True, owner=None, owned=True)
+
+    @classmethod
+    def from_json(cls, value: object, context: str = "machine") -> MachineOwnership:
+        data = require_mapping(value, context)
+        source = _req_str(data, "source", context)
+        if source not in MACHINE_SOURCES:
+            raise BobContractError(
+                f"{_where(context, 'source')}: expected one of "
+                f"{sorted(MACHINE_SOURCES)}, got {source!r}"
+            )
+        return cls(
+            name=_opt_str(data, "name", context),
+            source=source,
+            known=_req_bool(data, "known", context),
+            owner=_opt_str(data, "owner", context),
+            owned=_req_bool(data, "owned", context),
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "source": self.source,
+            "known": self.known,
+            "owner": self.owner,
+            "owned": self.owned,
+        }
+
+
+@dataclass(frozen=True)
+class MachinesRecord:
+    """The top-level ``machines`` object on a schema 3 requests envelope."""
+
+    current_host: str
+    default: str | None
+    configured: tuple[str, ...]
+
+    @classmethod
+    def unconfigured(cls) -> MachinesRecord:
+        return cls(current_host="", default=None, configured=())
+
+    @classmethod
+    def from_json(cls, value: object, context: str = "machines") -> MachinesRecord:
+        data = require_mapping(value, context)
+        return cls(
+            current_host=_req_str(data, "current_host", context),
+            default=_opt_str(data, "default", context),
+            configured=_str_list(data, "configured", context),
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "current_host": self.current_host,
+            "default": self.default,
+            "configured": list(self.configured),
+        }
+
+
+def owner_of(request: AgentRequest) -> MachineOwnership:
+    """The owning machine Bob reported for ``request``.
+
+    One helper for intake, scan, draft, claim, gates, and reporting.
+    """
+    return request.machine
+
+
+def moved_reason(ownership: MachineOwnership) -> str:
+    """The drop / settle copy when a live line moved to another machine."""
+    name = ownership.owner or ownership.name or "another machine"
+    return f"moved to {name} · add #agent to run there"
+
+
+def is_moved_reason(reason: str | None) -> bool:
+    return isinstance(reason, str) and reason.startswith("moved to ")
+
+
+def machine_suffix(request: AgentRequest) -> str:
+    """`` on <machine>`` when the envelope lists configured machines."""
+    if not request.configured_machines:
+        return ""
+    name = request.machine.name or request.machine.owner
+    if not name:
+        return ""
+    return f" on {name}"
+
+
+@dataclass(frozen=True)
 class AgentRequest:
     """One task record from ``bob agents requests``."""
 
@@ -911,6 +1024,10 @@ class AgentRequest:
     sase_block: SaseBlock = field(default_factory=SaseBlock.absent)
     #: The ``bob agents requests`` ``schema_version`` this record was read at.
     schema_version: int = SASE_BLOCK_SCHEMA_VERSION
+    #: The owning machine (required on schema 3; implicit owner on older parses).
+    machine: MachineOwnership = field(default_factory=MachineOwnership.implicit)
+    #: Configured machine names from the envelope, for refusal copy.
+    configured_machines: tuple[str, ...] = ()
 
     @property
     def mirror_capable(self) -> bool:
@@ -951,6 +1068,7 @@ class AgentRequest:
         context: str = "request",
         *,
         schema_version: int = SASE_BLOCK_SCHEMA_VERSION,
+        machines: MachinesRecord | None = None,
     ) -> AgentRequest:
         data = require_mapping(value, context)
         sase_block = _request_sase_block(data, context, schema_version)
@@ -971,6 +1089,13 @@ class AgentRequest:
             )
             for i, item in enumerate(_list(data, "agent_links", context))
         )
+        if schema_version >= REQUESTS_SCHEMA_VERSION:
+            machine = MachineOwnership.from_json(
+                data.get("machine"), f"{context}.machine"
+            )
+        else:
+            machine = MachineOwnership.implicit()
+        configured = machines.configured if machines is not None else ()
         return cls(
             locator=_req_str(data, "locator", context),
             block_id=_opt_str(data, "block_id", context),
@@ -993,6 +1118,8 @@ class AgentRequest:
             intent_digest=_opt_str(data, "intent_digest", context),
             sase_block=sase_block,
             schema_version=schema_version,
+            machine=machine,
+            configured_machines=configured,
         )
 
 
@@ -1015,20 +1142,29 @@ class RequestsReport:
     requests: tuple[AgentRequest, ...]
     warnings: tuple[str, ...] = ()
     raw: Json = field(default_factory=dict, repr=False, compare=False)
+    machines: MachinesRecord = field(default_factory=MachinesRecord.unconfigured)
 
     @classmethod
     def from_json(cls, data: Json, schema_version: int) -> RequestsReport:
         items = _list(data, "requests", "")
+        if schema_version >= REQUESTS_SCHEMA_VERSION:
+            machines = MachinesRecord.from_json(data.get("machines"), "machines")
+        else:
+            machines = MachinesRecord.unconfigured()
         return cls(
             schema_version=schema_version,
             requests=tuple(
                 AgentRequest.from_json(
-                    item, f"requests[{i}]", schema_version=schema_version
+                    item,
+                    f"requests[{i}]",
+                    schema_version=schema_version,
+                    machines=machines,
                 )
                 for i, item in enumerate(items)
             ),
             warnings=_str_list(data, "warnings", ""),
             raw=data,
+            machines=machines,
         )
 
 
@@ -1453,9 +1589,11 @@ __all__ = [
     "ACTIVE_AGENT_STATES",
     "AGENT_STATES",
     "IMAGE_OWNER_KINDS",
+    "MACHINE_SOURCES",
     "REFUSE_ACTIONS",
     "RELATION_KINDS",
     "RELATION_ORIGINS",
+    "REQUESTS_SCHEMA_VERSION",
     "REQUEST_MODES",
     "SASE_BLOCK_DIAGNOSTIC_CODES",
     "SASE_BLOCK_REVISION_PATTERN",
@@ -1470,6 +1608,8 @@ __all__ = [
     "ImagePosition",
     "InlinePart",
     "LinkTarget",
+    "MachineOwnership",
+    "MachinesRecord",
     "ParentChainEntry",
     "RefuseResult",
     "RelationTarget",
@@ -1490,7 +1630,11 @@ __all__ = [
     "TaskRow",
     "TaskSnapshot",
     "UpdateResult",
+    "is_moved_reason",
+    "machine_suffix",
+    "moved_reason",
     "normalize_locator",
+    "owner_of",
     "require_mapping",
     "sase_block_digest",
 ]

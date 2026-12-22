@@ -542,14 +542,20 @@ def _mode_cell(item: ScanItem) -> str:
     return item.request.mode or "—"
 
 
+def _machine_cell(item: ScanItem) -> str:
+    name = item.request.machine.name or item.request.machine.owner
+    return name or "—"
+
+
 def _print_scan(report: ScanReport, out: TextIO) -> None:
-    header = ("ROUTE", "MODE", "SIZE", "TASK", "REFUSAL")
+    header = ("ROUTE", "MODE", "SIZE", "TASK", "MACHINE", "REFUSAL")
     rows = [
         (
             _route_cell(item),
             _mode_cell(item),
             item.size,
             _truncate(item.request.snapshot.title, TITLE_WIDTH),
+            _machine_cell(item),
             _reason_cell(item),
         )
         for item in report.items
@@ -746,6 +752,7 @@ def _preview_request(
             f"→ {project_name} {glyph}" if project_name is not None else None
         ),
         "sase_block": sase_block,
+        "machine": request.machine.to_json(),
         "modes": mode_rows,
     }
 
@@ -756,6 +763,9 @@ def _print_preview(report: Mapping[str, Any], out: TextIO) -> None:
     route = report.get("route")
     if isinstance(route, Mapping):
         out.write(f"  via {route['via']} from {route['note']}\n")
+    machine = report.get("machine")
+    if isinstance(machine, Mapping) and machine.get("name"):
+        out.write(f"  machine {machine['name']}\n")
     block = report.get("sase_block")
     if isinstance(block, Mapping) and block.get("present"):
         block_mode = block.get("mode")

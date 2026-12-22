@@ -1,10 +1,11 @@
 """The checks behind ``sase bob status`` and ``sase bob doctor``.
 
 Both commands are report-only: they run read-only ``bob`` verbs and never
-write anything. ``status`` probes ``bob agents list``; ``doctor`` (``deep``)
-also probes ``bob agents requests``. Write verbs are never probed. Both also
-read the ``#bob`` macro journal (:mod:`bob_sase.journal`) and report its
-recent problems.
+write anything. Both probe ``bob agents list`` and ``bob agents requests``.
+``doctor`` (``deep``) adds extra checks: the sase-block analyzer, task-owned
+block reporting, and whether this host is a configured machine while intake
+is on. Write verbs are never probed. Both also read the ``#bob`` macro
+journal (:mod:`bob_sase.journal`) and report its recent problems.
 """
 
 from __future__ import annotations
@@ -36,7 +37,13 @@ from bob_sase.enforcement import (
 )
 from bob_sase.errors import BobSaseError
 from bob_sase.gateway import GatewaySupport, detect_gateway_support
-from bob_sase.models import AGENT_STATES, SASE_BLOCK_SCHEMA_VERSION, AgentList
+from bob_sase.models import (
+    AGENT_STATES,
+    SASE_BLOCK_SCHEMA_VERSION,
+    AgentList,
+    MachinesRecord,
+    owner_of,
+)
 from bob_sase.paths import vault_dir
 from bob_sase.sase_api import SaseBlockSupport, detect_sase_block_support
 
@@ -94,6 +101,8 @@ class HealthReport:
     config: BobSaseConfig
     agents: AgentList | None
     requests: tuple[int, int] | None = None
+    foreign: int = 0
+    machines: MachinesRecord | None = None
     journal_path: Path | None = None
     macro_problems: tuple[journal.JournalEntry, ...] = ()
     checks: tuple[Check, ...] = field(default=())
@@ -118,9 +127,15 @@ class HealthReport:
                 "active": len(self.agents.active),
                 "by_state": self.agents.count_by_state(),
             }
-        requests: dict[str, int] | None = None
+        requests: dict[str, Any] | None = None
         if self.requests is not None:
-            requests = {"total": self.requests[0], "eligible": self.requests[1]}
+            requests = {
+                "total": self.requests[0],
+                "eligible": self.requests[1],
+                "foreign": self.foreign,
+            }
+            if self.machines is not None:
+                requests["machines"] = self.machines.to_json()
         return {
             "schema_version": REPORT_SCHEMA_VERSION,
             "command": command,
@@ -161,7 +176,7 @@ def collect(
     gateway_support: GatewaySupport | None = None,
     sase_block_support: SaseBlockSupport | None = None,
 ) -> HealthReport:
-    """Run every check. ``deep`` adds the ``bob agents requests`` probe."""
+    """Run every check. ``deep`` adds doctor-only analyzer and host checks."""
     client = client or BobClient(config.bob_bin, env=env)
     checks: list[Check] = []
     observed: dict[str, int] = {}
@@ -211,6 +226,8 @@ def collect(
     agents_available: bool | None = None
     agents: AgentList | None = None
     requests: tuple[int, int] | None = None
+    foreign = 0
+    machines: MachinesRecord | None = None
     try:
         bob_path = client.executable()
     except BobSaseError as exc:
@@ -240,27 +257,46 @@ def collect(
                 )
             )
             checks.extend(_agent_state_checks(agents))
-        if deep:
-            try:
-                report = client.requests()
-            except BobSaseError as exc:
-                checks.append(
-                    Check("contract.agents-requests", "error", exc.message, exc.hint)
+        try:
+            report = client.requests()
+        except BobSaseError as exc:
+            checks.append(
+                Check("contract.agents-requests", "error", exc.message, exc.hint)
+            )
+        else:
+            observed["agents requests"] = report.schema_version
+            eligible = sum(1 for request in report.requests if request.eligible)
+            foreign = sum(
+                1 for request in report.requests if not owner_of(request).owned
+            )
+            requests = (len(report.requests), eligible)
+            machines = report.machines
+            checks.append(
+                Check(
+                    "contract.agents-requests",
+                    "ok",
+                    f"`bob agents requests` speaks schema_version "
+                    f"{report.schema_version} ({len(report.requests)} tagged, "
+                    f"{eligible} eligible)",
                 )
-            else:
-                observed["agents requests"] = report.schema_version
-                eligible = sum(1 for request in report.requests if request.eligible)
-                requests = (len(report.requests), eligible)
-                checks.append(
-                    Check(
-                        "contract.agents-requests",
-                        "ok",
-                        f"`bob agents requests` speaks schema_version "
-                        f"{report.schema_version} ({len(report.requests)} tagged, "
-                        f"{eligible} eligible)",
-                    )
-                )
+            )
+            if deep:
                 checks.append(_sase_block_requests_check(report.schema_version))
+                if (
+                    config.dispatch.enabled
+                    and machines.configured
+                    and machines.current_host not in machines.configured
+                ):
+                    host = machines.current_host
+                    checks.append(
+                        Check(
+                            "dispatch.host",
+                            "error",
+                            f"intake is on but this host ({host}) is not a "
+                            "configured machine",
+                            hint="add this host to bob's machines, or turn intake off",
+                        )
+                    )
 
     contracts = tuple(
         ContractFacts(
@@ -281,6 +317,8 @@ def collect(
         config=config,
         agents=agents,
         requests=requests,
+        foreign=foreign,
+        machines=machines,
         journal_path=journal_path,
         macro_problems=macro_problems,
         checks=tuple(checks),
@@ -289,7 +327,7 @@ def collect(
 
 
 def _sase_block_requests_check(schema_version: int) -> Check:
-    """Note whether this bob reports task-owned ``sase`` blocks (requests v2)."""
+    """Note whether this bob reports task-owned ``sase`` blocks (requests v2+)."""
     if schema_version >= SASE_BLOCK_SCHEMA_VERSION:
         return Check(
             "sase_block.requests",

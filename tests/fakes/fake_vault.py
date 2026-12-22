@@ -41,6 +41,8 @@ from bob_sase.models import (
     AnchorResult,
     BindResult,
     ImagePosition,
+    MachineOwnership,
+    MachinesRecord,
     RefuseResult,
     RelinkResult,
     RequestAttachment,
@@ -83,6 +85,8 @@ class Task:
     #: Raw ``sase_block`` wire dict (``state``/``text``/``revision``/...).
     #: ``None`` records an absent block; the wire always includes the field.
     sase_block: dict[str, Any] | None = None
+    #: Named machine from the block (``None`` uses the vault's default).
+    machine: str | None = None
 
     @property
     def intent(self) -> str:
@@ -189,9 +193,24 @@ def mirror_fields(task: Task) -> dict[str, Any]:
 class FakeVault:
     """A vault of notes (path -> task lines) and the bob verbs over it."""
 
-    def __init__(self, *, project: str = "bob-cli") -> None:
-        self.notes: dict[str, list[Task]] = {}
-        self.chains: dict[str, list[dict[str, Any]]] = {}
+    def __init__(
+        self,
+        *,
+        project: str = "bob-cli",
+        host: str = "athena",
+        default_machine: str | None = "athena",
+        machines: Sequence[str] = (),
+        notes: dict[str, list[Task]] | None = None,
+        chains: dict[str, list[dict[str, Any]]] | None = None,
+        claims: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        self.host = host
+        self.default_machine = default_machine
+        self.machines = tuple(machines)
+        self.notes: dict[str, list[Task]] = notes if notes is not None else {}
+        self.chains: dict[str, list[dict[str, Any]]] = (
+            chains if chains is not None else {}
+        )
         self.writer_ok = True
         self.agent_states: list[str] = []
         self.calls: list[tuple[str, ...]] = []
@@ -202,7 +221,7 @@ class FakeVault:
         self.image_payloads: dict[int, bytes] = {}
         self.image_export = True
         #: Claimed agent notes by agent (bead) name: request, bead, and task.
-        self.claims: dict[str, dict[str, Any]] = {}
+        self.claims: dict[str, dict[str, Any]] = claims if claims is not None else {}
         #: Standalone agent notes for relink tests, by stem: full note rows
         #: with ``evidence_items`` (list of strings) and ``evidence_links``
         #: (index -> ``{status, url, label, project}``).
@@ -298,7 +317,38 @@ class FakeVault:
         wire["sase_block"] = (
             task.sase_block if task.sase_block is not None else absent_block()
         )
+        wire["machine"] = self._ownership(task).to_json()
         return wire
+
+    def machines_record(self) -> MachinesRecord:
+        return MachinesRecord(
+            current_host=self.host,
+            default=self.default_machine,
+            configured=self.machines,
+        )
+
+    def _ownership(self, task: Task) -> MachineOwnership:
+        """Match bob-cli ``MachineRouting.for_block``."""
+        named = task.machine
+        source = "block" if named else "default"
+        name = named or self.default_machine
+        configured = self.machines
+        machines_are_set = bool(configured)
+        if named is not None:
+            known = named in configured
+        else:
+            known = bool(self.default_machine) and (
+                not machines_are_set or self.default_machine in configured
+            )
+        owner = named if named is not None and known else self.default_machine
+        owned = owner == self.host
+        return MachineOwnership(
+            name=name,
+            source=source,
+            known=known,
+            owner=owner,
+            owned=owned,
+        )
 
     # ------------------------------------------------------------------ #
     # The bob verbs
@@ -312,12 +362,19 @@ class FakeVault:
             for task in tasks
             if task.mode is not None and not task.closed
         ]
-        return RequestsReport.from_json({"requests": records}, 2)
+        machines = self.machines_record()
+        return RequestsReport.from_json(
+            {"requests": records, "machines": machines.to_json()}, 3
+        )
 
     def request_for_task(self, locator: str) -> AgentRequest:
         self.calls.append(("requests", "--task", locator))
         path, task = self.resolve(locator)
-        return AgentRequest.from_json(self.record(path, task), schema_version=2)
+        return AgentRequest.from_json(
+            self.record(path, task),
+            schema_version=3,
+            machines=self.machines_record(),
+        )
 
     def image_export_available(self) -> bool:
         return self.image_export
@@ -356,7 +413,9 @@ class FakeVault:
         if not tasks or line < 1 or line > len(tasks):
             raise self._error("requests", "task_not_found", f"no task {note}:{line}")
         return AgentRequest.from_json(
-            self.record(note, tasks[line - 1]), schema_version=2
+            self.record(note, tasks[line - 1]),
+            schema_version=3,
+            machines=self.machines_record(),
         )
 
     def add_agent_note(
@@ -590,6 +649,7 @@ class FakeVault:
         self._writer("anchor")
         self._injected("anchor")
         path, found = self._resolve_for_anchor(task, intent_digest, occurrence)
+        self._writer("anchor", found)
         if found.closed:
             raise self._error("anchor", "task_closed", "closed")
         if _hex(found.intent, 12) != intent_digest:
@@ -621,6 +681,7 @@ class FakeVault:
         self._writer("refuse")
         self._injected("refuse")
         path, found = self.resolve(task)
+        self._writer("refuse", found)
         if found.closed:
             raise self._error("refuse", "task_closed", "closed")
         row = None if clear else f"⚠️ AGENT: {reason} · {fix}"
@@ -658,6 +719,7 @@ class FakeVault:
         self._writer("bind")
         self._injected("claim")
         path, found = self.resolve(task)
+        self._writer("bind", found)
         if found.closed:
             raise self._error("bind", "task_closed", "closed")
         if expect is not None and expect != self.record(path, found)["digest"]:
@@ -774,6 +836,14 @@ class FakeVault:
         self._writer("update")
         self._injected("update")
         note = self.claims.get(agent)
+        locator = note.get("task") if note else None
+        if isinstance(locator, str):
+            try:
+                _path, found = self.resolve(locator)
+            except BobCommandError:
+                found = None
+            if found is not None:
+                self._writer("update", found)
         if note is None:
             raise self._error("update", "agent_note_missing", "no agent note")
         before = (note.get("state", "claimed"), note.get("reason", ""))
@@ -880,9 +950,15 @@ class FakeVault:
             candidate = f"{base}-{n}"
         return candidate
 
-    def _writer(self, verb: str) -> None:
+    def _writer(self, verb: str, task: Task | None = None) -> None:
         if not self.writer_ok:
             raise self._error(verb, "not_writer", "agents.writer is unset")
+        if self.machines and self.host not in self.machines:
+            raise self._error(
+                verb, "not_writer", f"this host ({self.host}) is not configured"
+            )
+        if task is not None and self.machines and not self._ownership(task).owned:
+            raise self._error(verb, "wrong_machine", "this host does not own the task")
 
     def _injected(self, verb: str) -> None:
         code = self.fail_next.pop(verb, None)

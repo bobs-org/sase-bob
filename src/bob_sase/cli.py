@@ -39,9 +39,10 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
         help="Show bob, its contract versions, the vault, config, and bound agents",
         description=(
             "Show the bob executable and version, the bob JSON contract versions "
-            "sase-bob reads, the vault path, the bob_sase config, how many "
-            "bound agents have not yet returned, and recent #bob macro problems. "
-            "Read-only. Running `sase bob` with no command runs this."
+            "sase-bob reads, the vault path, the bob_sase config, tagged requests "
+            "and which machines they wait on, how many bound agents have not yet "
+            "returned, and recent #bob macro problems. Read-only. Running "
+            "`sase bob` with no command runs this."
         ),
     )
     _add_format(status)
@@ -50,9 +51,10 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
         "doctor",
         help="Check the bob <-> sase bridge and explain every problem (report-only)",
         description=(
-            "Run every status check plus a `bob agents requests` probe, and list "
-            "each problem with a hint. Report-only: it never fixes anything. "
-            "Exits 1 when any check is an error."
+            "Run every status check plus extra doctor probes (the sase-block "
+            "analyzer and whether this host is a configured machine while "
+            "intake is on), and list each problem with a hint. Report-only: "
+            "it never fixes anything. Exits 1 when any check is an error."
         ),
     )
     _add_format(doctor)
@@ -588,6 +590,13 @@ def _print_status(report: HealthReport, out: TextIO) -> None:
             line += f" ({detail})"
         line += f" · {_plural(len(report.agents.agents), 'agent note')}"
         rows.append(("bound", line))
+
+    if report.requests is not None:
+        total, eligible = report.requests
+        line = f"tagged {total} · {eligible} eligible"
+        if report.foreign:
+            line += f" · {report.foreign} waiting on other machines"
+        rows.append(("requests", line))
 
     macro = _check(report, "macro.journal")
     if macro is not None:

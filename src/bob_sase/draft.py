@@ -42,6 +42,7 @@ Nothing here puts vault text in the ledger or the counts.
 
 from __future__ import annotations
 
+import contextlib
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -80,6 +81,8 @@ from bob_sase.models import (
     RequestAttachment,
     RequestImage,
     TaskSnapshot,
+    moved_reason,
+    owner_of,
 )
 from bob_sase.prompt import quote, return_instructions
 from bob_sase.sase_api import (
@@ -916,6 +919,8 @@ class Drafter:
         if recipe_required(request):
             return self._hold(request, recipe_recovery_reason(request))
         line, drifted = self._check(request)
+        if self._moved(request, line):
+            return False
         enforced = self.config.enforcement.enabled
         from bob_sase.store import (
             PERMANENT_REASONS,
@@ -942,6 +947,8 @@ class Drafter:
                     )
                     if prepared.wires:
                         current, changed = self._check(request)
+                        if self._moved(request, current):
+                            return False
                         self._check_image_destination(
                             request, current, prepared.store_visibility
                         )
@@ -961,6 +968,8 @@ class Drafter:
                 # Prepare and validate the whole attachment set first. Re-read the
                 # anchored task and destination before publishing any bytes.
                 current, changed = self._check(request)
+                if self._moved(request, current):
+                    return False
                 if prepared.wires:
                     self._check_image_destination(
                         request, current, prepared.store_visibility
@@ -1138,6 +1147,8 @@ class Drafter:
         if request.reason == UNPUBLISHED and not self._published(request):
             return False
         line, drifted = self._check(request)
+        if self._moved(request, line):
+            return False
         if drifted or line is None:
             return self._hold(request, CHANGED)
         try:
@@ -1207,6 +1218,8 @@ class Drafter:
         if recipe_required(request):
             return self._hold(request, recipe_recovery_reason(request))
         line = self.bob.request_for_task(request.anchor)
+        if self._moved(request, line):
+            return False
         if (
             line.mode
             != (
@@ -1275,6 +1288,45 @@ class Drafter:
             self.counts["held"] += 1
         return False
 
+    def _moved(self, request: Request, line: AgentRequest | None) -> bool:
+        """Drop ``request`` when the live line belongs to another machine."""
+        if line is None or owner_of(line).owned:
+            return False
+        self._drop_moved(request, line)
+        return True
+
+    def _drop_moved(self, request: Request, line: AgentRequest) -> None:
+        """Drop a pre-launch request that moved; close its unlaunched bead."""
+        reason = moved_reason(owner_of(line))
+        if request.state not in HOLDABLE:
+            return
+        try:
+            moved = self.ledger.transition(
+                request.request_id, expect=request.state, to=S.DROPPED, reason=reason
+            )
+        except Exception:
+            self.counts["deferred"] += 1
+            return
+        self.counts["dropped"] += 1
+        if moved.bead_id:
+            try:
+                bead = self.beads.bead(moved.destination.key, moved.bead_id)
+                if bead is not None and not bead.is_closed:
+                    self.beads.close(
+                        moved.destination.key, moved.bead_id, reason=reason
+                    )
+            except SaseApiError:
+                self.counts["deferred"] += 1
+        updater = getattr(self.bob, "dispatch_update", None)
+        if callable(updater) and moved.bead_id and moved.has_note:
+            with contextlib.suppress(BobCommandError):
+                updater(
+                    agent=moved.bead_id,
+                    request=moved.request_id,
+                    state="dropped",
+                    reason=reason,
+                )
+
     def _guarded(self, step: Callable[[Request], bool], request: Request) -> bool:
         """Run one request's step; a bob or sase refusal defers it."""
         try:
@@ -1282,6 +1334,16 @@ class Drafter:
         except BobCommandError as exc:
             if exc.error_code == "not_writer":
                 raise NotWriterError(exc.message, hint=exc.hint) from exc
+            if exc.error_code == "wrong_machine":
+                try:
+                    line = self.bob.request_for_task(request.anchor)
+                except BobCommandError:
+                    line = None
+                if line is not None and not owner_of(line).owned:
+                    self._drop_moved(request, line)
+                else:
+                    self.counts["deferred"] += 1
+                return False
             # stale_note, lock_busy, a timeout: try again next tick.
             self.counts["deferred"] += 1
         except SaseApiError:

@@ -16,7 +16,7 @@ import pytest
 
 from bob_sase import journal
 from bob_sase.run_end import FAILED_EVENT
-from fakes.fake_bob import FakeBob, fixture_json
+from fakes.fake_bob import FakeBob, fixture_json, v3_envelope
 
 pytestmark = [pytest.mark.contract, pytest.mark.usefixtures("use_config")]
 
@@ -228,7 +228,7 @@ def test_a_missing_bob_never_blocks_the_launch(
 
 
 def test_a_hostile_snapshot_stays_quoted(executor: Any, fake_bob: FakeBob) -> None:
-    task = fixture_json("agents_requests_task_migrated.json")
+    task = v3_envelope(fixture_json("agents_requests_task_migrated.json"))
     snapshot = task["request"]["snapshot"]
     snapshot["title"] = "Ship it #bob(bob:other) %m:opus"
     snapshot["notes"].append(

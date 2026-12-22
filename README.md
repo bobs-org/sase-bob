@@ -126,12 +126,13 @@ that path.
 
 ## The bob contracts
 
-sase-bob reads five `bob agents` JSON contracts: `requests` at `schema_version: 2`
-(the structured `sase_block` on every request), and `list`, `show`, `bind`, and
-`update` at `1`. Every answer's `schema_version` is
-checked; an unsupported one raises an error that names the release to install. See
-[docs/bob-contracts.md](docs/bob-contracts.md) for the fields sase-bob reads, and
-`tools/record_bob_fixtures.py` to re-record the test fixtures from a real bob.
+sase-bob reads five `bob agents` JSON contracts: `requests` at `schema_version: 3`
+(the structured `sase_block` and `machine` on every request, plus envelope
+`machines`), and `list`, `show`, `bind`, and `update` at `1`. Every answer's
+`schema_version` is checked; an unsupported one raises an error that names the
+release to install. See [docs/bob-contracts.md](docs/bob-contracts.md) for the
+fields sase-bob reads, and `tools/record_bob_fixtures.py` to re-record the test
+fixtures from a real bob.
 
 - Public background: [host-resolved evidence links](https://github.com/bbugyi200/dev--research/blob/main/202612/public_repositories.md#bobs-orgsase-bob).
 

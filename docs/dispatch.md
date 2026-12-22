@@ -129,9 +129,9 @@ Run `sase config init` on the writer to configure that identity.
 ## `sase_block` dispatch
 
 A task may carry one direct-child ````sase` fence. Bob reports it as a structured
-`sase_block` on every v2 `agents requests` record
-([contracts](bob-contracts.md#requests-schema_version-2-and-sase_block)); sase-bob
-reads it fail-closed and never stores its text in the ledger.
+`sase_block` on every v3 `agents requests` record
+([contracts](bob-contracts.md#requests-schema_version-3-sase_block-and-machine));
+sase-bob reads it fail-closed and never stores its text in the ledger.
 
 **Two-pass static analysis** (`bob_sase.sase_block`, before `qualify_exposure`):
 
@@ -143,12 +143,17 @@ reads it fail-closed and never stores its text in the ledger.
    diagnostic code (`unclosed_sase_block`, `duplicate_sase_block`,
    `ambiguous_sase_block_indent`, else `invalid_sase_block`), never falling back
    to a bare `#agent`.
-3. **Pass 1 (`include_macros=False`).** Resolves `+project` overrides against
+3. **Machine routing.** `%dispatch` is retired (`dispatch_directive`: write
+   `%sase:<machine>`). A bare first token that is a configured machine name, or
+   that name plus a recipe sigil (`# % + {`), is an old-client payload
+   (`old_client_machine_payload`). Ordinary prose such as "apollo disk is full"
+   still runs.
+4. **Pass 1 (`include_macros=False`).** Resolves `+project` overrides against
    the enabled project catalog (never `~/.sase/projects/`). Unknown, disabled,
    ambiguous, misplaced, or multi-project overrides refuse fail-closed
    (`sase_block_unknown_project`, `multiple_projects_in_sase_block`, …). With no
    override, routing falls back to the normal scan route.
-4. **Pass 2 (`include_macros=True`, effective project).** Refuses syntax errors,
+5. **Pass 2 (`include_macros=True`, effective project).** Refuses syntax errors,
    unresolved controls, competing workers/swarms, forbidden directives
    (`%id`, `%clan`, `%repeat`), and unmet mode prerequisites. Planning and
    research are checked independently: research delivery needs
@@ -264,7 +269,7 @@ next stage still runs. The tick prints one summary line and writes the job resul
 both **counts only**:
 
 ```text
-dispatch_tick: outcome=ok intake=on tagged=3 baselined=0 settled=1 anchored=1 rows_written=0 rows_cleared=0 reserved=1 joined=0 held=0 raced=0 deferred=0 forgotten=0 drafted=1 adopted=0 claimed=1 reclaimed=0 unpublished=0 gated=1 restaged=0 launched=0 unacked=0 dropped=0 revoked=0 notes=1 errors=0
+dispatch_tick: outcome=ok intake=on tagged=3 foreign=0 baselined=0 settled=1 anchored=1 rows_written=0 rows_cleared=0 reserved=1 joined=0 held=0 raced=0 deferred=0 forgotten=0 dropped=0 drafted=1 adopted=0 claimed=1 reclaimed=0 unpublished=0 gated=1 restaged=0 launched=0 unacked=0 revoked=0 notes=1 errors=0
 ```
 
 | Outcome   | Job status    | When                                                                |
@@ -286,7 +291,10 @@ calls only bob verbs, and every vault write is a dispatch write pinned to bob's
 1. **Observe.** One `bob agents requests` call. Every active `#agent` line and
    retired-tag refusal candidate is recorded by its locator, occurrence, and
    `intent_digest`. A bob whose records lack those fields is too old, and intake
-   refuses to run.
+   refuses to run. Lines this host does not own (`machine.owned` is false) are
+   counted as `foreign` and skipped before baseline and settling. An observed
+   line that becomes foreign is forgotten without a vault write; the new owner
+   always `--clear`s any leftover refusal row before reserving.
 2. **Settle.** A line settles after two sightings at least `settle_seconds` apart with
    one `intent_digest`. Any edit restarts the clock. A `%o:agent` capture settles the
    same way.
@@ -357,9 +365,11 @@ sase-bob's one adapter for sase's Python surface (`bob_sase.sase_api`):
 1. **Re-check.** `bob agents requests --task <anchor>` re-reads the line. It must still
    carry the tag with the intent it was reserved with, still route to the same project
    key and pass [exposure](#routing-and-exposure), and its bead store must still have
-   the visibility it was reserved with. Drift holds the request as `task changed` (after
-   recording any bead a lost earlier draft left behind; see below), and nothing is
-   created.
+   the visibility it was reserved with. If the live line belongs to another machine,
+   the request is **dropped** (not held): its unlaunched bead is closed as canceled
+   and the settle copy is `moved to <owner> · add #agent to run there`. Drift holds
+   the request as `task changed` (after recording any bead a lost earlier draft left
+   behind; see below), and nothing is created.
 2. **Dedupe first.** A machine-owned writable store for the project is leased (never
    your primary checkout) and refreshed. Under the store's write lock, every bead in
    every status, closed included, is searched for `external_ref: bob:req:<digest12>`.

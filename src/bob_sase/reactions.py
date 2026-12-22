@@ -54,7 +54,14 @@ from bob_sase.intake import CHANGED, DIRECT_MODE
 from bob_sase.launch import read_agent_meta
 from bob_sase.launch_gate import journal_rows, lookup_owned_grant, read_admission_status
 from bob_sase.ledger import Ledger, LedgerState, Request
-from bob_sase.models import AgentList, AgentNote, AgentRequest, RequestAttachment
+from bob_sase.models import (
+    AgentList,
+    AgentNote,
+    AgentRequest,
+    RequestAttachment,
+    moved_reason,
+    owner_of,
+)
 from bob_sase.sase_api import Admission, Beads, Gates, NamedAgentRecord, SaseApiError
 from bob_sase.sase_api import Agents as SaseAgents
 from bob_sase.sase_client import SaseProject
@@ -518,6 +525,8 @@ class Reactor:
             return None, None, "route unavailable"
         try:
             line = self.bob.request_for_task(request.anchor)
+            if not owner_of(line).owned:
+                return line, None, moved_reason(owner_of(line))
             projects = list(self.directory.projects())
             item = classify(
                 line,

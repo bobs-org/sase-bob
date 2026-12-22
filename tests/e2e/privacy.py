@@ -361,7 +361,7 @@ def collect_bob_request_blobs(
                     seen_fields_by_kind[kind].add(field_id)
             # The ordered v2 fields duplicate the legacy snapshot. Only the
             # matching Bob input may contain them, never a gate, log or output.
-            if response["schema_version"] == 2:
+            if response["schema_version"] >= 2:
                 for leaf, text in walk_values("snapshot", record.get("snapshot")):
                     if _SNAPSHOT_V2_INPUT.fullmatch(leaf):
                         remember(

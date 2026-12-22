@@ -33,6 +33,7 @@ from fakes.fake_bob import (
     attachment_export_envelope,
     fixture_json,
     v2_envelope,
+    v3_envelope,
 )
 
 
@@ -133,7 +134,8 @@ def test_agents_probe_other_failure_raises(fake_bob: FakeBob) -> None:
 def test_requests(fake_bob: FakeBob) -> None:
     fake_bob.modern()
     report = _client().requests()
-    assert report.schema_version == 2
+    assert report.schema_version == 3
+    assert report.machines.current_host == "athena"
     assert [r.locator for r in report.requests] == [
         "bob.md#^gkeep-images",
         "bob.md#^bridge",
@@ -144,10 +146,10 @@ def test_requests(fake_bob: FakeBob) -> None:
     assert fake_bob.argvs() == [["agents", "requests", "-f", "json"]]
 
 
-def test_requests_v2_reads_every_sase_block_state(fake_bob: FakeBob) -> None:
-    fake_bob.respond(["agents", "requests"], fixture="agents_requests_v2.json")
+def test_requests_v3_reads_every_sase_block_state(fake_bob: FakeBob) -> None:
+    fake_bob.requests_v3()
     report = _client().requests()
-    assert report.schema_version == 2
+    assert report.schema_version == 3
     present, absent_one, invalid, absent_two = (r.sase_block for r in report.requests)
     assert present.is_present
     # Recorded from a real bob: the structural dedent keeps the deeper indent
@@ -163,7 +165,20 @@ def test_requests_v2_reads_every_sase_block_state(fake_bob: FakeBob) -> None:
         ("duplicate_sase_block", 28),
         ("unclosed_sase_block", 28),
     ]
-    assert {r.schema_version for r in report.requests} == {2}
+    assert {r.schema_version for r in report.requests} == {3}
+    assert all(r.machine.owned for r in report.requests)
+
+
+def test_requests_v2_fails_closed(fake_bob: FakeBob) -> None:
+    fake_bob.modern().requests_v2()
+    with pytest.raises(BobSchemaVersionError) as excinfo:
+        _client().requests()
+    assert (excinfo.value.verb, excinfo.value.got, excinfo.value.supported) == (
+        "agents requests",
+        2,
+        (3,),
+    )
+    assert "answers schema_version 3" in (excinfo.value.hint or "")
 
 
 def test_requests_v1_fails_closed(fake_bob: FakeBob) -> None:
@@ -173,13 +188,13 @@ def test_requests_v1_fails_closed(fake_bob: FakeBob) -> None:
     assert (excinfo.value.verb, excinfo.value.got, excinfo.value.supported) == (
         "agents requests",
         1,
-        (2,),
+        (3,),
     )
-    assert "answers schema_version 2" in (excinfo.value.hint or "")
+    assert "answers schema_version 3" in (excinfo.value.hint or "")
 
 
 def test_requests_v2_without_a_sase_block_fails_closed(fake_bob: FakeBob) -> None:
-    data = fixture_json("agents_requests_v2.json")
+    data = v3_envelope(fixture_json("agents_requests_v2.json"))
     del data["requests"][1]["sase_block"]
     fake_bob.respond(["agents", "requests"], json_data=data)
     with pytest.raises(BobContractError, match=r"requests\[1\]\.sase_block"):
@@ -187,7 +202,7 @@ def test_requests_v2_without_a_sase_block_fails_closed(fake_bob: FakeBob) -> Non
 
 
 def test_requests_v2_with_a_null_sase_block_fails_closed(fake_bob: FakeBob) -> None:
-    data = fixture_json("agents_requests_v2.json")
+    data = v3_envelope(fixture_json("agents_requests_v2.json"))
     data["requests"][0]["sase_block"] = None
     fake_bob.respond(["agents", "requests"], json_data=data)
     with pytest.raises(BobContractError, match="must report sase_block"):
@@ -195,7 +210,7 @@ def test_requests_v2_with_a_null_sase_block_fails_closed(fake_bob: FakeBob) -> N
 
 
 def test_requests_v2_with_a_tampered_digest_fails_closed(fake_bob: FakeBob) -> None:
-    data = fixture_json("agents_requests_v2.json")
+    data = v3_envelope(fixture_json("agents_requests_v2.json"))
     data["requests"][0]["sase_block"]["text"] += "\n#extra"
     fake_bob.respond(["agents", "requests"], json_data=data)
     with pytest.raises(BobContractError, match="does not match the SHA-256") as excinfo:
@@ -203,8 +218,8 @@ def test_requests_v2_with_a_tampered_digest_fails_closed(fake_bob: FakeBob) -> N
     assert "#extra" not in str(excinfo.value)
 
 
-def _single_v2(**block: object) -> dict[str, object]:
-    single = fixture_json("agents_requests_task_v2.json")
+def _single_v3(**block: object) -> dict[str, object]:
+    single = v3_envelope(fixture_json("agents_requests_task_v2.json"))
     single["request"]["sase_block"] = block
     return single
 
@@ -214,7 +229,7 @@ def test_single_request_reads_follow_the_answer_version(
     fake_bob: FakeBob, verb: str
 ) -> None:
     text = "%m:@xlarge\n"
-    single = _single_v2(
+    single = _single_v3(
         state="present", text=text, line=11, revision=sase_block_digest(text)
     )
     fake_bob.respond(["agents", "requests"], json_data=single)
@@ -222,7 +237,7 @@ def test_single_request_reads_follow_the_answer_version(
         request = _client().request_for_task("x")
     else:
         request = _client().request_for_note_line("bob.md", 10)
-    assert request.schema_version == 2
+    assert request.schema_version == 3
     assert request.sase_block == SaseBlock.for_text(text, line=11)
 
 
@@ -230,7 +245,7 @@ def test_single_request_reads_follow_the_answer_version(
 def test_single_request_reads_fail_closed_on_a_v2_answer_without_a_block(
     fake_bob: FakeBob, verb: str
 ) -> None:
-    single = fixture_json("agents_requests_task_v2.json")
+    single = v3_envelope(fixture_json("agents_requests_task_v2.json"))
     del single["request"]["sase_block"]
     fake_bob.respond(["agents", "requests"], json_data=single)
     with pytest.raises(BobContractError, match="must report sase_block"):
@@ -250,8 +265,8 @@ def test_request_for_task(fake_bob: FakeBob) -> None:
 
 
 def test_request_for_task_reads_the_request_object(fake_bob: FakeBob) -> None:
-    single = fixture_json("agents_requests_task_v2.json")
-    assert set(single) >= {"request", "warnings"}
+    single = v3_envelope(fixture_json("agents_requests_task_v2.json"))
+    assert set(single) >= {"request", "warnings", "machines"}
     fake_bob.respond(["agents", "requests"], stdout=json.dumps(single))
     request = _client().request_for_task("x")
     assert request.locator == "bob.md#^gkeep-images"
@@ -260,7 +275,10 @@ def test_request_for_task_reads_the_request_object(fake_bob: FakeBob) -> None:
 
 
 def test_request_for_task_needs_a_request_object(fake_bob: FakeBob) -> None:
-    fake_bob.respond(["agents", "requests"], fixture="agents_requests_v2.json")
+    fake_bob.respond(
+        ["agents", "requests"],
+        json_data=v3_envelope(fixture_json("agents_requests_v2.json")),
+    )
     with pytest.raises(BobContractError, match="no `request` object"):
         _client().request_for_task("x")
 
@@ -275,7 +293,7 @@ def test_request_for_task_bad_locator(fake_bob: FakeBob) -> None:
 
 
 def test_request_for_note_line_sends_note_and_line(fake_bob: FakeBob) -> None:
-    single = fixture_json("agents_requests_task_v2.json")
+    single = v3_envelope(fixture_json("agents_requests_task_v2.json"))
     fake_bob.respond(["agents", "requests"], stdout=json.dumps(single))
     request = _client().request_for_note_line("bob.md", 10)
     assert request.locator == "bob.md#^gkeep-images"
@@ -287,7 +305,10 @@ def test_request_for_note_line_sends_note_and_line(fake_bob: FakeBob) -> None:
 
 
 def test_request_for_note_line_requires_request_object(fake_bob: FakeBob) -> None:
-    fake_bob.respond(["agents", "requests"], fixture="agents_requests_v2.json")
+    fake_bob.respond(
+        ["agents", "requests"],
+        json_data=v3_envelope(fixture_json("agents_requests_v2.json")),
+    )
     with pytest.raises(BobContractError, match="no `request` object"):
         _client().request_for_note_line("bob.md", 10)
 
@@ -302,7 +323,7 @@ def test_request_image_streams_one_payload(fake_bob: FakeBob) -> None:
             "bob.md#^gkeep-images",
             "--image-index",
         ],
-        fixture="agents_requests_image_v2.json",
+        json_data=v3_envelope(fixture_json("agents_requests_image_v2.json")),
     )
     image = _client().request_image(
         "bob.md#^gkeep-images", expect="234ada6d5833", index=1
@@ -378,8 +399,8 @@ def test_request_image_rejects_an_empty_expect(fake_bob: FakeBob) -> None:
 
 
 def _image_payload() -> dict[str, object]:
-    payload: dict[str, object] = copy.deepcopy(
-        fixture_json("agents_requests_image_v2.json")
+    payload: dict[str, object] = v3_envelope(
+        copy.deepcopy(fixture_json("agents_requests_image_v2.json"))
     )
     return payload
 
@@ -654,21 +675,21 @@ def test_update_passes_evidence_through_a_temp_file(fake_bob: FakeBob) -> None:
 
 
 def test_newer_schema_version_teaches_to_update_bob_sase(fake_bob: FakeBob) -> None:
-    fake_bob.respond(["agents", "requests"], fixture="agents_requests_v3.json")
+    fake_bob.respond(["agents", "requests"], fixture="agents_requests_v4.json")
     with pytest.raises(BobSchemaVersionError) as excinfo:
         _client().requests()
     error = excinfo.value
-    assert (error.verb, error.got, error.supported) == ("agents requests", 3, (2,))
-    assert "understands only 2" in error.message
+    assert (error.verb, error.got, error.supported) == ("agents requests", 4, (3,))
+    assert "understands only 3" in error.message
     assert "update sase-bob" in (error.hint or "")
-    assert "still emits schema_version 2" in (error.hint or "")
+    assert "still emits schema_version 3" in (error.hint or "")
 
 
-@pytest.mark.parametrize("version", [0, 1, 3, 4])
+@pytest.mark.parametrize("version", [0, 1, 2, 4])
 def test_requests_refuse_unsupported_schema_versions(
     fake_bob: FakeBob, version: int
 ) -> None:
-    data = fixture_json("agents_requests_v2.json")
+    data = v3_envelope(fixture_json("agents_requests_v2.json"))
     data["schema_version"] = version
     fake_bob.respond(["agents", "requests"], json_data=data)
     with pytest.raises(BobSchemaVersionError) as excinfo:
@@ -676,8 +697,8 @@ def test_requests_refuse_unsupported_schema_versions(
     assert excinfo.value.got == version
 
 
-def test_the_requests_contract_accepts_only_v2() -> None:
-    assert CONTRACTS["agents requests"].supported == (2,)
+def test_the_requests_contract_accepts_only_v3() -> None:
+    assert CONTRACTS["agents requests"].supported == (3,)
     # Every other verb stays at v1 until bob-cli moves it.
     for verb, contract in CONTRACTS.items():
         if verb != "agents requests":
@@ -700,14 +721,14 @@ def _requests_call(verb: str) -> object:
 @pytest.mark.parametrize(
     "verb", ["collection", "task", "note_line", "image", "attachment"]
 )
-@pytest.mark.parametrize("version", [None, 0, 1, 3])
-def test_every_requests_path_refuses_non_v2_envelopes(
+@pytest.mark.parametrize("version", [None, 0, 1, 2])
+def test_every_requests_path_refuses_non_v3_envelopes(
     fake_bob: FakeBob, verb: str, version: int | None
 ) -> None:
     if verb == "collection":
-        data: dict[str, object] = fixture_json("agents_requests_v2.json")
+        data: dict[str, object] = v3_envelope(fixture_json("agents_requests_v2.json"))
     elif verb in {"task", "note_line"}:
-        data = fixture_json("agents_requests_task_v2.json")
+        data = v3_envelope(fixture_json("agents_requests_task_v2.json"))
     elif verb == "image":
         data = _image_payload()
     else:
@@ -807,7 +828,10 @@ def test_bob_vanishing_between_lookup_and_run(
 
 
 def test_requests_carry_the_dispatch_identity_fields(fake_bob: FakeBob) -> None:
-    fake_bob.respond(["agents", "requests"], fixture="agents_requests_twins_v2.json")
+    fake_bob.respond(
+        ["agents", "requests"],
+        json_data=v3_envelope(fixture_json("agents_requests_twins_v2.json")),
+    )
     requests = _client().requests().requests
     twins = [r for r in requests if r.residence == "garden.md"]
     assert [t.occurrence for t in twins] == [0, 1]

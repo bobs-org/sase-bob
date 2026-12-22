@@ -684,6 +684,16 @@ def test_not_writer_from_anchor_mutates_nothing(h: ClaimHarness) -> None:
     assert "bead_id" not in h.read_meta()
 
 
+def test_wrong_machine_skips_without_mutation(h: ClaimHarness) -> None:
+    h.vault = FakeVault(host="athena", machines=("athena", "apollo"), project="bob-cli")
+    h.vault.add("bob.md", tagged("Theirs", machine="apollo", block_id="t1"))
+    res = h.claim("bob.md#^t1")
+    assert res.status == "skipped" and res.reason == "wrong_machine"
+    assert res.message == "this host does not own the task"
+    h.assert_zero_mutations()
+    assert "bead_id" not in h.read_meta()
+
+
 def test_anchor_changed_and_intent_or_link_verification(
     h: ClaimHarness,
 ) -> None:
