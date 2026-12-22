@@ -229,8 +229,18 @@ class Suite:
         if run_baseline:
             self.tick()  # first-enable baseline, no tags
 
-    def _write_config(self, writer: str) -> None:
-        (self.root / "bob-config.yml").write_text(f"agents:\n  writer: {writer}\n")
+    def _write_config(self, writer: str, machines: Sequence[str] = ()) -> None:
+        text = f"agents:\n  writer: {writer}\n"
+        if machines:
+            text += "  machines:\n"
+        for name, color, key in zip(
+            machines, ("blue", "green"), ("t", "p"), strict=False
+        ):
+            text += (
+                f"    - name: {name}\n      label: {name.title()}\n"
+                f"      color: {color}\n      key: {key}\n"
+            )
+        (self.root / "bob-config.yml").write_text(text)
 
     def _apply_env(self) -> None:
         env = {
@@ -264,6 +274,10 @@ class Suite:
 
     def set_writer(self, writer: str) -> None:
         self._write_config(writer)
+
+    def set_machines(self, *machines: str) -> None:
+        """Let each of ``machines`` dispatch its own tasks; the first is default."""
+        self._write_config(machines[0], machines)
 
     def set_fault(self, name: str, value: str | None) -> None:
         if value is None:
@@ -378,6 +392,13 @@ class Suite:
         if closed == text:
             closed = text.replace("- [ ]", "- [x]", 1)
         self.replace_note(closed)
+
+    def move_task(self, machine: str) -> None:
+        """Give the claimed task to ``machine``, the way a ``sase`` block does."""
+        lines = self.read_note().splitlines(keepends=True)
+        at = lines.index(self.tagged_line() + "\n")
+        lines[at + 1 : at + 1] = [f"  ```sase @{machine}\n", "  ```\n"]
+        self.replace_note("".join(lines))
 
     def edit_title(self, old: str, new: str) -> None:
         text = self.read_note()

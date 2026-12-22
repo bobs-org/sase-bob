@@ -19,7 +19,8 @@ bob_sase:
   # Bob note stems whose subtree may never route to a 🌐 (public) project,
   # even when public output is authorized.
   private_sources: []
-  # The `#agent` dispatch loop (athena only). Every default is inert.
+  # The `#agent` dispatch loop, for the tasks this machine owns. Every default
+  # is inert.
   dispatch:
     # Intake kill switch: false means no tag is ever claimed. Harvest (keeping
     # agent notes in step with their agents) ignores it.
@@ -69,16 +70,18 @@ bob_sase:
     # Total resolver seconds per harvest pass; notes past it stay plain.
     budget_seconds: 30
 
-# The `#agent` dispatch tick, an axe routine for athena only. Its job ships
-# disabled: enabling it (and bob_sase.dispatch.enabled) is a rollout step.
+# The `#agent` dispatch tick, an axe routine for each machine in bob's
+# agents.machines. Its job ships disabled: that machine's own sase config
+# enables it (and bob_sase.dispatch.enabled).
 axe:
   routines:
     bob_dispatch:
       description: |-
         Turn settled #agent tags on Bob tasks into dispatch requests once a minute
 
-        Runs every 60 seconds on the one host that bob's agents.writer names, so a tag becomes a
-        reserved request (or one inline refusal row) within about two minutes. Intake runs only while
+        Runs every 60 seconds on each machine that bob's agents.machines lists, for the tasks that
+        machine owns; agents.writer owns the tasks that name no machine. A tag becomes a reserved
+        request (or one inline refusal row) within about two minutes. Intake runs only while
         bob_sase.dispatch.enabled is true and no trip is set; the stages that keep agent notes in step
         run every tick. This lane owns the #agent dispatch loop only, never other Bob or SASE work.
       interval: 60
@@ -92,5 +95,6 @@ axe:
 
             Takes the dispatch ledger lock (a second tick exits as busy), then observes tagged tasks,
             settles them, applies refusals, anchors, and reserves. Every vault write goes through
-            bob verbs pinned to agents.writer; a not_writer refusal stops intake for the tick. The first
+            bob, which checks the owning machine. A not_writer refusal (this host is not a configured
+            machine) stops intake for the tick; a wrong_machine refusal skips that one task. The first
             tick with intake on only records a baseline of existing tags.

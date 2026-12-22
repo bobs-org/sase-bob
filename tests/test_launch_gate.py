@@ -49,9 +49,11 @@ from bob_sase.ledger import (
     new_york_day,
     writer_lock,
 )
+from bob_sase.models import is_moved_reason
 from bob_sase.sase_api import (
     FakeAdmission,
     FakeSaseBlockAnalyzer,
+    SaseApiError,
     SaseBlockAnalysisFacts,
     validate_gate_spec,
 )
@@ -859,6 +861,111 @@ def test_a_partial_batch_launch_reports_what_held(h: Harness) -> None:
     h.vault.task("bob.md", 1).closed = True
     outcome = h.answer("launch", gate_id)
     assert outcome == GateOutcome("partial", "launched 1; held bob-cli-2")
+
+
+# --------------------------------------------------------------------------- #
+# A task that moves to another machine
+# --------------------------------------------------------------------------- #
+
+MOVED = "moved to apollo · add #agent to run there"
+
+
+def _assert_dropped_for_the_move(h: Harness, bead_id: str) -> None:
+    dropped = h.request(bead_id)
+    assert dropped.state is S.DROPPED and dropped.reason == MOVED
+    assert dropped.held_since is None and dropped.bead_settled == "closed"
+    assert h.vault.note(bead_id) == ("dropped", MOVED)
+    assert h.beads.get(bead_id).status == "closed"
+    assert (BOB_CLI, bead_id) not in h.launcher.submits
+
+
+def test_a_claimed_task_that_moves_is_dropped_instead_of_granted(h: Harness) -> None:
+    h.vault.machines = ("athena", "apollo")
+    h.claim("One", "Two")
+    h.ledger._set_launch_authority("approved")
+    h.task(0).machine = "apollo"
+    counts = h.gates_stage()
+    assert counts["dropped"] == 1 and counts["held"] == 0
+    _assert_dropped_for_the_move(h, "bob-cli-1")
+    # The stage goes on: the task that stayed is still granted.
+    assert counts["granted"] == 1
+    assert [row["bead_id"] for row in h.admission.grants.values()] == ["bob-cli-2"]
+
+
+def test_a_launch_answer_on_a_moved_task_launches_nothing(h: Harness) -> None:
+    h.vault.machines = ("athena", "apollo")
+    h.gated("Water the plants")
+    h.task().machine = "apollo"
+    h.answer("launch")
+    assert h.launcher.submits == []
+    _assert_dropped_for_the_move(h, "bob-cli-1")
+
+
+def test_an_approved_launch_that_moves_before_its_tick_is_dropped(h: Harness) -> None:
+    h.vault.machines = ("athena", "apollo")
+    h.block["dispatch"].update(batch_gate_over=1, tick_launch_cap=1)
+    h.gated("One", "Two")
+    (gate_id,) = h.gates.pending()
+    h.answer("launch", gate_id)
+    h.task(1).machine = "apollo"
+    counts = h.gates_stage()
+    assert counts["dropped"] == 1 and counts["held"] == 0
+    _assert_dropped_for_the_move(h, "bob-cli-2")
+    assert h.launcher.submits == [(BOB_CLI, "bob-cli-1")]
+
+
+def test_a_gate_that_will_not_cancel_does_not_keep_a_moved_task(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h.vault.machines = ("athena", "apollo")
+    h.gated("Water the plants")
+    h.task().machine = "apollo"
+
+    def refuse(request_id: str, *, reason: str) -> bool:
+        raise SaseApiError("gate_cancel", RuntimeError("injected"))
+
+    monkeypatch.setattr(h.gates, "cancel", refuse)
+    h.answer("launch")
+    assert h.launcher.submits == []
+    _assert_dropped_for_the_move(h, "bob-cli-1")
+
+
+def test_a_move_between_the_recheck_and_the_probe_drops_the_launch(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h.vault.machines = ("athena", "apollo")
+    h.gated("Water the plants")
+    anchor = h.vault.anchor
+
+    def moved_first(**kwargs: Any) -> Any:
+        h.task().machine = "apollo"
+        return anchor(**kwargs)
+
+    monkeypatch.setattr(h.vault, "anchor", moved_first)
+    h.answer("launch")
+    dropped = h.request()
+    assert dropped.state is S.DROPPED and is_moved_reason(dropped.reason)
+    assert h.beads.get("bob-cli-1").status == "closed"
+    assert h.launcher.submits == []
+
+
+def test_a_failed_bead_close_on_a_move_is_retried_by_the_tick(h: Harness) -> None:
+    h.vault.machines = ("athena", "apollo")
+    h.claim("Water the plants")
+    h.ledger._set_launch_authority("approved")
+    h.task().machine = "apollo"
+    close = h.beads.close
+
+    def refuse(project: str, bead_id: str, *, reason: str) -> Any:
+        raise SaseApiError("bead_close", RuntimeError("injected"))
+
+    h.beads.close = refuse  # type: ignore[method-assign]
+    counts = h.gates_stage()
+    assert counts["dropped"] == 1 and counts["deferred"] >= 1
+    assert h.beads.get("bob-cli-1").status == "open"
+    h.beads.close = close  # type: ignore[method-assign]
+    h.gates_stage()
+    _assert_dropped_for_the_move(h, "bob-cli-1")
 
 
 # --------------------------------------------------------------------------- #

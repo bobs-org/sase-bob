@@ -1521,7 +1521,7 @@ class BindResult:
 
 
 # --------------------------------------------------------------------------- #
-# bob agents anchor / refuse (dispatch writes, pinned to agents.writer)
+# bob agents anchor / refuse (dispatch writes, for the task's own machine)
 # --------------------------------------------------------------------------- #
 
 

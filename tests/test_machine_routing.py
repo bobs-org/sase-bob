@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from bob_sase.config import parse_config
 from bob_sase.draft import run_claim, run_draft
+from bob_sase.errors import BobCommandError
 from bob_sase.health import collect
 from bob_sase.intake import run_intake
 from bob_sase.ledger import Ledger, LedgerState, new_york_day, open_ledger
@@ -22,7 +27,7 @@ from fakes.fake_agents import FakeAgents, FakeNotifier
 from fakes.fake_beads import FakeBeads
 from fakes.fake_bob import FakeBob, v3_envelope
 from fakes.fake_gates import FakeGates, FakeLauncher
-from fakes.fake_vault import FakeVault, present_block, tagged
+from fakes.fake_vault import FakeVault, Task, present_block, tagged
 from fakes.sase_data import PROJECTS
 
 S = LedgerState
@@ -304,11 +309,251 @@ def test_draft_drops_a_moved_reserved_request(tmp_path: Path) -> None:
         moved = ledger.request(request.request_id)
         assert moved is not None and moved.state is S.DROPPED
         assert is_moved_reason(moved.reason)
+        assert athena.claims == {} and task.links == []
         bead = next(iter(beads.stores.values()))[0]
         assert bead.status == "closed"
         assert is_moved_reason(bead.close_reason)
     finally:
         ledger.close()
+
+
+class Harness:
+    """athena's intake, draft, and claim stages over a two-machine vault."""
+
+    def __init__(self, path: Path) -> None:
+        self.vault, self.other = _pair()
+        self.beads = FakeBeads()
+        self.ledger = Ledger.connect(path, clock=lambda: NOON, synchronous="OFF")
+        self.intake()  # the baseline
+
+    def _kw(self) -> dict[str, Any]:
+        return {
+            "ledger": self.ledger,
+            "bob": self.vault,
+            "directory": Directory(),
+            "config": _config(),
+        }
+
+    def intake(self) -> Counter[str]:
+        return Counter(run_intake(**self._kw()).as_counts())
+
+    def draft(self) -> Counter[str]:
+        return Counter(run_draft(**self._kw(), beads=self.beads))
+
+    def claim(self) -> Counter[str]:
+        return Counter(run_claim(**self._kw(), beads=self.beads))
+
+    def reserve(self, *titles: str) -> list[Task]:
+        tasks = self.vault.add("bob.md", *(tagged(title) for title in titles))
+        self.intake()
+        assert self.intake()["reserved"] == len(titles)
+        return tasks
+
+    def move_during(
+        self, monkeypatch: pytest.MonkeyPatch, verb: str, task: Task, *, call: int = 1
+    ) -> None:
+        """Move ``task`` just before bob answers the ``call``-th ``verb``."""
+        real = getattr(self.vault, verb)
+        seen = 0
+
+        def moved_first(*args: Any, **kwargs: Any) -> Any:
+            nonlocal seen
+            seen += 1
+            if seen == call:
+                task.machine = "apollo"
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(self.vault, verb, moved_first)
+
+
+@pytest.fixture
+def h(tmp_path: Path) -> Iterator[Harness]:
+    harness = Harness(tmp_path / "athena.sqlite")
+    yield harness
+    harness.ledger.close()
+
+
+def test_a_task_that_moved_before_its_draft_gets_no_bead(h: Harness) -> None:
+    (task,) = h.reserve("Water")
+    task.machine = "apollo"
+    assert h.draft()["dropped"] == 1
+    (request,) = h.ledger.requests()
+    assert request.state is S.DROPPED and request.bead_id is None
+    assert request.reason == "moved to apollo · add #agent to run there"
+    assert h.beads.all() == []
+
+
+def test_a_task_that_moves_while_it_is_drafted_gets_no_bead(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (task,) = h.reserve("Water")
+    h.move_during(monkeypatch, "request_for_task", task, call=2)
+    assert h.draft()["dropped"] == 1
+    (request,) = h.ledger.requests()
+    assert request.state is S.DROPPED and is_moved_reason(request.reason)
+    assert h.beads.all() == []
+
+
+def test_a_claim_bob_refuses_for_a_moved_task_is_dropped_and_the_rest_go_on(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task, stayed = h.reserve("One", "Two")
+    assert h.draft()["drafted"] == 2
+    h.move_during(monkeypatch, "claim", task)
+    counts = h.claim()
+    assert counts["dropped"] == 1 and counts["claimed"] == 1
+    moved, kept = sorted(h.ledger.requests(), key=lambda r: str(r.bead_id))
+    assert moved.state is S.DROPPED and is_moved_reason(moved.reason)
+    assert h.beads.get("bob-cli-1").status == "closed"
+    assert kept.state is S.CLAIMED
+    assert set(h.vault.claims) == {"bob-cli-2"}
+    assert task.links == [] and stayed.links != []
+
+
+def test_a_wrong_machine_claim_on_a_task_that_is_still_ours_is_retried(
+    h: Harness,
+) -> None:
+    h.reserve("Water")
+    h.draft()
+    h.vault.fail_next["claim"] = "wrong_machine"
+    counts = h.claim()
+    assert counts["deferred"] == 1 and counts["dropped"] == 0
+    (request,) = h.ledger.requests()
+    assert request.state is S.DRAFTED
+    assert h.beads.get("bob-cli-1").status == "open"
+    assert h.claim()["claimed"] == 1
+
+
+def test_a_wrong_machine_claim_on_a_vanished_task_is_retried(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h.reserve("Water")
+    h.draft()
+    real = h.vault.claim
+
+    def vanish(**kwargs: Any) -> Any:
+        h.vault.fail_next["claim"] = "wrong_machine"
+        try:
+            return real(**kwargs)
+        finally:
+            h.vault.notes["bob.md"].clear()
+
+    monkeypatch.setattr(h.vault, "claim", vanish)
+    assert h.claim()["deferred"] == 1
+    (request,) = h.ledger.requests()
+    assert request.state is S.DRAFTED
+
+
+def test_a_moved_draft_whose_bead_will_not_close_is_still_dropped(h: Harness) -> None:
+    (task,) = h.reserve("Water")
+    h.draft()
+    task.machine = "apollo"
+    h.beads.fail_ops = True
+    counts = h.claim()
+    assert counts["dropped"] == 1 and counts["deferred"] == 1
+    (request,) = h.ledger.requests()
+    # Unsettled, so the launch gate closes the bead on the next tick.
+    assert request.state is S.DROPPED and request.bead_settled is None
+
+
+def test_an_anchor_bob_refuses_for_a_moved_task_forgets_only_that_line(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task, _stayed = h.vault.add("bob.md", tagged("One"), tagged("Two"))
+    h.intake()
+    h.move_during(monkeypatch, "anchor", task)
+    counts = h.intake()
+    assert (counts["foreign"], counts["forgotten"], counts["reserved"]) == (1, 1, 1)
+    assert task.block_id is None
+    (request,) = h.ledger.requests()
+    assert request.state is S.RESERVED
+
+
+def test_a_refusal_bob_will_not_write_for_a_moved_task_is_skipped(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task, _stayed = h.vault.add(
+        "bob.md",
+        tagged("Blocked", lane="blocked", blocked_reason="date"),
+        tagged("Ready"),
+    )
+    h.intake()
+    h.move_during(monkeypatch, "refuse", task)
+    counts = h.intake()
+    assert (counts["foreign"], counts["rows_written"]) == (1, 0)
+    assert counts["forgotten"] == 1 and counts["reserved"] == 1
+    assert task.row is None
+
+
+def test_a_row_bob_will_not_clear_for_a_moved_task_is_skipped(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task, _stayed = h.vault.add("bob.md", tagged("One"), tagged("Two"))
+    h.intake()
+    # Anchored first, then moved before bob clears any old refusal row.
+    h.move_during(monkeypatch, "refuse", task)
+    counts = h.intake()
+    assert (counts["foreign"], counts["forgotten"], counts["reserved"]) == (1, 1, 1)
+    assert task.block_id is not None
+    (request,) = h.ledger.requests()
+    assert request.anchor != f"bob.md#^{task.block_id}"
+    # Later ticks see a foreign line: no row, no request.
+    counts = h.intake()
+    assert counts["foreign"] == 1 and counts["reserved"] == 0
+
+
+def test_the_fake_vault_checks_the_note_not_the_task_on_an_update(h: Harness) -> None:
+    """The rule in bob-cli's ``ownership.rs``: ``dispatch_host`` owns updates."""
+    (task,) = h.reserve("Water")
+    h.draft()
+    h.claim()
+    (request,) = h.ledger.requests()
+
+    def update(vault: FakeVault, state: str) -> None:
+        vault.dispatch_update(
+            agent="bob-cli-1", request=request.request_id, state=state
+        )
+
+    assert h.vault.claims["bob-cli-1"]["dispatch_host"] == "athena"
+    task.machine = "apollo"
+    update(h.vault, "queued")
+    assert h.vault.note("bob-cli-1")[0] == "queued"
+    with pytest.raises(BobCommandError) as refused:
+        update(h.other, "running")
+    assert refused.value.error_code == "wrong_machine"
+    # An older note names no host, so the default machine owns it.
+    del h.vault.claims["bob-cli-1"]["dispatch_host"]
+    update(h.vault, "held")
+    with pytest.raises(BobCommandError) as refused:
+        update(h.other, "running")
+    assert refused.value.error_code == "wrong_machine"
+    assert h.vault.note("bob-cli-1")[0] == "held"
+
+
+def test_scan_names_the_owner_and_hints_only_at_an_untagged_task() -> None:
+    vault = FakeVault(host="athena", machines=HOSTS)
+    vault.add(
+        "bob.md",
+        tagged("Tagged", machine="apollo"),
+        tagged("Untagged", machine="apollo", mode=None, block_id="untagged"),
+    )
+    (tagged_line,) = vault.requests().requests
+    untagged_line = vault.request_for_task("bob.md#^untagged")
+    messages = [
+        classify(
+            line,
+            projects=Directory().projects(),
+            config=parse_config({}, source="test"),
+            visibility=Directory().visibility,
+        )
+        .refusals[0]
+        .message
+        for line in (tagged_line, untagged_line)
+    ]
+    assert messages == [
+        "belongs to apollo",
+        "belongs to apollo · add #agent to run there",
+    ]
 
 
 def test_scan_refuses_wrong_and_unknown_machines() -> None:
@@ -352,8 +597,10 @@ def test_sase_block_dispatch_and_old_client_payloads() -> None:
             machine="apollo",
         ),
         tagged("Prose", sase_block=present_block("apollo disk is full")),
+        tagged("Recipe", sase_block=present_block("water the ferns on apollo")),
+        tagged("Blank", sase_block=present_block("\n")),
     )
-    dispatch, old, prose = vault.requests().requests
+    dispatch, old, *unrelated = vault.requests().requests
     config = parse_config({}, source="test")
     projects = Directory().projects()
     retired = decide_sase_block(dispatch, projects=projects, config=config)
@@ -362,11 +609,40 @@ def test_sase_block_dispatch_and_old_client_payloads() -> None:
     old_client = decide_sase_block(old, projects=projects, config=config)
     assert old_client.refusals[0].code == "old_client_machine_payload"
     assert "write %sase:apollo" in old_client.refusals[0].message
-    still_runs = decide_sase_block(prose, projects=projects, config=config)
-    assert all(
-        r.code not in {"old_client_machine_payload", "dispatch_directive"}
-        for r in still_runs.refusals
+    for line in unrelated:
+        still_runs = decide_sase_block(line, projects=projects, config=config)
+        assert all(
+            r.code not in {"old_client_machine_payload", "dispatch_directive"}
+            for r in still_runs.refusals
+        )
+
+
+@pytest.mark.parametrize(
+    ("recipe", "machine", "named"),
+    [
+        ("%dispatch:apollo\n#plan do it", None, "apollo"),
+        ("do it %dispatch:Apollo", None, "apollo"),
+        ("%dispatch:athena", "apollo", "athena"),
+        # No configured machine in the directive: the request's own.
+        ("%dispatch:mars", "apollo", "apollo"),
+        ("%dispatch: do it", "apollo", "apollo"),
+        ("%dispatch do it", None, "athena"),
+    ],
+)
+def test_a_retired_dispatch_directive_answers_with_the_machine_it_named(
+    recipe: str, machine: str | None, named: str
+) -> None:
+    vault = FakeVault(host="athena", machines=HOSTS)
+    vault.add(
+        "bob.md", tagged("Old", sase_block=present_block(recipe), machine=machine)
     )
+    (line,) = vault.requests().requests
+    decision = decide_sase_block(
+        line, projects=Directory().projects(), config=parse_config({}, source="test")
+    )
+    assert [(r.code, r.message) for r in decision.refusals] == [
+        ("dispatch_directive", f"%dispatch is retired · write %sase:{named} instead")
+    ]
 
 
 def test_doctor_errors_when_intake_host_is_not_configured(fake_bob: FakeBob) -> None:

@@ -535,14 +535,16 @@ def _dispatch_checks(
         Check(
             "dispatch.routine",
             "ok",
-            f"{ROUTINE_NAME}.{JOB_NAME} ships disabled until rollout enables it",
+            f"{ROUTINE_NAME}.{JOB_NAME} runs only where this host's sase config "
+            "enables it",
         )
     )
     checks.append(
         Check(
             "dispatch.writer",
             "ok",
-            "dispatch writes are pinned to bob's agents.writer host",
+            "bob accepts dispatch writes from the machine that owns the task; "
+            "agents.writer owns tasks that name none",
         )
     )
     return snapshot, checks

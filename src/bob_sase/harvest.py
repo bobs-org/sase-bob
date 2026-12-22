@@ -601,6 +601,11 @@ class Harvest:
                 return None
             self._drop_closed(self._fresh(request))
             return None
+        if not possibly_running:
+            moved = self._moved_before_launch(request, live=False)
+            if moved is not None:
+                self._drop_moved(request, moved)
+                return None
         # Proof wins over proc state, and clears any launch hold in the same pass.
         if res_state == "launched" or proof:
             return self._prove_grant_launch(request, reservation), lookup, bead
@@ -2654,8 +2659,9 @@ class Harvest:
             return
         self._notify(
             "not_writer",
-            "Dispatch is not the bob writer",
-            "This host is not bob's agents.writer while intake is on. Set the pin.",
+            "Bob refuses this host's dispatch writes",
+            "Intake is on, but this host is not in bob's agents.machines, or "
+            "agents.writer (the default machine) is unset.",
         )
 
     def _notify_trip(self) -> None:

@@ -37,7 +37,8 @@ from bob_sase.visibility import MODE_STORES, dispatch_mode
 
 SaseBlockMode = Literal["direct", "plan", "research"]
 #: A recipe that still names the retired ``%dispatch`` directive.
-_DISPATCH_TOKEN: Final = re.compile(r"(?m)(?:^|\s)%dispatch(?:\b|:)")
+#: The retired directive, with the machine it names when it names one.
+_DISPATCH_TOKEN: Final = re.compile(r"(?m)(?:^|\s)%dispatch\b(?::([\w-]+))?")
 #: First remaining character after a machine name that still looks like a recipe.
 _RECIPE_SIGILS: Final = frozenset("#%+{")
 
@@ -507,9 +508,16 @@ def decide_sase_block(
 
 
 def _dispatch_directive_refusal(request: AgentRequest, text: str) -> Refusal | None:
-    if _DISPATCH_TOKEN.search(text) is None:
+    found = _DISPATCH_TOKEN.search(text)
+    if found is None:
         return None
-    target = request.machine.name or request.machine.owner or "machine"
+    configured = {name.casefold(): name for name in request.configured_machines}
+    target = (
+        configured.get((found.group(1) or "").casefold())
+        or request.machine.name
+        or request.machine.owner
+        or "machine"
+    )
     return Refusal(
         "dispatch_directive",
         f"%dispatch is retired · write %sase:{target} instead",

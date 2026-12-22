@@ -100,7 +100,7 @@ project key first, and any resolver or bob refusal falls back to plain strings.
 ## `sase bob claim <locator> [--mode auto|direct|plan|research] [--source cli|skill] [--dry-run] [--if-writer] [-f json]`
 
 Attach an already-running root SASE worker to a Bob task through the same guarded
-dispatch engine used by `#bob(<locator>)` on the writer host — drafting one `bob` bead
+dispatch engine used by `#bob(<locator>)` on a dispatch machine — drafting one `bob` bead
 assigned `in_progress` to the live worker, binding an `origin: dispatch` Agent Note,
 stamping `agent_meta.json["bead_id"]`, and flipping the note to `running` without
 scheduling a second worker or adding to the day's request count.
@@ -121,11 +121,12 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
    names), and enforces `store_unknown`, `private_source`, and `public_store` while
    bypassing `dispatch.enabled`. Same-project running-agent claims still bypass
    intake.
-3. **Writer-pin, task mirroring & atomic attach:** verifies `agents.writer` via
-   `bob agents anchor` before mutating the ledger or bead store (`not_writer` returns
-   `status: "skipped"`, exit 0 with `--if-writer` and exit 2 otherwise), mirrors
-   the complete cleaned task mirror and validated attachments onto the drafted `bob` bead, binds
-   without blind digest-refresh retries (exit 3 on `digest_mismatch`), and replays
+3. **Machine check, task mirroring & atomic attach:** verifies via `bob agents anchor`
+   that this host owns the task before mutating the ledger or bead store (`not_writer`
+   and `wrong_machine` return `status: "skipped"`, exit 0 with `--if-writer` and exit 2
+   otherwise), mirrors the complete cleaned task mirror and validated attachments onto
+   the drafted `bob` bead, binds without blind digest-refresh retries (exit 3 on
+   `digest_mismatch`), and replays
    idempotently (`status: "already_attached"`) from the same live worker. Claim runs as
    the agent. Attachment visibility follows the destination bead store: authorized public
    stores (`bob_sase.allow_public: true`) receive public mirrors and verified
@@ -321,9 +322,9 @@ JSON lists them all.
 
 | Code                    | Message                                                        |
 | ----------------------- | -------------------------------------------------------------- |
-| `wrong_machine`         | `belongs to <owner> · add #agent to run there`                 |
+| `wrong_machine`         | `belongs to <owner>`, plus `· add #agent to run there` when the task has no `#agent` |
 | `unknown_sase_machine`  | `unknown machine <name> · use one of: <configured>`            |
-| `dispatch_directive`    | `%dispatch is retired · write %sase:<machine> instead`         |
+| `dispatch_directive`    | `%dispatch is retired · write %sase:<machine> instead`, naming the machine the directive named |
 | `old_client_machine_payload` | `write %sase:<name> instead of a bare machine name`       |
 | `blocked`               | `derived Blocked (<reason>)`                                   |
 | `retired_agent_tag`     | retired tag; replace with `#agent` plus its recipe              |

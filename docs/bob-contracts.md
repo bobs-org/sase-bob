@@ -85,8 +85,10 @@ and matches each private recipe to its exact v2 `sase_block.text` leaf, the only
 place a strict privacy scan allows its marker.
 
 `anchor`, `refuse`, and `bind` in [claim mode](#claims) are the dispatch writes.
-sase-bob always passes `--origin dispatch`, so bob checks its `agents.writer` pin first
-and refuses with `not_writer` (exit 2) on any other host, or while the pin is unset.
+sase-bob always passes `--origin dispatch`, so bob checks this host first. It refuses
+with `not_writer` (exit 2) when the host is not in `agents.machines` or the default
+machine (`agents.writer`) is unset, and with `wrong_machine` when another machine owns
+the task. With no `agents.machines`, `agents.writer` is the only machine.
 `anchor` and `refuse` live in `bob_client.DISPATCH_CONTRACTS`, apart from `CONTRACTS`,
 so `status` and `doctor` keep judging a bob by the verbs every host needs. A claim is a
 `bind`, so it shares that verb's contract.
@@ -358,8 +360,10 @@ bob agents update --agent <bead> --run <request-id> --state <state> \
 
 - `--state` is `needs_you`, `queued`, `held`, `dropped`, `running`, `review`,
   `review_thin`, `declined`, or `failed`. Only `--origin dispatch` may write the
-  dispatch-reserved states, and it is pinned to `agents.writer` (`not_writer`
-  elsewhere).
+  dispatch-reserved states, and only from the machine that claimed the note. bob checks
+  the note's `dispatch_host`, not the task, so an update still works after the task
+  moves; any other machine gets `wrong_machine`. A note without the field belongs to
+  the default machine.
 - `--reason` is always passed: an empty one clears the reason (at most 60 characters).
 - `--request` orders generations: an update for another request is an older
   generation, answered with `stale_run: true` and no state change.
@@ -377,9 +381,10 @@ bob agents update --agent <bead> --run <request-id> --state <state> \
   flags the `#bob` macro uses. Resolution runs before the update, in the run's
   own project key, and inside the harvest pass's resolver budget.
 
-The launch gate also probes the writer pin with a no-op `bob agents anchor` replay of
-the claimed line, passing the line's current `intent_digest`, `note_revision`, and
-`occurrence`: an anchored line answers `changed: false` and writes nothing.
+The launch gate also checks that bob still accepts this host's writes, with a no-op
+`bob agents anchor` replay of the claimed line, passing the line's current
+`intent_digest`, `note_revision`, and `occurrence`: an anchored line answers
+`changed: false` and writes nothing.
 
 ## Anchor results
 

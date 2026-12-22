@@ -5,7 +5,7 @@ The `#agent` dispatch loop turns one tag on an open Bob task into one request, o
 either a human "Launch <bead>?" gate or approved launch for each host-wide rollout
 period. This page covers
 the parts that hold its state and policy: the config keys, the routine and tick that
-run it, intake, draft and claim, the launch gate, the athena-local ledger, the `bob`
+run it, intake, draft and claim, the launch gate, the machine-local ledger, the `bob`
 task type, and the routing and exposure rules it shares with
 [`sase bob scan --dry-run`](commands.md#sase-bob-scan---dry-run--f-json).
 
@@ -156,7 +156,7 @@ plans, or agents store can accompany private beads while attachments stay privat
 An agent claiming a task in an authorized public store gets the verified public
 attachments immediately, without a separate publish gate. If the SASE machine
 identity is missing, the bridge refuses the import before staging any bytes.
-Run `sase config init` on the writer to configure that identity.
+Run `sase config init` on that machine to configure its identity.
 
 ## `sase_block` dispatch
 
@@ -270,6 +270,16 @@ planning swarm refused while plan mode is disabled.
 
 ## The tick
 
+Every machine listed in bob's `agents.machines` runs its own tick, for the tasks it
+owns. A task's `sase` fence can name that machine (`%sase:apollo`), and `agents.writer`
+is the default for tasks that name none. Each machine has its own ledger, so two ticks
+never share a request. bob refuses a dispatch write in one of two ways:
+
+- `not_writer`: this host is not a configured machine, or the default is unset. No
+  dispatch write can work here.
+- `wrong_machine`: another machine owns the task, or claimed the note. Only that request
+  is affected.
+
 The `bob_dispatch` axe routine runs one **tick** every 60 seconds, through the
 `bob-sase-dispatch-tick` console script (built on the `sase.jobs` SDK). sase-bob's
 plugin defaults declare it with the job **disabled**:
@@ -283,7 +293,7 @@ axe:
       jobs:
         dispatch_tick:
           script: bob-sase-dispatch-tick
-          enabled: false # rollout enables it on athena only
+          enabled: false # each dispatch machine's own sase config enables it
 ```
 
 Each tick:
@@ -321,8 +331,8 @@ A dry run (`dry_run` in the job context) touches nothing: no ledger, no vault, n
 ## Intake
 
 Intake turns a settled tag into a reserved request, or into one inline refusal row. It
-calls only bob verbs, and every vault write is a dispatch write pinned to bob's
-`agents.writer` host.
+calls only bob verbs, and every vault write is a dispatch write that bob accepts only
+from the machine that owns the task.
 
 1. **Observe.** One `bob agents requests` call. Every active `#agent` line and
    retired-tag refusal candidate is recorded by its locator, occurrence, and
@@ -383,9 +393,11 @@ A Done or Cancelled task keeps its row: bob never edits a closed task.
 - Intake holds only from `reserved`, `drafted`, `claimed`, or `gated`, and records the
   hold in the ledger.
 
-**Writer pin.** A `not_writer` refusal from bob stops intake for the tick: the tick's
-outcome is `refused`, and nothing is posted. Harvest owns notifications. Any other bob
-refusal (`stale_note`, `lock_busy`, a closed task) defers that line to the next tick.
+**Machine check.** A `not_writer` refusal from bob stops intake for the tick: the tick's
+outcome is `refused`, and nothing is posted. Harvest owns notifications. A
+`wrong_machine` refusal means the task moved after intake read it: the line is counted
+as `foreign` and forgotten, and intake goes on. Any other bob refusal (`stale_note`,
+`lock_busy`, a closed task) defers that line to the next tick.
 
 ## Draft and claim
 
@@ -512,7 +524,7 @@ bead ID becomes the agent's name.
 ### Claim
 
 Each `drafted` request is claimed through bob's
-[claim mode](bob-contracts.md#claims), pinned to `agents.writer`:
+[claim mode](bob-contracts.md#claims), which only the task's own machine may write:
 
 ```bash
 bob agents bind --task <path#^id> --agent <bead> --run <request-id> \
@@ -528,7 +540,8 @@ bob agents bind --task <path#^id> --agent <bead> --run <request-id> \
   `[[agents/<YYYY>/<bead>|🤖 <bead>]]` in an In Progress lane with one Work Log pickup.
 - A stale digest (exit 3) leaves the request `drafted` for the next tick (`raced`).
 - `request_conflict` holds it as `request conflict`; a closed or vanished task holds
-  it as `task changed`; `not_writer` stops the stage (outcome `refused`); any other bob
+  it as `task changed`; `not_writer` stops the stage (outcome `refused`);
+  `wrong_machine` drops the request when the task has moved, as at draft; any other bob
   refusal defers it to the next tick.
 
 **Re-claim.** When a claimed request's tag reappears on its anchored line, intake hands
@@ -603,11 +616,14 @@ a no-op. Then, for each, it **re-checks at execution**, cheap checks first:
 | it still routes to the persisted destination                                           | `destination changed` |
 | destination exposure still passes                                                     | `public output off`, `store visibility unknown`, `private source`, or `not dispatchable: <code>` |
 | store visibility still matches the reservation                                         | `visibility changed` |
-| this host is bob's `agents.writer` (a no-op `bob agents anchor` replay)                | `not writer`      |
+| bob accepts dispatch writes from this host (a no-op `bob agents anchor` replay)        | `not writer`      |
 | the bead is still open, `bob`, and this generation's (`external_ref`, `request_digest`, `generation`) | `bead changed` |
 
 A request that an older sase-bob held as `daily cap` or `review backlog` before its gate
 or grant resumes on its own, like the other temporary holds.
+
+A task that now belongs to another machine is the exception: its request is dropped, not
+held, as described under [Moved tasks](#moved-tasks).
 
 Any failed check holds the request (`launching -> held`) and nothing launches. A check
 that bob or the bead store could not answer decides nothing: the request stays approved
@@ -806,6 +822,19 @@ notes and clear it on every other state. Missing capabilities, an invalid ID, or
 than one distinct pending ID fail closed: `--gate-id` is omitted, or an empty string
 clears a previous value. Credentials, gateway URLs, and gate options never go on notes.
 
+### Moved tasks
+
+A task can move to another machine after this one claimed it. If its agent has not
+started, harvest or the launch gate **drops** the request with the reason
+`moved to <owner> · add #agent to run there`. It revokes the grant or cancels the gate,
+the agent note reads `dropped`, and the next tick closes the bead. The request is never
+held, because a held bead goes to triage and approving it there would run the work twice.
+
+- If the grant cannot be revoked, nothing changes and the next tick tries again.
+- A launch that may already be running keeps running here. bob still accepts this
+  machine's updates to the note, because it checks the note's `dispatch_host`, not the
+  task.
+
 ### Plan requests
 
 `#plan` recipes stay refused while `bob_sase.modes.plan` is off. Enabling it also
@@ -931,7 +960,7 @@ counts remain visible when the flag is off.
 
 In the rollout gate command, use `/sase_monitor` to watch the drain rather than
 blocking the gate command. Repeatedly inspect `handoff --check` until both drain counts
-are zero, then follow this sequence on the writer:
+are zero, then follow this sequence on the machine whose ledger you are switching:
 
 ```sh
 sase bob dispatch handoff --check

@@ -15,13 +15,14 @@ the ``/bob_claim`` skill, and the upgraded ``#bob(<locator>)`` macro:
    verify the route matches ``LaunchFacts.project_key`` (never display label),
    and enforce ``store_unknown``, ``private_source``, and ``public_store``
    without requiring ``dispatch.enabled``.
-4. **Writer-pin & atomic attach:** under the ledger lock (or read-only on
+4. **Machine check & atomic attach:** under the ledger lock (or read-only on
    ``--dry-run``), reject trips, foreign ``agent_links``, and active
-   generations; verify ``agents.writer`` via ``bob agents anchor`` before any
-   ledger or bead mutation; reserve without counting it for the day, draft and
-   assign the ``bob`` bead ``in_progress``, run ``bob agents bind`` in claim
-   mode without digest-refresh retries, stamp ``agent_meta.json["bead_id"]``
-   for the owning worker, and flip the Agent Note to ``running``.
+   generations; verify via ``bob agents anchor`` that this host owns the task
+   before any ledger or bead mutation; reserve without counting it for the
+   day, draft and assign the ``bob`` bead ``in_progress``, run
+   ``bob agents bind`` in claim mode without digest-refresh retries, stamp
+   ``agent_meta.json["bead_id"]`` for the owning worker, and flip the Agent
+   Note to ``running``.
 
 Nothing here ever puts raw vault task text in ``ClaimResult`` or error text.
 """
@@ -142,7 +143,7 @@ _SAFE_BOB_MESSAGES: Final[Mapping[str, str]] = {
     "ambiguous_task": "task locator matched multiple Bob tasks",
     "multiple_matches": "task locator matched multiple Bob tasks",
     "digest_mismatch": "task changed concurrently while claiming",
-    "not_writer": "this host is not the Bob agents writer",
+    "not_writer": "this host is not a configured Bob dispatch machine",
     "wrong_machine": "this host does not own the task",
     "request_conflict": "task or bead has a conflicting claim",
 }

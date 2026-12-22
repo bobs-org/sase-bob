@@ -22,9 +22,11 @@ every tagged task bob reports through:
    changes, cleared once the cause or the tag is gone); a qualified line is
    reserved, which draws its request ID and counts it for the day.
 
-Every write goes through bob, pinned to bob's ``agents.writer`` host. A
-``not_writer`` refusal stops intake for the tick (:class:`NotWriterError`):
-nothing is posted, because harvest owns notifications.
+Every write goes through bob, which accepts it only from the machine that owns
+the task. A ``not_writer`` refusal (this host is not a configured machine, or
+the default is unset) stops intake for the tick (:class:`NotWriterError`):
+nothing is posted, because harvest owns notifications. A ``wrong_machine``
+refusal (another machine owns the task) forgets that line and goes on.
 
 Intake never puts vault text in the ledger or in its counts.
 """
@@ -209,7 +211,10 @@ _CAPABILITY_REFUSALS: Final = frozenset(
 
 
 class NotWriterError(BobSaseError):
-    """bob refused a dispatch write: this host is not ``agents.writer``."""
+    """bob refused every dispatch write from this host.
+
+    The host is not in ``agents.machines``, or ``agents.writer`` is unset.
+    """
 
     code: Final = "not_writer"
 
@@ -771,7 +776,9 @@ class Intake:
             raise NotWriterError(exc.message, hint=exc.hint) from exc
         if exc.error_code == "wrong_machine":
             self._counts["foreign"] += 1
-            if obs is not None and self.ledger.forget(obs.id, expect=obs.state):
+            # The line may have been anchored since ``obs`` was read.
+            now = None if obs is None else self.ledger.observation(obs.id)
+            if now is not None and self.ledger.forget(now.id, expect=now.state):
                 self._counts["forgotten"] += 1
             return
         # stale_note, lock_busy, a closed or vanished task: try next tick.

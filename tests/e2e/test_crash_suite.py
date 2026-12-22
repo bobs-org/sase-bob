@@ -288,13 +288,16 @@ def test_two_writers_refuse_then_busy(e2e: Suite) -> None:
     e2e.advance(60)
     before = e2e.note_bytes()
     e2e.set_host(OTHER_HOST)
-    refused = e2e.tick()
-    assert refused.outcome == "refused"
-    assert refused.reason == "not_writer"
+    # A task without a machine is the default machine's: apollo skips it.
+    skipped = e2e.tick()
+    assert skipped.outcome == "ok"
+    assert skipped.counts.get("foreign", 0) == 1
     assert e2e.note_bytes() == before
     assert e2e.requests() == ()
+    assert e2e.beads.all() == []
     e2e.set_host(WRITER)
     e2e.tick()
+    e2e.advance(60)
     code = (
         "import json, os, sys\n"
         "from bob_sase.config import parse_config\n"
@@ -314,6 +317,35 @@ def test_two_writers_refuse_then_busy(e2e: Suite) -> None:
     result = e2e.tick()
     assert result.outcome != "busy"
     assert e2e.request().state in {S.CLAIMED, S.GATED, S.DRAFTED, S.RESERVED}
+
+
+def test_a_gated_task_that_moves_is_dropped_and_never_launches(e2e: Suite) -> None:
+    e2e.set_machines(WRITER, OTHER_HOST)
+    _gated(e2e)
+    req = e2e.request()
+    assert req.bead_id and req.gate_request_id
+    assert "dispatch_host: athena" in e2e.agent_note_text(req.bead_id)
+    e2e.move_task(OTHER_HOST)
+    moved = e2e.tick()
+    assert moved.errors == ()
+    assert moved.counts.get("dropped", 0) == 1
+    dropped = e2e.request()
+    assert dropped.state is S.DROPPED
+    assert dropped.reason == "moved to apollo · add #agent to run there"
+    assert e2e.gates.state(req.gate_request_id) == "cancelled"
+    assert "state: dropped" in e2e.agent_note_text(req.bead_id)
+    e2e.scan_outputs()
+    after = e2e.tick()
+    e2e.assert_quiet(after)
+    bead = e2e.beads.bead(PROJECT_KEY, req.bead_id)
+    assert bead is not None and bead.status == "closed"
+    # Two days on, on either machine, nothing is held and nothing launches.
+    e2e.advance(48 * 3600)
+    e2e.assert_quiet(e2e.tick())
+    e2e.set_host(OTHER_HOST)
+    e2e.assert_quiet(e2e.tick())
+    assert e2e.request().state is S.DROPPED
+    assert e2e.launcher.submits == []
 
 
 def test_requests_count_per_new_york_day_without_a_cap(e2e: Suite) -> None:

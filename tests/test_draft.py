@@ -1515,6 +1515,30 @@ def test_reclaim_skips_lines_that_no_longer_read_as_the_request(
     assert h.request().state is S.LAUNCHED
 
 
+@pytest.mark.parametrize("note_refused", [False, True])
+def test_a_restored_line_that_moved_is_dropped_not_reclaimed(
+    h: Harness, note_refused: bool
+) -> None:
+    h.vault.machines = ("athena", "apollo")
+    _, task = _claimed(h)
+    h.tick()  # forget the consumed tag
+    task.mode, task.lane, task.links, task.pickups = "agent", "ready", [], 0
+    h.intake()
+    assert h.intake()["joined"] == 1
+    task.machine = "apollo"  # after intake read it, before the claim stage
+    if note_refused:
+        h.vault.fail_next["update"] = "wrong_machine"
+    counts = h.claim()
+    assert counts["dropped"] == 1 and counts.get("reclaimed", 0) == 0
+    dropped = h.request()
+    reason = "moved to apollo · add #agent to run there"
+    assert dropped.state is S.DROPPED and dropped.reason == reason
+    assert h.beads.get("bob-cli-1").status == "closed"
+    assert task.links == [] and len(calls_of(h.vault, "claim")) == 1
+    expected = ("claimed", "") if note_refused else ("dropped", reason)
+    assert h.vault.note("bob-cli-1") == expected
+
+
 def test_a_busy_vault_during_the_recheck_defers_without_holding(
     h: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -220,7 +220,11 @@ class Gateway:
             timeout=45,
         )
         if command == "pair" and self.storage.exists():
-            (self.credential,) = _read(self.storage).values()
+            # One stored value: {version, gateways: [row, ...], defaultKey}.
+            (stored,) = _read(self.storage).values()
+            (self.credential,) = (
+                row for row in stored["gateways"] if row["url"] == self.url
+            )
         self.scan(proc.stdout)
         self.scan(proc.stderr)
         if proc.returncode:

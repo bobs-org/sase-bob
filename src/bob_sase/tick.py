@@ -1,7 +1,8 @@
 """The dispatch tick: one single-instance pass of the ``#agent`` loop.
 
 The ``bob_dispatch`` axe routine runs :func:`run_tick` about once a minute on
-the one host bob's ``agents.writer`` names (athena). Each tick:
+every machine bob's ``agents.machines`` lists, each for the tasks it owns
+(``agents.writer`` owns the tasks that name no machine). Each tick:
 
 1. takes the dispatch ledger's writer lock; a tick that finds it held exits
    at once with outcome ``busy``, so two ticks never overlap;
@@ -13,9 +14,11 @@ the one host bob's ``agents.writer`` names (athena). Each tick:
    (:mod:`bob_sase.reactions`), then harvest (:mod:`bob_sase.harvest`).
 
 A stage that fails is reported by its name and error class, and the next
-stage still runs. A ``not_writer`` refusal from bob makes the tick's outcome
-``refused`` and posts nothing: harvest owns notifications. The result is
-counts only, never vault text.
+stage still runs. A ``not_writer`` refusal (this host is not a configured
+machine, or the default is unset) makes the tick's outcome ``refused`` and
+posts nothing: harvest owns notifications. A ``wrong_machine`` refusal (another
+machine owns the task) only skips or drops that request. The result is counts
+only, never vault text.
 """
 
 from __future__ import annotations

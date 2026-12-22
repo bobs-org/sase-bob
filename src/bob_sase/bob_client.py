@@ -98,9 +98,10 @@ AGENTS_VERBS: Final[tuple[str, ...]] = tuple(
     contract.args[1] for contract in CONTRACTS.values()
 )
 
-#: The dispatch loop's write contracts, pinned to bob's ``agents.writer`` host.
-#: Kept apart from :data:`CONTRACTS` so ``status`` and ``doctor`` keep judging
-#: a bob by the verbs every host needs; only the athena routine calls these.
+#: The dispatch loop's write contracts, which bob accepts only from the machine
+#: that owns the task. Kept apart from :data:`CONTRACTS` so ``status`` and
+#: ``doctor`` keep judging a bob by the verbs every host needs; only a machine
+#: that runs the dispatch routine calls these.
 DISPATCH_CONTRACTS: Final[Mapping[str, Contract]] = {
     contract.verb: contract
     for contract in (
@@ -469,10 +470,11 @@ class BobClient:
 
         Writes the agent note as ``claimed`` with ``origin: dispatch``, the
         request, and the bead (whose ID is the agent name), and its run is the
-        request ID. It is pinned to bob's ``agents.writer`` host. A retry with
-        the same agent and request returns the prior result with
-        ``changed: false``; another request for the same task and agent exits
-        2 (``request_conflict``). A stale ``expect`` digest exits 3.
+        request ID. bob accepts it only from the machine that owns the task,
+        and stamps the note with that ``dispatch_host``. A retry with the same
+        agent and request returns the prior result with ``changed: false``;
+        another request for the same task and agent exits 2
+        (``request_conflict``). A stale ``expect`` digest exits 3.
         """
         args = ["--task", task, "--agent", bead, "--run", request]
         args += ["--state", CLAIMED_STATE, "--origin", DISPATCH_ORIGIN]
@@ -545,7 +547,7 @@ class BobClient:
         return RelinkResult.from_json(data, version)
 
     # ------------------------------------------------------------------ #
-    # Dispatch writes (``--origin dispatch``; bob checks agents.writer)
+    # Dispatch writes (``--origin dispatch``; bob checks the owning machine)
     # ------------------------------------------------------------------ #
 
     def anchor(
@@ -598,9 +600,9 @@ class BobClient:
         request the note was claimed for (whose ID is also the note's run).
         ``reason=None`` clears the reason. Harvest also supplies host-attested
         run facts when it has them, and the bead return (outcome, summary,
-        verify, evidence) when one was recorded. Pinned to bob's
-        ``agents.writer`` host; an update for another request is an older
-        generation and never regresses the note.
+        verify, evidence) when one was recorded. bob accepts it only from the
+        note's ``dispatch_host``, wherever the task points now; an update for
+        another request is an older generation and never regresses the note.
         """
         args = ["--agent", agent, "--run", request, "--state", state]
         args += ["--reason", reason or "", "--request", request]

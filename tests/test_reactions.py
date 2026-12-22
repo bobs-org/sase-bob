@@ -903,6 +903,37 @@ def test_redo_holds_when_core_admission_is_paused(h: Harness) -> None:
     assert h.react().get("redo_claimed") == 1
 
 
+def test_a_redo_on_a_moved_task_starts_nothing(h: Harness) -> None:
+    h.vault.machines = ("athena", "apollo")
+    prior = _prepare_redo(h)
+    _path, task = h.vault.resolve(prior.anchor)
+    task.machine = "apollo"
+    beads = len(h.beads.all())
+
+    assert h.react() == {"held": 1}
+    assert h.ledger.current_request(prior.anchor).generation == 1
+    assert len(h.beads.all()) == beads and h.launcher.submits == []
+
+    task.machine = None
+    assert h.react()["redo_claimed"] == 1
+
+
+def test_a_reserved_redo_reports_that_its_task_moved(h: Harness) -> None:
+    h.vault.machines = ("athena", "apollo")
+    prior = _prepare_redo(h)
+    h.beads.fail_next = True
+    assert h.react()["redo_reserved"] == 1
+    _path, task = h.vault.resolve(prior.anchor)
+    task.machine = "apollo"
+
+    assert h.react()["held"] == 1
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.generation == 2 and made.state is S.HELD
+    assert made.reason == "moved to apollo · add #agent to run there"
+    assert _beads_for(h, made) == [] and not _claimed_by(h, made)
+    assert h.launcher.submits == []
+
+
 def test_redo_rechecks_route_before_retrying_failed_draft(h: Harness) -> None:
     prior = _prepare_redo(h)
     h.beads.fail_next = True

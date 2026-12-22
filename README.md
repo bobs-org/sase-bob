@@ -115,7 +115,7 @@ bob_sase:
   private bead stores keep attachments private either way.
 - The `#agent` dispatch keys ship inert: intake is off and `allow_public` is off.
   Every routed project dispatches once exposure passes. See
-  [docs/dispatch.md](docs/dispatch.md) for every key, the athena-local dispatch
+  [docs/dispatch.md](docs/dispatch.md) for every key, the machine-local dispatch
   ledger, the "Launch <bead>?" gate that is the only launch authority, and the `bob`
   task type sase-bob registers with sase.
 - Unknown keys and bad values never crash a command: the key falls back to its default

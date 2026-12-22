@@ -18,7 +18,10 @@ dispatch``) with the same identity rules bob-cli documents:
   for the same agent or the same request with another bead refuses with
   ``request_conflict``, and a stale ``expect`` digest exits 3;
 - a dispatch update rewrites a claimed note's state and reason; one for
-  another request is an older generation and changes nothing.
+  another request is an older generation and changes nothing;
+- with ``machines`` set, a task write refuses with ``wrong_machine`` unless the
+  task's own machine is this host, while a dispatch update checks the claiming
+  note's ``dispatch_host`` instead, so a claimed note outlives a moved task.
 
 Every call is appended to :attr:`FakeVault.calls`, so tests can count vault
 writes exactly.
@@ -754,6 +757,7 @@ class FakeVault:
                 "mode": mode,
                 "size": size,
                 "visibility": visibility,
+                "dispatch_host": self.host,
             }
         else:
             if size is not None:
@@ -836,16 +840,9 @@ class FakeVault:
         self._writer("update")
         self._injected("update")
         note = self.claims.get(agent)
-        locator = note.get("task") if note else None
-        if isinstance(locator, str):
-            try:
-                _path, found = self.resolve(locator)
-            except BobCommandError:
-                found = None
-            if found is not None:
-                self._writer("update", found)
         if note is None:
             raise self._error("update", "agent_note_missing", "no agent note")
+        self._note_writer("update", note)
         before = (note.get("state", "claimed"), note.get("reason", ""))
         older = note["request"] != request
         recorded = {key: value for key, value in returning.items() if value is not None}
@@ -959,6 +956,20 @@ class FakeVault:
             )
         if task is not None and self.machines and not self._ownership(task).owned:
             raise self._error(verb, "wrong_machine", "this host does not own the task")
+
+    def _note_writer(self, verb: str, note: Mapping[str, Any]) -> None:
+        """Match bob-cli ``MachineRouting.require_note_owner``.
+
+        The claiming note's ``dispatch_host`` owns its updates, wherever the
+        task points now. A note without it, or naming a host that is no longer
+        configured, belongs to the default machine.
+        """
+        if not self.machines:
+            return
+        host = note.get("dispatch_host")
+        owner = host if host in self.machines else self.default_machine
+        if owner != self.host:
+            raise self._error(verb, "wrong_machine", "this host does not own the note")
 
     def _injected(self, verb: str) -> None:
         code = self.fail_next.pop(verb, None)

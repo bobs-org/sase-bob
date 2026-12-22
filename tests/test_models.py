@@ -534,6 +534,22 @@ def test_an_empty_fence_that_names_no_machine_fails_closed() -> None:
         AgentRequest.from_json(data, schema_version=2)
 
 
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("source", "guess", r"machine\.source: expected one of .* got 'guess'"),
+        ("known", "yes", r"machine\.known: expected true or false, got 'yes'"),
+        ("owned", None, r"machine\.owned: expected true or false, got None"),
+    ],
+)
+def test_a_malformed_machine_never_falls_back_to_owned(
+    key: str, value: object, message: str
+) -> None:
+    data = {**_request(), "machine": {**_machine("block"), key: value}}
+    with pytest.raises(BobContractError, match=message):
+        AgentRequest.from_json(data, schema_version=3)
+
+
 def test_a_v2_request_requires_its_sase_block() -> None:
     data = _request()
     del data["sase_block"]

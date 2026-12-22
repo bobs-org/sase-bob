@@ -1,4 +1,4 @@
-"""The dispatch ledger: athena-local, durable state for the ``#agent`` loop.
+"""The dispatch ledger: machine-local, durable state for the ``#agent`` loop.
 
 One sqlite database, ``state_dir()/dispatch.sqlite`` (WAL mode), holds every
 fact the bridge must not forget across ticks, crashes, and restarts:

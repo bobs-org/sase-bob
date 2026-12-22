@@ -14,7 +14,7 @@ from bob_sase import __version__
 from bob_sase.cli import main
 from bob_sase.commands import _print_dispatch_status
 from bob_sase.harvest import DispatchStatus
-from fakes.fake_bob import FakeBob, v3_envelope
+from fakes.fake_bob import FakeBob, fixture_json, v3_envelope
 
 pytestmark = pytest.mark.usefixtures("use_config")
 
@@ -87,6 +87,24 @@ def test_status_with_a_modern_bob(
         ["agents", "list", "-f", "json"],
         ["agents", "requests", "-f", "json"],
     ]
+
+
+def test_status_counts_the_tasks_other_machines_own(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern()
+    envelope = v3_envelope(fixture_json("agents_requests_migrated.json"))
+    envelope["requests"][0]["machine"] = {
+        "name": "apollo",
+        "source": "block",
+        "known": True,
+        "owner": "apollo",
+        "owned": False,
+    }
+    fake_bob.respond(["agents", "requests"], json_data=envelope)
+    code, out = _run(capsys, "status")
+    assert code == 0
+    assert "tagged 4 · 3 eligible · 1 waiting on other machines" in out
 
 
 def test_no_command_means_status(

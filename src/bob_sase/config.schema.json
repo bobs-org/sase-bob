@@ -71,7 +71,7 @@
         },
         "dispatch": {
           "type": "object",
-          "description": "Athena-local #agent dispatch intake and safety limits.",
+          "description": "This machine's #agent dispatch intake and safety limits.",
           "additionalProperties": false,
           "properties": {
             "enabled": {

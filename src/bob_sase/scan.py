@@ -288,12 +288,9 @@ def task_refusals(
     ownership = owner_of(request)
     if not ownership.owned:
         name = ownership.owner or ownership.name or "another machine"
-        refusals.append(
-            Refusal(
-                "wrong_machine",
-                f"belongs to {name} · add #agent to run there",
-            )
-        )
+        # A tagged task already runs there; only an untagged one needs the hint.
+        hint = "" if request.mode is not None else " · add #agent to run there"
+        refusals.append(Refusal("wrong_machine", f"belongs to {name}{hint}"))
     elif (
         not ownership.known
         and request.configured_machines

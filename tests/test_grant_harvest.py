@@ -2378,3 +2378,191 @@ def test_run_tick_in_approved_mode_grants_instead_of_gating() -> None:
     assert launcher.submits == []
     assert beads.all()
     assert vault.note(beads.all()[0].id) == ("queued", "")
+
+
+# --------------------------------------------------------------------------- #
+# A task that moves to another machine before its agent starts
+# --------------------------------------------------------------------------- #
+
+MOVED = "moved to apollo · add #agent to run there"
+
+
+def _move(h: Harness, index: int = 0) -> None:
+    h.vault.task("bob.md", index).machine = "apollo"
+
+
+def _claim_here(h: Harness, *titles: str) -> list[Request]:
+    h.vault.machines = ("athena", "apollo")
+    return h.claim(*titles)
+
+
+def _granted_here(h: Harness, *titles: str) -> Request:
+    _claim_here(h, *titles)
+    h.approve()
+    h.gates_stage()
+    request = h.request()
+    assert request.state is S.CLAIMED and request.grant_state == "granted"
+    return request
+
+
+def _assert_dropped_for_the_move(h: Harness, bead_id: str = "bob-cli-1") -> None:
+    """Dropped now, never held or launched, and its bead closed next tick."""
+    dropped = h.request(bead_id)
+    assert dropped.state is S.DROPPED and dropped.reason == MOVED
+    assert dropped.held_since is None
+    assert h.vault.note(bead_id) == ("dropped", MOVED)
+    h.gates_stage()
+    assert h.beads.get(bead_id).status == "closed"
+    assert h.beads.get(bead_id).close_reason == MOVED
+    assert h.request(bead_id).bead_settled == "closed"
+    assert not any(
+        call[:2] == ("update", bead_id) and call[3] == "held" for call in h.vault.calls
+    )
+    # Two days on, nothing is left for triage to approve a second time.
+    h.gates_stage(advance=48 * 3600)
+    h.harvest()
+    assert h.request(bead_id).state is S.DROPPED
+    assert h.beads.get(bead_id).status == "closed"
+    assert h.launcher.submits == []
+
+
+@pytest.mark.parametrize("first", ["harvest", "gates"])
+def test_a_granted_task_that_moves_is_dropped_never_held(
+    h: Harness, first: str
+) -> None:
+    request = _granted_here(h, "Water")
+    _move(h)
+    if first == "gates":
+        h.gates_stage()
+        assert h.request().state is S.CLAIMED
+    counts = h.harvest()
+    assert counts["dropped"] == 1
+    assert h.request().grant_state == "revoked"
+    assert h.admission.grants[(BOB_CLI, request.request_id)]["state"] == "revoked"
+    _assert_dropped_for_the_move(h)
+
+
+def test_a_failed_revoke_leaves_the_moved_request_for_the_next_tick(
+    h: Harness,
+) -> None:
+    before = _granted_here(h, "Water")
+    _move(h)
+    h.admission.fail_next["revoke"] = True
+    counts = h.harvest()
+    assert counts["deferred"] == 1 and counts.get("dropped", 0) == 0
+    after = h.request()
+    assert (after.state, after.reason, after.grant_state, after.note_state) == (
+        before.state,
+        before.reason,
+        before.grant_state,
+        before.note_state,
+    )
+    assert h.vault.note("bob-cli-1") == ("queued", "")
+    assert h.beads.get("bob-cli-1").status == "open"
+    assert h.harvest()["dropped"] == 1
+    _assert_dropped_for_the_move(h)
+
+
+def test_a_running_grant_keeps_running_here_when_its_task_moves(
+    h: Harness, tmp_path: Path
+) -> None:
+    request = _granted_here(h, "Water")
+    _move(h)
+    arts = _meta(tmp_path / "run")
+    h.agents.seed(request.bead_id or "", is_live=True, artifacts_dir=arts)
+    assert h.harvest().get("dropped", 0) == 0
+    # The claiming note stays this machine's to update, wherever the task is.
+    assert h.request().state is S.LAUNCHED
+    assert h.vault.note("bob-cli-1") == ("running", "")
+    h.gates_stage()
+    h.harvest()
+    assert h.request().state is S.LAUNCHED
+    assert h.beads.get("bob-cli-1").status == "open"
+    assert not any(call[0] == "revoke" for call in h.admission.calls)
+
+
+def test_a_submitted_grant_is_not_dropped_when_its_task_moves(h: Harness) -> None:
+    request = _granted_here(h, "Water")
+    h.admission.seed_reservation(
+        project=BOB_CLI,
+        request_id=request.request_id,
+        bead_id=request.bead_id or "",
+        state="submitted",
+        proc_id="proc-1",
+        reserved_at=_unix(h),
+    )
+    h.admission.seed_proc_status("proc-1", "active")
+    _move(h)
+    assert h.harvest().get("dropped", 0) == 0
+    assert h.request().state is S.CLAIMED
+    assert h.vault.note("bob-cli-1") == ("queued", "")
+    assert not any(call[0] == "revoke" for call in h.admission.calls)
+
+
+def test_a_gated_task_that_moves_cancels_its_gate(h: Harness) -> None:
+    _claim_here(h, "Water")
+    h.gates_stage()
+    assert h.request().state is S.GATED and h.gates.pending() == [GATE]
+    _move(h)
+    assert h.harvest()["dropped"] == 1
+    assert h.gates.state(GATE) == "cancelled"
+    _assert_dropped_for_the_move(h)
+
+
+def test_a_moved_gate_that_will_not_cancel_is_retried(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _claim_here(h, "Water")
+    h.gates_stage()
+    _move(h)
+
+    def refuse(request_id: str, *, reason: str) -> bool:
+        raise SaseApiError("gate_cancel", RuntimeError("injected"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(h.gates, "cancel", refuse)
+        counts = h.harvest()
+    assert counts["dropped"] == 1 and counts["deferred"] == 1
+    assert h.gates.state(GATE) == "pending"
+    _assert_dropped_for_the_move(h)
+    assert h.gates.state(GATE) == "cancelled"
+
+
+@pytest.mark.parametrize("still_paused", [True, False])
+def test_a_paused_task_that_moves_is_dropped(h: Harness, still_paused: bool) -> None:
+    _claim_here(h, "Water")
+    h.approve()
+    h.block["dispatch"]["enabled"] = False
+    assert h.gates_stage()["held"] == 1
+    assert h.request().reason == PAUSED
+    h.block["dispatch"]["enabled"] = not still_paused
+    _move(h)
+    h.gates_stage()
+    assert h.harvest()["dropped"] == 1
+    dropped = h.request()
+    assert dropped.state is S.DROPPED and dropped.reason == MOVED
+    assert h.vault.note("bob-cli-1") == ("dropped", MOVED)
+    h.gates_stage()
+    assert h.beads.get("bob-cli-1").status == "closed"
+    assert h.admission.grants == {}
+    assert h.launcher.submits == []
+
+
+def test_a_note_another_machine_claimed_is_skipped_and_the_tick_goes_on(
+    h: Harness,
+) -> None:
+    _granted_here(h, "One", "Two")
+    _move(h, 0)
+    _move(h, 1)
+    h.vault.claims["bob-cli-1"]["dispatch_host"] = "apollo"
+    counts = h.harvest()
+    assert counts["dropped"] == 2 and counts["deferred"] == 1
+    assert h.request("bob-cli-1").state is S.DROPPED
+    assert h.vault.note("bob-cli-1") == ("queued", "")
+    assert h.vault.note("bob-cli-2") == ("dropped", MOVED)
+    # The gate stage tries the same note again, and skips it the same way.
+    assert h.gates_stage()["deferred"] == 1
+    assert h.vault.note("bob-cli-1") == ("queued", "")
+    assert h.beads.get("bob-cli-1").status == "closed"
+    assert h.beads.get("bob-cli-2").status == "closed"
+    assert h.launcher.submits == []
