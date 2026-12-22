@@ -392,14 +392,32 @@ decision dispatch would: a block that refuses (an invalid block, a bad `+project
 override, or an unmet plan or research prerequisite such as a planning swarm with
 plan mode disabled) shows that refusal and is never marked allowed, and an allowed
 block's visibility uses its derived output stores. A task without a block keeps the
-per-mode preview. Project
-labels use display names; project keys are omitted. A failure returns a generic
+per-mode preview.
+
+`model` (`source`, `value`) says what picks the worker's model, following
+[the dispatch rule](dispatch.md#which-model-runs). It is absent when the task refused
+before a mode was derived.
+
+| `source`  | When                               | `value`          | Text line                 |
+| --------- | ---------------------------------- | ---------------- | ------------------------- |
+| `swarm`   | a research dispatch                | `null`           | `models set by the swarm` |
+| `recipe`  | the block sets a model             | `null`           | `recipe controls model`   |
+| `default` | `dispatch.default_model` is set    | that value       | `default model @xlarge`   |
+| `size`    | `dispatch.default_model` is empty  | `@<size>`        | `model @medium (by size)` |
+
+Preview is static, so it cannot see a model set inside a macro's body. A block with
+`#m_opus` launches on Opus even though preview shows `default` or `size`.
+
+Project labels use display names; project keys are omitted. A failure returns a generic
 `preview_unavailable` error so subprocess diagnostics cannot echo task text.
 
 `sase bob doctor` errors while bob still answers `agents requests` schema 1 (it
 cannot report blocks) and reports whether the installed sase provides
 `sase.macro.sase_block.analyze_sase_block`, since block tasks hold as
-`sase_block_analyzer_unavailable` without it.
+`sase_block_analyzer_unavailable` without it. When `dispatch.default_model` is set,
+doctor's `dispatch.default_model` check asks the installed sase whether it knows that
+model: an unknown one is an error with sase's own message, and a sase that cannot
+answer is a warning.
 
 ## `sase bob area-check <area> [<area> ...] [-f text|json]`
 

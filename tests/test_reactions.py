@@ -838,6 +838,23 @@ def test_redo_mints_n_plus_one_with_feedback_and_link(h: Harness) -> None:
     assert h.ledger.request(request.request_id).state is S.REVIEW
 
 
+def test_a_redo_uses_the_current_default_model(h: Harness) -> None:
+    h.block["dispatch"]["default_model"] = "@large"
+    prior = _prepare_redo(h, "change-model")
+    h.block["dispatch"]["default_model"] = "@xlarge"
+    h.beads.crash_after_create = True
+    h.react()  # generation 2's bead is stored, but the ledger never hears
+
+    # Recovery adopts that bead as it is, whatever the default says by then.
+    h.block["dispatch"]["default_model"] = "@small"
+    assert h.react()["redo_claimed"] == 1
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.generation == 2
+    (bead,) = _beads_for(h, made)
+    assert made.bead_id == bead.id and bead.model == "@xlarge"
+    assert h.beads.get(prior.bead_id).model == "@large"
+
+
 def _prepare_redo(h: Harness, change_id: str = "change-safety") -> Request:
     request = h.claim_one("Pictures copy into img/")
     request = h.to_review(request)

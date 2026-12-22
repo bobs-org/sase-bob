@@ -68,6 +68,8 @@ class ResolvedSaseBlock:
     has_command_substitution: bool
     explicit_project: SaseProject | None
     explicit_project_raw: str | None
+    #: The recipe sets a model itself (a directive, or a macro sase knows does).
+    sets_model: bool = False
 
 
 @dataclass(frozen=True)
@@ -486,6 +488,7 @@ def decide_sase_block(
         has_command_substitution=bool(analysis.has_command_substitution),
         explicit_project=explicit_project,
         explicit_project_raw=explicit_raw,
+        sets_model=analysis.sets_model,
     )
     dispatch_resolved = bool(dispatch_macros) and all(
         macro.resolved_name is not None for macro in dispatch_macros

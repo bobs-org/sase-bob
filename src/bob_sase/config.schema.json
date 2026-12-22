@@ -120,6 +120,12 @@
               "description": "Failed launches allowed before a request returns to ordinary triage.",
               "minimum": 1,
               "default": 2
+            },
+            "default_model": {
+              "type": "string",
+              "description": "Model for task workers whose sase block sets none: one quoted \"@alias\" or [provider/]model. Empty lets the bead size pick.",
+              "pattern": "^\\s*[^\\s|]*\\s*$",
+              "default": ""
             }
           }
         },

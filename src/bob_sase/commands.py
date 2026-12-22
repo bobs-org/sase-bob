@@ -23,7 +23,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
-from typing import Any, Final, TextIO
+from typing import TYPE_CHECKING, Any, Final, TextIO
 from unittest.mock import patch
 
 from bob_sase.bob_client import BobClient
@@ -59,6 +59,9 @@ from bob_sase.visibility import (
     VisibilityResolver,
     dispatch_mode,
 )
+
+if TYPE_CHECKING:
+    from bob_sase.sase_block import ResolvedSaseBlock
 
 COMMANDS_SCHEMA_VERSION: Final = 1
 TITLE_WIDTH: Final = 44
@@ -739,7 +742,7 @@ def _preview_request(
             "output_stores": [],
             "requires_cmdsub_gate": False,
         }
-    return {
+    report: dict[str, Any] = {
         "schema_version": COMMANDS_SCHEMA_VERSION,
         "command": "preview",
         "ok": True,
@@ -755,6 +758,35 @@ def _preview_request(
         "machine": request.machine.to_json(),
         "modes": mode_rows,
     }
+    if resolved is not None:
+        report["model"] = _preview_model(resolved, config)
+    return report
+
+
+def _preview_model(facts: ResolvedSaseBlock, config: BobSaseConfig) -> dict[str, Any]:
+    """What picks the worker's model, in the order the launch applies it.
+
+    Static: a model set inside a macro's body wins at launch but is not seen here.
+    """
+    if facts.mode == "research":
+        return {"source": "swarm", "value": None}
+    if facts.sets_model:
+        return {"source": "recipe", "value": None}
+    if config.dispatch.default_model:
+        return {"source": "default", "value": config.dispatch.default_model}
+    return {"source": "size", "value": f"@{facts.size}"}
+
+
+def _preview_model_line(model: Mapping[str, Any]) -> str:
+    match model["source"]:
+        case "swarm":
+            return "models set by the swarm"
+        case "recipe":
+            return "recipe controls model"
+        case "default":
+            return f"default model {model['value']}"
+        case _:
+            return f"model {model['value']} (by size)"
 
 
 def _print_preview(report: Mapping[str, Any], out: TextIO) -> None:
@@ -790,6 +822,9 @@ def _print_preview(report: Mapping[str, Any], out: TextIO) -> None:
             if refusal:
                 line += f" · {refusal['message']}"
         out.write(line + "\n")
+    model = report.get("model")
+    if isinstance(model, Mapping):
+        out.write(f"  {_preview_model_line(model)}\n")
     for mode in _PREVIEW_MODES:
         item = report["modes"][mode]
         status = "✓ allowed" if item["allowed"] else "✗ refused"

@@ -31,6 +31,7 @@ bob_sase:
     settle_seconds: 60
     held_revoke_hours: 24
     max_failed_launches: 2
+    default_model: "" # model for tasks whose sase block sets none, e.g. "@xlarge"
   enforcement:
     enabled: false # return contract and honest Review; harvest ignores in-flight gens
   modes:
@@ -50,6 +51,7 @@ bob_sase:
 | `dispatch.settle_seconds`      | whole number ≥ 0    | a tag settles after two sightings at least this far apart                  |
 | `dispatch.held_revoke_hours`   | whole number ≥ 1    | a request held this long is handed to ordinary triage                      |
 | `dispatch.max_failed_launches` | whole number ≥ 1    | failed launches before a request is handed to ordinary triage              |
+| `dispatch.default_model`       | one model, or `""`  | the [worker's model](#which-model-runs) when the `sase` block sets none; quote an `"@alias"` |
 | `enforcement.enabled`          | `true` / `false`    | the return contract; off keeps epic 2's spec, prompt, and harvest mapping  |
 | `modes.plan`                   | `true` / `false`    | allow `#plan` recipes; requires enforcement and delegated-parent-close support |
 | `modes.research`               | `true` / `false`    | allow `#research_swarm` recipes; requires enforcement and research APIs       |
@@ -65,6 +67,36 @@ output stays off even when `allow_public` is true. The retired limits
 `dispatch.daily_cap` and `dispatch.unreviewed_hold` are accepted, ignored, and warned
 about the same way. `sase bob status` shows the intake switch, `allow_public`, and the
 private-source count on its `dispatch` row.
+
+### Which model runs
+
+The first of these that applies picks a dispatched worker's model:
+
+1. **The task's `sase` block**, when it holds a `%m:<model>` directive or a
+   model-setting macro. SASE refuses a block that sets a model twice.
+2. **`dispatch.default_model`**, one `@alias` or `[provider/]model`. YAML needs the
+   quotes around an alias: `default_model: "@xlarge"`.
+3. **The bead size**, when that key is empty: `@large` when the block plans, else
+   `@medium`.
+
+Size still decides whether the worker plans first, whichever model runs.
+
+The default is stored on the bead when it is drafted, by first drafts and redos alike.
+Changing the key affects later drafts only: a bead already drafted keeps its stored
+model, even when a crash makes a later tick adopt it. The default stays on the bead when
+the block sets its own model, and SASE still launches the block's.
+
+- **An alias-only directive counts as rule 1.** `%m(medium=sonnet)` names no model but
+  still turns off rules 2 and 3. SASE then runs its own `llm_provider.default_model`
+  with that override in effect.
+- **Research swarms ignore the key.** Their macro picks a model for each role, so a
+  research bead stores none.
+- **`sase bob claim` ignores it too.** The claiming agent is already running.
+- **An approved plan's own agents ignore it.** They launch from the plan's `size` or
+  `model`, not from the Bob task.
+
+[`sase bob preview`](commands.md) shows which rule applies to a task, and
+`sase bob doctor` checks that SASE knows the configured model.
 
 ### What paces agents
 
@@ -167,7 +199,8 @@ sase-bob reads it fail-closed and never stores its text in the ledger.
 dispatch (a planning swarm keeps research delivery), `plan` when a non-swarm
 block requests planning, else `direct`. `size` is `large` whenever the block
 requests planning (`#plan` or `#research_swarm(plan=true)`) and `medium`
-otherwise. `output_stores` always
+otherwise. It picks the model only when [nothing else does](#which-model-runs).
+`output_stores` always
 contains `beads` and `agents`, plus `research` for research dispatches, `plans`
 when planning, and `primary` unless purely research. Exposure is checked against those
 derived stores (`VisibilityResolver.for_stores`): `unknown` if any store is
@@ -180,10 +213,10 @@ log, or notification.
 `requires_cmdsub_gate` flag, `bead_size`, and `research_linker`. The request
 fingerprint mixes in the digest and gate flag, so a block change is a new
 request. Drafted `bob` beads persist the exact `sase_block` text plus
-`sase_block_digest` (paired and digest-verified), the derived size, and the
-linker flag; creation reason reads `Bob #agent request (sase block)`. Schema v12
-also records `gate_only` for an approved grant recovered through an individual
-Launch/Drop gate.
+`sase_block_digest` (paired and digest-verified), the derived size, the
+[default model](#which-model-runs), and the linker flag; creation reason reads
+`Bob #agent request (sase block)`. Schema v12 also records `gate_only` for an
+approved grant recovered through an individual Launch/Drop gate.
 
 **Exact digest admission.** Every draft re-check, claim, gate launch, and
 approved-grant admission re-reads the live vault line and the bead and requires
@@ -224,7 +257,9 @@ Real-binary coverage lives in `tests/e2e/test_real_sase_blocks.py` (mode
 whose beads carry Bob's exact payload (structural dedent, framing newline
 removed, meaningful whitespace kept) with size and linker facts that survive
 binding and launch, scan and preview agreement, and a real dry-run
-`compile_sase_block_task_prompt` for every case; a private-to-public override
+`compile_sase_block_task_prompt` for every case; a `@small` default model that a
+planning block and a plain `#agent` task launch on and an explicit `%m:@xlarge`
+beats; a private-to-public override
 whose private marker lives only in the recipe, scanned strictly across the
 public project's stores and the shared ledger, gates, logs, and notifications
 with the exact v2 Bob `sase_block.text` leaf as the only allowance and zero
@@ -386,7 +421,8 @@ sase-bob's one adapter for sase's Python surface (`bob_sase.sase_api`):
    re-reads the task and destination before upload and again before creating the bead.
    Sase's own task-type validator checks the fields, then one `task` bead is created
    `open` (never `ready`, which would race TaskTriage), with mode-specific size
-   (`large` for plan, `medium` otherwise), task type `bob`, the
+   (`large` for plan, `medium` otherwise), the
+   [default model](#which-model-runs) if one is set, task type `bob`, the
    [fields](#the-bob-task-type), `external_ref: bob:req:<digest12>`, creation reason
    `Bob #agent request`, and the snapshot title as its title. The initial note contains
    attachment references; the manifest records safe names, digests, sizes, media

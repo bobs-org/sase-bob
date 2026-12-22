@@ -12,7 +12,8 @@ its persisted destination project, through :mod:`bob_sase.sase_api`:
   request owns, is adopted. Anything else holds the request as
   ``ID collision`` and creates nothing.
 - Otherwise the bead is created ``open`` (never ``ready``: that would race
-  TaskTriage), size ``medium``, with the ``bob`` fields and a description the
+  TaskTriage), size ``medium``, with ``bob_sase.dispatch.default_model`` as its
+  model (a research swarm stores none), the ``bob`` fields, and a description the
   worker reads through ``sase bead read``: the vault rules and the ``bob-return``
   contract. The ordered task mirror, with stable attachment labels, goes into the
   ``bob_task`` field, and a redo's feedback into ``requested_changes``. An installed
@@ -763,11 +764,12 @@ def bead_draft(
     research_linker: bool = False,
     derives_from: str | None = None,
     projection: TaskProjection | None = None,
+    default_model: str = "",
 ) -> BeadDraft:
     """The ``bob`` bead one request drafts, from its line's current snapshot.
 
     Pass ``projection`` from :func:`prepare_bead_projection` to carry notes
-    and image labels.
+    and image labels, and ``default_model`` when the bead leads to a launch.
     """
     return _bead_draft(
         request,
@@ -777,6 +779,7 @@ def bead_draft(
         research_linker=research_linker,
         derives_from=derives_from,
         projection=projection,
+        default_model=default_model,
     )
 
 
@@ -822,6 +825,7 @@ def bead_redo_draft(
     enforced: bool = False,
     research_linker: bool = False,
     projection: TaskProjection | None = None,
+    default_model: str = "",
 ) -> BeadDraft:
     """The ``bob`` bead for generation N+1 of a redo, with lineage."""
     return _bead_draft(
@@ -832,6 +836,7 @@ def bead_redo_draft(
         research_linker=research_linker,
         derives_from=prior_bead_id,
         projection=projection,
+        default_model=default_model,
     )
 
 
@@ -844,6 +849,7 @@ def _bead_draft(
     research_linker: bool,
     derives_from: str | None,
     projection: TaskProjection | None,
+    default_model: str,
 ) -> BeadDraft:
     """One generation's draft; a redo is the one that carries ``feedback``."""
     from bob_sase.sase_api import task_type_sections_available
@@ -904,6 +910,8 @@ def _bead_draft(
             requested_changes=requested_changes,
         ),
         size=request.effective_size,
+        # A declared swarm picks a model for each role.
+        model="" if mode == "research" else default_model,
         creation_reason=(
             "Bob #agent request (sase block)"
             if request.sase_block_digest is not None
@@ -1091,6 +1099,7 @@ class Drafter:
             enforced=enforced,
             research_linker=self.config.research.linker,
             projection=projection,
+            default_model=self.config.dispatch.default_model,
         )
         draft = replace(
             base,

@@ -34,6 +34,11 @@ bob_sase:
     held_revoke_hours: 24
     # Failed launches before a request is handed to ordinary triage.
     max_failed_launches: 2
+    # Model for a task whose `sase` block sets none. Quote an alias
+    # ("@xlarge"): a bare @ is invalid YAML. A `%m:<model>` directive or a
+    # model-setting macro in the block wins. "" lets the bead size pick
+    # (`@large` when it plans, else `@medium`).
+    default_model: ""
   # The return contract and honest Review. Off matches epic 2 byte for
   # byte: the `bob` spec has no close.require_evidence, workers still write
   # a fenced bob-return block, and harvest maps Review from done.json.

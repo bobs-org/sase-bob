@@ -188,6 +188,31 @@ def test_a_draft_creates_one_open_bob_bead_then_dedupes(store: Path) -> None:
 
 
 @pytest.mark.contract
+def test_a_draft_stores_its_model_and_a_retry_keeps_the_first_one(
+    store: Path,
+) -> None:
+    created = draft_in_store(store, REF, _draft(model="@large")).created
+    assert created is not None and created.model == "@large"
+    retry = draft_in_store(store, REF, _draft(model="@xlarge"))
+    assert retry.created is None
+    assert [(m.id, m.model) for m in retry.matches] == [(created.id, "@large")]
+
+    from sase.bead.store_locator import open_bead_project_for_beads_dir
+
+    with open_bead_project_for_beads_dir(_beads_dir(store)) as project:
+        (issue,) = project.list_issues()
+    assert (issue.id, issue.model) == (created.id, "@large")
+
+
+@pytest.mark.contract
+def test_a_draft_without_a_model_stores_none(store: Path) -> None:
+    created = draft_in_store(store, REF, _draft()).created
+    assert created is not None
+    found = bead_in_store(store, created.id)
+    assert found is not None and found.model == ""
+
+
+@pytest.mark.contract
 def test_a_draft_with_attachments_creates_one_note_with_manifest(
     store: Path,
 ) -> None:

@@ -44,6 +44,7 @@ from bob_sase.models import (
 )
 from bob_sase.prompt import return_instructions
 from bob_sase.returns import FENCE_INFO
+from bob_sase.sase_api import FakeSaseBlockAnalyzer, SaseBlockAnalysisFacts
 from bob_sase.sase_client import SaseProject
 from bob_sase.store import MemoryUploader
 from bob_sase.visibility import StoreVisibility
@@ -650,6 +651,67 @@ def test_sase_block_draft_carries_exact_text_size_and_linker(h: Harness) -> None
     assert draft.size == redo.size == "large"
     assert draft.creation_reason == "Bob #agent request (sase block)"
     assert redo.creation_reason == draft.creation_reason
+
+
+@pytest.mark.parametrize(
+    ("mode", "model"), [("direct", "@xlarge"), ("plan", "@xlarge"), ("research", "")]
+)
+def test_a_draft_stores_the_default_model_except_for_a_swarm(
+    h: Harness, mode: str, model: str
+) -> None:
+    request = replace(h.reserve(tagged("Water the plants")), mode=mode)
+    line = h.vault.request_for_task(request.anchor)
+    first = bead_draft(request, line, default_model="@xlarge")
+    redo = bead_redo_draft(request, line, "prior", "again", default_model="@xlarge")
+    assert first.model == redo.model == model
+    assert bead_draft(request, line).model == ""
+
+
+def test_dispatch_drafts_with_the_configured_default_model(h: Harness) -> None:
+    h.reserve(tagged("Water the plants"))
+    h.draft()
+    h.block["dispatch"]["default_model"] = "@xlarge"
+    h.vault.add("bob.md", tagged("Feed the cat"))
+    h.intake()
+    h.intake()
+    h.draft()
+    # Size still says whether the worker plans; it no longer picks the model.
+    assert {b.title: (b.model, b.size) for b in h.beads.all()} == {
+        "Water the plants": ("", "medium"),
+        "Feed the cat": ("@xlarge", "medium"),
+    }
+
+
+def test_a_recipe_with_its_own_model_keeps_the_default_on_the_bead(
+    h: Harness,
+) -> None:
+    """The block is stored verbatim, and sase lets it win at launch."""
+    h.block["dispatch"]["default_model"] = "@xlarge"
+    h.analyzer = FakeSaseBlockAnalyzer(default=SaseBlockAnalysisFacts(sets_model=True))
+    text = "%m(medium=sonnet)\n"
+    h.reserve(tagged("Water the plants", sase_block=present_block(text)))
+    h.draft()
+    (bead,) = h.beads.all()
+    assert bead.model == "@xlarge"
+    assert bead.fields["sase_block"] == text
+
+
+def test_recovery_adopts_the_original_bead_after_the_default_changes(
+    h: Harness,
+) -> None:
+    h.block["dispatch"]["default_model"] = "@large"
+    request = h.reserve(tagged("Water the plants"))
+    h.beads.crash_after_create = True
+    h.draft()
+    (orphan,) = h.beads.all()
+    assert h.request().bead_id is None
+
+    h.block["dispatch"]["default_model"] = "@xlarge"
+    assert Counter(h.draft())["adopted"] == 1
+    (bead,) = h.beads.all()
+    assert bead is orphan and bead.model == "@large"
+    assert h.request().request_id == request.request_id
+    assert h.request().bead_id == orphan.id
 
 
 def test_sase_block_draft_refuses_a_digest_mismatch(h: Harness) -> None:

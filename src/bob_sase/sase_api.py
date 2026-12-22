@@ -182,6 +182,8 @@ class BeadRecord:
     #: The bead title (a ``bob`` bead's is the snapshot title) and size.
     title: str = ""
     size: str = ""
+    #: The model stored at creation; empty lets sase pick one from ``size``.
+    model: str = ""
     #: The worker-facing description. Harvest scans it, and the prose fields,
     #: for leftover link syntax before any note write.
     description: str = ""
@@ -231,6 +233,7 @@ class BeadRecord:
             fields=dict(issue.task_type_fields or {}),
             title=str(getattr(issue, "title", "") or ""),
             size=str(size or ""),
+            model=str(getattr(issue, "model", "") or ""),
             description=str(getattr(issue, "description", "") or ""),
             close_provenance=_provenance(provenance),
             resolution=None if resolution in (None, "") else str(resolution),
@@ -377,6 +380,9 @@ class BeadDraft:
     external_ref: str
     fields: Mapping[str, str]
     size: str = BOB_DEFAULT_SIZE
+    #: The task-worker model, which sase prefers over ``size``. Empty stores
+    #: none. A model the ``sase`` block sets still wins at launch.
+    model: str = ""
     creation_reason: str = CREATION_REASON
     #: A prior generation's bead ID this generation derives from (a redo).
     #: When set, the draft writes a ``derives-from`` bead link to it after
@@ -815,6 +821,7 @@ def draft_in_store(
                 initial_attachments=manifest or None,
                 external_ref=external_ref,
                 size=draft.size,
+                model=draft.model,
                 task_type=BOB_TASK_TYPE,
                 task_type_fields=dict(draft.fields),
                 creation_reason=draft.creation_reason,
@@ -2826,6 +2833,38 @@ def detect_sase_block_support(
     return SaseBlockSupport(available=(has_analyzer or _sase_block_binding_present)())
 
 
+@dataclass(frozen=True)
+class ModelCheck:
+    """What the installed sase says about one configured model value."""
+
+    #: ``None`` when this sase cannot classify a model, so nothing was checked.
+    known: bool | None
+    #: sase's own explanation of an unknown model.
+    message: str = ""
+
+
+def check_model(value: str, *, name: str) -> ModelCheck:
+    """Ask sase's launch-time classifier whether ``value`` names a model.
+
+    ``name`` is the config key sase quotes in its message. Never raises: a
+    sase that cannot answer reports ``known=None``.
+    """
+    try:
+        from sase.core.rust import require_rust_binding
+        from sase.llm_provider.model_validity import model_validity_snapshot
+
+        result = require_rust_binding("classify_model_value")(
+            {"name": name, "value": value, "snapshot": model_validity_snapshot()}
+        )
+        known = bool(result["ok"])
+        message = str(result.get("message") or "")
+    except Exception:
+        return ModelCheck(known=None)
+    if known:
+        return ModelCheck(known=True)
+    return ModelCheck(known=False, message=message or f"unknown model {value!r}")
+
+
 __all__ = [
     "ADMISSION_INTAKES",
     "ADMISSION_VIA",
@@ -2863,6 +2902,7 @@ __all__ = [
     "LaunchAck",
     "Launcher",
     "LookupUnavailable",
+    "ModelCheck",
     "NamedAgentRecord",
     "Notifier",
     "ResearchClanLookup",
@@ -2898,6 +2938,7 @@ __all__ = [
     "bead_in_store",
     "bind_turn_bead",
     "bob_field_problems",
+    "check_model",
     "close_in_store",
     "complete_verified_research_in_store",
     "confirm_prepared_task_attachment",

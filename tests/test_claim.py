@@ -631,6 +631,14 @@ def test_plan_mode_attach_uses_large_size_and_plan_instructions(
     assert h.vault.claims["bob-cli-1"]["mode"] == "plan"
 
 
+def test_a_claimed_bead_never_takes_the_default_model(h: ClaimHarness) -> None:
+    """The claiming agent already runs on a model of its own."""
+    h.block["dispatch"] = {"default_model": "@xlarge"}
+    h.vault.add("bob.md", tagged("Water the plants", block_id="m1"))
+    assert h.claim("bob.md#^m1").status == "attached"
+    assert h.beads.get("bob-cli-1").model == ""
+
+
 def test_research_swarm_cdx_claims_then_final_and_linker_attach_turn(
     h: ClaimHarness,
 ) -> None:

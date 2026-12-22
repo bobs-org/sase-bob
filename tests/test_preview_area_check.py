@@ -646,6 +646,93 @@ def _preview_text(report: dict[str, Any]) -> str:
     return out.getvalue()
 
 
+@pytest.mark.parametrize(
+    ("recipe", "default_model", "model", "line"),
+    [
+        (
+            "swarm",
+            "@xlarge",
+            {"source": "swarm", "value": None},
+            "  models set by the swarm",
+        ),
+        (
+            "own-model",
+            "@xlarge",
+            {"source": "recipe", "value": None},
+            "  recipe controls model",
+        ),
+        (
+            "plan",
+            "@xlarge",
+            {"source": "default", "value": "@xlarge"},
+            "  default model @xlarge",
+        ),
+        (
+            "plan",
+            "",
+            {"source": "size", "value": "@large"},
+            "  model @large (by size)",
+        ),
+        (
+            "modifier",
+            "",
+            {"source": "size", "value": "@medium"},
+            "  model @medium (by size)",
+        ),
+    ],
+)
+def test_preview_names_what_picks_the_model(
+    use_config,
+    monkeypatch: pytest.MonkeyPatch,
+    recipe: str,
+    default_model: str,
+    model: dict[str, Any],
+    line: str,
+) -> None:
+    from bob_sase.sase_api import FakeSaseBlockAnalyzer, SaseBlockAnalysisFacts
+
+    text = PLANNING_SWARM if recipe == "swarm" else "Recipe body\n"
+    analyzer = {
+        "swarm": _swarm_analyzer(),
+        "own-model": FakeSaseBlockAnalyzer(
+            default=SaseBlockAnalysisFacts(sets_model=True)
+        ),
+        "plan": _plan_analyzer(text),
+        "modifier": FakeSaseBlockAnalyzer(),
+    }[recipe]
+    report = _block_preview(
+        use_config,
+        monkeypatch,
+        text,
+        analyzer,
+        block={
+            "dispatch": {"default_model": default_model},
+            "enforcement": {"enabled": True},
+            "modes": {"plan": True, "research": True},
+        },
+    )
+    assert report["model"] == model
+    assert line in _preview_text(report).splitlines()
+
+
+def test_preview_names_the_default_model_of_a_plain_agent_task(
+    fake_bob: FakeBob,
+    fake_sase: FakeCli,
+    capsys: pytest.CaptureFixture[str],
+    use_config,
+) -> None:
+    fake_bob.modern()
+    _sase_world(
+        fake_sase,
+        projects=[project_row(PREVIEW_KEY, "bob-cli")],
+        repos=_repos("bob-cli", PREVIEW_KEY),
+    )
+    use_config({"dispatch": {"default_model": "@xlarge"}})
+    code = main(["preview", "--task", "bob.md#^gkeep-images"], prog="sase bob")
+    assert code == 0
+    assert "  default model @xlarge" in capsys.readouterr().out.splitlines()
+
+
 def test_preview_planning_swarm_uses_derived_size_and_stores(
     use_config, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -828,6 +915,7 @@ def test_preview_block_refused_before_derivation_marks_every_row(
     )
     report = _block_preview(use_config, monkeypatch, text, analyzer)
     assert report["sase_block"]["mode"] is None
+    assert "model" not in report  # nothing was derived, so nothing is predicted
     assert all(not row["allowed"] for row in report["modes"].values())
     body = _preview_text(report)
     block_line = next(line for line in body.splitlines() if "sase block" in line)

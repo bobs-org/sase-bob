@@ -202,6 +202,7 @@ def test_installed_sase_merges_the_plugin_defaults(tmp_path: Path) -> None:
             "settle_seconds": 60,
             "held_revoke_hours": 24,
             "max_failed_launches": 2,
+            "default_model": "",
         },
         "enforcement": {"enabled": False},
         "modes": {"plan": False, "research": False},

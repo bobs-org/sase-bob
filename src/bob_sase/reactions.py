@@ -667,6 +667,7 @@ class Reactor:
                     enforced=enforced,
                     research_linker=use_linker,
                     projection=projection,
+                    default_model=self.config.dispatch.default_model,
                 )
             except ValueError:
                 # The live recipe no longer matches the reservation.

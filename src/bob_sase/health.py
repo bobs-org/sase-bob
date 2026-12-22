@@ -3,9 +3,10 @@
 Both commands are report-only: they run read-only ``bob`` verbs and never
 write anything. Both probe ``bob agents list`` and ``bob agents requests``.
 ``doctor`` (``deep``) adds extra checks: the sase-block analyzer, task-owned
-block reporting, and whether this host is a configured machine while intake
-is on. Write verbs are never probed. Both also read the ``#bob`` macro
-journal (:mod:`bob_sase.journal`) and report its recent problems.
+block reporting, the configured default model, and whether this host is a
+configured machine while intake is on. Write verbs are never probed. Both also
+read the ``#bob`` macro journal (:mod:`bob_sase.journal`) and report its recent
+problems.
 """
 
 from __future__ import annotations
@@ -45,7 +46,11 @@ from bob_sase.models import (
     owner_of,
 )
 from bob_sase.paths import vault_dir
-from bob_sase.sase_api import SaseBlockSupport, detect_sase_block_support
+from bob_sase.sase_api import (
+    SaseBlockSupport,
+    check_model,
+    detect_sase_block_support,
+)
 
 CheckStatus = Literal["ok", "warn", "error"]
 REPORT_SCHEMA_VERSION = 1
@@ -221,6 +226,8 @@ def collect(
     checks.append(_gateway_check(config, support=gateway_found))
     if deep:
         checks.append(_sase_block_analyzer_check(sase_block_support))
+        if config.dispatch.default_model:
+            checks.append(_default_model_check(config.dispatch.default_model))
 
     bob_path = bob_version = None
     agents_available: bool | None = None
@@ -360,6 +367,31 @@ def _sase_block_analyzer_check(support: SaseBlockSupport | None) -> Check:
         "this sase lacks `sase.macro.sase_block.analyze_sase_block`: tasks "
         "with a sase block cannot be dispatched",
         hint="upgrade sase (and sase-core)",
+    )
+
+
+def _default_model_check(model: str) -> Check:
+    """Report whether this sase knows ``bob_sase.dispatch.default_model``."""
+    key = "bob_sase.dispatch.default_model"
+    found = check_model(model, name=key)
+    if found.known:
+        return Check(
+            "dispatch.default_model",
+            "ok",
+            f"tasks launch on {model} unless their sase block sets a model",
+        )
+    if found.known is None:
+        return Check(
+            "dispatch.default_model",
+            "warn",
+            f"could not check {key} ({model}): this sase cannot classify models",
+            hint="upgrade sase (and sase-core)",
+        )
+    return Check(
+        "dispatch.default_model",
+        "error",
+        found.message,
+        hint=f'set {key} to a model or a quoted "@alias" sase knows, or to ""',
     )
 
 

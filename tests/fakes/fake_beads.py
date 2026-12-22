@@ -41,6 +41,7 @@ class StoredBead:
     external_ref: str
     fields: dict[str, str]
     size: str
+    model: str = ""
     task_type: str = "bob"
     issue_type: str = "task"
     parent_id: str | None = None
@@ -93,6 +94,7 @@ class StoredBead:
             fields=dict(self.fields),
             title=self.title,
             size=self.size,
+            model=self.model,
             description=self.description,
             resolution=self.resolution or None,
             return_record=self.return_record,
@@ -163,6 +165,7 @@ class FakeBeads:
             external_ref=draft.external_ref,
             fields=dict(draft.fields),
             size=draft.size,
+            model=draft.model,
             creation_reason=draft.creation_reason,
             derives_from=draft.derives_from,
             links=(

@@ -38,6 +38,10 @@ def test_real_sase_blocks_dispatch_privacy_and_docs(
         "swarm": ("research", "medium"),
         "planning_swarm": ("research", "large"),
     }
+    # `%m:@small` is the sandbox's default model; the modifier sets its own.
+    assert blocks["modifier"]["model_directives"] == ["%m:@xlarge"]
+    assert blocks["plan"]["model_directives"] == ["%m:@small"]
+    assert report["retired_tags"]["healthy_control_model_directives"] == ["%m:@small"]
     assert blocks["swarm"]["research_linker"] is True
     assert blocks["planning_swarm"]["research_linker"] is False
     assert {b["state_after_launch"] for b in blocks.values()} <= {

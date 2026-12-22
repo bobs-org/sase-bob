@@ -38,6 +38,7 @@ INERT_DISPATCH = {
     "settle_seconds": 60,
     "held_revoke_hours": 24,
     "max_failed_launches": 2,
+    "default_model": "",
 }
 INERT_ENFORCEMENT = {"enabled": False}
 INERT_MODES = {"plan": False, "research": False}
@@ -133,7 +134,11 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
             "allow_public": True,
             "routes": {"gkeep": "bob-cli"},
             "private_sources": ["health"],
-            "dispatch": {**defaults["bob_sase"]["dispatch"], "enabled": True},
+            "dispatch": {
+                **defaults["bob_sase"]["dispatch"],
+                "enabled": True,
+                "default_model": "@xlarge",
+            },
             "enforcement": {"enabled": True},
             "modes": {"plan": True, "research": False},
             "research": {"linker": True},
@@ -166,6 +171,9 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
         (("dispatch", "daily_cap"), -1),
         (("dispatch", "held_revoke_hours"), 0),
         (("dispatch", "max_failed_launches"), 0),
+        (("dispatch", "default_model"), 5),
+        (("dispatch", "default_model"), "claude opus"),
+        (("dispatch", "default_model"), "@large|@xlarge"),
         (("gateway",), True),
         (("gateway", "gate_id"), "yes"),
         (("evidence_links",), True),
@@ -242,6 +250,7 @@ def test_custom_dispatch_values() -> None:
                 "settle_seconds": 0,
                 "held_revoke_hours": 6,
                 "max_failed_launches": 1,
+                "default_model": " @xlarge ",
             },
         },
         source="test",
@@ -256,6 +265,7 @@ def test_custom_dispatch_values() -> None:
         settle_seconds=0,
         held_revoke_hours=6,
         max_failed_launches=1,
+        default_model="@xlarge",
     )
     summary = config.summary()
     assert summary["allow_public"] is True
@@ -298,6 +308,15 @@ def test_a_partial_dispatch_block_keeps_the_other_defaults() -> None:
             "bob_sase.dispatch.max_failed_launches: expected a whole number of "
             "at least 1",
         ),
+        ({"default_model": 5}, "bob_sase.dispatch.default_model: expected a model"),
+        (
+            {"default_model": "claude opus"},
+            "bob_sase.dispatch.default_model: expected one model",
+        ),
+        (
+            {"default_model": "@large|@xlarge"},
+            "bob_sase.dispatch.default_model: expected one model",
+        ),
     ],
 )
 def test_a_bad_dispatch_value_keeps_its_default(
@@ -309,6 +328,26 @@ def test_a_bad_dispatch_value_keeps_its_default(
     assert config.issues[0].endswith("using the default")
     (key,) = dispatch
     assert getattr(config.dispatch, key) == getattr(DispatchConfig(), key)
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_an_unset_default_model_is_empty_and_clean(value: str | None) -> None:
+    config = parse_config({"dispatch": {"default_model": value}}, source="test")
+    assert config.issues == ()
+    assert config.dispatch.default_model == ""
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "@xlarge", " @xlarge ", "claude/opus@high", 5, "a b", "a\nb", "a|b", "a||b"],
+)
+def test_the_default_model_schema_agrees_with_the_parser(value: object) -> None:
+    schema = json.loads(
+        resources.files("bob_sase").joinpath("config.schema.json").read_text()
+    )["properties"]["bob_sase"]
+    block = {"dispatch": {"default_model": value}}
+    parsed = parse_config(block, source="test")
+    assert Draft7Validator(schema).is_valid(block) is (parsed.issues == ())
 
 
 def test_dispatch_problems_report_without_breaking_the_rest() -> None:

@@ -458,6 +458,56 @@ def test_doctor_warns_when_sase_lacks_the_sase_block_analyzer(
     assert "hint: upgrade sase" in out
 
 
+def _default_model_row(
+    use_config: Callable[[Any], None], capsys: pytest.CaptureFixture[str], model: str
+) -> tuple[int, dict[str, Any] | None]:
+    use_config({"dispatch": {"default_model": model}})
+    code, data = _json(capsys, "doctor")
+    checks = {check["id"]: check for check in data["checks"]}
+    return code, checks.get("dispatch.default_model")
+
+
+def test_doctor_checks_the_default_model_with_sase(
+    fake_bob: FakeBob,
+    use_config: Callable[[Any], None],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_bob.modern()
+    code, row = _default_model_row(use_config, capsys, "@xlarge")
+    assert code == 0 and row is not None
+    assert row["status"] == "ok" and "@xlarge" in row["summary"]
+
+    code, row = _default_model_row(use_config, capsys, "@no-such-alias")
+    assert code == 1 and row is not None
+    assert row["status"] == "error"
+    # sase's own message, naming the config key.
+    assert "`bob_sase.dispatch.default_model`" in row["summary"]
+    assert "`@no-such-alias`" in row["summary"]
+
+    code, row = _default_model_row(use_config, capsys, "")
+    assert code == 0 and row is None
+
+
+@pytest.mark.parametrize("error", [ImportError, AttributeError, RuntimeError])
+def test_doctor_survives_a_sase_that_cannot_check_the_default_model(
+    fake_bob: FakeBob,
+    use_config: Callable[[Any], None],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[Exception],
+) -> None:
+    import sase.core.rust
+
+    def missing(name: str) -> Any:
+        raise error(name)
+
+    monkeypatch.setattr(sase.core.rust, "require_rust_binding", missing)
+    fake_bob.modern()
+    code, row = _default_model_row(use_config, capsys, "@xlarge")
+    assert code == 0 and row is not None
+    assert row["status"] == "warn" and "could not check" in row["summary"]
+
+
 def test_status_skips_the_sase_block_analyzer_probe(
     fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
 ) -> None:

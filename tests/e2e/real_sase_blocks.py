@@ -13,7 +13,10 @@ Proofs:
    whitespace kept), its digest, size, and linker facts, which survive
    binding and launch. Scan and preview agree on the planning swarm (research
    delivery, large, plans and research stores), and every case compiles
-   through the real dry-run ``compile_sase_block_task_prompt``.
+   through the real dry-run ``compile_sase_block_task_prompt``. The sandbox's
+   ``default_model`` is ``@small``, which no bead size maps to: the planning
+   block launches on it, a block's own ``%m:@xlarge`` beats it, and swarm beads
+   store none. Preview names the same winner for every case.
 2. ``project_override``: a private-source note whose recipe overrides to the
    public project is refused (``private_source``). A distinct marker lives only
    inside that recipe; the exact v2 Bob ``sase_block.text`` leaf is the one
@@ -41,6 +44,10 @@ import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+#: The sandbox's ``bob_sase.dispatch.default_model``. It differs from both size
+#: aliases (``@medium``, ``@large``) and from the modifier block's ``@xlarge``.
+_DEFAULT_MODEL = "@small"
 
 #: Ledger states a request reaches only after Bob bound its claim.
 _BOUND_STATES = frozenset({"gated", "launching", "launched"})
@@ -184,6 +191,14 @@ def _cli_json(mixed: Any, *args: str) -> Mapping[str, Any]:
     return data
 
 
+#: name -> what ``sase bob preview`` says picks the model.
+_PREVIEW_MODELS: dict[str, dict[str, str | None]] = {
+    "modifier": {"source": "recipe", "value": None},
+    "plan": {"source": "default", "value": _DEFAULT_MODEL},
+    "swarm": {"source": "swarm", "value": None},
+    "planning_swarm": {"source": "swarm", "value": None},
+}
+
 #: name -> (authored recipe, unique needle, mode, size, linker, plan stores).
 _DISPATCH_CASES: dict[str, tuple[str, str, str, str, bool, bool]] = {
     "modifier": ("%m:@xlarge\n", "%m:@xlarge", "direct", "medium", False, False),
@@ -214,6 +229,26 @@ _DISPATCH_CASES: dict[str, tuple[str, str, str, str, bool, bool]] = {
 }
 
 
+def _set_default_model(mixed: Any) -> None:
+    """Configure ``bob_sase.dispatch.default_model`` in the sandbox's sase.yml."""
+    config_path = mixed.home / ".config" / "sase" / "sase.yml"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["bob_sase"]["dispatch"]["default_model"] = _DEFAULT_MODEL
+    config_path.write_text(json.dumps(config) + "\n", encoding="utf-8")
+    from sase.config.core import clear_config_cache
+
+    clear_config_cache()
+
+
+def _model_directives(prompt: str) -> list[str]:
+    """Every line of a compiled worker prompt that sets a model."""
+    return [
+        line
+        for line in prompt.splitlines()
+        if line.lstrip().startswith(("%m:", "%m(", "%model:", "%model("))
+    ]
+
+
 def _check_bead_facts(mixed: Any, name: str, request: Any, stage: str) -> Any:
     """The bead and ledger carry the case's exact payload, size, and linker."""
     authored, _needle, mode, size, linker, _plans = _DISPATCH_CASES[name]
@@ -242,6 +277,9 @@ def _check_bead_facts(mixed: Any, name: str, request: Any, stage: str) -> Any:
         raise AssertionError(
             f"{stage}: {name} size {request.effective_size!r}/{bead.size!r}"
         )
+    stored_model = "" if mode == "research" else _DEFAULT_MODEL
+    if bead.model != stored_model:
+        raise AssertionError(f"{stage}: {name} bead model {bead.model!r}")
     stored_linker = fields.get("research_linker") == "true"
     if bool(request.research_linker) is not linker or stored_linker is not linker:
         raise AssertionError(
@@ -301,8 +339,10 @@ def _prove_blocks_dispatch(mixed: Any) -> dict[str, Any]:
             or ("research" in stores) is not (mode == "research")
         ):
             raise AssertionError(f"{name}: scan disagrees with dispatch: {item}")
+        preview = _cli_json(mixed, "bob", "preview", "--task", live.locator)
+        if preview.get("model") != _PREVIEW_MODELS[name]:
+            raise AssertionError(f"{name}: preview model {preview.get('model')}")
         if name == "planning_swarm":
-            preview = _cli_json(mixed, "bob", "preview", "--task", live.locator)
             block = preview.get("sase_block")
             if not isinstance(block, Mapping):
                 raise AssertionError(f"planning swarm preview has no block: {preview}")
@@ -333,7 +373,7 @@ def _prove_blocks_dispatch(mixed: Any) -> dict[str, Any]:
         if agent is None:
             raise AssertionError(f"{name}: Bob has no bound agent note")
         _check_bead_facts(mixed, name, request, "after binding")
-        _compile_proof(mixed, name, request)
+        compiled = _compile_proof(mixed, name, request)
         _authored, _needle, mode, size, linker, plans = _DISPATCH_CASES[name]
         bead_proofs[name] = {
             "bead_id": str(request.bead_id),
@@ -341,6 +381,7 @@ def _prove_blocks_dispatch(mixed: Any) -> dict[str, Any]:
             "size": size,
             "research_linker": linker,
             "plans_store": plans,
+            "model_directives": compiled.get("model_directives"),
         }
 
     # Launch them and prove binding and launch keep every bead fact intact.
@@ -392,7 +433,7 @@ def _compile_proof(mixed: Any, name: str, request: Any) -> dict[str, Any]:
         issue_type=IssueType.TASK,
         task_type="bob",
         task_type_fields=fields,
-        model=None,
+        model=bead.model,
         size=size,
         title=bead.title,
         description=bead.description,
@@ -417,7 +458,36 @@ def _compile_proof(mixed: Any, name: str, request: Any) -> dict[str, Any]:
         raise AssertionError(f"{name}: compiled prompt lacks the bead identity")
     if compiled.is_planner is not (mode == "plan"):
         raise AssertionError(f"{name}: compiled planner flag {compiled.is_planner}")
-    return {"planner": compiled.is_planner}
+    if mode == "plan" and "#plan" not in compiled.query.split():
+        raise AssertionError(f"{name}: compiled prompt lost its #plan marker")
+    # The block's own model wins; otherwise the bead's stored default runs.
+    expected = "%m:@xlarge" if name == "modifier" else f"%m:{_DEFAULT_MODEL}"
+    directives = _model_directives(compiled.query)
+    if directives != [expected] or compiled.query.count("%m:") != 1:
+        raise AssertionError(f"{name}: compiled model directives {directives!r}")
+    return {"planner": compiled.is_planner, "model_directives": directives}
+
+
+def _plain_agent_proof(mixed: Any, request: Any) -> list[str]:
+    """Render a block-less ``#agent`` bead as ``sase bead work`` would."""
+    from sase.bead.macros import resolve_work_task_macro
+    from sase.bead.work_prompt import render_task_prompt
+    from sase.bead.work_types import VCSLaunchContext
+
+    bead = mixed.beads.bead(mixed.sase_key, str(request.bead_id))
+    if bead is None or bead.model != _DEFAULT_MODEL or bead.size != "medium":
+        raise AssertionError(f"plain #agent bead facts are wrong: {bead!r}")
+    query = render_task_prompt(
+        bead.id,
+        model=bead.model,
+        size=bead.size,
+        work_task_macro=resolve_work_task_macro(project=mixed.sase_key),
+        vcs_context=VCSLaunchContext(vcs_workflow="git", project_name=mixed.sase_key),
+    )
+    directives = _model_directives(query)
+    if directives != [f"%m:{_DEFAULT_MODEL}"] or query.count("%m:") != 1:
+        raise AssertionError(f"plain #agent model directives {directives!r}")
+    return directives
 
 
 def _register_disabled_project(mixed: Any) -> str:
@@ -862,6 +932,7 @@ def _prove_retired_tags(mixed: Any) -> dict[str, Any]:
     return {
         "retired_refusals": len(rows),
         "healthy_control_mode": new_requests[0].mode,
+        "healthy_control_model_directives": _plain_agent_proof(mixed, new_requests[0]),
         "requests_created_for_retired_tags": 0,
         "worker_submissions": len(mixed.submit_attempts) - prior_submits,
     }
@@ -915,6 +986,7 @@ def run_sase_blocks_proofs(
 
     mixed = MixedSaseWorld(world_root, bob_bin)
     mixed.setup_mixed(enforcement=True)
+    _set_default_model(mixed)
     sidecars = setup_research_sidecars(mixed, include_agents=True)
     _prepare_attachment_sidecars(mixed, sidecars)
     public_roots = _public_repositories(mixed, sidecars)

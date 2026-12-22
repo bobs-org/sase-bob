@@ -49,6 +49,7 @@ DISPATCH_KEYS = (
     "settle_seconds",
     "held_revoke_hours",
     "max_failed_launches",
+    "default_model",
 )
 #: Retired intake limits: accepted for back-compat, ignored, one issue each.
 RETIRED_DISPATCH_KEYS: tuple[str, ...] = (
@@ -91,6 +92,9 @@ class DispatchConfig:
     held_revoke_hours: int = 24
     #: Failed launches before a request is handed to ordinary triage.
     max_failed_launches: int = 2
+    #: Model of a task worker whose ``sase`` block sets none. Empty leaves the
+    #: choice to the bead size.
+    default_model: str = ""
 
     def summary(self) -> dict[str, Any]:
         return asdict(self)
@@ -265,9 +269,14 @@ def _read_dispatch(block: object, issues: list[str]) -> DispatchConfig:
             issues.append(_unknown_key_issue(str(key), DISPATCH_KEYS, where))
     values: dict[str, Any] = {}
     for key in DISPATCH_KEYS:
-        default = getattr(defaults, key)
-        coerce = _as_bool if isinstance(default, bool) else _COUNT_COERCERS[key]
-        values[key] = _read(block, key, default, coerce, issues, where=where)
+        values[key] = _read(
+            block,
+            key,
+            getattr(defaults, key),
+            _DISPATCH_COERCERS[key],
+            issues,
+            where=where,
+        )
     return replace(defaults, **values)
 
 
@@ -463,14 +472,33 @@ def _as_count(minimum: int) -> Callable[[object], int]:
     return coerce
 
 
-#: A cap of 0 stops that stage; the revoke clocks need at least 1.
-_COUNT_COERCERS: Mapping[str, Callable[[object], int]] = MappingProxyType(
+def _as_model(value: object) -> str:
+    """One ``@alias`` or ``[provider/]model`` token; empty means "not set".
+
+    Only the shape is checked here. ``sase bob doctor`` asks sase whether the
+    model exists.
+    """
+    if not isinstance(value, str):
+        raise ValueError('expected a model such as "@xlarge", or "" for none')
+    model = value.strip()
+    if "|" in model or any(char.isspace() for char in model):
+        raise ValueError(
+            'expected one model such as "@xlarge", without spaces or a `|` selector'
+        )
+    return model
+
+
+#: One coercer per ``DISPATCH_KEYS`` entry. A cap of 0 stops that stage; the
+#: revoke clocks need at least 1.
+_DISPATCH_COERCERS: Mapping[str, Callable[[object], Any]] = MappingProxyType(
     {
+        "enabled": _as_bool,
         "tick_launch_cap": _as_count(0),
         "batch_gate_over": _as_count(0),
         "settle_seconds": _as_count(0),
         "held_revoke_hours": _as_count(1),
         "max_failed_launches": _as_count(1),
+        "default_model": _as_model,
     }
 )
 
