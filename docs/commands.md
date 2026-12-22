@@ -14,7 +14,8 @@ Commands that work alongside the [`#bob` macro](macro.md) and the
 | `sase bob dispatch`            | Status, pause, or resume the `#agent` dispatch loop                  | the ledger trip only        |
 
 Every vault write is a `bob agents …` call: sase-bob never opens a vault file. Each
-command prints text, or one JSON object with `-f json` (`schema_version: 1`). Preview
+command prints text, or one JSON object with `-f json` (`schema_version: 1`, except
+`dispatch status`, which is 2). Preview
 errors are deliberately generic so a failing `bob` command cannot echo task text.
 
 **Exit codes**
@@ -102,7 +103,7 @@ Attach an already-running root SASE worker to a Bob task through the same guarde
 dispatch engine used by `#bob(<locator>)` on the writer host — drafting one `bob` bead
 assigned `in_progress` to the live worker, binding an `origin: dispatch` Agent Note,
 stamping `agent_meta.json["bead_id"]`, and flipping the note to `running` without
-scheduling a second worker or debiting `daily_cap`.
+scheduling a second worker or adding to the day's request count.
 
 ```bash
 sase bob claim bob:gkeep-images --mode auto --if-writer -f json
@@ -118,8 +119,8 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
    and blocked tasks (permitting `[?]` tasks blocked only by `date` or `priority`),
    verifies `route.project.key == LaunchFacts.project_key` (never comparing display
    names), and enforces `store_unknown`, `private_source`, and `public_store` while
-   bypassing `dispatch.enabled`, `daily_cap`, and `unreviewed_hold`. Same-project
-   running-agent claims still bypass intake and caps.
+   bypassing `dispatch.enabled`. Same-project running-agent claims still bypass
+   intake.
 3. **Writer-pin, task mirroring & atomic attach:** verifies `agents.writer` via
    `bob agents anchor` before mutating the ledger or bead store (`not_writer` returns
    `status: "skipped"`, exit 0 with `--if-writer` and exit 2 otherwise), mirrors
@@ -234,9 +235,10 @@ stale-expect indexes), `warnings`).
 ## `sase bob dispatch [status|pause|resume] [-f json]`
 
 Operate the `#agent` dispatch loop. With no subcommand this prints **status**: counts
-by ledger state, whether a trip is set, today's New York-day budget, and the last
-tick. Counts only; no locators or vault text. JSON `schema_version` is 1
-(`command: dispatch.status`).
+by ledger state, whether a trip is set, how many requests today's New York day has
+(`today   11 requests (2026-12-21)`), and the last tick. Counts only; no locators or
+vault text. JSON `schema_version` is 2 (`command: dispatch.status`): `budget` has `day`
+and `used`, and no longer `left` or `cap`, because there is no daily cap.
 
 ```bash
 sase bob dispatch

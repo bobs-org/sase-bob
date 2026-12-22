@@ -212,7 +212,7 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
         description=(
             "Operate the #agent dispatch loop. With no subcommand this prints "
             "status: counts by ledger state, the trip, today's New York-day "
-            "budget, and the last tick. pause sets the intake trip (harvest "
+            "requests, and the last tick. pause sets the intake trip (harvest "
             "keeps running). resume --reason clears it."
         ),
     )
@@ -249,10 +249,10 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
     _add_format(resume)
     dispatch_status = dispatch_commands.add_parser(
         "status",
-        help="Counts by ledger state, the trip, today's budget, and the last tick",
+        help="Counts by ledger state, the trip, today's requests, and the last tick",
         description=(
             "Show aggregate dispatch counts: ledger states, whether a trip is "
-            "set, how much of today's New York-day budget is left, and the "
+            "set, how many requests today's New York day has, and the "
             "last tick. Counts only; no locators or vault text. Running "
             "`sase bob dispatch` with no subcommand runs this."
         ),

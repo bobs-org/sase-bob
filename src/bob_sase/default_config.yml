@@ -24,12 +24,8 @@ bob_sase:
     # Intake kill switch: false means no tag is ever claimed. Harvest (keeping
     # agent notes in step with their agents) ignores it.
     enabled: false
-    # New request generations reserved per New York (America/New_York) day.
-    daily_cap: 12
     # Launches executed per tick (the burst breaker).
     tick_launch_cap: 5
-    # Hold intake while this many review / review_thin notes await review.
-    unreviewed_hold: 8
     # More new claims than this in one tick get one batch gate.
     batch_gate_over: 5
     # A tag settles after two sightings at least this many seconds apart.
@@ -90,6 +86,6 @@ axe:
             Run one single-instance dispatch tick and report counts only
 
             Takes the dispatch ledger lock (a second tick exits as busy), then observes tagged tasks,
-            settles them, applies refusals and caps, anchors, and reserves. Every vault write goes through
+            settles them, applies refusals, anchors, and reserves. Every vault write goes through
             bob verbs pinned to agents.writer; a not_writer refusal stops intake for the tick. The first
             tick with intake on only records a baseline of existing tags.

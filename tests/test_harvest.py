@@ -1997,12 +1997,12 @@ def test_resume_without_a_reason_refuses() -> None:
 
 
 def test_dispatch_status_json_is_counts_only() -> None:
-    config = parse_config({"dispatch": {"enabled": False, "daily_cap": 12}}, source="t")
-    data = dispatch_status(config).to_json()
-    assert data["schema_version"] == 1
+    config = parse_config({"dispatch": {"enabled": False}}, source="t")
+    data = dispatch_status(config, clock=Clock()).to_json()
+    assert data["schema_version"] == 2
     assert data["command"] == "dispatch.status"
     assert data["intake"] == "off"
-    assert data["budget"]["cap"] == 12
+    assert data["budget"] == {"day": "2026-12-15", "used": 0}
     assert data["counts"] == {}
     assert data["last_tick"] is None
 

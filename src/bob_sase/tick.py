@@ -38,7 +38,6 @@ from bob_sase.harvest import (
 )
 from bob_sase.intake import (
     COUNT_KEYS,
-    UNREVIEWED_STATES,
     Directory,
     NotWriterError,
     SaseDirectory,
@@ -70,6 +69,9 @@ from bob_sase.visibility import VisibilityLookup, VisibilityResolver
 #: The axe routine and job that run the tick (``default_config.yml``).
 ROUTINE_NAME: Final = "bob_dispatch"
 JOB_NAME: Final = "dispatch_tick"
+#: Agent-note states the source report counts as awaiting review. Core's report
+#: API requires the count; nothing in sase-bob holds on it.
+UNREVIEWED_STATES: Final = frozenset({"review", "review_thin"})
 
 Outcome = Literal["ok", "no_op", "busy", "refused", "failed"]
 IntakeMode = Literal["on", "off", "tripped"]

@@ -12,8 +12,9 @@ from pathlib import Path
 import pytest
 
 from bob_sase.harvest import UNPROVEN
-from bob_sase.intake import CHANGED
+from bob_sase.intake import CHANGED, Intake
 from bob_sase.ledger import LedgerState, writer_lock
+from bob_sase.scan import Refusal
 from e2e.harness import (
     OTHER_HOST,
     PROJECT_KEY,
@@ -315,39 +316,54 @@ def test_two_writers_refuse_then_busy(e2e: Suite) -> None:
     assert e2e.request().state in {S.CLAIMED, S.GATED, S.DRAFTED, S.RESERVED}
 
 
-def test_budget_restarts_at_new_york_midnight(e2e: Suite) -> None:
-    e2e.dispatch["daily_cap"] = 1
+def test_requests_count_per_new_york_day_without_a_cap(e2e: Suite) -> None:
     e2e.write_tasks(
-        "- [ ] #task First ferns #agent ^first-ferns",
-        "- [ ] #task Second ferns #agent ^second-ferns",
+        *(f"- [ ] #task Fern {n} #agent ^fern-{n}" for n in range(1, 14)),
     )
     e2e.tick()
     e2e.advance(60)
-    first = e2e.tick()
-    assert first.counts.get("reserved", 0) == 1
-    assert len(e2e.requests()) == 1
-    assert "daily cap" in e2e.read_note()
-    day1 = e2e.request().budget_day
+    assert e2e.tick().counts.get("reserved", 0) == 13
+    assert "⚠️ AGENT:" not in e2e.read_note()
+    (day1,) = {item.budget_day for item in e2e.requests()}
     e2e.clock.now = datetime(2026, 12, 16, 5, 1, tzinfo=UTC)
     e2e._apply_env()
-    second = e2e.tick()
-    assert second.counts.get("reserved", 0) == 1
-    reqs = e2e.requests()
-    assert len(reqs) == 2
-    days = {item.budget_day for item in reqs}
-    assert len(days) == 2
-    assert day1 in days
-    assert "daily cap" not in e2e.read_note()
+    e2e.replace_note(e2e.read_note() + "- [ ] #task Late fern #agent ^late-fern\n")
     e2e.tick()
-    e2e.tick()
-    assert len(e2e.requests()) == 2
+    e2e.advance(60)
+    assert e2e.tick().counts.get("reserved", 0) == 1
+    (day2,) = {item.budget_day for item in e2e.requests()} - {day1}
     ledger = e2e.peek()
     try:
-        assert ledger.budget_used(day1) == 1
-        other = next(day for day in days if day != day1)
-        assert ledger.budget_used(other) == 1
+        assert ledger.budget_used(day1) == 13
+        assert ledger.budget_used(day2) == 1
     finally:
         ledger.close()
+
+
+@pytest.mark.parametrize(
+    ("code", "row"),
+    [
+        ("daily_cap", "daily cap of 12 reached · runs after midnight"),
+        ("unreviewed_hold", "12 returns await review · review one to resume"),
+    ],
+)
+def test_an_older_builds_limit_row_clears_and_the_task_runs(
+    e2e: Suite, monkeypatch: pytest.MonkeyPatch, code: str, row: str
+) -> None:
+    e2e.write_note(tagged=True)
+    with monkeypatch.context() as older:
+        older.setattr(Intake, "_qualify", lambda *_args: Refusal(code, row))
+        e2e.tick()
+        e2e.advance(60)
+        e2e.tick()
+    assert f"⚠️ AGENT: {row}" in e2e.read_note()
+    assert e2e.requests() == ()
+    e2e.advance(60)
+    result = e2e.tick()
+    assert result.counts.get("rows_cleared", 0) == 1
+    assert result.counts.get("reserved", 0) == 1
+    assert "⚠️ AGENT:" not in e2e.read_note()
+    e2e.assert_joined(e2e.request())
 
 
 def test_public_store_refuses_until_allow_public(e2e: Suite) -> None:

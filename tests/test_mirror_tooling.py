@@ -127,7 +127,6 @@ def _reserved(ledger: Ledger):
         destination=Destination("k", "project"),
         visibility="private",
         fingerprint="f" * 16,
-        daily_cap=100,
     ).request
 
 

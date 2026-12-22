@@ -18,7 +18,7 @@ the ``/bob_claim`` skill, and the upgraded ``#bob(<locator>)`` macro:
 4. **Writer-pin & atomic attach:** under the ledger lock (or read-only on
    ``--dry-run``), reject trips, foreign ``agent_links``, and active
    generations; verify ``agents.writer`` via ``bob agents anchor`` before any
-   ledger or bead mutation; reserve without debiting ``daily_cap``, draft and
+   ledger or bead mutation; reserve without counting it for the day, draft and
    assign the ``bob`` bead ``in_progress``, run ``bob agents bind`` in claim
    mode without digest-refresh retries, stamp ``agent_meta.json["bead_id"]``
    for the owning worker, and flip the Agent Note to ``running``.

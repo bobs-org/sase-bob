@@ -23,12 +23,10 @@ from bob_sase.intake import (
     NotWriterError,
     Qualified,
     SaseDirectory,
-    daily_cap_refusal,
     refusal_row,
     retag_refusal,
     row_text,
     run_intake,
-    unreviewed_refusal,
 )
 from bob_sase.ledger import Ledger, LedgerState, ObservedLine, new_york_day
 from bob_sase.models import AgentRequest
@@ -484,14 +482,8 @@ def test_refusal_row_copy() -> None:
         "the task is blocked (unknown)",
         "unblock it, or remove the tag",
     )
-    assert row_text(*refusal_row(daily_cap_refusal(12))) == (
-        "daily cap of 12 reached · runs after midnight"
-    )
-    assert row_text(*refusal_row(unreviewed_refusal(8))) == (
-        "8 returns await review · review one to resume"
-    )
-    assert row_text(*refusal_row(unreviewed_refusal(1))) == (
-        "1 return awaits review · review one to resume"
+    assert row_text(*refusal_row(retag_refusal())) == (
+        "this request already ran · keep its 🤖 link and tag again, or remove the tag"
     )
     reason, fix = refusal_row(retag_refusal())
     assert "error" not in f"{reason} {fix}".lower()
@@ -567,55 +559,48 @@ def test_not_writer_while_clearing_a_vanished_row_stops_intake(h: Harness) -> No
 
 
 # --------------------------------------------------------------------------- #
-# Caps
+# No daily cap, no review hold
 # --------------------------------------------------------------------------- #
 
 
-def test_the_daily_cap_holds_a_second_tag_and_a_restart_after_midnight_runs_it(
-    h: Harness, clock: Clock
+def test_a_busy_day_with_returns_waiting_still_reserves_every_task(
+    h: Harness,
 ) -> None:
-    h.block["dispatch"]["daily_cap"] = 1
-    clock.now = datetime(2026, 12, 16, 3, 0, tzinfo=UTC)  # 22:00 New York
+    h.vault.agent_states = ["review", "review_thin"] * 5
     h.start()
-    (one, two) = h.vault.add("bob.md", tagged("One"), tagged("Two"))
-    h.settle()
-    assert len(h.ledger.requests()) == 1
-    assert two.row == "⚠️ AGENT: daily cap of 1 reached · runs after midnight"
-    day1 = new_york_day(clock.now)
-    # Restart across New York midnight (01:00 UTC-5 next day).
-    clock.advance(hours=3)
-    h.restart()
-    report = h.tick()
-    counts = report.as_counts()
-    assert counts["rows_cleared"] == 1
-    assert counts["reserved"] == 1
-    assert two.row is None
-    day2 = new_york_day(clock.now)
-    assert day2 != day1
-    assert h.ledger.budget_used(day1) == 1
-    assert h.ledger.budget_used(day2) == 1
-    requests = h.ledger.requests()
-    assert sorted(r.anchor for r in requests) == ["bob.md#^one", "bob.md#^two"]
-    assert all(r.generation == 1 for r in requests)
-    # More ticks never re-debit nor resurrect anything.
-    h.restart()
-    h.tick()
-    h.tick()
-    assert h.ledger.budget_used(day2) == 1
-    assert len(h.ledger.requests()) == 2
-    assert one.row is None
+    tasks = h.vault.add("bob.md", *(tagged(f"Task {n}") for n in range(15)))
+    report = h.settle()
+    assert report.as_counts()["reserved"] == 15
+    assert report.as_counts()["rows_written"] == 0
+    assert all(task.row is None for task in tasks)
+    assert h.ledger.budget_used(new_york_day(h.clock.now)) == 15
+    # Intake no longer even reads the agent notes.
+    assert calls_of(h.vault, "list") == []
 
 
-def test_unreviewed_returns_hold_new_requests(h: Harness) -> None:
-    h.block["dispatch"]["unreviewed_hold"] = 2
-    h.vault.agent_states = ["review", "review_thin", "running"]
+@pytest.mark.parametrize(
+    ("code", "row"),
+    [
+        ("daily_cap", "daily cap of 12 reached · runs after midnight"),
+        ("unreviewed_hold", "12 returns await review · review one to resume"),
+    ],
+)
+def test_a_task_an_older_build_refused_clears_its_row_and_reserves(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, code: str, row: str
+) -> None:
+    h.vault.agent_states = ["review"] * 12
     h.start()
     (task,) = h.vault.add("bob.md", tagged("Water"))
-    h.settle()
-    assert task.row == "⚠️ AGENT: 2 returns await review · review one to resume"
-    assert len(calls_of(h.vault, "list")) == 1
-    h.vault.agent_states = ["review"]
-    h.tick()
+    with monkeypatch.context() as older:
+        older.setattr(Intake, "_qualify", lambda *_args: Refusal(code, row))
+        h.settle()
+    assert task.row == f"⚠️ AGENT: {row}"
+    assert [o.state for o in h.obs()] == [S.REFUSED]
+    # The upgraded build starts as a new process.
+    h.restart()
+    report = h.tick()
+    assert report.as_counts()["rows_cleared"] == 1
+    assert report.as_counts()["reserved"] == 1
     assert task.row is None
     assert len(h.ledger.requests()) == 1
 
@@ -730,7 +715,6 @@ def test_a_refused_line_whose_block_gains_a_live_generation_joins_it(
         destination=Destination("gh_bobs-org__bob-cli", "bob-cli"),
         visibility="private",
         fingerprint="f" * 16,
-        daily_cap=12,
     )
     report = h.tick()
     assert report.as_counts()["joined"] == 1
@@ -852,22 +836,6 @@ def test_a_digest_collision_defers_the_reservation(
     assert report.as_counts()["deferred"] == 1
     assert h.tick().as_counts()["reserved"] == 1
     h.ledger.close()
-
-
-def test_budget_exhausted_at_reserve_writes_the_cap_row(h: Harness) -> None:
-    h.block["dispatch"]["daily_cap"] = 1
-    h.start()
-    (task,) = h.vault.add("bob.md", tagged("Water"))
-    h.tick()
-    # Another writer took the last slot between qualify and reserve.
-    h.ledger.budget_used = lambda day: 0  # type: ignore[method-assign]
-    h.ledger._conn.execute(
-        "INSERT INTO budget (ny_date, reservations) VALUES (?, 1)",
-        (new_york_day(h.clock.now + timedelta(seconds=60)).isoformat(),),
-    )
-    report = h.tick()
-    assert report.as_counts()["reserved"] == 0
-    assert task.row == "⚠️ AGENT: daily cap of 1 reached · runs after midnight"
 
 
 # --------------------------------------------------------------------------- #

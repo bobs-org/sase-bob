@@ -7,7 +7,7 @@ fact the bridge must not forget across ticks, crashes, and restarts:
   with its ``intent_digest``, sightings, and intake state;
 - ``baseline``: every tag present when dispatch was first enabled;
 - ``requests``: one row per request generation, from reserve to terminal;
-- ``budget``: New York day (``America/New_York``) -> reservations debited;
+- ``budget``: New York day (``America/New_York``) -> requests counted;
 - ``notifications``: the dedupe key of each failure notification posted;
 - ``trips``: the automatic intake kill switch and its reason.
 
@@ -78,7 +78,6 @@ from bob_sase.ledger.store import (
     LAUNCH_AUTHORITIES,
     LAUNCH_AUTHORITY_KEY,
     LAUNCH_ROLLBACK_KEY,
-    BudgetExhaustedError,
     Clock,
     DigestCollisionError,
     Ledger,
@@ -106,7 +105,6 @@ __all__ = [
     "SCHEMA_VERSION",
     "TERMINAL_STATES",
     "BaselineEntry",
-    "BudgetExhaustedError",
     "Clock",
     "DigestCollisionError",
     "IllegalTransitionError",

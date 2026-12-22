@@ -197,9 +197,7 @@ def test_installed_sase_merges_the_plugin_defaults(tmp_path: Path) -> None:
         "private_sources": [],
         "dispatch": {
             "enabled": False,
-            "daily_cap": 12,
             "tick_launch_cap": 5,
-            "unreviewed_hold": 8,
             "batch_gate_over": 5,
             "settle_seconds": 60,
             "held_revoke_hours": 24,

@@ -50,11 +50,10 @@ from bob_sase.draft import (
 )
 from bob_sase.enforcement import research_lead_name
 from bob_sase.errors import BobCommandError, BobImageUnavailableError, BobSaseError
-from bob_sase.intake import CHANGED, DIRECT_MODE, UNREVIEWED_STATES
+from bob_sase.intake import CHANGED, DIRECT_MODE
 from bob_sase.launch import read_agent_meta
 from bob_sase.launch_gate import journal_rows, lookup_owned_grant, read_admission_status
 from bob_sase.ledger import Ledger, LedgerState, Request
-from bob_sase.ledger.store import BudgetExhaustedError, DigestCollisionError
 from bob_sase.models import AgentList, AgentNote, AgentRequest, RequestAttachment
 from bob_sase.sase_api import Admission, Beads, Gates, NamedAgentRecord, SaseApiError
 from bob_sase.sase_api import Agents as SaseAgents
@@ -455,7 +454,7 @@ class Reactor:
             return
         # A new redo captures the live recipe once (edited, added, or removed);
         # every later step compares the live task against that reservation.
-        _line, item, reason = self._redo_check(request, check_caps=True)
+        _line, item, reason = self._redo_check(request)
         if reason is not None:
             self.counts["held"] += 1
             return
@@ -475,7 +474,6 @@ class Reactor:
                     sase_block_digest=item.sase_block_digest,
                     requires_cmdsub_gate=item.requires_cmdsub_gate,
                 ),
-                daily_cap=self.config.dispatch.daily_cap,
                 change_id=change.id,
                 sase_block_digest=item.sase_block_digest,
                 requires_cmdsub_gate=item.requires_cmdsub_gate,
@@ -483,9 +481,6 @@ class Reactor:
                 research_linker=item.research_linker,
                 mode=item.effective_mode or request.mode,
             )
-        except (BudgetExhaustedError, DigestCollisionError):
-            self.counts["deferred"] += 1
-            return
         except Exception:
             self.counts["deferred"] += 1
             return
@@ -496,34 +491,19 @@ class Reactor:
         )
 
     def _redo_check(
-        self, request: Request, *, check_caps: bool
+        self, request: Request
     ) -> tuple[AgentRequest | None, ScanItem | None, str | None]:
         """Return the live task and its classification, or a safe hold reason.
 
         A route or exposure reason still returns the snapshot it judged.
         """
-        dispatch = self.config.dispatch
         if recipe_required(request):
             return None, None, recipe_recovery_reason(request)
-        if not dispatch.enabled:
+        if not self.config.dispatch.enabled:
             return None, None, "dispatch paused"
         try:
             if self.ledger.active_trip() is not None:
                 return None, None, "dispatch tripped"
-            if check_caps:
-                from bob_sase.ledger.rows import new_york_day
-
-                if (
-                    self.ledger.budget_used(new_york_day(self.ledger.now()))
-                    >= dispatch.daily_cap
-                ):
-                    return None, None, "daily cap"
-                unreviewed = sum(
-                    note.state in UNREVIEWED_STATES
-                    for note in self.bob.list_agents().agents
-                )
-                if unreviewed >= dispatch.unreviewed_hold:
-                    return None, None, "review backlog"
         except Exception:
             return None, None, "dispatch facts unavailable"
         if self.ledger.launch_authority() == "approved":
@@ -567,7 +547,7 @@ class Reactor:
         reserved one (or still absent) with the same derived mode, size,
         linker, and ``$(...)`` gate flag; task drift holds as ``task changed``.
         """
-        line, item, reason = self._redo_check(made, check_caps=False)
+        line, item, reason = self._redo_check(made)
         if item is not None:
             # A drifted recipe reads as ``task changed`` ahead of any route reason.
             reason = reservation_drift(made, item)

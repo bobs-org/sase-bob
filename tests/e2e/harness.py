@@ -194,7 +194,6 @@ class Suite:
         self.dispatch: dict[str, Any] = {
             "enabled": True,
             "settle_seconds": SETTLE,
-            "daily_cap": 12,
         }
         self.allow_public: bool = True
         self.private_sources: list[str] = []

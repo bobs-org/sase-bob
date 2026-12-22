@@ -26,9 +26,7 @@ bob_sase:
   private_sources: [] # note stems whose subtree may never route to a 🌐 project
   dispatch:
     enabled: false # intake kill switch; harvest ignores it
-    daily_cap: 12 # new generations per New York day
     tick_launch_cap: 5 # launches executed per tick (burst breaker)
-    unreviewed_hold: 8 # hold intake at this many review/review_thin notes
     batch_gate_over: 5 # more new claims than this in one tick → one batch gate
     settle_seconds: 60
     held_revoke_hours: 24
@@ -47,9 +45,7 @@ bob_sase:
 | `allow_public`                 | `true` / `false`    | owner opt-in for public stores; `false` refuses every public store        |
 | `private_sources`              | list of note stems  | a task anywhere beneath one of these notes never routes to a 🌐 store      |
 | `dispatch.enabled`             | `true` / `false`    | the intake kill switch                                                     |
-| `dispatch.daily_cap`           | whole number ≥ 0    | new request generations reserved per New York day                          |
 | `dispatch.tick_launch_cap`     | whole number ≥ 0    | launches executed per tick                                                 |
-| `dispatch.unreviewed_hold`     | whole number ≥ 1    | intake holds while this many `review`/`review_thin` notes wait             |
 | `dispatch.batch_gate_over`     | whole number ≥ 0    | more new claims than this in one tick get one batch gate                   |
 | `dispatch.settle_seconds`      | whole number ≥ 0    | a tag settles after two sightings at least this far apart                  |
 | `dispatch.held_revoke_hours`   | whole number ≥ 1    | a request held this long is handed to ordinary triage                      |
@@ -65,8 +61,34 @@ a did-you-mean, so a typo such as `enabeld: true` never turns intake on. A malfo
 `private_sources` keeps its issue and refuses public output until fixed. Retired keys
 `dispatch_ok` and `public_ok` are accepted for back-compat, ignored, and each emits one
 doctor warning; remove the key to clear it. While `public_ok` is still present, public
-output stays off even when `allow_public` is true. `sase bob status` shows the intake
-switch, `allow_public`, and the private-source count on its `dispatch` row.
+output stays off even when `allow_public` is true. The retired limits
+`dispatch.daily_cap` and `dispatch.unreviewed_hold` are accepted, ignored, and warned
+about the same way. `sase bob status` shows the intake switch, `allow_public`, and the
+private-source count on its `dispatch` row.
+
+### What paces agents
+
+sase-bob never refuses or holds a task for the number of requests that day or for the
+returns awaiting review. These pace launches instead:
+
+- `dispatch.tick_launch_cap` launches per tick here, and
+  `bead.approved_launch.tick_cap` per TaskTriage pass in core;
+- `dispatch.batch_gate_over`, which asks once for a large batch under gate authority;
+- SASE's host-wide `max_running_agents`;
+- `sase bob dispatch pause` and `dispatch.enabled`, which stop intake.
+
+**Core SASE has its own two limits.** Under [approved launch](#approved-launch), core
+still holds a grant as `daily cap reached` or `review backlog` when
+`bead.approved_launch.daily_cap` (default 12) or `bead.approved_launch.unreviewed_hold`
+(default 8) is met. Core has no "off" value: anything below 1 falls back to the
+default. To lift them on a host, set both high in its `sase.yml`:
+
+```yaml
+bead:
+  approved_launch:
+    daily_cap: 1000000
+    unreviewed_hold: 1000000
+```
 
 ## Routing and exposure
 
@@ -172,7 +194,7 @@ on both sides, and the derived mode, size, linker, gate flag, destination, and
 exposure must all agree. A new redo captures the current recipe once at
 reservation and checks later passes against that capture. Any drift — an edited,
 removed, or added block, or a tampered bead text or digest — holds the request
-as `task changed` with no duplicate bead and no budget debit; an interrupted claim
+as `task changed` with no duplicate bead and no second count; an interrupted claim
 returns a safe conflict instead of a raw error. Claim delivery uses the
 reserved linker flag for block requests (legacy claims keep the configured
 default), so a linker-disabled swarm never asks its lead for a linker report.
@@ -273,9 +295,8 @@ calls only bob verbs, and every vault write is a dispatch write pinned to bob's
      for one tick and then returns.
 3. **Qualify.** In order: task refusals (retired tags, derived Blocked, a disabled
    recipe mode, missing enforcement for an enabled mode, Gmail, recurring, a project line), the
-   route and exposure checks below, then the
-   caps: `daily_cap` new generations per New York day, and a hold while
-   `unreviewed_hold` `review` or `review_thin` notes wait (from `bob agents list`).
+   route and exposure checks below. The day's request count and the returns awaiting
+   review never refuse a task.
 4. **Anchor.** `bob agents anchor --expect <intent_digest> --revision <note_revision>
    --occurrence <n>` gives the line a block ID, so every later write names it as
    `path#^id`. Identical twins are told apart by occurrence. A changed line exits 3
@@ -288,15 +309,13 @@ calls only bob verbs, and every vault write is a dispatch write pinned to bob's
      cleared (`--clear`) once the cause is gone or the tag is removed. A row edit never
      looks like new intent, because settling reads `intent_digest`.
    - A qualified line is reserved: one ledger transaction draws the request ID,
-     records the generation, destination, visibility and fingerprint, and debits the
-     New York-day budget.
+     records the generation, destination, visibility and fingerprint, and adds one to
+     the New York day's request count.
 
 Refusal rows read, for example:
 
 | Cause                | Row                                                                             |
 | -------------------- | ------------------------------------------------------------------------------- |
-| the daily cap        | `⚠️ AGENT: daily cap of 12 reached · runs after midnight`                       |
-| the review hold      | `⚠️ AGENT: 8 returns await review · review one to resume`                       |
 | derived Blocked      | `⚠️ AGENT: the task is blocked (dep) · unblock it, or remove the tag`            |
 | a retired tag        | `⚠️ AGENT: #agent_plan is retired · replace it with #agent and add a bare sase block containing #plan` |
 | plan without enforcement | `⚠️ AGENT: plan mode needs enforcement enabled · enable enforcement, or disable plan mode` |
@@ -308,7 +327,7 @@ A Done or Cancelled task keeps its row: bob never edits a closed task.
 ([identity and generations](#identity-and-generations)):
 
 - A line whose block already has a **live** generation joins it, with no routing, no
-  refusal row, and no new debit. If its intent changed, the request is held as
+  refusal row, and no new count. If its intent changed, the request is held as
   `task changed`.
 - A line whose block's generation is **terminal** starts the next generation only when
   it still links that generation's agent (Bryan's explicit re-tag). Otherwise it gets
@@ -509,8 +528,6 @@ a no-op. Then, for each, it **re-checks at execution**, cheap checks first:
 | -------------------------------------------------------------------------------------- | ----------------- |
 | `dispatch.enabled` is on and no trip is set                                            | `dispatch paused` |
 | the request ID still maps to its `digest12`                                            | `task changed`    |
-| the request's New York day is still within `daily_cap`                                 | `daily cap`       |
-| fewer than `unreviewed_hold` notes await review                                        | `review backlog`  |
 | `bob agents requests --task` still finds the task, and its lane is not done or cancelled | `task changed` / `task closed` |
 | the line still carries this request's own agent link and reserved `sase` block          | `task changed`    |
 | it still routes to the persisted destination                                           | `destination changed` |
@@ -518,6 +535,9 @@ a no-op. Then, for each, it **re-checks at execution**, cheap checks first:
 | store visibility still matches the reservation                                         | `visibility changed` |
 | this host is bob's `agents.writer` (a no-op `bob agents anchor` replay)                | `not writer`      |
 | the bead is still open, `bob`, and this generation's (`external_ref`, `request_digest`, `generation`) | `bead changed` |
+
+A request that an older sase-bob held as `daily cap` or `review backlog` before its gate
+or grant resumes on its own, like the other temporary holds.
 
 Any failed check holds the request (`launching -> held`) and nothing launches. A check
 that bob or the bead store could not answer decides nothing: the request stays approved
@@ -586,7 +606,7 @@ the bridge keeps the ledger truthful. Reactions run on every tick, before harves
 so a dropped note never gets overwritten. Counts only, never vault text.
 
 - **Accept.** An `accepted` note moves its generation `review` (or `review_thin`)
-  to ledger `accepted`. It no longer counts as unreviewed.
+  to ledger `accepted`. It no longer counts as unreviewed in the source report.
 - **Drop.** A `dropped` note moves its generation to ledger `dropped`. Before
   launch the bridge closes a still-open bead `canceled` ("dropped from the card"),
   cancels the pending gate or revokes the grant, then moves the ledger; after
@@ -700,7 +720,7 @@ trip and post one 🚨. Harvest keeps running. Clear a trip with
 stops; harvest does not.
 
 The last tick's counts-only summary is stored in ledger `meta` (`last_tick`; no schema
-bump). `sase bob dispatch status` prints intake, the trip, today's New York-day budget,
+bump). `sase bob dispatch status` prints intake, the trip, today's request count,
 counts by ledger state, and that last tick. `sase bob doctor` adds
 `dispatch.ledger`, `dispatch.trip`, `dispatch.intake`, `dispatch.routine`,
 `dispatch.writer`, `enforcement.sase`, and `gateway.gate_id` checks.
@@ -842,6 +862,8 @@ omits daily counts, so cross-check today's New York date and count in the
 TaskTriage runs every five minutes. The Bob source report is fresh for ten minutes by
 default, so it must continue reporting even on quiet or tripped ticks. A source report
 that expires causes admission to hold grants; it does not change ledger authority.
+The report still carries the number of returns awaiting review, because core's report API
+requires it; whether that holds a grant is core's setting ([above](#what-paces-agents)).
 
 ### Rollback
 
@@ -895,7 +917,7 @@ refuses to open rather than be written by code that does not know its shape.
 | `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state     |
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
 | `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only` |
-| `budget`        | New York day                                  | reservations debited that day                                                         |
+| `budget`        | New York day                                  | requests counted that day                                                             |
 | `notifications` | failure notification posted                   | its dedupe key                                                                        |
 | `trips`         | automatic intake trip                         | reason, tripped and cleared times                                                     |
 
@@ -989,9 +1011,9 @@ changes a state, a reason, or an identity:
 `reserve` hands an anchored observation to a request in one transaction:
 
 - **No generation yet** for the anchored block: it draws a random request ID (UUID4),
-  records generation 1, and debits today's budget.
+  records generation 1, and adds one to today's count.
 - **A current generation exists:** the line belongs to it. There is no new ID and no
-  debit, even when that generation is terminal.
+  new count, even when that generation is terminal.
 - **An explicit re-tag:** the caller names the terminal generation the re-tag
   supersedes, and gets generation N+1. Naming a live generation, or one that is not
   current, raises.
@@ -1002,13 +1024,13 @@ the bead's `external_ref` is `bob:req:<digest12>`. A fresh ID whose `digest12` i
 already taken raises `DigestCollisionError`, and the request is held. `digest_ok`
 re-verifies the mapping on every reuse.
 
-### Budgets
+### Daily count
 
-`daily_cap` counts new generations per New York calendar day (`America/New_York`), so
-the budget rolls over at local midnight through both DST changes. Each request records
-the day it was debited, and a replayed reserve never debits again, so a restart across
-midnight neither double-debits nor revives a reservation. A reserve past the cap raises
-`BudgetExhaustedError` and changes nothing.
+The `budget` table is a plain count of new generations per New York calendar day
+(`America/New_York`), so it rolls over at local midnight through both DST changes. It
+never limits anything. Each request records the day it was counted, and a replayed
+reserve never counts again, so a restart across midnight neither double-counts nor
+revives a reservation. Attached claims (`sase bob claim`, `#bob(...)`) do not count.
 
 ## The `bob` task type
 

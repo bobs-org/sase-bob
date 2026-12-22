@@ -89,7 +89,7 @@ _V1: Final = (
         PRIMARY KEY (locator, occurrence)
     )
     """,
-    # New York date (America/New_York) -> reservations debited that day.
+    # New York date (America/New_York) -> requests counted that day.
     """
     CREATE TABLE budget (
         ny_date TEXT PRIMARY KEY,

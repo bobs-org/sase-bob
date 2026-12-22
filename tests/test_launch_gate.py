@@ -41,7 +41,14 @@ from bob_sase.launch_gate import (
     gate_spec,
     run_gates,
 )
-from bob_sase.ledger import Ledger, LedgerState, Request, ledger_path, writer_lock
+from bob_sase.ledger import (
+    Ledger,
+    LedgerState,
+    Request,
+    ledger_path,
+    new_york_day,
+    writer_lock,
+)
 from bob_sase.sase_api import (
     FakeAdmission,
     FakeSaseBlockAnalyzer,
@@ -658,10 +665,6 @@ def _drift(h: Harness, kind: str) -> None:
         h.block["dispatch"]["enabled"] = False
     elif kind == "tripped":
         h.ledger.trip("duplicate launch")
-    elif kind == "cap":
-        h.block["dispatch"]["daily_cap"] = 0
-    elif kind == "backlog":
-        h.vault.agent_states = ["review"] * 8
     elif kind == "closed":
         task.closed = True
     elif kind == "unlinked":
@@ -699,8 +702,6 @@ def _drift(h: Harness, kind: str) -> None:
     [
         ("paused", PAUSED),
         ("tripped", PAUSED),
-        ("cap", DAILY_CAP),
-        ("backlog", REVIEW_BACKLOG),
         ("closed", TASK_CLOSED),
         ("unlinked", CHANGED),
         ("vanished", CHANGED),
@@ -730,6 +731,51 @@ def test_each_drift_class_holds_and_launches_nothing(
     assert request.launch_submitted_at is None
     if kind != "not_writer":
         assert h.vault.note("bob-cli-1") == ("held", reason)
+
+
+def _busy_day(h: Harness) -> None:
+    """Far past both retired limits: 40 requests today, 12 returns waiting."""
+    h.vault.agent_states = ["review", "review_thin"] * 6
+    h.ledger._conn.execute(
+        "INSERT INTO budget (ny_date, reservations) VALUES (?, 40) "
+        "ON CONFLICT (ny_date) DO UPDATE SET reservations = 40",
+        (new_york_day(h.clock.now).isoformat(),),
+    )
+
+
+def test_a_launch_ignores_the_days_count_and_the_review_backlog(h: Harness) -> None:
+    h.gated("Water the plants")
+    _busy_day(h)
+    assert h.answer("launch").status == "ok"
+    assert h.launcher.submits == [(BOB_CLI, "bob-cli-1")]
+
+
+@pytest.mark.parametrize("reason", [DAILY_CAP, REVIEW_BACKLOG])
+def test_a_request_held_for_a_retired_limit_resumes_into_a_grant(
+    h: Harness, reason: str
+) -> None:
+    (request,) = h.claim("Water the plants")
+    h.ledger._set_launch_authority("approved")
+    h.ledger.transition(request.request_id, expect=S.CLAIMED, to=S.HELD, reason=reason)
+    _busy_day(h)
+    assert h.gates_stage()["granted"] == 1
+    resumed = h.request()
+    assert resumed.state is S.CLAIMED and resumed.grant_state == "granted"
+    assert h.gates.pending() == []
+
+
+@pytest.mark.parametrize("reason", [DAILY_CAP, REVIEW_BACKLOG])
+def test_a_cmdsub_request_held_for_a_retired_limit_resumes_into_its_gate(
+    h: Harness, reason: str
+) -> None:
+    _claim_cmdsub_tasks(h, "echo $(hi)\n")
+    h.ledger.transition(
+        h.request().request_id, expect=S.CLAIMED, to=S.HELD, reason=reason
+    )
+    _busy_day(h)
+    assert h.gates_stage()["gated"] == 1
+    assert h.request().state is S.GATED
+    assert h.gates.pending() == [GATE]
 
 
 def test_refusal_hold_reason_uses_only_a_bounded_code() -> None:

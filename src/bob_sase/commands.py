@@ -1563,8 +1563,9 @@ def _print_dispatch_status(status: DispatchStatus, out: TextIO) -> None:
     out.write(f"Dispatch intake {status.intake}\n")
     out.write(f"  trip    {trip}\n")
     out.write(
-        f"  budget  {status.budget_used} used · {status.budget_left} left · "
-        f"cap {status.budget_cap} ({status.budget_day})\n"
+        f"  today   {status.budget_used} "
+        f"{'request' if status.budget_used == 1 else 'requests'} "
+        f"({status.budget_day})\n"
     )
     out.write(f"  counts  {counts}\n")
     out.write(f"  last    {last_line}\n")

@@ -44,13 +44,16 @@ RETIRED_KEYS: tuple[str, ...] = (
 #: Keys of the ``bob_sase.dispatch:`` block, in ``default_config.yml`` order.
 DISPATCH_KEYS = (
     "enabled",
-    "daily_cap",
     "tick_launch_cap",
-    "unreviewed_hold",
     "batch_gate_over",
     "settle_seconds",
     "held_revoke_hours",
     "max_failed_launches",
+)
+#: Retired intake limits: accepted for back-compat, ignored, one issue each.
+RETIRED_DISPATCH_KEYS: tuple[str, ...] = (
+    "daily_cap",
+    "unreviewed_hold",
 )
 #: Keys of the ``bob_sase.enforcement:`` block, in ``default_config.yml`` order.
 ENFORCEMENT_KEYS = ("enabled",)
@@ -78,12 +81,8 @@ class DispatchConfig:
 
     #: The intake kill switch. Harvest ignores it.
     enabled: bool = False
-    #: New request generations reserved per New York day.
-    daily_cap: int = 12
     #: Launches executed per tick (the burst breaker).
     tick_launch_cap: int = 5
-    #: Hold intake while this many ``review``/``review_thin`` notes wait.
-    unreviewed_hold: int = 8
     #: More new claims than this in one tick get one batch gate.
     batch_gate_over: int = 5
     #: A tag settles after two sightings at least this far apart.
@@ -259,6 +258,9 @@ def _read_dispatch(block: object, issues: list[str]) -> DispatchConfig:
         )
         return defaults
     for key in block:
+        if key in RETIRED_DISPATCH_KEYS:
+            issues.append(_retired_dispatch_key_issue(str(key)))
+            continue
         if key not in DISPATCH_KEYS:
             issues.append(_unknown_key_issue(str(key), DISPATCH_KEYS, where))
     values: dict[str, Any] = {}
@@ -464,9 +466,7 @@ def _as_count(minimum: int) -> Callable[[object], int]:
 #: A cap of 0 stops that stage; the revoke clocks need at least 1.
 _COUNT_COERCERS: Mapping[str, Callable[[object], int]] = MappingProxyType(
     {
-        "daily_cap": _as_count(0),
         "tick_launch_cap": _as_count(0),
-        "unreviewed_hold": _as_count(1),
         "batch_gate_over": _as_count(0),
         "settle_seconds": _as_count(0),
         "held_revoke_hours": _as_count(1),
@@ -502,6 +502,16 @@ def _retired_key_issue(key: str, value: object) -> str:
     return base
 
 
+def _retired_dispatch_key_issue(key: str) -> str:
+    base = (
+        f"{CONFIG_KEY}.dispatch.{key} is retired and ignored; "
+        "remove it to clear this warning"
+    )
+    if key == "daily_cap":
+        return f"{base}; requests are no longer capped per day"
+    return f"{base}; returns awaiting review no longer hold requests"
+
+
 def _type_name(value: object) -> str:
     return type(value).__name__
 
@@ -515,6 +525,7 @@ __all__ = [
     "KNOWN_KEYS",
     "MODES_KEYS",
     "RESEARCH_KEYS",
+    "RETIRED_DISPATCH_KEYS",
     "RETIRED_KEYS",
     "BobSaseConfig",
     "DispatchConfig",

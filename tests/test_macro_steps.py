@@ -588,7 +588,7 @@ class _MacroClaimHarness:
             "enforcement": {"enabled": True},
             "modes": {"plan": True, "research": True},
             "research": {"linker": True},
-            "dispatch": {"enabled": False, "daily_cap": 0, "unreviewed_hold": 1},
+            "dispatch": {"enabled": False},
         }
         self.run_as("bob-cli-k3")
 

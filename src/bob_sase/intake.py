@@ -12,15 +12,15 @@ every tagged task bob reports through:
    them; a baselined tag fires only after it disappears for one tick and
    returns.
 3. **qualify**: epic 1's task refusals, then routing and exposure
-   (:mod:`bob_sase.scan`), then the caps: ``daily_cap`` new generations per
-   New York day, and a hold while ``unreviewed_hold`` returns await review.
+   (:mod:`bob_sase.scan`). Neither the day's request count nor the returns
+   awaiting review ever refuse a task.
 4. **anchor**: ``bob agents anchor`` gives the line a block ID, guarded by
    its intent digest, note revision, and occurrence (twin-safe). A refusal
    row needs that stable locator too, so a refused line is anchored first.
 5. **refuse** or **reserve**: a refused line gets one self-clearing
    ``⚠️ AGENT: <reason> · <fix>`` row (rewritten only when the reason
    changes, cleared once the cause or the tag is gone); a qualified line is
-   reserved, which draws its request ID and debits the budget.
+   reserved, which draws its request ID and counts it for the day.
 
 Every write goes through bob, pinned to bob's ``agents.writer`` host. A
 ``not_writer`` refusal stops intake for the tick (:class:`NotWriterError`):
@@ -39,19 +39,16 @@ from typing import Any, Final, Literal, Protocol
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobCommandError, BobContractError, BobSaseError
 from bob_sase.ledger import (
-    BudgetExhaustedError,
     DigestCollisionError,
     Ledger,
     LedgerState,
     Observation,
     ObservedLine,
     Request,
-    new_york_day,
     request_fingerprint,
 )
 from bob_sase.ledger.states import HOLDABLE
 from bob_sase.models import (
-    AgentList,
     AgentRequest,
     AnchorResult,
     RefuseResult,
@@ -80,8 +77,6 @@ DIRECT_MODE: Final = "direct"
 DIRECT_SIZE: Final = "medium"
 #: The reason a request is held when its line no longer matches it.
 CHANGED: Final = "task changed"
-#: Agent-note states that count as returns awaiting Bryan's review.
-UNREVIEWED_STATES: Final = frozenset({"review", "review_thin"})
 #: bob refusals that mean the task line is gone for good (forget it).
 _GONE_CODES: Final = frozenset(
     {"task_not_found", "task_closed", "not_a_task", "invalid_locator"}
@@ -224,8 +219,6 @@ class IntakeBob(Protocol):
 
     def request_for_task(self, locator: str) -> AgentRequest: ...
 
-    def list_agents(self) -> AgentList: ...
-
     def anchor(
         self, *, task: str, intent_digest: str, note_revision: str, occurrence: int
     ) -> AnchorResult: ...
@@ -339,15 +332,6 @@ def row_text(reason: str, fix: str) -> str:
     return f"{reason} · {fix}"
 
 
-def daily_cap_refusal(cap: int) -> Refusal:
-    return Refusal("daily_cap", f"daily cap of {cap} reached · runs after midnight")
-
-
-def unreviewed_refusal(waiting: int) -> Refusal:
-    noun = "return awaits" if waiting == 1 else "returns await"
-    return Refusal("unreviewed_hold", f"{waiting} {noun} review · review one to resume")
-
-
 def retag_refusal() -> Refusal:
     return Refusal(
         "retag_needs_link",
@@ -382,7 +366,6 @@ class Intake:
         self.analyzer = analyzer
         self.report = IntakeReport()
         self._counts = self.report.counts
-        self._unreviewed: int | None = None
         self._tick_locators: frozenset[str] = frozenset()
         self._capabilities: Any | None = None
 
@@ -484,7 +467,7 @@ class Intake:
                 return
         current = self.ledger.current_request(line.locator) if line.block_id else None
         if current is not None and not current.is_terminal:
-            # The line belongs to its live generation: no routing, no new debit.
+            # The line belongs to its live generation: no routing, no new count.
             if current.claim_source == "intake":
                 self._join(obs, line, current)
             return
@@ -513,7 +496,7 @@ class Intake:
         self._reserve(obs, line, decision)
 
     def _qualify(self, line: AgentRequest, current: Request | None) -> Decision:
-        """Refusals first, then the route and exposure, then the caps.
+        """Refusals first, then the route and exposure.
 
         ``current`` is the block's terminal generation, if it has one: only
         Bryan's explicit re-tag (the line still links that generation's
@@ -538,12 +521,6 @@ class Intake:
             if current.bead_id is None or current.bead_id not in line.link_stems:
                 return retag_refusal()
             supersedes = current.request_id
-        cap = self.config.dispatch.daily_cap
-        if self.ledger.budget_used(new_york_day(self.ledger.now())) >= cap:
-            return daily_cap_refusal(cap)
-        waiting = self._unreviewed_count()
-        if waiting >= self.config.dispatch.unreviewed_hold:
-            return unreviewed_refusal(waiting)
         return Qualified(
             item.route,
             item.store,
@@ -610,7 +587,7 @@ class Intake:
             self._counts["rows_cleared"] += 1
 
     def _join(self, obs: Observation, line: AgentRequest, current: Request) -> None:
-        """Hand a reappearing line back to its live generation (no debit)."""
+        """Hand a reappearing line back to its live generation (no new count)."""
         if obs.state is S.SETTLED:
             anchored = self._anchor(obs, line)
             if anchored is None:
@@ -668,7 +645,6 @@ class Intake:
                 destination=destination,
                 visibility=visibility,
                 fingerprint=fingerprint,
-                daily_cap=self.config.dispatch.daily_cap,
                 supersedes=supersedes,
                 mode=mode,
                 sase_block_digest=sase_block_digest,
@@ -676,12 +652,6 @@ class Intake:
                 bead_size=bead_size,
                 research_linker=research_linker,
             )
-        except BudgetExhaustedError:
-            # Another reservation took the last slot first.
-            self._write_row(
-                obs, line, daily_cap_refusal(self.config.dispatch.daily_cap)
-            )
-            return
         except DigestCollisionError:
             # Never reuse another request's digest; draw again next tick.
             self._counts["deferred"] += 1
@@ -735,14 +705,6 @@ class Intake:
             request.request_id, expect=request.state, to=S.HELD, reason=CHANGED
         )
         self._counts["held"] += 1
-
-    def _unreviewed_count(self) -> int:
-        if self._unreviewed is None:
-            notes = self.bob.list_agents().agents
-            self._unreviewed = sum(
-                1 for note in notes if note.state in UNREVIEWED_STATES
-            )
-        return self._unreviewed
 
     # ------------------------------------------------------------------ #
     # Lines that went away
@@ -864,7 +826,6 @@ __all__ = [
     "COUNT_KEYS",
     "DIRECT_MODE",
     "DIRECT_SIZE",
-    "UNREVIEWED_STATES",
     "Directory",
     "Intake",
     "IntakeBob",
@@ -872,10 +833,8 @@ __all__ = [
     "NotWriterError",
     "Qualified",
     "SaseDirectory",
-    "daily_cap_refusal",
     "refusal_row",
     "retag_refusal",
     "row_text",
     "run_intake",
-    "unreviewed_refusal",
 ]

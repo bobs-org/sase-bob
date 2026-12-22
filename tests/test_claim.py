@@ -97,7 +97,7 @@ class ClaimHarness:
             "enforcement": {"enabled": True},
             "modes": {"plan": True, "research": True},
             "research": {"linker": True},
-            "dispatch": {"enabled": False, "daily_cap": 0, "unreviewed_hold": 1},
+            "dispatch": {"enabled": False},
         }
         self._id_seq = 0
 
@@ -577,7 +577,7 @@ def test_direct_attach_full_lifecycle_and_idempotent_replay(
     assert "approved coder inherits" in res.delivery_instructions
     assert "SECRET_NOTE_TEXT" not in json.dumps(res.to_json())
 
-    # Ledger state: LAUNCHED, 0 daily_cap debit, note_state=running.
+    # Ledger state: LAUNCHED, not counted for the day, note_state=running.
     with open_ledger(h.env, clock=h.clock) as ledger:
         req = ledger.request_for_bead("bob-cli-1")
         assert req is not None

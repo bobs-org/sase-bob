@@ -20,8 +20,8 @@ the two paths never launch the same request:
    ``{"status": "ok|refused|busy|partial|failed", "detail": …}``. Under the
    ledger lock it compare-and-sets ``gated -> launching`` (a second answer is
    a no-op), then re-checks every request at execution: its generation and
-   bead, its route and destination, store visibility and exposure, the
-   caps, that the task is still open, and that this host is bob's writer (a
+   bead, its route and destination, store visibility and exposure,
+   that the task is still open, and that this host is bob's writer (a
    no-op ``anchor`` replay). Drift holds it with the specific reason and nothing
    launches; otherwise it calls ``submit_task_launch_for_project`` and
    records the proc as the acknowledgement. At most
@@ -77,7 +77,6 @@ from bob_sase.gateway import (
 )
 from bob_sase.intake import (
     CHANGED,
-    UNREVIEWED_STATES,
     Directory,
     NotWriterError,
 )
@@ -92,7 +91,7 @@ from bob_sase.ledger import (
     ledger_path,
     open_ledger,
 )
-from bob_sase.models import AgentRequest, UpdateResult
+from bob_sase.models import AgentList, AgentRequest, UpdateResult
 from bob_sase.sase_api import (
     ADMISSION_VIA,
     BRIDGE_BY,
@@ -131,6 +130,8 @@ TRIAGE_REASON: Final = "handed to triage"
 DROP_CLOSE_REASON: Final = "dropped from the launch gate"
 #: Hold reasons the launch re-check writes (``task changed`` is task drift).
 TASK_CLOSED: Final = "task closed"
+#: Retired re-check reasons: nothing here writes them now, but a request held
+#: before the upgrade still carries one and must resume.
 REVIEW_BACKLOG: Final = "review backlog"
 DAILY_CAP: Final = "daily cap"
 PAUSED: Final = "dispatch paused"
@@ -181,6 +182,7 @@ GATE_COUNT_KEYS: Final = (
 class GateBob(DispatchBob, Protocol):
     """The ``bob`` verbs the launch gate calls."""
 
+    def list_agents(self) -> AgentList: ...
     def dispatch_update(
         self,
         *,
@@ -432,7 +434,6 @@ class LaunchDesk:
         self.gateway_support = gateway_support
         self.analyzer = analyzer
         self.counts: Counter[str] = Counter()
-        self._unreviewed: int | None = None
         self._note_states: dict[str, str] | None = None
 
     # ------------------------------------------------------------------ #
@@ -597,7 +598,7 @@ class LaunchDesk:
                 self._grant_one(request)
 
     def _resume_grantable_holds(self) -> None:
-        """Retry a pause or backlog hold without requiring a new tag."""
+        """Retry a temporary hold without requiring a new tag."""
         self._resume_transient_holds(cmdsub=False)
 
     def _resume_cmdsub_holds(self) -> None:
@@ -620,9 +621,7 @@ class LaunchDesk:
             if request.reason not in TRANSIENT_HOLDS:
                 continue
             try:
-                # A gate re-check keeps the gate-era caps; grants leave them
-                # to core evaluation.
-                reason = self.recheck(request, caps=cmdsub)
+                reason = self.recheck(request)
             except (BobCommandError, SaseApiError):
                 self.counts["deferred"] += 1
                 continue
@@ -745,7 +744,7 @@ class LaunchDesk:
         if request.grant_state in GRANT_STATES:
             return
         try:
-            reason = self.recheck(request, caps=False)
+            reason = self.recheck(request)
         except (BobCommandError, SaseApiError):
             self.counts["deferred"] += 1
             return
@@ -1135,26 +1134,18 @@ class LaunchDesk:
         self.counts["launched"] += 1
         return "launched"
 
-    def recheck(self, request: Request, *, caps: bool = True) -> str | None:
+    def recheck(self, request: Request) -> str | None:
         """Why ``request`` must not launch now, or ``None`` (cheap checks first).
 
         Raises :class:`BobCommandError` or :class:`SaseApiError` when bob or
-        the bead store could not answer: nothing is decided then. ``caps``
-        is the gate-era daily and review-backlog hold; approved grants leave
-        those to core evaluation.
+        the bead store could not answer: nothing is decided then.
         """
         if not self.ledger.launch_decisions_enabled():
             return AUTHORITY
-        dispatch = self.config.dispatch
-        if not dispatch.enabled or self.ledger.active_trip() is not None:
+        if not self.config.dispatch.enabled or self.ledger.active_trip() is not None:
             return PAUSED
         if not request.digest_ok or request.bead_id is None:
             return CHANGED
-        if caps:
-            if self.ledger.budget_used(request.budget_day) > dispatch.daily_cap:
-                return DAILY_CAP
-            if self._unreviewed_count() >= dispatch.unreviewed_hold:
-                return REVIEW_BACKLOG
         try:
             line = self.bob.request_for_task(request.anchor)
         except BobCommandError as exc:
@@ -1225,12 +1216,6 @@ class LaunchDesk:
             and bead.fields.get("generation") == str(request.generation)
             and bead_recipe_matches(request, bead)
         )
-
-    def _unreviewed_count(self) -> int:
-        if self._unreviewed is None:
-            agents = self.bob.list_agents().agents
-            self._unreviewed = sum(1 for a in agents if a.state in UNREVIEWED_STATES)
-        return self._unreviewed
 
     # ------------------------------------------------------------------ #
     # The gate commands

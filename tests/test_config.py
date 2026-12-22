@@ -33,9 +33,7 @@ from bob_sase.config import (
 
 INERT_DISPATCH = {
     "enabled": False,
-    "daily_cap": 12,
     "tick_launch_cap": 5,
-    "unreviewed_hold": 8,
     "batch_gate_over": 5,
     "settle_seconds": 60,
     "held_revoke_hours": 24,
@@ -102,14 +100,18 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
     Draft7Validator.check_schema(schema)
     bob_schema = schema["properties"]["bob_sase"]
     properties = bob_schema["properties"]
-    from bob_sase.config import RETIRED_KEYS
+    from bob_sase.config import RETIRED_DISPATCH_KEYS, RETIRED_KEYS
 
     assert set(properties) == set(KNOWN_KEYS) | set(RETIRED_KEYS)
     assert properties["dispatch_ok"].get("deprecated") is True
     assert properties["public_ok"].get("deprecated") is True
     assert "default" not in properties["dispatch_ok"]
     assert "default" not in properties["public_ok"]
-    assert set(properties["dispatch"]["properties"]) == set(DISPATCH_KEYS)
+    dispatch = properties["dispatch"]["properties"]
+    assert set(dispatch) == set(DISPATCH_KEYS) | set(RETIRED_DISPATCH_KEYS)
+    for key in RETIRED_DISPATCH_KEYS:
+        assert dispatch[key].get("deprecated") is True
+        assert "default" not in dispatch[key]
     assert set(properties["enforcement"]["properties"]) == set(ENFORCEMENT_KEYS)
     assert set(properties["modes"]["properties"]) == set(MODES_KEYS)
     assert set(properties["research"]["properties"]) == set(RESEARCH_KEYS)
@@ -142,6 +144,9 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
     # Retired lists still validate when well-formed (back-compat).
     validator.validate({**defaults["bob_sase"], "public_ok": ["sase"]})
     validator.validate({**defaults["bob_sase"], "dispatch_ok": ["sase"]})
+    validator.validate(
+        {**defaults["bob_sase"], "dispatch": {"daily_cap": 12, "unreviewed_hold": 8}}
+    )
 
 
 @pytest.mark.parametrize(
@@ -232,9 +237,7 @@ def test_custom_dispatch_values() -> None:
             "private_sources": ["health", "journal"],
             "dispatch": {
                 "enabled": True,
-                "daily_cap": 0,
                 "tick_launch_cap": 1,
-                "unreviewed_hold": 3,
                 "batch_gate_over": 2,
                 "settle_seconds": 0,
                 "held_revoke_hours": 6,
@@ -248,9 +251,7 @@ def test_custom_dispatch_values() -> None:
     assert config.private_sources == ("health", "journal")
     assert config.dispatch == DispatchConfig(
         enabled=True,
-        daily_cap=0,
         tick_launch_cap=1,
-        unreviewed_hold=3,
         batch_gate_over=2,
         settle_seconds=0,
         held_revoke_hours=6,
@@ -263,9 +264,9 @@ def test_custom_dispatch_values() -> None:
 
 
 def test_a_partial_dispatch_block_keeps_the_other_defaults() -> None:
-    config = parse_config({"dispatch": {"daily_cap": 3}}, source="test")
+    config = parse_config({"dispatch": {"tick_launch_cap": 3}}, source="test")
     assert config.issues == ()
-    assert config.dispatch.daily_cap == 3
+    assert config.dispatch.tick_launch_cap == 3
     assert config.dispatch.enabled is False
     assert config.dispatch.settle_seconds == 60
 
@@ -275,9 +276,18 @@ def test_a_partial_dispatch_block_keeps_the_other_defaults() -> None:
     [
         ({"enabled": "yes"}, "bob_sase.dispatch.enabled: expected true or false"),
         ({"enabled": 1}, "bob_sase.dispatch.enabled: expected true or false"),
-        ({"daily_cap": -1}, "bob_sase.dispatch.daily_cap: expected a whole number"),
-        ({"daily_cap": True}, "bob_sase.dispatch.daily_cap: expected a whole number"),
-        ({"daily_cap": 2.5}, "bob_sase.dispatch.daily_cap: expected a whole number"),
+        (
+            {"tick_launch_cap": -1},
+            "bob_sase.dispatch.tick_launch_cap: expected a whole number",
+        ),
+        (
+            {"tick_launch_cap": True},
+            "bob_sase.dispatch.tick_launch_cap: expected a whole number",
+        ),
+        (
+            {"tick_launch_cap": 2.5},
+            "bob_sase.dispatch.tick_launch_cap: expected a whole number",
+        ),
         (
             {"held_revoke_hours": 0},
             "bob_sase.dispatch.held_revoke_hours: expected a whole number of at "
@@ -287,10 +297,6 @@ def test_a_partial_dispatch_block_keeps_the_other_defaults() -> None:
             {"max_failed_launches": 0},
             "bob_sase.dispatch.max_failed_launches: expected a whole number of "
             "at least 1",
-        ),
-        (
-            {"unreviewed_hold": 0},
-            "bob_sase.dispatch.unreviewed_hold: expected a whole number of at least 1",
         ),
     ],
 )
@@ -307,7 +313,7 @@ def test_a_bad_dispatch_value_keeps_its_default(
 
 def test_dispatch_problems_report_without_breaking_the_rest() -> None:
     config = parse_config(
-        {"dispatch": {"enabeld": True, "daily_cap": 2}, "dispatch_okk": []},
+        {"dispatch": {"enabeld": True, "tick_launch_cap": 2}, "dispatch_okk": []},
         source="test",
     )
     assert config.issues == (
@@ -316,7 +322,7 @@ def test_dispatch_problems_report_without_breaking_the_rest() -> None:
         "ignored",
     )
     assert config.dispatch.enabled is False  # a typo never turns intake on
-    assert config.dispatch.daily_cap == 2
+    assert config.dispatch.tick_launch_cap == 2
     flat = parse_config({"dispatch": True}, source="test")
     assert flat.issues == (
         "bob_sase.dispatch: expected a mapping, got bool; using the defaults",
@@ -538,6 +544,35 @@ def test_retired_keys_are_ignored_with_one_issue_each() -> None:
     weird = parse_config({"dispatch_ok": 123, "public_ok": "sase"}, source="test")
     assert len(weird.issues) == 2
     assert weird.allow_public is False
+
+
+def test_retired_dispatch_limits_are_ignored_with_one_issue_each() -> None:
+    config = parse_config(
+        {
+            "dispatch": {
+                "enabled": True,
+                "daily_cap": 12,
+                "unreviewed_hold": 8,
+                "tick_launch_cap": 2,
+            }
+        },
+        source="test",
+    )
+    assert config.issues == (
+        "bob_sase.dispatch.daily_cap is retired and ignored; remove it to clear "
+        "this warning; requests are no longer capped per day",
+        "bob_sase.dispatch.unreviewed_hold is retired and ignored; remove it to "
+        "clear this warning; returns awaiting review no longer hold requests",
+    )
+    # The rest of the block still applies, and the keys reach no summary.
+    assert config.dispatch == DispatchConfig(enabled=True, tick_launch_cap=2)
+    assert not {"daily_cap", "unreviewed_hold"} & set(config.dispatch.summary())
+    # Any type is ignored with a single issue, never a type error as well.
+    weird = parse_config(
+        {"dispatch": {"daily_cap": "lots", "unreviewed_hold": 0}}, source="test"
+    )
+    assert len(weird.issues) == 2
+    assert weird.dispatch == DispatchConfig()
 
 
 def test_malformed_private_sources_blocks_public() -> None:

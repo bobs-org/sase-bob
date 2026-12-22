@@ -88,7 +88,8 @@ commands ([commands.md](commands.md)), `sase bob bind` calls `bind` (and `update
 an agent that already finished), `sase bob refresh` calls `list` and `update`, and
 `sase bob scan --dry-run` calls only `requests`. The dispatch tick's intake
 ([dispatch.md](dispatch.md#intake)) calls `requests` (and `requests --task` to tell a
-restored line from a twin), `list` (for the review hold), `anchor`, and `refuse`. Its
+restored line from a twin), `anchor`, and `refuse`; the tick calls `list` for the
+review count in its source report. Its
 draft and claim stages ([dispatch.md](dispatch.md#draft-and-claim)) call
 `requests --task` (to re-check the anchored line before each write) and `bind` in claim
 mode.

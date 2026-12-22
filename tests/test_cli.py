@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -11,6 +12,8 @@ import pytest
 
 from bob_sase import __version__
 from bob_sase.cli import main
+from bob_sase.commands import _print_dispatch_status
+from bob_sase.harvest import DispatchStatus
 from fakes.fake_bob import FakeBob
 
 pytestmark = pytest.mark.usefixtures("use_config")
@@ -542,6 +545,12 @@ def test_dispatch_status_and_pause_resume(
     assert data["ok"] is True
     assert data["intake"] == "off"
     assert data["trip"] is None
+    assert data["schema_version"] == 2
+    assert set(data["budget"]) == {"day", "used"}
+    code, out = _run(capsys, "dispatch", "status")
+    assert code == 0
+    assert f"  today   0 requests ({data['budget']['day']})\n" in out
+    assert "cap" not in out and "left" not in out
     code, out = _run(capsys, "dispatch", "pause")
     assert code == 0
     assert "Dispatch paused" in out
@@ -554,6 +563,28 @@ def test_dispatch_status_and_pause_resume(
     code, data = _json(capsys, "dispatch", "status")
     assert data["intake"] == "off"
     assert data["trip"] is None
+
+
+@pytest.mark.parametrize(
+    ("used", "line"),
+    [
+        (1, "  today   1 request (2026-12-21)\n"),
+        (11, "  today   11 requests (2026-12-21)\n"),
+    ],
+)
+def test_dispatch_status_prints_the_days_requests(used: int, line: str) -> None:
+    status = DispatchStatus(
+        intake="on",
+        trip_reason=None,
+        trip_at=None,
+        budget_day="2026-12-21",
+        budget_used=used,
+        counts={},
+        last_tick=None,
+    )
+    out = io.StringIO()
+    _print_dispatch_status(status, out)
+    assert line in out.getvalue()
 
 
 def test_doctor_reports_dispatch_checks(

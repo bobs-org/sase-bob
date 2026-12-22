@@ -725,7 +725,7 @@ class Harvest:
                 gates=self.gates,
                 launcher=self.launcher,
                 admission=self.admission,
-            ).recheck(request, caps=False)
+            ).recheck(request)
         except (BobCommandError, SaseApiError):
             self.counts["deferred"] += 1
             return None
@@ -3232,17 +3232,12 @@ class DispatchStatus:
     trip_at: str | None
     budget_day: str
     budget_used: int
-    budget_cap: int
     counts: Mapping[str, int]
     last_tick: Mapping[str, object] | None
 
-    @property
-    def budget_left(self) -> int:
-        return max(self.budget_cap - self.budget_used, 0)
-
     def to_json(self) -> dict[str, object]:
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "command": "dispatch.status",
             "ok": True,
             "intake": self.intake,
@@ -3254,8 +3249,6 @@ class DispatchStatus:
             "budget": {
                 "day": self.budget_day,
                 "used": self.budget_used,
-                "left": self.budget_left,
-                "cap": self.budget_cap,
             },
             "counts": dict(self.counts),
             "last_tick": dict(self.last_tick) if self.last_tick else None,
@@ -3281,7 +3274,6 @@ def dispatch_status(
             trip_at=None,
             budget_day=day.isoformat(),
             budget_used=0,
-            budget_cap=config.dispatch.daily_cap,
             counts={},
             last_tick=None,
         )
@@ -3295,7 +3287,6 @@ def dispatch_status(
             trip_at=iso(trip.tripped_at) if trip else None,
             budget_day=day.isoformat(),
             budget_used=ledger.budget_used(day),
-            budget_cap=config.dispatch.daily_cap,
             counts=ledger.counts_by_state(),
             last_tick=load_last_tick(ledger),
         )

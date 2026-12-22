@@ -98,10 +98,6 @@ class LedgerBusyError(LedgerError):
     code: Final = "busy"
 
 
-class BudgetExhaustedError(LedgerError):
-    """Today's New York-day budget has no reservation left."""
-
-
 class DigestCollisionError(LedgerError):
     """A fresh request ID (or its ``digest12``) is already in the ledger."""
 
@@ -408,7 +404,6 @@ class Ledger:
         destination: Destination,
         visibility: Visibility,
         fingerprint: str,
-        daily_cap: int,
         supersedes: str | None = None,
         mode: str = "direct",
         sase_block_digest: str | None = None,
@@ -419,15 +414,14 @@ class Ledger:
         """Hand an anchored observation to a request, in one transaction.
 
         - No generation yet for its anchored block: draw a request ID,
-          record generation 1, and debit today's New York-day budget.
+          record generation 1, and count it for today's New York day.
         - A current generation exists: the line belongs to it (no new ID and
-          no debit), unless ``supersedes`` names that generation, which must
+          no count), unless ``supersedes`` names that generation, which must
           then be terminal (Bryan's explicit re-tag): the next generation.
         - Replaying a reserve returns the request it already made.
 
-        Raises :class:`BudgetExhaustedError` when a new generation would pass
-        ``daily_cap``, and :class:`DigestCollisionError` when the fresh ID or
-        its ``digest12`` is taken; both leave the ledger unchanged.
+        Raises :class:`DigestCollisionError` when the fresh ID or its
+        ``digest12`` is taken, and leaves the ledger unchanged.
         """
         now = self.now()
         at, day = iso(now), new_york_day(now)
@@ -460,7 +454,7 @@ class Ledger:
                 fingerprint=fingerprint,
                 at=at,
                 day=day,
-                daily_cap=daily_cap,
+                counted=True,
                 mode=mode,
                 sase_block_digest=sase_block_digest,
                 requires_cmdsub_gate=requires_cmdsub_gate,
@@ -511,7 +505,7 @@ class Ledger:
         bead_size: str | None = None,
         research_linker: bool = False,
     ) -> Reservation:
-        """Reserve an anchored task for an existing worker, without a launch debit.
+        """Reserve an anchored task for an existing worker, uncounted for the day.
 
         Callers resume interrupted claims via the active request. Never adopt
         an existing generation here, even if the anchor or worker name matches.
@@ -549,7 +543,7 @@ class Ledger:
                 ),
                 at=iso(now),
                 day=new_york_day(now),
-                daily_cap=None,
+                counted=False,
                 mode=mode,
                 claim_source=claim_source,
                 worker_agent=worker_agent,
@@ -568,7 +562,6 @@ class Ledger:
         destination: Destination,
         visibility: Visibility,
         fingerprint: str,
-        daily_cap: int,
         change_id: str,
         sase_block_digest: str | None = None,
         requires_cmdsub_gate: bool | None = None,
@@ -608,7 +601,7 @@ class Ledger:
                 fingerprint=fingerprint,
                 at=at,
                 day=day,
-                daily_cap=daily_cap,
+                counted=True,
                 mode=prior.mode if mode is None else mode,
                 redo_change_id=change_id,
                 sase_block_digest=sase_block_digest,
@@ -639,7 +632,7 @@ class Ledger:
         fingerprint: str,
         at: str,
         day: date,
-        daily_cap: int | None,
+        counted: bool,
         mode: str,
         redo_change_id: str | None = None,
         claim_source: str = "intake",
@@ -651,12 +644,10 @@ class Ledger:
         bead_size: str | None = None,
         research_linker: bool = False,
     ) -> Reservation:
-        """Draw one identity inside the caller's transaction. Only launches pay."""
-        if daily_cap is not None and self._budget_used(day) >= daily_cap:
-            raise BudgetExhaustedError(
-                f"the daily cap of {daily_cap} is reached for {day}",
-                hint="it resets after midnight New York time",
-            )
+        """Draw one identity inside the caller's transaction.
+
+        ``counted`` adds it to the day's request count; attached claims do not.
+        """
         request_id = self._new_request_id()
         digest12 = request_digest(request_id)
         if self._one(
@@ -706,7 +697,7 @@ class Ledger:
                 int(research_linker),
             ),
         )
-        if daily_cap is not None:
+        if counted:
             conn.execute(
                 "INSERT INTO budget (ny_date, reservations) VALUES (?, 1) "
                 "ON CONFLICT (ny_date) DO UPDATE SET reservations = reservations + 1",
@@ -1039,7 +1030,7 @@ class Ledger:
         return {str(row["state"]): int(row["n"]) for row in rows}
 
     def budget_used(self, day: date) -> int:
-        """Reservations debited on one New York day."""
+        """Requests counted on one New York day (a plain count, never a limit)."""
         return self._budget_used(day)
 
     def _budget_used(self, day: date) -> int:
@@ -1189,7 +1180,6 @@ __all__ = [
     "LAUNCH_AUTHORITY_KEY",
     "LOCK_POLL_SECONDS",
     "SYNCHRONOUS_MODES",
-    "BudgetExhaustedError",
     "Clock",
     "DigestCollisionError",
     "Ledger",

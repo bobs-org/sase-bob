@@ -844,7 +844,7 @@ def _prepare_redo(h: Harness, change_id: str = "change-safety") -> Request:
     return request
 
 
-def test_redo_holds_for_pause_trip_budget_and_review_backlog(h: Harness) -> None:
+def test_redo_holds_for_pause_and_trip(h: Harness) -> None:
     prior = _prepare_redo(h)
     h.block["dispatch"]["enabled"] = False
     assert h.react().get("held") == 1
@@ -856,18 +856,19 @@ def test_redo_holds_for_pause_trip_budget_and_review_backlog(h: Harness) -> None
     assert h.ledger.current_request(prior.anchor).generation == 1
 
     h.ledger.clear_trip()
-    h.block["dispatch"]["daily_cap"] = 1
-    assert h.react().get("held") == 1
-    assert h.ledger.current_request(prior.anchor).generation == 1
-
-    h.block["dispatch"]["daily_cap"] = 2
-    h.block["dispatch"]["unreviewed_hold"] = 1
-    assert h.react().get("held") == 1
-    assert h.ledger.current_request(prior.anchor).generation == 1
-
-    h.block["dispatch"]["unreviewed_hold"] = 8
     assert h.react().get("redo_claimed") == 1
     assert h.ledger.current_request(prior.anchor).generation == 2
+
+
+def test_redo_ignores_the_days_count_and_the_review_backlog(h: Harness) -> None:
+    prior = _prepare_redo(h)
+    h.vault.agent_states = ["review", "review_thin"] * 6
+    h.ledger._conn.execute("UPDATE budget SET reservations = 40")
+    counts = h.react()
+    assert counts.get("redo_claimed") == 1 and not counts.get("held")
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.generation == 2
+    assert h.ledger.budget_used(made.budget_day) == 41
 
 
 def test_redo_holds_when_core_admission_is_paused(h: Harness) -> None:

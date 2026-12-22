@@ -22,7 +22,6 @@ from bob_sase.ledger import (
     OBSERVATION_FLOW,
     REQUEST_FLOW,
     SCHEMA_VERSION,
-    BudgetExhaustedError,
     DigestCollisionError,
     IllegalTransitionError,
     Ledger,
@@ -115,7 +114,6 @@ def _reserve(ledger: Ledger, observation_id: int, **kwargs: Any) -> Request:
         "destination": DEST,
         "visibility": "private",
         "fingerprint": "f" * 16,
-        "daily_cap": 12,
     }
     options.update(kwargs)
     return ledger.reserve(observation_id, **options).request
@@ -123,7 +121,7 @@ def _reserve(ledger: Ledger, observation_id: int, **kwargs: Any) -> Request:
 
 def _reserved(ledger: Ledger, block: str = "fix") -> Request:
     line = ObservedLine(f"bob.md@{block}", 0, "bob.md", f"digest-{block}")
-    return _reserve(ledger, _anchored(ledger, line, block), daily_cap=100)
+    return _reserve(ledger, _anchored(ledger, line, block))
 
 
 def _consume_tags(ledger: Ledger, clock: Clock) -> None:
@@ -363,7 +361,6 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
         destination=DEST,
         visibility="private",
         fingerprint="fp-res",
-        daily_cap=12,
         mode="research",
     )
     assert res.request.mode == "research"
@@ -387,7 +384,6 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
         destination=DEST,
         visibility="private",
         fingerprint="fp-res-2",
-        daily_cap=12,
     )
     assert redo.created is True
     assert redo.request.mode == "research"
@@ -945,7 +941,6 @@ def test_reserve_draws_an_id_and_debits_today(ledger: Ledger) -> None:
         destination=DEST,
         visibility="private",
         fingerprint="f" * 16,
-        daily_cap=12,
     )
     request = reservation.request
     assert reservation.created
@@ -970,7 +965,7 @@ def test_replaying_a_reserve_never_debits_twice(ledger: Ledger) -> None:
     obs_id = _anchored(ledger)
     first = _reserve(ledger, obs_id)
     again = ledger.reserve(
-        obs_id, destination=DEST, visibility="private", fingerprint="x", daily_cap=12
+        obs_id, destination=DEST, visibility="private", fingerprint="x"
     )
     assert not again.created
     assert again.request == first
@@ -987,7 +982,7 @@ def test_any_other_reappearance_belongs_to_the_current_generation(
     copy = ObservedLine("bob.md@restored", 0, "bob.md", LINE.intent_digest)
     obs_id = _anchored(ledger, copy, block="fix")
     reservation = ledger.reserve(
-        obs_id, destination=DEST, visibility="private", fingerprint="x", daily_cap=12
+        obs_id, destination=DEST, visibility="private", fingerprint="x"
     )
     assert not reservation.created
     assert reservation.request.request_id == first.request_id
@@ -1006,7 +1001,6 @@ def test_a_terminal_generation_without_a_retag_is_not_renewed(
         destination=DEST,
         visibility="private",
         fingerprint="x",
-        daily_cap=12,
     )
     assert not reservation.created
     assert reservation.request.state is S.REVIEW  # the caller refuses or holds
@@ -1054,17 +1048,12 @@ def test_reserve_needs_an_anchored_observation(ledger: Ledger) -> None:
         _reserve(ledger, 42)
 
 
-def test_the_daily_cap_refuses_without_writing(ledger: Ledger) -> None:
-    _reserve(ledger, _anchored(ledger), daily_cap=1)
-    second = _anchored(ledger, ObservedLine("n.md@1", 0, "n.md", "1" * 12), "two")
-    with pytest.raises(BudgetExhaustedError, match="daily cap of 1"):
-        _reserve(ledger, second, daily_cap=1)
-    obs = ledger.observation(second)
-    assert obs is not None and obs.state is S.ANCHORED  # untouched
-    assert len(ledger.requests()) == 1
-    assert ledger.budget_used(date(2026, 12, 15)) == 1
-    with pytest.raises(BudgetExhaustedError):
-        _reserve(ledger, second, daily_cap=0)
+def test_the_days_count_never_refuses_a_reserve(ledger: Ledger) -> None:
+    for n in range(1, 16):
+        line = ObservedLine(f"n.md@{n}", 0, "n.md", f"digest-{n}")
+        _reserve(ledger, _anchored(ledger, line, f"task-{n}"))
+        assert ledger.budget_used(date(2026, 12, 15)) == n
+    assert len(ledger.requests()) == 15
 
 
 def test_a_digest_collision_refuses_without_writing(tmp_path: Path) -> None:
@@ -1123,7 +1112,7 @@ def test_new_york_day(utc: datetime, day: date) -> None:
     assert new_york_day(utc) == day
 
 
-def test_the_budget_rolls_at_new_york_midnight_across_a_restart(
+def test_the_count_rolls_at_new_york_midnight_across_a_restart(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "dispatch.sqlite"
@@ -1133,11 +1122,9 @@ def test_the_budget_rolls_at_new_york_midnight_across_a_restart(
     ledger = Ledger.connect(
         path, clock=clock, new_request_id=lambda: next(ids), synchronous="OFF"
     )
-    first = _reserve(ledger, _anchored(ledger), daily_cap=1)
+    first = _reserve(ledger, _anchored(ledger))
     assert first.budget_day == date(2026, 11, 1)
     late = _anchored(ledger, ObservedLine("n.md@1", 0, "n.md", "1" * 12), "two")
-    with pytest.raises(BudgetExhaustedError):
-        _reserve(ledger, late, daily_cap=1)
     ledger.close()
 
     # The host restarts after New York midnight.
@@ -1145,19 +1132,18 @@ def test_the_budget_rolls_at_new_york_midnight_across_a_restart(
     ledger = Ledger.connect(
         path, clock=clock, new_request_id=lambda: next(ids), synchronous="OFF"
     )
-    # Replaying the first reserve never debits the new day...
+    # Replaying the first reserve never counts for the new day...
     replay = ledger.reserve(
         _first_observation(ledger),
         destination=DEST,
         visibility="private",
         fingerprint="x",
-        daily_cap=1,
     )
     assert not replay.created
     assert replay.request.budget_day == date(2026, 11, 1)
     assert ledger.budget_used(date(2026, 11, 2)) == 0
-    # ...and the refused one gets the new day's budget.
-    second = _reserve(ledger, late, daily_cap=1)
+    # ...and a line reserved after midnight does.
+    second = _reserve(ledger, late)
     assert second.budget_day == date(2026, 11, 2)
     assert ledger.budget_used(date(2026, 11, 1)) == 1
     assert ledger.budget_used(date(2026, 11, 2)) == 1
@@ -1587,7 +1573,6 @@ def test_attach_uses_no_observation_or_budget_and_chains_terminal_generation(
         destination=DEST,
         visibility="private",
         fingerprint="redo",
-        daily_cap=1,
         sase_block_digest="sha256:" + "b" * 64,
         requires_cmdsub_gate=True,
         bead_size="large",

@@ -81,9 +81,9 @@
             },
             "daily_cap": {
               "type": "integer",
-              "description": "Maximum request generations reserved per New York day.",
+              "description": "Retired: requests are no longer capped per day. Remove this key to clear the doctor warning.",
               "minimum": 0,
-              "default": 12
+              "deprecated": true
             },
             "tick_launch_cap": {
               "type": "integer",
@@ -93,9 +93,9 @@
             },
             "unreviewed_hold": {
               "type": "integer",
-              "description": "Hold intake while this many review notes await review.",
+              "description": "Retired: returns awaiting review no longer hold requests. Remove this key to clear the doctor warning.",
               "minimum": 1,
-              "default": 8
+              "deprecated": true
             },
             "batch_gate_over": {
               "type": "integer",
