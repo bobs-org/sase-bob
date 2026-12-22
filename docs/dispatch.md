@@ -835,16 +835,35 @@ exact proc ID (`active`, `finished`, `missing`, or `unavailable` via
 task data, or paths). A matching active proc with worker proof pending keeps the
 note `queued` with no hold, notification, acknowledgement, or retry. A reservation
 with no proc evidence yet allows 60 seconds from its durable `reserved_at` time for
-the reserve-to-ack gap (one normal Bob poll; never restarted on a poll or restart).
-A failed or finished proc without proof, or missing evidence past that gap, is held
-as `launch unproven` with one deduplicated alert; exit zero alone never counts as
-proof. Proof wins over proc state, is recorded once, clears any launch hold, and
-maps current host facts in the same pass. The reservation stays sticky throughout;
-a stale active proc cannot hide a real failure forever (bounded 30-minute fallback
-on the reconciled proc state plus reservation age). Missing APIs on an older host,
-invalid timestamps, and unreadable data stay on the safe uncertainty path, and
-harvest rechecks proof before alerting when a proc ends between reads. Legacy
-gate-backed launches are unchanged.
+the reserve-to-ack gap (one normal Bob poll; never restarted on a poll or restart),
+unless the journal still marks it `preparing` (see below). A failed or finished proc
+without proof, or missing evidence past that gap, is held as `launch unproven` with
+one deduplicated alert; exit zero alone never counts as proof. Proof wins over proc
+state, is recorded once, clears any launch hold, and maps current host facts in the
+same pass. The reservation stays sticky throughout; a stale active proc cannot hide a
+real failure forever (bounded 30-minute fallback on the reconciled proc state plus
+reservation age). Missing APIs on an older host, invalid timestamps, and unreadable
+data stay on the safe uncertainty path, and harvest rechecks proof before alerting
+when a proc ends between reads. Legacy gate-backed launches are unchanged.
+
+A restart, reboot, or timeout can kill TaskTriage after it reserves a launch and before
+it submits the proc. The journal marks such a reservation `preparing`: nothing was
+submitted, so a later TaskTriage pass finishes the launch. Core allows that for 15
+minutes from `reserved_at`. The bridge keeps no copy of that limit and shows core's
+decision, evaluated once at the start of each harvest:
+
+| Core's decision for a `preparing` reservation    | Bob shows                                                              |
+| ------------------------------------------------ | ---------------------------------------------------------------------- |
+| admit (`submit_resumable`) or defer              | `queued`, with no hold and no alert                                    |
+| hold for another reason, such as a pause         | `held` with that reason and no alert                                   |
+| hold as `launch_unproven`, once the limit passes | `held / launch unproven`, with one deduplicated alert                  |
+| retire, for example because the bead closed      | no change; TaskTriage releases the reservation                         |
+| none, because the evaluation failed              | the 60-second rule above, then `held / launch unproven` with one alert |
+
+Launch proof wins over every row. Just before the submit, TaskTriage changes the mark to
+`submitting` and records the proc ID. From then on a proc may exist, so nothing resumes
+the launch and the proc rules above apply. An older host records no mark, so its
+reservations follow the 60-second rule.
 
 A previously proven launch keeps progressing even if the journal later shows a
 legacy release, and an ordinary harvest repairs a stale `held / launch unproven`

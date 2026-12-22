@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
+import signal
 import subprocess
 import sys
 from collections import Counter
@@ -1175,6 +1178,155 @@ def test_reserve_to_ack_gap_covers_one_poll_then_holds(h: Harness) -> None:
     assert h.launcher.submits == []
 
 
+def _interrupted(h: Harness, *, age: int = 65, **row: Any) -> Request:
+    """A granted launch that died *age* seconds ago, before its submit."""
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    req = h.request()
+    h.admission.seed_reservation(
+        project=BOB_CLI,
+        request_id=req.request_id,
+        bead_id=req.bead_id or "",
+        reserved_at=_unix(h) - age,
+        **{"submit_phase": "preparing", **row},
+    )
+    return req
+
+
+def _decision(req: Request, verdict: str, code: str, text: str) -> dict[str, Any]:
+    return {
+        "project": BOB_CLI,
+        "bead_id": req.bead_id,
+        "request_id": req.request_id,
+        "verdict": verdict,
+        "reason_code": code,
+        "reason_text": text,
+    }
+
+
+def test_interrupted_launch_stays_queued_until_core_stops_resuming_it(
+    h: Harness,
+) -> None:
+    req = _interrupted(h)
+    for _ in range(3):
+        counts = h.harvest()
+        assert h.request().state is S.CLAIMED
+        assert h.vault.note("bob-cli-1") == ("queued", "")
+        assert counts["unproven"] == 0
+        h.clock.advance(seconds=60)
+    assert h.notifier.posts == []
+
+    h.admission.resume_window_open = False
+    assert h.harvest()["unproven"] == 1
+    h.clock.advance(seconds=60)
+    h.harvest()
+    assert h.request().state is S.HELD
+    assert h.vault.note("bob-cli-1") == ("held", UNPROVEN)
+    assert [post["key"] for post in h.notifier.posts] == [
+        f"launch_unproven:{req.request_id}"
+    ]
+    assert h.launcher.submits == []
+
+
+def test_a_deferred_resume_stays_queued(h: Harness) -> None:
+    """The per-pass cap hides ``submit_resumable`` behind its own reason."""
+    req = _interrupted(h)
+    h.admission.decisions = [_decision(req, "defer", "tick_cap", "tick cap reached")]
+    h.harvest()
+    assert h.request().state is S.CLAIMED
+    assert h.vault.note("bob-cli-1") == ("queued", "")
+    assert h.notifier.posts == []
+
+
+@pytest.mark.parametrize("age", [10, 65, 3600])
+@pytest.mark.parametrize(
+    ("code", "text"),
+    [("paused", "admission paused"), ("blocked", "waiting on bob-cli-9")],
+)
+def test_an_interrupted_launch_shows_the_reason_core_holds_it(
+    h: Harness, code: str, text: str, age: int
+) -> None:
+    req = _interrupted(h, age=age)
+    h.admission.decisions = [_decision(req, "hold", code, text)]
+    counts = h.harvest()
+    assert h.request().state is S.HELD
+    assert h.vault.note("bob-cli-1") == ("held", text)
+    assert counts["unproven"] == 0
+    # Once the hold lifts, the launch resumes and the note says so.
+    h.admission.decisions = None
+    h.harvest()
+    assert h.request().state is S.CLAIMED
+    assert h.vault.note("bob-cli-1") == ("queued", "")
+    assert h.notifier.posts == []
+
+
+def test_an_interrupted_launch_core_retires_never_alerts(h: Harness) -> None:
+    """The bead closed first: the host releases a launch it never submitted."""
+    req = _interrupted(h)
+    h.admission.decisions = [
+        _decision(req, "retire", "bead_not_open", "bead no longer open")
+    ]
+    assert h.harvest()["deferred"] == 1
+    assert h.request().state is S.CLAIMED
+    assert h.notifier.posts == []
+
+
+@pytest.mark.parametrize("cause", ["older host", "evaluate", "status"])
+def test_without_a_decision_the_grace_period_still_applies(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, cause: str
+) -> None:
+    older = cause == "older host"
+    _interrupted(h, age=30, submit_phase=None if older else "preparing")
+    if not older:
+
+        def _unreadable(**_kwargs: Any) -> Any:
+            raise SaseApiError(f"admission_{cause}", RuntimeError("injected"))
+
+        monkeypatch.setattr(h.admission, cause, _unreadable)
+    h.harvest()
+    assert h.vault.note("bob-cli-1") == ("queued", "")
+    assert h.notifier.posts == []
+    h.clock.advance(seconds=35)
+    h.harvest()
+    assert h.vault.note("bob-cli-1") == ("held", UNPROVEN)
+    assert len(h.notifier.posts) == 1
+
+
+def test_proof_wins_over_a_held_resume(h: Harness, tmp_path: Path) -> None:
+    req = _interrupted(h)
+    h.admission.decisions = [_decision(req, "hold", "paused", "admission paused")]
+    h.agents.seed(
+        req.bead_id or "", is_live=True, artifacts_dir=_meta(tmp_path / "run")
+    )
+    h.harvest()
+    assert h.request().state is S.LAUNCHED
+    assert h.vault.note("bob-cli-1") == ("running", "")
+    assert h.notifier.posts == []
+
+
+def test_a_submit_that_starts_during_harvest_is_not_called_lost(h: Harness) -> None:
+    """A slow checkout can reach its submit after the 60-second grace."""
+    req = _interrupted(h, age=90)
+    evaluate = h.admission.evaluate
+
+    def _submit_starts(**kwargs: Any) -> list[dict[str, Any]]:
+        decisions: list[dict[str, Any]] = evaluate(**kwargs)
+        h.admission.reservations[(BOB_CLI, req.request_id)].update(
+            submit_phase="submitting", proc_id="proc-1"
+        )
+        return decisions
+
+    h.admission.evaluate = _submit_starts
+    h.harvest()
+    assert h.vault.note("bob-cli-1") == ("queued", "")
+    assert h.notifier.posts == []
+    # On the next pass a proc that never appeared is a real uncertainty.
+    h.harvest()
+    assert h.vault.note("bob-cli-1") == ("held", UNPROVEN)
+    assert len(h.notifier.posts) == 1
+
+
 def test_finished_proc_without_proof_holds_once_then_late_proof_wins(
     h: Harness, tmp_path: Path
 ) -> None:
@@ -1728,10 +1880,162 @@ def test_real_bindings_approved_plan_incident_replay(
         h.ledger.close()
 
 
+class _Triage:
+    """The host's own admission pass over *h*'s beads, clock, and journal.
+
+    Only the checkout and the worker are simulated: a submit records a real
+    proc row, after the pass's own callback has written the journal marker.
+    """
+
+    def __init__(self, h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+        import sase.scripts._bead_task_triage_admission as admission
+        from sase.bead.approved_launch import approved_launch_journal_path
+        from sase.core.rust import require_rust_binding
+
+        self.h = h
+        self.admission = admission
+        self.monkeypatch = monkeypatch
+        self.journal = approved_launch_journal_path()
+        self.submits: list[str] = []
+        status_fn = require_rust_binding("approved_launch_status")
+        retire_fn = require_rust_binding("approved_launch_retire")
+        path = str(self.journal)
+        for name, value in {
+            "_flag_enabled": lambda: True,
+            "_launch_fact_records": lambda _projects: [],
+            "_read_project_beads": lambda _log, _stores: [
+                {"project": BOB_CLI, "issues": h.beads.issues(BOB_CLI)}
+            ],
+            "_submit_task_launch": self._submit,
+            "current_time_unix": lambda: _unix(h),
+            "retire_grant": lambda project, request: retire_fn(path, project, request),
+            "status": lambda: status_fn(path),
+        }.items():
+            monkeypatch.setattr(admission, name, value)
+
+    def _submit(self, project: str, bead_id: str, before_submit: Any) -> Any:
+        proc_id = f"proc-{len(self.submits) + 1}"
+        before_submit(proc_id)
+        self.submits.append(bead_id)
+        _append_real_launch_proc(proc_id, project=project, bead_id=bead_id)
+        return SimpleNamespace(proc_id=proc_id)
+
+    def run(self) -> dict[str, int]:
+        def _log(_message: str) -> None: ...
+
+        runtime = SimpleNamespace(log=SimpleNamespace(info=_log, warning=_log))
+        counts: dict[str, int] = self.admission.run_approved_launch_admission(
+            runtime, inventory_stores=[]
+        )
+        return counts
+
+    def run_killed_before_submit(self) -> None:
+        """Reserve in a child process that SIGKILL ends during its checkout."""
+
+        def _die(*_args: object) -> None:
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        with self.monkeypatch.context() as patch:
+            patch.setattr(self.admission, "_submit_task_launch", _die)
+            child = multiprocessing.get_context("fork").Process(target=self.run)
+            child.start()
+            child.join(timeout=30)
+        assert child.exitcode == -signal.SIGKILL
+
+
+def _killed_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Harness, _Triage, Request]:
+    """A granted launch whose triage pass was killed right after reserving it."""
+    clock = Clock()
+    h = Harness(tmp_path / "dispatch.sqlite", clock)
+    triage = _Triage(h, monkeypatch)
+    h.admission = _real_admission(triage.journal, clock)
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.admission.report(intake="on", unreviewed=0)
+    triage.run_killed_before_submit()
+    req = h.request()
+    reservation = h.admission.reservation(BOB_CLI, req.request_id)
+    assert reservation["state"] == "reserved"
+    assert reservation["submit_phase"] == "preparing"
+    return h, triage, req
+
+
+def test_real_bindings_restart_mid_launch_resumes_once_without_an_alert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bob-cli-12d incident: a restart killed triage before its submit."""
+    h, triage, req = _killed_launch(tmp_path, monkeypatch)
+    notes: list[tuple[str, str]] = []
+
+    def _tick(seconds: int) -> None:
+        h.clock.advance(seconds=seconds)
+        h.admission.report(intake="on", unreviewed=0)
+        h.harvest()
+        notes.append(h.vault.note("bob-cli-1"))
+
+    try:
+        _tick(65)
+        for _ in range(4):
+            _tick(60)
+        assert triage.submits == []
+
+        assert triage.run()["admitted"] == 1
+        _tick(20)
+        assert h.request().state is S.CLAIMED
+
+        h.beads.set_status("bob-cli-1", "in_progress")
+        h.agents.seed("bob-cli-1", is_live=True, artifacts_dir=_meta(tmp_path / "run"))
+        _tick(40)
+        assert triage.run() == {"admission_retired": 1}
+        _tick(60)
+
+        assert notes == [("queued", "")] * 6 + [("running", "")] * 2
+        assert triage.submits == ["bob-cli-1"]
+        assert h.notifier.posts == []
+        assert h.request().launch_proc_id == "proc-1"
+        settled = h.admission.reservation(BOB_CLI, req.request_id)
+        assert settled["state"] == "launched"
+        assert [row["count"] for row in h.admission.status()["daily_counts"]] == [1]
+    finally:
+        h.ledger.close()
+
+
+def test_real_bindings_expired_resume_alerts_exactly_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Core's window, not the bridge, decides when a launch needs a human."""
+    h, triage, req = _killed_launch(tmp_path, monkeypatch)
+    try:
+        h.clock.advance(seconds=900)
+        h.admission.report(intake="on", unreviewed=0)
+        h.harvest()
+        assert h.vault.note("bob-cli-1") == ("queued", "")
+        assert h.notifier.posts == []
+
+        for _ in range(3):
+            h.clock.advance(seconds=1)
+            h.harvest()
+            assert h.request().state is S.HELD
+            assert h.vault.note("bob-cli-1") == ("held", UNPROVEN)
+        assert [post["key"] for post in h.notifier.posts] == [
+            f"launch_unproven:{req.request_id}"
+        ]
+        assert triage.run() == {"admission_held": 1}
+        assert triage.submits == []
+    finally:
+        h.ledger.close()
+
+
 def test_real_bindings_lost_ack_reopen_single_alert_and_late_proof(
     tmp_path: Path,
 ) -> None:
-    """Lost ack: 60s durable grace across reopen, one alert, then late proof."""
+    """Lost ack: 60s durable grace across reopen, one alert, then late proof.
+
+    The marker says a submit may have happened, so nothing resumes it.
+    """
     from sase.core.rust import require_rust_binding
 
     journal = tmp_path / "approved_launch.sqlite"
@@ -1739,12 +2043,14 @@ def test_real_bindings_lost_ack_reopen_single_alert_and_late_proof(
     h = Harness(tmp_path / "dispatch.sqlite", clock)
     h.admission = _real_admission(journal, clock)
     reserve_fn = require_rust_binding("approved_launch_reserve")
+    submitting_fn = require_rust_binding("approved_launch_mark_submitting")
     try:
         req = h.claim_plan("Lost ack plan")
         assert req.bead_id is not None
         h.approve()
         h.gates_stage()
         reserve_fn(str(journal), BOB_CLI, req.request_id, req.bead_id, _unix(h))
+        submitting_fn(str(journal), BOB_CLI, req.request_id, "proc-lost")
 
         # 30s and 50s across a ledger reopen: grace never restarts.
         h.clock.advance(seconds=30)

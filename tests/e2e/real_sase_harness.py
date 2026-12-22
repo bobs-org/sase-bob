@@ -6,7 +6,7 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -361,8 +361,12 @@ class RealSaseWorld(Suite):
         *,
         feedback: str | None = None,
         origin: str | None = None,
+        before_submit: Callable[[str], None] | None = None,
     ) -> Any:
-        """Record every host submit attempt and return a unique fake proc ack."""
+        """Record every host submit attempt and return a unique fake proc ack.
+
+        Like the host, announce the planned proc ID before submitting it.
+        """
         from sase.procs.models import COMMAND_PROC_KIND, Proc
 
         attempts = self.submit_attempts
@@ -374,6 +378,8 @@ class RealSaseWorld(Suite):
             "feedback": feedback or "",
             "proc_id": f"e2e-proc-{number}",
         }
+        if before_submit is not None:
+            before_submit(attempt["proc_id"])
         attempts.append(attempt)
         self._submit_path.parent.mkdir(parents=True, exist_ok=True)
         temp = self._submit_path.with_suffix(".tmp")

@@ -215,6 +215,7 @@ def test_lost_acknowledgement_stays_reserved_without_a_second_submit(
         scenario="lost_ack",
     )
     assert report["reservation_after_loss"]["state"] == "reserved"
+    assert report["reservation_after_loss"]["submit_phase"] == "submitting"
     second = report["second_request"]["bead_id"]
     matching = [row for row in report["submit_attempts"] if row["bead_id"] == second]
     assert len(matching) == 1

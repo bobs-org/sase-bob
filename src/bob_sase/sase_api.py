@@ -2023,6 +2023,8 @@ class FakeAdmission:
 
     Grants are keyed by ``(project, request_id)``: an exact retry returns
     the stored row, a different bead or generation refuses as a collision.
+    ``evaluate`` admits a ``preparing`` reservation again until a test clears
+    ``resume_window_open``, which stands in for core's time limit.
     ``refuse_writers`` makes every writer raise the sanitized refusal the
     real SASE writers raise inside an agent run. ``fail_next`` fails the
     next call of one operation with ``SaseApiError``.
@@ -2039,6 +2041,7 @@ class FakeAdmission:
     decisions: list[dict[str, Any]] | None = None
     last_evaluate: dict[str, Any] | None = None
     proc_statuses: dict[str, str] = field(default_factory=dict)
+    resume_window_open: bool = True
     _now: int = 0
 
     def _tick_now(self) -> int:
@@ -2196,13 +2199,36 @@ class FakeAdmission:
                 "project": row["project"],
                 "bead_id": row["bead_id"],
                 "request_id": row["request_id"],
-                "verdict": "admit",
-                "reason_code": "approved",
-                "reason_text": "approved",
+                **self._decide(key),
             }
-            for row in self.grants.values()
+            for key, row in self.grants.items()
             if row.get("state") in ("granted", "admitted")
         ]
+
+    def _decide(self, key: tuple[str, str]) -> dict[str, str]:
+        """Core's verdict for one active grant with no pause, blocker, or cap."""
+        reservation = self.reservations.get(key, {})
+        state = reservation.get("state")
+        if state is None:
+            decided = ("admit", "approved", "approved")
+        elif state == "launched":
+            decided = ("retire", "launch_proven", "launch already proven")
+        elif state == "released":
+            decided = ("retire", "reservation_released", "reservation released")
+        elif (
+            state == "reserved"
+            and reservation.get("submit_phase") == "preparing"
+            and self.resume_window_open
+        ):
+            decided = ("admit", "submit_resumable", "resuming interrupted launch")
+        else:
+            decided = ("hold", "launch_unproven", "launch unproven")
+        verdict, reason_code, reason_text = decided
+        return {
+            "verdict": verdict,
+            "reason_code": reason_code,
+            "reason_text": reason_text,
+        }
 
     def seed_grant(
         self,
@@ -2238,7 +2264,9 @@ class FakeAdmission:
         proc_id: str | None = None,
         acked_at: Any | None = None,
         reserved_at: Any | None = None,
+        submit_phase: str | None = None,
     ) -> dict[str, Any]:
+        """Preset a reservation. No *submit_phase* means an older host's row."""
         row = {
             "project": project,
             "request_id": request_id,
@@ -2249,6 +2277,8 @@ class FakeAdmission:
             "reserved_at": self._tick_now() if reserved_at is None else reserved_at,
             "admitted_day": "2026-12-15",
         }
+        if submit_phase is not None:
+            row["submit_phase"] = submit_phase
         self.reservations[(project, request_id)] = dict(row)
         grant = self.grants.get((project, request_id))
         if (

@@ -12,7 +12,8 @@ every tick, whatever the intake switch says:
    so a stale ``observed_at`` shows Checking.
 2. **Unproven launches.** ``launching`` with a submit and no acknowledgement
    is proven from a live agent or an ``in_progress`` bead, else held
-   ``launch unproven``. Nothing relaunches.
+   ``launch unproven``. Nothing relaunches. An approved launch that was
+   interrupted before its submit stays Queued while core will resume it.
 3. **Closed tasks.** Closed before launch cancels the draft (``dropped``,
    reason ``task closed``). Closed mid-run is left to finish.
 4. **Manual binds.** ``origin: bind`` notes on this host are refreshed by
@@ -153,6 +154,10 @@ PAUSED: Final = "paused"
 GRANT_JOURNAL: Final = GRANT_STATES
 #: Reservation states that may still become a running worker.
 RESERVATION_LIVE: Final = frozenset({"reserved", "submitted", "launched"})
+#: Core admits a reservation again because no submit was ever attempted.
+SUBMIT_RESUMABLE: Final = "submit_resumable"
+#: Core holds a reservation that nothing will launch without proof or a human.
+LAUNCH_UNPROVEN: Final = "launch_unproven"
 #: Grace from the durable reservation time for the reserve-to-ack gap.
 #: Covers one normal Bob poll; never restarted on a poll or restart.
 RESERVE_TO_ACK_GRACE_SECONDS: Final = 60
@@ -474,15 +479,32 @@ class Harvest:
     def _evaluate_waiting_grants(
         self,
     ) -> dict[tuple[str, str], dict[str, object]] | None:
-        """Batched read-only evaluation for waiting grants, or None if unavailable."""
+        """Batched read-only evaluation, or None if unavailable.
+
+        Covers grants still waiting for a reservation, and reserved ones whose
+        launch provably never reached its submit.
+        """
         if self.admission is None:
             return {}
-        waiting = [
+        active = [
             request
             for request in self.ledger.requests()
-            if request.grant_state == "granted"
+            if request.grant_state in ("granted", "admitted")
             and request.bead_id is not None
             and not request.is_terminal
+        ]
+        if not active:
+            return {}
+        try:
+            snapshot = self.admission.status()
+        except SaseApiError:
+            return None
+        preparing = _preparing_keys(snapshot)
+        waiting = [
+            request
+            for request in active
+            if request.grant_state == "granted"
+            or (request.destination.key, request.request_id) in preparing
         ]
         if not waiting:
             return {}
@@ -528,7 +550,6 @@ class Harvest:
             for project, issues in by_project.items()
         ]
         try:
-            snapshot = self.admission.status()
             decisions = self.admission.evaluate(
                 project_beads=project_beads,
                 launch_proofs=proofs,
@@ -641,6 +662,8 @@ class Harvest:
         normal host-fact mapping in the same pass with fresh host facts.
         """
         assert request.bead_id is not None
+        if self._follow_core_decision(request, reservation):
+            return None
         project = request.destination.key
         bead_id = request.bead_id
         proc_raw = reservation.get("proc_id")
@@ -677,6 +700,40 @@ class Harvest:
             return rechecked
         self._hold_unproven_grant(request)
         return None
+
+    def _follow_core_decision(
+        self, request: Request, reservation: Mapping[str, object]
+    ) -> bool:
+        """Show core's verdict on a launch that has not reached its submit.
+
+        ``False`` leaves the launch to the proc and grace checks: a submit may
+        have happened, core calls it unproven, or there is no decision.
+        """
+        decision = (self._grant_decisions or {}).get(
+            (request.destination.key, request.request_id)
+        )
+        if decision is None:
+            return False
+        verdict = str(decision.get("verdict") or "")
+        reason_code = str(decision.get("reason_code") or "")
+        # The decision is as old as this pass. If it was resumable then, any
+        # submit recorded since is too recent to call lost.
+        resumable = verdict == "admit" and reason_code == SUBMIT_RESUMABLE
+        if not resumable and not _is_preparing(reservation):
+            return False
+        if verdict in ("admit", "defer"):
+            request = self._clear_grant_hold(request)
+            self._write_note(request, QUEUED, None)
+            return True
+        if verdict == "hold" and reason_code != LAUNCH_UNPROVEN:
+            reason = str(decision.get("reason_text") or "held").strip() or "held"
+            self._reflect_core_hold(request, reason)
+            return True
+        if verdict == "retire":
+            # Nothing was submitted, so the host releases it on its next pass.
+            self.counts["deferred"] += 1
+            return True
+        return False
 
     def _rechecked_proof(
         self, request: Request, reservation: Mapping[str, object]
@@ -2822,6 +2879,29 @@ def _grant_proof(lookup: AgentLookup, bead: object) -> bool:
     live = bool(agent is not None and agent.is_live)
     done = bool(agent is not None and agent.is_done)
     return in_progress or live or done
+
+
+def _is_preparing(reservation: Mapping[str, object]) -> bool:
+    """Whether the journal says no submit was attempted for this reservation.
+
+    An older host records no phase, so its reservations never qualify.
+    """
+    return (
+        reservation.get("state") == "reserved"
+        and reservation.get("submit_phase") == "preparing"
+    )
+
+
+def _preparing_keys(snapshot: Mapping[str, object]) -> set[tuple[str, str]]:
+    """``(project, request_id)`` of each reservation that is still preparing."""
+    rows = snapshot.get("reservations")
+    if not isinstance(rows, list):
+        return set()
+    return {
+        (str(row.get("project", "")), str(row.get("request_id", "")))
+        for row in rows
+        if isinstance(row, Mapping) and _is_preparing(row)
+    }
 
 
 def _parse_reserved_at(value: object) -> int | None:
