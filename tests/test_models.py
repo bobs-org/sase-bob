@@ -459,9 +459,10 @@ def test_a_sase_block_never_leaks_its_text_into_repr_or_errors() -> None:
         ({}, r"sase_block\.state: expected one of"),
         (_present(line=0), "positive 1-based line"),
         (_present(line="11"), "expected a whole number"),
-        (_present(""), "needs non-empty text"),
-        (_present(text=None), "needs non-empty text"),
-        (_present(text=7), "needs non-empty text"),
+        (_present(text=None), "a present block needs text"),
+        (_present(text=7), "a present block needs text"),
+        (_present("", revision=None), "expected sha256:<64 lowercase hex>"),
+        (_present("", revision=sase_block_digest("x")), "does not match the SHA-256"),
         (_present(revision=None), "expected sha256:<64 lowercase hex>"),
         (_present(revision="sha256:" + "A" * 64), "expected sha256:<64 lowercase hex>"),
         (_present(revision=sase_block_digest("zzz")), "does not match the SHA-256"),
@@ -498,6 +499,39 @@ def test_a_sase_block_never_leaks_its_text_into_repr_or_errors() -> None:
 def test_sase_block_contract_violations_fail_closed(block: Any, message: str) -> None:
     with pytest.raises(BobContractError, match=message):
         SaseBlock.from_json(block)
+
+
+def _machine(source: str) -> dict[str, Any]:
+    return {
+        "name": "apollo",
+        "source": source,
+        "known": True,
+        "owner": "apollo",
+        "owned": False,
+    }
+
+
+def test_a_fence_that_only_names_a_machine_is_a_request_without_a_recipe() -> None:
+    data = {**_request(), "sase_block": _present(""), "machine": _machine("block")}
+    request = AgentRequest.from_json(data, schema_version=3)
+    assert request.sase_block == SaseBlock.absent()
+    assert request.machine.name == "apollo"
+    assert request.machine.source == "block"
+    # A recipe beside the machine is still the recipe, byte for byte.
+    data["sase_block"] = _present("\n")
+    kept = AgentRequest.from_json(data, schema_version=3)
+    assert kept.sase_block.is_present
+    assert kept.sase_block.text == "\n"
+
+
+def test_an_empty_fence_that_names_no_machine_fails_closed() -> None:
+    data = {**_request(), "sase_block": _present(""), "machine": _machine("default")}
+    message = r"request\.sase_block\.text: .* names no machine needs non-empty text"
+    with pytest.raises(BobContractError, match=message):
+        AgentRequest.from_json(data, schema_version=3)
+    # Schema 2 has no machine to name, so its empty text stays a violation.
+    with pytest.raises(BobContractError, match=message):
+        AgentRequest.from_json(data, schema_version=2)
 
 
 def test_a_v2_request_requires_its_sase_block() -> None:

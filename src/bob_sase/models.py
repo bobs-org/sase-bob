@@ -782,7 +782,9 @@ class SaseBlock:
     """A task's direct ``sase`` fence as ``bob agents requests`` v2 reports it.
 
     ``text`` is exact vault text, so it stays out of ``repr`` and out of every
-    error this module raises.
+    error this module raises. A fence that names a machine and holds no recipe
+    is ``present`` with empty ``text`` on the wire; :meth:`AgentRequest.from_json`
+    reads it as absent, so only a raw parse ever sees one.
     """
 
     state: SaseBlockState
@@ -838,9 +840,9 @@ class SaseBlock:
             for i, item in enumerate(_list(data, "diagnostics", context))
         )
         if state == "present":
-            if not isinstance(raw_text, str) or not raw_text:
+            if not isinstance(raw_text, str):
                 raise BobContractError(
-                    f"{_where(context, 'text')}: a present block needs non-empty text"
+                    f"{_where(context, 'text')}: a present block needs text"
                 )
             if (
                 not isinstance(raw_revision, str)
@@ -1095,6 +1097,7 @@ class AgentRequest:
             )
         else:
             machine = MachineOwnership.implicit()
+        sase_block = _recipe_block(sase_block, machine, f"{context}.sase_block")
         configured = machines.configured if machines is not None else ()
         return cls(
             locator=_req_str(data, "locator", context),
@@ -1121,6 +1124,25 @@ class AgentRequest:
             machine=machine,
             configured_machines=configured,
         )
+
+
+def _recipe_block(
+    block: SaseBlock, machine: MachineOwnership, context: str
+) -> SaseBlock:
+    """Read a fence that only names a machine as a task with no recipe.
+
+    Bob reports ``sase @apollo`` over an empty body as ``present`` with empty
+    ``text``: the fence picks the owner, and the task runs like plain
+    ``#agent``. Bob never sends empty text without a machine in the fence.
+    """
+    if not block.is_present or block.text:
+        return block
+    if machine.source != "block":
+        raise BobContractError(
+            f"{_where(context, 'text')}: a present block that names no machine "
+            "needs non-empty text"
+        )
+    return SaseBlock.absent()
 
 
 def _request_sase_block(data: Json, context: str, schema_version: int) -> SaseBlock:

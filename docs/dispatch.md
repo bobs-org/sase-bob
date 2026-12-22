@@ -147,7 +147,8 @@ sase-bob reads it fail-closed and never stores its text in the ledger.
    `%sase:<machine>`). A bare first token that is a configured machine name, or
    that name plus a recipe sigil (`# % + {`), is an old-client payload
    (`old_client_machine_payload`). Ordinary prose such as "apollo disk is full"
-   still runs.
+   still runs. A fence that names a machine and holds no recipe counts as no
+   block, so the task runs on that machine like plain `#agent`.
 4. **Pass 1 (`include_macros=False`).** Resolves `+project` overrides against
    the enabled project catalog (never `~/.sase/projects/`). Unknown, disabled,
    ambiguous, misplaced, or multi-project overrides refuse fail-closed

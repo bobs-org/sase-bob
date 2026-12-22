@@ -52,12 +52,15 @@ any write:
   `null` `sase_block` raises `BobContractError`; it is never decoded as an absent
   recipe. Unit tests may still parse a request dict with
   `AgentRequest.from_json(..., schema_version=2)` (implicit owner, no `machine`).
-- `sase_block.state` is `absent`, `present`, or `invalid`. `present` carries non-empty
+- `sase_block.state` is `absent`, `present`, or `invalid`. `present` carries
   exact `text`, a one-based `line`, and `revision: "sha256:<64 hex>"`; sase-bob
   recomputes the SHA-256 over the UTF-8 text (`models.sase_block_digest`) and refuses a
-  mismatch. `invalid` carries no text or revision and at least one
-  `{code, line, message}` diagnostic (`unclosed_sase_block`, `duplicate_sase_block`,
-  `ambiguous_sase_block_indent`). `absent` carries nothing.
+  mismatch. One present block has empty `text`: a fence that names a machine and holds
+  no recipe (`sase @apollo` over an empty body, with `machine.source: "block"`).
+  sase-bob reads it as `absent`, so the task runs like plain `#agent` on that machine.
+  Empty text from a fence that names no machine is refused. `invalid` carries no text or
+  revision and at least one `{code, line, message}` diagnostic (`unclosed_sase_block`,
+  `duplicate_sase_block`, `ambiguous_sase_block_indent`). `absent` carries nothing.
 - The block text is vault text: it stays out of `repr` and out of every error message.
 
 `sase bob doctor` errors while bob still answers `schema_version: 1` or `2` (it cannot

@@ -121,6 +121,55 @@ def test_intake_skips_foreign_without_writes_or_budget(tmp_path: Path) -> None:
         apollo_ledger.close()
 
 
+def test_a_fence_with_only_a_machine_runs_there_and_blocks_nobody(
+    tmp_path: Path,
+) -> None:
+    """``%sase:apollo`` with no recipe is plain ``#agent`` owned by apollo."""
+    athena, apollo = _pair()
+    athena_ledger = Ledger.connect(tmp_path / "athena.sqlite", clock=lambda: NOON)
+    apollo_ledger = Ledger.connect(tmp_path / "apollo.sqlite", clock=lambda: NOON)
+    directory = Directory()
+    config = _config()
+
+    def tick(ledger: Ledger, vault: FakeVault) -> dict[str, int]:
+        return run_intake(
+            ledger=ledger, bob=vault, directory=directory, config=config
+        ).as_counts()
+
+    try:
+        tick(athena_ledger, athena)
+        tick(apollo_ledger, apollo)
+        athena.add(
+            "bob.md",
+            tagged("Apollo job", sase_block=present_block(""), machine="apollo"),
+            tagged("Athena job"),
+        )
+        tick(athena_ledger, athena)
+        tick(apollo_ledger, apollo)
+        on_athena = tick(athena_ledger, athena)
+        on_apollo = tick(apollo_ledger, apollo)
+        # The recipe-free fence never stops the other host's own work.
+        assert (on_athena["reserved"], on_athena["foreign"]) == (1, 1)
+        assert (on_apollo["reserved"], on_apollo["foreign"]) == (1, 1)
+        (request,) = apollo_ledger.requests()
+        assert request.state is S.RESERVED
+        assert request.mode == "direct"
+        assert request.sase_block_digest is None
+        drafted = run_draft(
+            ledger=apollo_ledger,
+            bob=apollo,
+            directory=directory,
+            config=config,
+            beads=(beads := FakeBeads()),
+        )
+        assert drafted["drafted"] == 1
+        (bead,) = next(iter(beads.stores.values()))
+        assert "sase_block" not in bead.fields
+    finally:
+        athena_ledger.close()
+        apollo_ledger.close()
+
+
 def test_always_foreign_never_observed_is_no_op(tmp_path: Path) -> None:
     athena, apollo = _pair()
     athena.add("bob.md", tagged("Stay on athena"))
