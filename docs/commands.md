@@ -83,19 +83,23 @@ sase bob answer bob-cli-x7 'Run the pair command on athena.' \
    `-n`/`--note`, and signs them with this agent's name.
 3. **Record the return.** `sase bead return` gets `done`, the summary "Answered in Bob",
    and where to look. Each `-e`/`--evidence` goes on the bead. Without one, the reason is
-   that the answer is on the Bob task.
+   that the answer is on the Bob task. The return also carries the answer's digest as a
+   receipt.
 
-Then close the bead as usual.
+Then close the bead as usual. sase
+[refuses a `done` close](dispatch.md#question-beads) until the receipt is there.
 
-- **The answer never enters the bead**, because a bead page can be public. Neither the
-  command's output nor its errors repeat it.
+- **The answer never enters the bead**, because a bead page can be public. Only its
+  digest does. Neither the command's output nor its errors repeat the answer.
 - **If the return fails, run the same command again.** The first try left the answer on
   the task, bob reports it as unchanged, and only the return is recorded.
 - **Replacing an answer needs its digest.** bob refuses a second, different answer and
   names the command that reads the first one. Pass its digest with `-r`/`--replace`. An
-  agent can never replace an answer that Bryan wrote.
+  agent can never replace an answer that Bryan wrote. Record a `partial` return then, and
+  harvest still shows Review, because the question has its answer.
 - **No answer?** Don't run it. Record a `partial` or `declined` return with
-  `sase bead return`.
+  `sase bead return`. Either one closes the bead without a receipt.
+- **An older sase** has no receipt. The return is recorded without it.
 
 Put `--` before a `TEXT` that starts with a dash.
 

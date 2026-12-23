@@ -1110,7 +1110,7 @@ class Harvest:
                         refresh_observation=request.note_state != QUEUED,
                     )
                 elif completion.outcome == "plan_committed":
-                    if bead.closed_done and bead.return_record is not None:
+                    if bead.finished and bead.return_record is not None:
                         self._write_plan_note(
                             request,
                             QUEUED,
@@ -1155,7 +1155,7 @@ class Harvest:
                 )
                 return
             if completion.verdict == "settled":
-                if not bead.closed_done or bead.return_record is None:
+                if not bead.finished or bead.return_record is None:
                     self._write_plan_note(
                         request,
                         "failed",
@@ -1322,7 +1322,7 @@ class Harvest:
                     ),
                 )
                 return
-            if not bead.closed_done or bead.return_record is None:
+            if not bead.finished or bead.return_record is None:
                 self._write_plan_note(
                     request,
                     "failed",
@@ -1737,7 +1737,7 @@ class Harvest:
             completion is None
             or completion.verdict != "settled"
             or bead is None
-            or not bead.closed_done
+            or not bead.finished
             or bead.return_record is None
         ):
             self._trip(TRIP_FALSE_REVIEW)
@@ -1936,16 +1936,20 @@ class Harvest:
                 return EnforcedMapping(
                     "failed", REASON_REPORT_NOT_REGISTERED, write_return=True
                 )
-            try:
-                bead = self.beads.complete_verified_research(
-                    request.destination.key,
-                    request.bead_id,
-                    canonical_ref=verified.ref,
-                    canonical_label=verified.label,
-                )
-            except SaseApiError:
-                self._write_checking(request)
-                return None
+            # A question without its answer stays open once its report is cited,
+            # so later ticks have nothing to write.
+            cited = {verified.ref, verified.label} <= set(bead.return_record.evidence)
+            if not (bead.held_for_answer and cited):
+                try:
+                    bead = self.beads.complete_verified_research(
+                        request.destination.key,
+                        request.bead_id,
+                        canonical_ref=verified.ref,
+                        canonical_label=verified.label,
+                    )
+                except SaseApiError:
+                    self._write_checking(request)
+                    return None
         return map_research_note(
             clan, bead, reports=reports, linker_expected=linker_expected
         )
@@ -2036,7 +2040,7 @@ class Harvest:
             if completion.outcome == "plan_committed":
                 if (
                     bead is not None
-                    and bead.closed_done
+                    and bead.finished
                     and bead.return_record is not None
                 ):
                     self._write_plan_note(
@@ -3123,7 +3127,7 @@ def _require_refusal(exc: BobCommandError) -> None:
 def _has_correctable_failed_return(bead: BeadRecord | None) -> bool:
     if bead is None or bead.return_record is None:
         return False
-    return bead.closed_done or bead.return_record.outcome == "declined"
+    return bead.finished or bead.return_record.outcome == "declined"
 
 
 def _ledger_state(note_state: str) -> LedgerState | None:

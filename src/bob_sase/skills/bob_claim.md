@@ -78,8 +78,9 @@ sase bob answer <bead_id> '<the answer, in one line>' -n '<detail>' -e <evidence
 ```
 
 It writes the answer, signs it, and records the bead's return. If it fails, fix what
-it reports and run it again. Keep the answer out of the bead and its close note. If
-you cannot find the answer, record a `partial` or `declined` return instead.
+it reports and run it again. Keep the answer out of the bead and its close note. sase
+refuses a `done` close without the answer. If you cannot find it, or Bryan already
+answered, record a `partial` or `declined` return instead.
 
 Mode contract for the returned `<bead_id>`:
 

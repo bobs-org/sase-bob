@@ -41,6 +41,7 @@ from bob_sase.task_types import (
     BOB_TASK_TYPE,
     PROSE_FIELDS,
     QUESTION_FIELD,
+    is_question_bead,
     task_type_spec,
 )
 
@@ -122,6 +123,8 @@ class BeadReturnFacts:
     verify: str = ""
     evidence: tuple[str, ...] = ()
     no_evidence: str | None = None
+    #: The answer receipt a question bead needs: a digest, never the answer.
+    answer_digest: str | None = None
 
     @property
     def has_evidence(self) -> bool:
@@ -202,6 +205,8 @@ class BeadRecord:
     attachments: tuple[StoredAttachment, ...] = ()
     #: The initial note identifies the mirror files within the current roster.
     initial_attachments: tuple[StoredAttachment, ...] = ()
+    #: sase refuses a ``done`` close until the return has an answer receipt.
+    requires_answer: bool = False
 
     @property
     def is_closed(self) -> bool:
@@ -217,6 +222,27 @@ class BeadRecord:
         if not self.is_closed:
             return False
         return self.resolution in (None, "", "done")
+
+    @property
+    def held_for_answer(self) -> bool:
+        """Open with a ``done`` return that lacks the answer receipt it needs."""
+        recorded = self.return_record
+        return (
+            self.requires_answer
+            and not self.is_closed
+            and recorded is not None
+            and recorded.outcome == "done"
+            and recorded.answer_digest is None
+        )
+
+    @property
+    def finished(self) -> bool:
+        """The worker is done: a ``done`` close, or one only the answer holds up.
+
+        Harvest reads this and not :attr:`closed_done`, so a question judged by
+        its answer reads the same whether or not sase refused its close.
+        """
+        return self.closed_done or self.held_for_answer
 
     @classmethod
     def of(cls, issue: Any) -> BeadRecord:
@@ -243,6 +269,7 @@ class BeadRecord:
             initial_note=_initial_note_text(issue),
             attachments=_stored_attachments(issue),
             initial_attachments=_initial_attachments(issue),
+            requires_answer=bool(getattr(issue, "close_requires_answer", False)),
         )
 
 
@@ -354,12 +381,14 @@ def _return_facts(value: object) -> BeadReturnFacts | None:
         return None
     evidence = getattr(value, "evidence", ()) or ()
     no_evidence = getattr(value, "no_evidence", None)
+    answer_digest = getattr(value, "answer_digest", None)
     return BeadReturnFacts(
         outcome=outcome.strip(),
         summary=str(getattr(value, "summary", "") or ""),
         verify=str(getattr(value, "verify", "") or ""),
         evidence=tuple(str(item) for item in evidence if item is not None),
         no_evidence=None if no_evidence is None else str(no_evidence),
+        answer_digest=None if answer_digest is None else str(answer_digest),
     )
 
 
@@ -747,6 +776,19 @@ def _bridge_facts(fields: Mapping[str, str]) -> dict[str, str]:
     return {name: value for name, value in fields.items() if name not in volatile}
 
 
+def _answer_requirement(fields: Mapping[str, str]) -> dict[str, Any]:
+    """The ``create`` argument that makes a question bead need an answer.
+
+    Empty for any other bead, and on a sase without the requirement, where
+    harvest's own answer check is the only guard.
+    """
+    from sase.bead.model import Issue
+
+    if not is_question_bead(fields) or not hasattr(Issue, "close_requires_answer"):
+        return {}
+    return {"close_requires_answer": True}
+
+
 def draft_in_store(
     checkout: Path,
     external_ref: str,
@@ -828,6 +870,7 @@ def draft_in_store(
                 task_type=BOB_TASK_TYPE,
                 task_type_fields=dict(draft.fields),
                 creation_reason=draft.creation_reason,
+                **_answer_requirement(draft.fields),
             )
             if target_id is not None:
                 _ensure_derives_from_link(
@@ -960,7 +1003,11 @@ def assign_in_progress_in_store(
 def complete_verified_research_in_store(
     checkout: Path, bead_id: str, *, canonical_ref: str, canonical_label: str
 ) -> BeadRecord:
-    """Add the verified publisher's evidence to the lead's return and close."""
+    """Add the verified publisher's evidence to the lead's return and close.
+
+    A question bead still waiting for its answer gets the evidence but stays
+    open, because sase would refuse the close.
+    """
     from sase.bead.cli_common import bead_store_mutation
 
     from bob_sase.enforcement import (
@@ -994,14 +1041,18 @@ def complete_verified_research_in_store(
             verify=returned.verify,
             evidence=evidence,
         )
-        (closed,) = project.close(
-            [bead_id],
-            reason="Verified canonical research report",
-            resolution="done",
-            author=DRAFT_AUTHOR,
-        )
-        record = BeadRecord.of(closed)
-        mutation.commit(f"chore(beads): complete bob research {bead_id}")
+        if record.held_for_answer:
+            record = BeadRecord.of(project.show(bead_id))
+            mutation.commit(f"chore(beads): cite bob research {bead_id}")
+        else:
+            (closed,) = project.close(
+                [bead_id],
+                reason="Verified canonical research report",
+                resolution="done",
+                author=DRAFT_AUTHOR,
+            )
+            record = BeadRecord.of(closed)
+            mutation.commit(f"chore(beads): complete bob research {bead_id}")
         beads_dir = Path(project.beads_dir)
     _publish(beads_dir, bead_id)
     return record

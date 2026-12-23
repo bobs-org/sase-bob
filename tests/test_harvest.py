@@ -768,10 +768,13 @@ def test_enforced_settled_without_evidence_is_review_thin(h: Harness) -> None:
     }
 
 
-def _finish_question(h: Harness, mode: str) -> tuple[Request, Task]:
+def _finish_question(
+    h: Harness, mode: str, *, held: bool = False
+) -> tuple[Request, Task]:
     """A question bead whose worker recorded a done return and closed it.
 
     ``mode`` is every way a question can be delivered. Nobody has answered yet.
+    With ``held``, sase refused that close, so the bead is still open.
     """
     returned = THIN_RETURN
     if mode == "direct":
@@ -807,19 +810,25 @@ def _finish_question(h: Harness, mode: str) -> tuple[Request, Task]:
         returned = replace(DONE_RETURN, evidence=(report.ref, report.label))
     assert req.bead_id is not None
     assert h.beads.get(req.bead_id).fields["question"] == "true"
-    h.beads.close_done(req.bead_id, return_record=returned)
+    if held:
+        h.beads.hold_for_answer(req.bead_id, return_record=returned)
+    else:
+        h.beads.close_done(req.bead_id, return_record=returned)
     _path, task = h.vault.resolve(req.anchor)
     return req, task
 
 
 QUESTION_MODES = ("direct", "tale", "epic", "research", "research linker")
+#: Harvest reads a refused close the same as one an older sase let through.
+REFUSED_CLOSE = pytest.mark.parametrize("held", [False, True], ids=["closed", "held"])
 
 
+@REFUSED_CLOSE
 @pytest.mark.parametrize("mode", QUESTION_MODES)
 def test_a_done_question_without_an_answer_fails_until_someone_answers(
-    h: Harness, mode: str
+    h: Harness, mode: str, held: bool
 ) -> None:
-    req, task = _finish_question(h, mode)
+    req, task = _finish_question(h, mode, held=held)
     h.harvest()
     failed = h._req(req.request_id)
     assert (failed.state, failed.reason) == (S.FAILED, REASON_NO_ANSWER)
@@ -863,12 +872,13 @@ def test_an_answered_question_is_review_without_other_evidence(
     assert h.notifier.posts == []
 
 
+@REFUSED_CLOSE
 @pytest.mark.parametrize("mode", QUESTION_MODES)
 def test_a_bob_that_stops_reporting_questions_keeps_the_ordinary_mapping(
-    h: Harness, mode: str
+    h: Harness, mode: str, held: bool
 ) -> None:
     """An older bob, a switched-off config, and a retyped task all say nothing."""
-    req, task = _finish_question(h, mode)
+    req, task = _finish_question(h, mode, held=held)
     task.question = None
     h.harvest()
     expected = (
@@ -3614,6 +3624,46 @@ def test_skill_claimed_linker_completes_verified_report(h: Harness) -> None:
     assert h.vault.note(req.bead_id) == ("review", "")
     assert h.request(req.bead_id).report_artifact == "file:explicit:link001"
     assert ("complete_research", req.destination.key, req.bead_id) in h.beads.ops
+
+
+def test_skill_claimed_linker_question_waits_for_its_answer(h: Harness) -> None:
+    req, clan, lead = _launch_research(h, linker=True, question=UNANSWERED)
+    assert req.bead_id is not None
+    req = _stamp_attached(h, req, agent=lead, run="20261215170000", source="skill")
+    linker = f"{clan}.linker"
+    report = ResearchReportFacts(
+        artifact_id="link001",
+        ref="file:explicit:link001",
+        label="research:202612/cache/cache.md",
+        agent_name=linker,
+    )
+    settled = HostCompletionRecord(verdict="settled", outcome="completed")
+    h.research_clan.seed_clan(
+        clan,
+        lead_name=lead,
+        lead=settled,
+        linker_name=linker,
+        linker=settled,
+        canonical_report=report,
+    )
+    h.research_clan.seed_report(linker, report)
+    h.beads.hold_for_answer(req.bead_id, return_record=DONE_RETURN)
+    completed = ("complete_research", req.destination.key, req.bead_id)
+
+    h.harvest()
+    held = h.beads.get(req.bead_id)
+    assert held.status == "in_progress"
+    assert held.return_record is not None
+    assert {report.ref, report.label} <= set(held.return_record.evidence)
+    assert h.vault.note(req.bead_id) == ("failed", "no answer")
+
+    _path, task = h.vault.resolve(req.anchor)
+    task.question = answered()
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("review", "")
+    assert h.request(req.bead_id).report_artifact == report.ref
+    assert h.beads.ops.count(completed) == 1
+    assert h.ledger.active_trip() is None
 
 
 def test_skill_claimed_linker_missing_report_fails_closed(h: Harness) -> None:

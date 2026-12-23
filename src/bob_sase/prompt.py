@@ -142,7 +142,8 @@ def answer_instructions(
         "- It also records this bead's return, so do not run `sase bead return` "
         "after it. If it fails, fix what it reports and run the same command again.",
         "- If the task already has another answer, bob says how to read it. Read it, "
-        "and add `-r <digest>` if yours should replace it.",
+        "and add `-r <digest>` if yours should replace it. You can never replace "
+        "Bryan's own answer: record a partial return instead, as below.",
         "- Keep the answer out of this bead, including its close note. A bead page "
         "can be public.",
         "",
@@ -151,7 +152,8 @@ def answer_instructions(
         return [
             *lines,
             "If you cannot find the answer, do not run it, and use outcome partial or "
-            "declined below.",
+            "declined below. Record that outcome with `sase bead return` too, or sase "
+            "refuses to close this bead.",
             "",
             *return_instructions(),
         ]
@@ -166,8 +168,8 @@ def answer_instructions(
         "next>' \\",
         "  -n '<why there is no answer>'",
         "",
-        "A done close without a return is refused while you are still alive. A "
-        "done close without an answer shows as Failed (`no answer`).",
+        "A done close without a return is refused while you are still alive. One "
+        "without an answer is refused too, and shows as Failed (`no answer`).",
     ]
 
 

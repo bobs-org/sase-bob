@@ -20,6 +20,8 @@ ANSWER = "Run the pair command on athena."
 DETAIL = "Pairing is per device."
 LOCATOR = "[[bob#^pair]]"
 RETURN = ["bead", "return", BEAD, "-o", "done"]
+DIGEST = fixture_json("question_answer.json")["question"]["answer"]["digest"]
+RECEIPT = f"--answer-digest={DIGEST}"
 
 
 @pytest.fixture
@@ -80,6 +82,7 @@ def test_the_answer_goes_to_the_task_and_a_pointer_to_the_bead(
             f"--verify={ANSWER_VERIFY}",
             "--evidence=abc1234",
             "--evidence=file:explicit:rep001",
+            RECEIPT,
         ]
     ]
     assert len(ANSWER_SUMMARY) <= SUMMARY_MAX and len(ANSWER_VERIFY) <= VERIFY_MAX
@@ -92,7 +95,7 @@ def test_without_evidence_the_return_says_where_the_answer_is(
     assert code == 0
     assert bob.argvs()[-1][-4:] == ["-f", "json", "--", "-1 is the exit code."]
     (argv,) = sase.argvs()
-    assert argv[-1] == f"--no-evidence={ANSWER_NO_EVIDENCE}"
+    assert argv[-2:] == [f"--no-evidence={ANSWER_NO_EVIDENCE}", RECEIPT]
     assert not any(arg.startswith("--evidence") for arg in argv)
 
 
@@ -163,6 +166,33 @@ def test_a_failed_return_is_finished_by_the_same_command(
     assert len(fake_sase.argvs()) == 2
 
 
+def test_an_older_sase_gets_the_same_return_without_a_receipt(
+    bob: FakeBob, fake_sase: FakeCli, capsys: pytest.CaptureFixture[str]
+) -> None:
+    refusal = (
+        "usage: sase [-h] [-H] [-F <flag>] [-f <flag>] [-p] {bead} ...\n"
+        f"sase: error: unrecognized arguments: {RECEIPT}\n"
+    )
+    fake_sase.respond_sequence(
+        ["bead", "return"], [{"stderr": refusal, "exit": 2}, {"exit": 0}]
+    )
+    code, out, err = _run(capsys, BEAD, ANSWER)
+    assert (code, err) == (0, "")
+    assert out.splitlines()[-1] == "✓ recorded the return on sase-q1; close it as usual"
+    first, second = fake_sase.argvs()
+    assert first == [*second, RECEIPT]
+
+
+def test_a_refused_receipt_is_never_dropped(
+    bob: FakeBob, fake_sase: FakeCli, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_sase.respond(["bead", "return"], stderr="Error: bad answer_digest\n", exit=2)
+    code, payload = _json(capsys, BEAD, ANSWER)
+    assert (code, payload["error"]["code"]) == (1, "return_failed")
+    assert "bad answer_digest" in payload["error"]["message"]
+    assert len(fake_sase.argvs()) == 1
+
+
 def test_a_failed_return_has_its_own_json_code(
     bob: FakeBob, fake_sase: FakeCli, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -223,7 +253,9 @@ def test_a_replacement_passes_the_digest_it_read(
     assert code == 0
     assert out.splitlines()[0] == "✓ replaced the answer on the Bob task"
     assert "--replace=9fe0cc7bc7c2" in bob.argvs()[-1]
-    assert len(sase.argvs()) == 1
+    replaced = fixture_json("question_answer_replaced.json")["question"]["answer"]
+    (argv,) = sase.argvs()
+    assert argv[-1] == f"--answer-digest={replaced['digest']}" != RECEIPT
 
 
 def test_a_bob_without_questions_says_to_update_it(

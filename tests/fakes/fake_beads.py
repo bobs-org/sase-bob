@@ -58,6 +58,8 @@ class StoredBead:
     close_reason: str = ""
     resolution: str = ""
     return_record: BeadReturnFacts | None = None
+    #: What a sase with the answer requirement stamps on a question bead.
+    requires_answer: bool = False
     assignee: str | None = None
     #: Evaluator edges ``(issue_id, depends_on_id)``; harvest lists them as-is.
     dependencies: list[tuple[str, str]] = field(default_factory=list)
@@ -102,6 +104,7 @@ class StoredBead:
             initial_note=self.initial_note,
             attachments=stored,
             initial_attachments=_to_records(list(initial_source)),
+            requires_answer=self.requires_answer,
         )
 
     def evaluator_dict(self) -> dict[str, Any]:
@@ -252,10 +255,12 @@ class FakeBeads:
         for item in (canonical_ref, canonical_label):
             if item not in evidence:
                 evidence.append(item)
+        held = found.record().held_for_answer
         found.return_record = replace(
             returned, evidence=tuple(evidence), no_evidence=None
         )
-        found.status, found.resolution = "closed", "done"
+        if not held:
+            found.status, found.resolution = "closed", "done"
         return found.record()
 
     def hand_to_triage(self, project: str, bead_id: str) -> BeadRecord:
@@ -298,6 +303,15 @@ class FakeBeads:
         bead.status = "closed"
         bead.resolution = resolution
         bead.return_record = return_record
+        return bead
+
+    def hold_for_answer(
+        self, bead_id: str, *, return_record: BeadReturnFacts
+    ) -> StoredBead:
+        """A ``done`` close sase refused because the return has no receipt."""
+        bead = self.get(bead_id)
+        bead.status, bead.resolution = "in_progress", ""
+        bead.requires_answer, bead.return_record = True, return_record
         return bead
 
     def seed(self, project: str, bead: StoredBead) -> StoredBead:

@@ -434,7 +434,9 @@ place, or deletes it; a closed task refuses (`task_closed`), even with `--clear`
 
 [`sase bob answer`](commands.md) passes the agent note's `task` as the locator, one
 `--note` per detail, `--replace` when it has a digest, and the answer after `--`. The
-answer's text and details stay in `raw`, and are never printed or logged.
+answer's text and details stay in `raw`, and are never printed or logged. Its `digest`
+goes on the bead's return, as the receipt a
+[question's bead](dispatch.md#question-beads) needs before it closes as `done`.
 
 ## Fixtures
 

@@ -545,8 +545,17 @@ An agent that finds no answer records a `partial` or `declined` return as usual.
 `enforcement.enabled` off, the worker still ends with its `bob-return` block, because
 harvest reads that and not the bead.
 
+**The answer is required.** The bridge creates the bead with sase's
+`close_requires_answer`, and `sase bob answer` sends the answer's digest as the receipt.
+sase then refuses to close the bead as `done` without one, whether the worker closes it
+or a child epic's close would. That second close is withheld with a note on the bead. A
+`partial` or `declined` return closes without a receipt. The requirement does not depend
+on `enforcement.enabled`, and it never changes after the bead is created. On a sase
+without it, [harvest's own check](#notes) is the only guard.
+
 A redo reads the task again. The earlier answer stays on the task, so bob asks for its
-digest before it is replaced. The new bead holds neither the answer nor the digest.
+digest before it is replaced. The new bead starts without the answer or its digest, so it
+needs an answer of its own.
 
 Beads that already exist are not changed. A task that is not a question, an older bob,
 and a vault with questions switched off all draft the same beads as before.
@@ -829,6 +838,9 @@ whether it has one, never what it says:
   missing report is still `report not registered`.
 - `Failed · no answer` moves to Review if the question is answered within 7 days, like
   the other late corrections.
+- sase [refuses a `done` close](#question-beads) without an answer, so the bead is often
+  still open. Harvest reads it by the same rows as a closed one. It never closes that
+  bead, not even after Bryan answers the question himself.
 - The task is found through its agent note when it has moved. If it is gone, or bob no
   longer reports it as a question, the table above applies unchanged. If bob cannot be
   read, harvest writes nothing and asks again on the next tick.

@@ -217,6 +217,11 @@ class SaseRepo:
 # --------------------------------------------------------------------------- #
 
 
+def _refused_option(proc: subprocess.CompletedProcess[str], option: str) -> bool:
+    """Whether sase does not know ``option``, so it did nothing at all."""
+    return proc.returncode == 2 and f"unrecognized arguments: {option}" in proc.stderr
+
+
 class SaseClient:
     """Runs ``sase`` commands. All but :meth:`record_return` are read-only."""
 
@@ -347,6 +352,7 @@ class SaseClient:
         verify: str,
         evidence: Sequence[str] = (),
         no_evidence: str = "",
+        answer_digest: str | None = None,
     ) -> None:
         """``sase bead return``: record this agent's ``done`` return on its bead.
 
@@ -354,6 +360,10 @@ class SaseClient:
         finds the bead's store and the agent's name. Without ``evidence``,
         ``no_evidence`` says why. Recording again on an open bead replaces the
         return. Errors carry sase's own message.
+
+        ``answer_digest`` is the receipt a question bead needs before it closes.
+        An older sase has no option for it and needs none, so the return is
+        recorded without it there.
         """
         args = ["bead", "return", bead_id, "-o", "done"]
         args += [f"--summary={summary}", f"--verify={verify}"]
@@ -361,11 +371,12 @@ class SaseClient:
             args += [f"--evidence={item}" for item in evidence]
         else:
             args.append(f"--no-evidence={no_evidence}")
-        proc = self._run(
-            args,
-            command=f"sase bead return {bead_id}",
-            timeout=max(self.timeout, RETURN_TIMEOUT_SECONDS),
-        )
+        receipt = [] if answer_digest is None else [f"--answer-digest={answer_digest}"]
+        command = f"sase bead return {bead_id}"
+        timeout = max(self.timeout, RETURN_TIMEOUT_SECONDS)
+        proc = self._run([*args, *receipt], command=command, timeout=timeout)
+        if receipt and _refused_option(proc, receipt[0]):
+            proc = self._run(args, command=command, timeout=timeout)
         if proc.returncode != 0:
             detail = proc.stderr.strip().removeprefix("Error:").strip()
             raise SaseError(

@@ -47,6 +47,7 @@ class Returns:
         verify: str,
         evidence: Sequence[str] = (),
         no_evidence: str = "",
+        answer_digest: str | None = None,
     ) -> None:
         self.suite.beads.get(bead_id).return_record = BeadReturnFacts(
             outcome="done",
@@ -54,6 +55,7 @@ class Returns:
             verify=verify,
             evidence=tuple(evidence),
             no_evidence=no_evidence,
+            answer_digest=answer_digest,
         )
 
 
@@ -106,11 +108,18 @@ def _answer(
     return answer_bead(_bead(e2e), text, bob=bob, sase=Returns(e2e), notes=notes, **kw)
 
 
-def _finish(e2e: Suite) -> dict[str, Any]:
-    """Close the bead ``done``, harvest it, and read its agent note."""
+def _finish(e2e: Suite, *, refused: bool = False) -> dict[str, Any]:
+    """Close the bead ``done``, harvest it, and read its agent note.
+
+    With ``refused``, sase requires an answer and keeps the bead open.
+    """
     bead_id = _bead(e2e)
-    stored = e2e.beads.get(bead_id)
-    e2e.beads.close_done(bead_id, return_record=stored.return_record)
+    recorded = e2e.beads.get(bead_id).return_record
+    if refused:
+        assert recorded is not None and recorded.answer_digest is None
+        e2e.beads.hold_for_answer(bead_id, return_record=recorded)
+    else:
+        e2e.beads.close_done(bead_id, return_record=recorded)
     assert e2e.host_completion is not None
     e2e.host_completion.seed(bead_id, "settled")
     e2e.advance(60)
@@ -128,6 +137,10 @@ def test_an_answered_question_reaches_review_and_a_redo_replaces_it(
 
     report = _answer(world, ANSWER, DETAIL)
     assert report.result.action == "answered"
+    digest = report.result.question.digest
+    assert digest is not None
+    recorded = world.beads.get(first).return_record
+    assert recorded is not None and recorded.answer_digest == digest
     before = world.note_bytes()
     assert _answer(world, ANSWER, DETAIL).result.action == "unchanged"
     assert world.note_bytes() == before
@@ -159,8 +172,6 @@ def test_an_answered_question_reaches_review_and_a_redo_replaces_it(
         _answer(world, "Pair on port 7.", agent="k4")
     assert refused.value.error_code == "answer_exists"
     assert second.return_record is None
-    digest = report.result.question.digest
-    assert digest is not None
     replaced = _answer(world, "Pair on port 7.", agent="k4", replace=digest[:19])
     assert replaced.result.action == "replaced"
     assert ANSWER not in world.read_note() and DETAIL not in world.read_note()
@@ -171,13 +182,14 @@ def test_an_answered_question_reaches_review_and_a_redo_replaces_it(
         assert not any(text in stored for text in (ANSWER, DETAIL, "port 7", digest))
 
 
+@pytest.mark.parametrize("refused", [False, True])
 def test_a_question_closed_without_an_answer_fails_then_recovers(
-    world: Suite,
+    world: Suite, refused: bool
 ) -> None:
     Returns(world).record_return(
         _bead(world), summary="Answered it", verify="Look", evidence=("abc1234",)
     )
-    note = _finish(world)
+    note = _finish(world, refused=refused)
     assert (note["state"], note["reason"]) == ("failed", "no answer")
     assert _current(world).state is S.FAILED
 

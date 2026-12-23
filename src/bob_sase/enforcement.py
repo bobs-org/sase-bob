@@ -304,7 +304,7 @@ def map_enforced_note(
             inert_reason(recorded.summary) or inert_reason(recorded.no_evidence),
             write_return=True,
         )
-    if bead is not None and bead.closed_done and recorded is not None:
+    if bead is not None and bead.finished and recorded is not None:
         if recorded.has_evidence:
             return EnforcedMapping("review", None, write_return=True)
         return EnforcedMapping(
@@ -326,6 +326,9 @@ def map_question_note(
     answer is the evidence, so a thin Review becomes a full one. ``answered`` is
     ``None`` when bob cannot say, which changes nothing. Neither do a mapping
     that is not a Review and an agent that said it found no answer.
+
+    It judges a bead that sase holds open for its answer the same way, because
+    :attr:`~bob_sase.sase_api.BeadRecord.finished` maps that to a Review first.
     """
     if answered is None or mapped.state not in ("review", "review_thin"):
         return mapped
@@ -409,7 +412,7 @@ def map_research_note(
             inert_reason(recorded.summary) or inert_reason(recorded.no_evidence),
             write_return=True,
         )
-    if bead is None or not bead.closed_done or recorded is None:
+    if bead is None or not bead.finished or recorded is None:
         return EnforcedMapping(
             "failed", REASON_NO_RETURN, write_return=recorded is not None
         )

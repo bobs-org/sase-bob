@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 from bob_sase import sase_api
+from bob_sase.answer import answer_bead
 from bob_sase.draft import VAULT_INSTRUCTIONS, bead_description
 from bob_sase.launch_gate import (
     DROP_CLOSE_REASON,
@@ -57,6 +58,7 @@ from bob_sase.sase_api import (
     validate_gate_spec,
 )
 from bob_sase.sase_api import task_type_sections_available as section_probe
+from bob_sase.sase_client import SaseClient
 from bob_sase.task_types import bob_task_fields
 
 DIGEST = request_digest("00000000-0000-4000-8000-000000000001")
@@ -1463,6 +1465,203 @@ def test_attach_and_complete_verified_research(
             beads.assign_in_progress(project, created.id, assignee=worker)
         assert published == [created.id, created.id]
         assert hinted == [project] * 3
+
+
+# --------------------------------------------------------------------------- #
+# The answer a question bead requires
+# --------------------------------------------------------------------------- #
+
+ANSWER_DIGEST = "sha256:" + "0123456789abcdef" * 4
+
+
+@pytest.fixture
+def answers_required() -> None:
+    from sase.bead.model import Issue
+
+    if not hasattr(Issue, "close_requires_answer"):
+        pytest.skip("this sase cannot require an answer")
+
+
+def _question(store: Path, **fields: Any) -> BeadRecord:
+    stored = bob_task_fields(
+        request_digest=DIGEST, generation=1, question=True, **fields
+    )
+    created = draft_in_store(store, REF, _draft(fields=stored)).created
+    assert created is not None
+    return created
+
+
+def _record_return(store: Path, bead_id: str, **changes: Any) -> None:
+    from sase.bead.cli_common import bead_store_mutation
+
+    values = {
+        "outcome": "done",
+        "summary": "Answered in Bob",
+        "verify": "Read it",
+        "no_evidence": "The answer is on the Bob task",
+        **changes,
+    }
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        mutation.project.record_return(bead_id, **values)
+        mutation.commit("chore(beads): record return")
+
+
+def _close_cli(store: Path, bead_id: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(SASE_BIN), "bead", "close", bead_id, "--note", "Checked"],
+        cwd=store,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        check=False,
+        timeout=120,
+    )
+
+
+@pytest.mark.contract
+def test_a_question_bead_closes_only_once_it_is_answered(
+    store: Path, answers_required: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real ``sase bead close`` around the real ``sase bead return``."""
+    bead = _question(store)
+    assert bead.requires_answer
+    _record_return(store, bead.id)
+    refused = _close_cli(store, bead.id)
+    assert refused.returncode == 2
+    assert f"cannot done-close {bead.id} without an answer" in refused.stderr
+    assert bead_in_store(store, bead.id).held_for_answer
+
+    bob = SimpleNamespace(
+        show_agent=lambda stem: SimpleNamespace(bead=stem, task="[[bob#^pair]]"),
+        answer_question=lambda **_kw: SimpleNamespace(
+            question=SimpleNamespace(digest=ANSWER_DIGEST)
+        ),
+    )
+    monkeypatch.chdir(store)
+    answer_bead(bead.id, "Port 7.", bob=bob, sase=SaseClient(str(SASE_BIN)))
+    accepted = _close_cli(store, bead.id)
+    assert accepted.returncode == 0, accepted.stderr
+    closed = bead_in_store(store, bead.id)
+    assert closed.closed_done
+    assert closed.return_record.answer_digest == ANSWER_DIGEST
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("outcome", ["partial", "declined"])
+def test_a_question_bead_closes_when_no_answer_was_found(
+    store: Path, answers_required: None, outcome: str
+) -> None:
+    bead = _question(store)
+    _record_return(store, bead.id, outcome=outcome)
+    assert _close_cli(store, bead.id).returncode == 0
+    assert bead_in_store(store, bead.id).closed_done
+
+
+@pytest.mark.contract
+def test_a_delegated_close_waits_for_the_answer(
+    store: Path, answers_required: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sase.bead.cli_common import bead_store_mutation
+    from sase.bead.model import IssueType
+    from sase.task_types import fields as task_type_fields
+
+    for stamp in ("close_on_delegated_child", "close_requires_return"):
+        monkeypatch.setattr(
+            task_type_fields, f"{stamp}_for_slug", lambda slug: slug == "bob"
+        )
+    bead = _question(store, mode="plan")
+
+    def land_child() -> Any:
+        with bead_store_mutation(cwd=store, no_push=True) as mutation:
+            child = mutation.project.create(
+                "Child epic",
+                IssueType.PLAN,
+                parent_id=bead.id,
+                creation_reason="Delegated work",
+            )
+            mutation.project.close([child.id])
+            mutation.commit("chore(beads): land child")
+            return mutation.project.show(bead.id)
+
+    _record_return(store, bead.id)
+    withheld = land_child()
+    assert not BeadRecord.of(withheld).is_closed
+    assert "Delegated close withheld" in withheld.notes[-1].text
+    assert "requires an answer" in withheld.notes[-1].text
+
+    _record_return(store, bead.id, answer_digest=ANSWER_DIGEST)
+    assert BeadRecord.of(land_child()).closed_done
+
+
+@pytest.mark.contract
+def test_verified_research_never_closes_an_unanswered_question(
+    store: Path, answers_required: None
+) -> None:
+    bead = _question(store, mode="research")
+    sase_api.assign_in_progress_in_store(store, bead.id, assignee="lead")
+    report = {
+        "canonical_ref": "file:explicit:111111111111111111111111",
+        "canonical_label": "research:202612/test/test.md",
+    }
+    _record_return(store, bead.id)
+    held = sase_api.complete_verified_research_in_store(store, bead.id, **report)
+    assert held.held_for_answer and held.in_progress
+    assert held.return_record.evidence == tuple(report.values())
+
+    _record_return(store, bead.id, answer_digest=ANSWER_DIGEST)
+    closed = sase_api.complete_verified_research_in_store(store, bead.id, **report)
+    assert closed.closed_done
+    # Harvest's own return keeps the worker's receipt.
+    assert closed.return_record.answer_digest == ANSWER_DIGEST
+
+
+@pytest.mark.contract
+def test_only_new_question_beads_on_a_sase_with_the_requirement_are_stamped(
+    store: Path, answers_required: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sase.bead.model import Issue
+
+    with monkeypatch.context() as older:
+        older.delattr(Issue, "close_requires_answer")
+        bead = _question(store)
+    assert not bead.requires_answer
+
+    stored = bob_task_fields(request_digest=DIGEST, generation=1, question=True)
+    again = draft_in_store(store, REF, _draft(fields=stored))
+    assert again.created is None
+    assert [match.requires_answer for match in again.matches] == [False]
+
+    other = REF[:-1] + ("0" if REF[-1] != "0" else "1")
+    plain = draft_in_store(store, other, _draft(external_ref=other)).created
+    assert plain is not None and not plain.requires_answer
+
+
+@pytest.mark.parametrize(
+    ("changes", "returned", "held"),
+    [
+        ({}, {}, True),
+        ({"requires_answer": False}, {}, False),
+        ({"status": "closed"}, {}, False),
+        ({}, {"answer_digest": ANSWER_DIGEST}, False),
+        ({}, {"outcome": "partial"}, False),
+        ({"return_record": None}, {}, False),
+    ],
+)
+def test_a_bead_is_held_only_by_a_missing_answer(
+    changes: dict[str, Any], returned: dict[str, Any], held: bool
+) -> None:
+    values: dict[str, Any] = {
+        "id": "x",
+        "status": "in_progress",
+        "task_type": "bob",
+        "external_ref": "r",
+        "requires_answer": True,
+        "return_record": sase_api.BeadReturnFacts(**{"outcome": "done", **returned}),
+        **changes,
+    }
+    record = BeadRecord(**values)
+    assert record.held_for_answer is held
+    assert record.finished is (held or record.closed_done)
 
 
 @pytest.mark.contract

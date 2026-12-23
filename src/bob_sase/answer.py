@@ -7,7 +7,9 @@ does three things in order:
    right when the task moves;
 2. writes the answer with ``bob questions answer``, which owns every rule about
    who may answer and what may be replaced;
-3. records the bead's ``done`` return, which only says where the answer is.
+3. records the bead's ``done`` return, which says where the answer is and
+   carries its digest. sase refuses to close a question bead as ``done`` without
+   that receipt.
 
 The answer never enters the bead, because a bead page can be public. If step 3
 fails, the same command finishes the job: bob reports the repeated answer as
@@ -78,6 +80,7 @@ class AnswerSase(Protocol):
         verify: str,
         evidence: Sequence[str] = (),
         no_evidence: str = "",
+        answer_digest: str | None = None,
     ) -> None: ...
 
 
@@ -127,6 +130,7 @@ def answer_bead(
             verify=ANSWER_VERIFY,
             evidence=evidence,
             no_evidence="" if evidence else ANSWER_NO_EVIDENCE,
+            answer_digest=result.question.digest,
         )
     except BobSaseError as exc:
         raise ReturnNotRecorded(result, exc) from exc
