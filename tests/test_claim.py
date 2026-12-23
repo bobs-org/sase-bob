@@ -35,7 +35,7 @@ from fakes.fake_vault import (
     present_block,
     tagged,
 )
-from fakes.mail import gmail_task, leaked
+from fakes.mail import MAIL_WORDS, RECIPES, gmail_task, leaked, recipe_analyzer
 from fakes.sase_data import PROJECTS
 
 S = LedgerState
@@ -368,17 +368,27 @@ def test_refuses_closed_and_disallowed_flags(h: ClaimHarness) -> None:
         "bob.md",
         tagged("Closed", block_id="c1", closed=True),
         tagged("Prj", block_id="p1", flags={"prj_line": True}),
-        tagged("Gmail", block_id="g1", flags={"gmail": True}),
         tagged("Recurring", block_id="r1", flags={"recurring": True}),
     )
     for loc, code in (
         ("bob.md#^c1", "task_closed"),
         ("bob.md#^p1", "prj_line"),
-        ("bob.md#^g1", "gmail"),
         ("bob.md#^r1", "recurring"),
     ):
         res = h.claim(loc)
         assert res.status == "refused" and res.reason == code
+    h.assert_zero_mutations()
+
+
+@pytest.mark.parametrize("form", MAIL_WORDS)
+def test_an_older_bob_refuses_to_claim_an_email_task(
+    h: ClaimHarness, form: str
+) -> None:
+    h.vault.mail_read = False
+    (task,) = h.vault.add("bob.md", gmail_task(form))
+    res = h.claim(f"bob.md#^{task.block_id}")
+    assert (res.status, res.reason) == ("refused", "gmail")
+    assert res.message == "this bob cannot read the task's email · update bob-cli"
     h.assert_zero_mutations()
 
 
@@ -529,6 +539,39 @@ def test_privacy_and_exposure_gates_apply_with_intake_off(h: ClaimHarness) -> No
     ok = h.claim("bob.md#^b1")
     assert ok.status == "attached" and ok.bead_id == "bob-cli-1"
     assert sentinel not in json.dumps(ok.to_json())
+
+
+@pytest.mark.parametrize("state", ["private", "public", "unknown"])
+@pytest.mark.parametrize("recipe", ["direct", *RECIPES, "bare plan", "bare research"])
+def test_an_email_task_is_claimed_only_in_a_private_project(
+    h: ClaimHarness, recipe: str, state: Any
+) -> None:
+    """With ``allow_public`` on, by a ``sase`` block and by the claim's own mode."""
+    h.block["allow_public"] = True
+    routed, other = ("sase", "bob-cli") if recipe == "override" else ("bob-cli", "sase")
+    h.directory.stores[routed] = StoreVisibility("o/r", state, "gh", "why")
+    h.directory.stores[other] = PUBLIC if state == "private" else PRIVATE
+    if recipe == "override":
+        h.env["SASE_AGENT_PROJECT_FILE"] = f"/tmp/{SASE}.gp"
+    if recipe.endswith("research"):
+        h.setup_swarm(members=("cdx", "final"))
+    block = present_block(RECIPES[recipe]) if recipe in RECIPES else None
+    h.vault.add("bob.md", gmail_task("line", sase_block=block))
+    res = h.claim(
+        "bob.md#^k7m2",
+        mode=recipe.removeprefix("bare ") if " " in recipe else "auto",
+        source="macro",
+        analyzer=recipe_analyzer(),
+    )
+    assert leaked("line", json.dumps(res.to_json())) == []
+    if state == "private":
+        assert res.status == "attached"
+        want = recipe.removeprefix("bare ")
+        assert res.mode == (want if want in ("plan", "research") else "direct")
+        return
+    reason = "store_unknown" if state == "unknown" else "gmail_private_required"
+    assert (res.status, res.reason) == ("refused", reason)
+    h.assert_zero_mutations()
 
 
 # --------------------------------------------------------------------------- #
@@ -720,18 +763,9 @@ def test_a_claim_tells_only_the_owner_about_the_todos(h: ClaimHarness) -> None:
         assert (texts[member] or "").count(TWO_TODOS) == 1
 
 
-@pytest.fixture
-def claims_email(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Skip the check that still refuses Gmail Tasks, to see what a claim gives."""
-    monkeypatch.setattr(
-        "bob_sase.claim._read_and_check_task",
-        lambda locator, bob: bob.request_for_task(locator),
-    )
-
-
 @pytest.mark.parametrize("mode", ["direct", "plan"])
 def test_a_claimed_email_task_starts_with_the_email_rules(
-    h: ClaimHarness, claims_email: None, mode: str
+    h: ClaimHarness, mode: str
 ) -> None:
     h.vault.add("bob.md", gmail_task("line", todo_count=2))
     first, replay = (h.claim("bob.md#^k7m2", mode=mode) for _ in range(2))
@@ -752,7 +786,7 @@ def test_a_claimed_email_task_starts_with_the_email_rules(
 
 
 def test_a_claimed_email_swarm_gives_its_owners_the_email_rules(
-    h: ClaimHarness, claims_email: None
+    h: ClaimHarness,
 ) -> None:
     h.vault.add("bob.md", gmail_task("child"))
     rules = "\n".join(email_instructions("bob-cli-1"))

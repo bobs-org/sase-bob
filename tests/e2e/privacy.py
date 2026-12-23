@@ -62,6 +62,13 @@ PRIVATE_SOURCE_MARKER: Final = "ZX9Q_PRIVATE_SOURCE_REFUSAL"
 #: Lives only inside a refused task-owned ``sase`` recipe, never its title.
 PRIVATE_BLOCK_MARKER: Final = "ZX9Q_PRIVATE_SASE_BLOCK_RECIPE"
 PUBLIC_CONTROL_MARKER: Final = "ZX9Q_PUBLIC_CONTROL"
+#: Every made-up email's subject, sender, and body start with one of these. Only
+#: ``sase bob mail`` may print them, so no scanned surface allows any.
+MAIL_MARKERS: Final = (
+    "ZX9Q_MAIL_SUBJECT",
+    "ZX9Q_MAIL_SENDER",
+    "ZX9Q_MAIL_BODY",
+)
 _TASK_FIELD_SURFACE = re.compile(r"^bead\.[^.]+\.fields\.bob_task$")
 _REQUESTED_CHANGES_SURFACE = re.compile(r"^bead\.[^.]+\.fields\.requested_changes$")
 _WORKER_READ_SURFACE = re.compile(r"^worker_read(?:\[\d+\])?$")
@@ -411,6 +418,7 @@ def private_markers() -> tuple[str, ...]:
         PRIVATE_REPORT_MARKER,
         PRIVATE_SOURCE_MARKER,
         PRIVATE_BLOCK_MARKER,
+        *MAIL_MARKERS,
     )
 
 
@@ -469,7 +477,7 @@ def _scan_text(surface: str, text: str, allowed: frozenset[str]) -> list[MarkerH
 
 def _scan_task(surface: str, text: str) -> list[MarkerHit]:
     """Scan one cleaned mirror: its own snapshot and note markers may appear."""
-    from e2e.harness import TASK_HEADER, VETTED_URL
+    from e2e.harness import BLOCK, TASK_HEADER, VETTED_URL
 
     allowed = {SNAPSHOT_MARKER}
     _, _, notes = text.partition("Notes:")
@@ -480,9 +488,10 @@ def _scan_task(surface: str, text: str) -> list[MarkerHit]:
         )
         if tied_title and marker in notes:
             allowed.add(marker)
-    # Only the exact header and the vetted autolink are public. Keep scanning
-    # the rest of the same field.
-    text = re.sub(rf"(?m)^[ \t]*{re.escape(TASK_HEADER)}$", "", text, count=1)
+    # Only the exact header (of any task in the fixture note) and the vetted
+    # autolink are public. Keep scanning the rest of the same field.
+    before, after = map(re.escape, TASK_HEADER.split(BLOCK))
+    text = re.sub(rf"(?m)^[ \t]*{before}[\w-]+{after}$", "", text, count=1)
     text = text.replace(f"<{VETTED_URL}>", "")
     return _scan_text(surface, text, frozenset(allowed))
 
@@ -674,6 +683,7 @@ def blob(value: object) -> str:
 
 __all__ = [
     "FEEDBACK_MARKER",
+    "MAIL_MARKERS",
     "PRIVACY_FEEDBACK",
     "PRIVATE_BLOCK_MARKER",
     "PRIVATE_IMAGE_MARKERS",

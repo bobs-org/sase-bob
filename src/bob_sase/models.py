@@ -929,7 +929,7 @@ class SaseBlock:
 
 @dataclass(frozen=True)
 class RequestFlags:
-    """Facts that make a request ineligible for automatic dispatch."""
+    """Facts that refuse a request, or limit which projects may take it."""
 
     gmail: bool = False
     recurring: bool = False
@@ -1120,6 +1120,10 @@ class AgentRequest:
     #: The answer facts of a question task; ``None`` for any other task, and
     #: when bob is older than question tasks or has them switched off.
     question: QuestionFacts | None = None
+    #: This bob can read a Gmail Task's email for its worker, and can accept the
+    #: run. bob's answer does not say, so ``BobClient`` sets it on a Gmail Task;
+    #: any other source leaves it false, which refuses the task.
+    mail_readable: bool = False
 
     @property
     def mirror_capable(self) -> bool:

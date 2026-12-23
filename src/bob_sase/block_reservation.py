@@ -32,12 +32,16 @@ VISIBILITY_CHANGED: Final = "visibility changed"
 PUBLIC_OUTPUT_OFF: Final = "public output off"
 STORE_VISIBILITY_UNKNOWN: Final = "store visibility unknown"
 PRIVATE_SOURCE: Final = "private source"
+EMAIL_UNREADABLE: Final = "bob cannot read the email"
+EMAIL_NEEDS_PRIVATE: Final = "email needs a private project"
 BEAD_CHANGED: Final = "bead changed"
 
 _REFUSAL_REASONS: Final = {
     "public_store": PUBLIC_OUTPUT_OFF,
     "store_unknown": STORE_VISIBILITY_UNKNOWN,
     "private_source": PRIVATE_SOURCE,
+    "gmail": EMAIL_UNREADABLE,
+    "gmail_private_required": EMAIL_NEEDS_PRIVATE,
     "destination_changed": DESTINATION_CHANGED,
     "visibility_changed": VISIBILITY_CHANGED,
 }
@@ -162,6 +166,8 @@ def reservation_drift(request: Request, item: ScanItem) -> str | None:
 __all__ = [
     "BEAD_CHANGED",
     "DESTINATION_CHANGED",
+    "EMAIL_NEEDS_PRIVATE",
+    "EMAIL_UNREADABLE",
     "NOT_DISPATCHABLE",
     "PRIVATE_SOURCE",
     "PUBLIC_OUTPUT_OFF",

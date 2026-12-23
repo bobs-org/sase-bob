@@ -37,7 +37,7 @@ from fakes.fake_bob import (
     v2_envelope,
     v3_envelope,
 )
-from fakes.mail import mail_envelope
+from fakes.mail import mail_envelope, request_envelope
 
 
 def _client() -> BobClient:
@@ -146,7 +146,11 @@ def test_requests(fake_bob: FakeBob) -> None:
         "bob.md#^apps",
     ]
     assert all(r.sase_block.is_absent for r in report.requests)
-    assert fake_bob.argvs() == [["agents", "requests", "-f", "json"]]
+    # One of them is a Gmail Task, so the client also asks what this bob can do.
+    assert fake_bob.argvs() == [
+        ["agents", "requests", "-f", "json"],
+        ["agents", "requests", "--help"],
+    ]
 
 
 def test_requests_v3_reads_every_sase_block_state(fake_bob: FakeBob) -> None:
@@ -1264,6 +1268,29 @@ def test_mail_read_available(fake_bob: FakeBob) -> None:
     assert _client().mail_read_available() is False
     fake_bob.legacy()
     assert _client().mail_read_available() is False
+
+
+@pytest.mark.parametrize("modern", [True, False])
+def test_a_gmail_task_says_if_this_bob_can_read_its_email(
+    fake_bob: FakeBob, modern: bool
+) -> None:
+    fake_bob.modern() if modern else fake_bob.without_image_export()
+    task = request_envelope("line")
+    fake_bob.respond(["agents", "requests", "--task"], json_data=task)
+    fake_bob.respond(["agents", "requests", "--note"], json_data=task)
+    client = _client()
+    assert client.request_for_task("bob:k7m2").mail_readable is modern
+    assert client.request_for_note_line("bob.md", 3).mail_readable is modern
+    marked = {r.flags.gmail: r.mail_readable for r in client.requests().requests}
+    assert marked == {True: modern, False: False}
+    # Every read shares one look at bob's help.
+    assert fake_bob.argvs().count(["agents", "requests", "--help"]) == 1
+
+
+def test_an_ordinary_task_never_reads_bobs_help(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    assert _client().request_for_task("bob:gkeep-images").mail_readable is False
+    assert ["agents", "requests", "--help"] not in fake_bob.argvs()
 
 
 def test_request_mail_reads_each_email_and_keeps_its_words_out_of_repr(

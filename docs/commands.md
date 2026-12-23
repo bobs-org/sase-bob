@@ -205,11 +205,12 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
    skill), every other member skips cleanly (`research_swarm_non_lead`). If the planner
    cannot be looked up on a SASE that does not record swarm members, the claim refuses
    with `agent_lookup_unavailable`.
-2. **Task, route & privacy checks:** refuses closed lanes, `^prj`, Gmail, recurring,
-   and blocked tasks (permitting `[?]` tasks blocked only by `date` or `priority`),
-   verifies `route.project.key == LaunchFacts.project_key` (never comparing display
-   names), and enforces `store_unknown`, `private_source`, and `public_store` while
-   bypassing `dispatch.enabled`. Same-project running-agent claims still bypass
+2. **Task, route & privacy checks:** refuses closed lanes, `^prj`, recurring, and
+   blocked tasks (permitting `[?]` tasks blocked only by `date` or `priority`), and an
+   [email task](dispatch.md#email-tasks) when this bob cannot read its email (`gmail`).
+   It verifies `route.project.key == LaunchFacts.project_key` (never comparing display
+   names), and enforces `store_unknown`, `private_source`, `gmail_private_required`, and
+   `public_store` while bypassing `dispatch.enabled`. Same-project running-agent claims still bypass
    intake. A planning swarm needs what its dispatch would: plan and research modes,
    enforcement, research lookup, and delegated parent close. Without a `sase` block it
    checks the stores of both modes. A block that disagrees with the running swarm about
@@ -410,7 +411,8 @@ comes from, in order:
 **Unknown holds:** no GitHub remote, no `gh`, a `gh` error, or an expired cached answer
 whose refresh failed all make the visibility unknown, and an unknown store refuses
 every task (`store_unknown`) (fail closed). A public store refuses unless
-`bob_sase.allow_public` is explicitly `true`. An unknown store
+`bob_sase.allow_public` is explicitly `true`, and it always refuses an
+[email task](dispatch.md#email-tasks). An unknown store
 still shows 🌐, because it might be public.
 
 ### Refusals
@@ -429,7 +431,7 @@ JSON lists them all.
 | `mode_disabled`         | the authored recipe mode is disabled in `bob_sase.modes`       |
 | `plan_enforcement_required` | plan mode needs enforcement enabled                          |
 | `enforcement_required`   | research mode needs enforcement enabled                        |
-| `gmail`                 | `Gmail-derived task`                                           |
+| `gmail`                 | `this bob cannot read the task's email · update bob-cli`       |
 | `recurring`             | `recurring task`                                               |
 | `prj_line`              | `a ^prj project line`                                          |
 | `route_unknown_project` | an override names no enabled project                           |
@@ -438,6 +440,7 @@ JSON lists them all.
 | `no_route`              | `no SASE project for <note> · add project_name_aliases or sase_project:` |
 | `store_unknown`         | `bead store visibility unknown: <why> · retry once its visibility can be read` |
 | `private_source`        | `<note> is a private source · route it to a 🔒 project, or remove the tag` |
+| `gmail_private_required` | `an email task needs a project whose stores are all private (<why>) · route it to a 🔒 project, or write a normal task in your own words` |
 | `public_store`          | `public bead store <repo> · set bob_sase.allow_public: true to authorize public output, or route it to a 🔒 project` |
 | `unclosed_sase_block` / `duplicate_sase_block` / `ambiguous_sase_block_indent` / `invalid_sase_block` | the vault block itself is malformed (bob's diagnostic code) |
 | `sase_block_unknown_project` | a `+project` override names no enabled project |

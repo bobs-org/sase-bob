@@ -86,6 +86,8 @@ def test_status_with_a_modern_bob(
         ["agents", "--help"],
         ["agents", "list", "-f", "json"],
         ["agents", "requests", "-f", "json"],
+        # The fixture has an email task: can this bob read its email?
+        ["agents", "requests", "--help"],
     ]
 
 
@@ -178,6 +180,8 @@ def test_status_with_a_dev_build_that_has_every_verb(
         ["agents", "--help"],
         ["agents", "list", "-f", "json"],
         ["agents", "requests", "-f", "json"],
+        # The fixture has an email task: can this bob read its email?
+        ["agents", "requests", "--help"],
     ]
 
 

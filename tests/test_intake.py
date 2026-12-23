@@ -42,6 +42,7 @@ from fakes.fake_vault import (
     strip_tag,
     tagged,
 )
+from fakes.mail import MAIL_WORDS, RECIPES, gmail_task, leaked, recipe_analyzer
 from fakes.sase_data import PROJECTS
 
 S = LedgerState
@@ -433,10 +434,6 @@ def test_a_row_clear_that_bob_cannot_do_now_is_retried(h: Harness) -> None:
             "sase block containing #plan",
         ),
         (
-            Task("Mail", flags={"gmail": True}),
-            "mail tasks never dispatch · remove the tag",
-        ),
-        (
             Task("Again", flags={"recurring": True}),
             "recurring tasks never dispatch · remove the tag",
         ),
@@ -451,6 +448,67 @@ def test_task_refusals_write_their_rows(h: Harness, task: Task, row: str) -> Non
     h.vault.add("bob.md", task)
     h.settle()
     assert task.row == f"⚠️ AGENT: {row}"
+
+
+@pytest.mark.parametrize("state", ["private", "public", "unknown"])
+@pytest.mark.parametrize("recipe", [None, *RECIPES])
+def test_an_email_task_reserves_only_on_a_private_project(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, recipe: str | None, state: Any
+) -> None:
+    _planning_capabilities(monkeypatch)
+    h.block |= {
+        "allow_public": True,
+        "enforcement": {"enabled": True},
+        "modes": {"plan": True, "research": True},
+    }
+    h.analyzer = recipe_analyzer()
+    # A +project override is judged by the project it names, not the task's own.
+    routed, other = ("sase", "bob-cli") if recipe == "override" else ("bob-cli", "sase")
+    h.directory.stores[routed] = StoreVisibility("o/r", state, "gh")
+    h.directory.stores[other] = StoreVisibility(
+        "o/r", "public" if state == "private" else "private", "gh"
+    )
+    block = None if recipe is None else present_block(RECIPES[recipe])
+    h.start()
+    ordinary = tagged("Water", block_id="w1", sase_block=block)
+    (email, _) = h.vault.add("bob.md", gmail_task("line", sase_block=block), ordinary)
+    h.settle()
+
+    reserved = {request.anchor: request for request in h.ledger.requests()}
+    assert ("bob.md#^k7m2" in reserved) is (state == "private")
+    assert ("bob.md#^w1" in reserved) is (state != "unknown")
+    if state == "private":
+        assert email.row is None
+        request = reserved["bob.md#^k7m2"]
+        assert request.destination.name == routed
+        assert request.mode == (recipe if recipe in ("plan", "research") else "direct")
+        return
+    reason, _, fix = (email.row or "").removeprefix("⚠️ AGENT: ").partition(" · ")
+    if state == "unknown":
+        assert reason.startswith("bead store visibility unknown")
+    else:
+        assert reason == "an email task needs a private project"
+        assert fix == (
+            "route it to a 🔒 project, or write a normal task in your own words"
+        )
+
+
+@pytest.mark.parametrize("form", MAIL_WORDS)
+def test_an_older_bob_refuses_an_email_task_until_it_is_updated(
+    h: Harness, form: str
+) -> None:
+    h.vault.mail_read = False
+    h.start()
+    (task,) = h.vault.add("bob.md", gmail_task(form))
+    h.settle()
+    assert task.row == (
+        "⚠️ AGENT: this machine's bob cannot read the task's email · update bob "
+        "there, or remove the tag"
+    )
+    assert h.ledger.requests() == () and leaked(form, task.row) == []
+    h.vault.mail_read = True
+    h.tick()
+    assert task.row is None and len(h.ledger.requests()) == 1
 
 
 def test_route_refusals_write_their_rows(h: Harness) -> None:

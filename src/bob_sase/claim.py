@@ -9,13 +9,15 @@ the ``/bob_claim`` skill, and the upgraded ``#bob(<locator>)`` macro:
    the swarm has one, else the ``.final`` lead. Any other member from ``skill``
    skips cleanly without mutating anything.
 2. **Task read & eligibility:** read the task via ``bob agents requests --task``
-   and refuse closed lanes, ``^prj``, Gmail, recurring, and ineligible/blocked
-   tasks (permitting ``[?]`` tasks blocked only by ``date`` or ``priority``).
+   and refuse closed lanes, ``^prj``, recurring, and ineligible/blocked tasks
+   (permitting ``[?]`` tasks blocked only by ``date`` or ``priority``), and a
+   Gmail Task when this bob cannot read its email.
 3. **Mode, routing & privacy:** resolve ``auto`` to ``research`` (in a
    fan-out swarm) or ``direct``, validate ``plan``/``research`` against config,
    verify the route matches ``LaunchFacts.project_key`` (never display label),
-   and enforce ``store_unknown``, ``private_source``, and ``public_store``
-   without requiring ``dispatch.enabled``.
+   and enforce ``store_unknown``, ``private_source``,
+   ``gmail_private_required``, and ``public_store`` without requiring
+   ``dispatch.enabled``.
 4. **Machine check & atomic attach:** under the ledger lock (or read-only on
    ``--dry-run``), reject trips, foreign ``agent_links``, and active
    generations; verify via ``bob agents anchor`` that this host owns the task
@@ -96,7 +98,12 @@ from bob_sase.sase_api import (
     TurnBeadConflictError,
     bind_turn_bead,
 )
-from bob_sase.scan import Route, qualify_exposure, retired_tag_refusal
+from bob_sase.scan import (
+    Route,
+    qualify_exposure,
+    retired_tag_refusal,
+    unreadable_mail_refusal,
+)
 from bob_sase.swarm_owner import swarm_has_planner
 from bob_sase.task_types import BOB_MODES, BOB_TASK_TYPE, mode_size
 from bob_sase.tick import default_directory
@@ -656,11 +663,10 @@ def _read_and_check_task(locator: str, bob: ClaimBob) -> AgentRequest | ClaimRes
             reason="prj_line",
             message="project (^prj) lines cannot be claimed",
         )
-    if line.flags.gmail:
+    unreadable = unreadable_mail_refusal(line)
+    if unreadable is not None:
         return ClaimResult(
-            status="refused",
-            reason="gmail",
-            message="Gmail-derived tasks cannot be claimed",
+            status="refused", reason=unreadable.code, message=unreadable.message
         )
     if line.flags.recurring:
         return ClaimResult(

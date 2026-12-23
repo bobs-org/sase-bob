@@ -141,7 +141,9 @@ ledger stores it at reserve, and every later write and launch re-checks it
    whole parent chain is in `private_sources`. The note's whole subtree is covered,
    whichever note supplied the route — including a nearer route or a `+project`
    override — and no public switch lifts it.
-3. `public_store`: the store is 🌐 without explicit owner opt-in via
+3. `gmail_private_required`: the store is (or might be) 🌐, and the task is an
+   [email task](#email-tasks). No public switch lifts it.
+4. `public_store`: the store is 🌐 without explicit owner opt-in via
    `bob_sase.allow_public: true`. Set the switch to authorize public output, or route
    the task to a 🔒 project.
 
@@ -348,8 +350,9 @@ from the machine that owns the task.
      present and fires none of them. A baselined tag fires only after it disappears
      for one tick and then returns.
 3. **Qualify.** In order: task refusals (retired tags, derived Blocked, a disabled
-   recipe mode, missing enforcement for an enabled mode, Gmail, recurring, a project line), the
-   route and exposure checks below. The day's request count and the returns awaiting
+   recipe mode, missing enforcement for an enabled mode, an email task on a bob that
+   cannot read its email, recurring, a project line), the route and exposure checks
+   above. The day's request count and the returns awaiting
    review never refuse a task.
 4. **Anchor.** `bob agents anchor --expect <intent_digest> --revision <note_revision>
    --occurrence <n>` gives the line a block ID, so every later write names it as
@@ -523,8 +526,25 @@ What those parts contain:
 #### Email tasks
 
 An email task is one that bob marks [`gmail`](bob-contracts.md#request-records-requests),
-because it links a saved email. **Dispatch and claims still refuse every email task**
-(`gmail`). The rules below are what its bead and its worker get once that changes.
+because it links a saved email.
+
+**It runs only in a private project.** The worker reads a stranger's email, and its
+return, response, plan, or commits may quote it. So dispatch, claims, and redos refuse an
+email task (`gmail_private_required`) unless every store its mode writes to is 🔒. A
+public store and one whose visibility is unknown both refuse, and `allow_public` does not
+lift this. For a `sase` block or a `+project` override, the stores checked are the ones
+that block writes to. The rule is checked again before every draft and launch, so a
+project that turns public holds the request instead of launching it. As for every
+exposure check, a visibility that sase-bob asked GitHub for can be
+[up to a day old](commands.md#bead-store-visibility--private--public). To use a public
+project, write a normal task in your own words.
+
+**It needs a bob that can read the email.** On an older one it refuses (`gmail`), and the
+row says to update bob. [How sase-bob tells](bob-contracts.md#email-reads).
+
+**Accept leaves the task open.** `bob agents accept` settles only the run, so you can
+still reply and close the task yourself. To run it again, add `#agent` to the line and
+keep its 🤖 link.
 
 The email never enters the bead. A link to it shows as `[private link]`, and a link in a
 child bullet does not show at all. So the worker's instructions, in every mode and on a

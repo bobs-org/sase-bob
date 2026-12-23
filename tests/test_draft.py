@@ -577,15 +577,9 @@ def test_a_dispatched_question_bead_answers_even_when_already_answered(
 def _email_drafts(
     h: Harness, task: Task, *, mode: str = "direct"
 ) -> tuple[BeadDraft, BeadDraft]:
-    """A first draft and a redo of one Gmail Task.
-
-    Intake still refuses these tasks, so the reservation is an ordinary one's.
-    """
-    assert task.block_id is not None
-    request = h.reserve(tagged("Water", block_id="w1"))
-    request = replace(request, block_id=task.block_id, mode=mode)
-    h.vault.notes["bob.md"][:] = [task]
-    line = h.vault.request_for_task(f"bob.md#^{task.block_id}")
+    """A first draft and a redo of one Gmail Task."""
+    request = replace(h.reserve(task), mode=mode)
+    line = h.vault.request_for_task(request.anchor)
     assert line.flags.gmail
     return (
         bead_draft(request, line, enforced=True),
@@ -700,14 +694,36 @@ def test_the_email_rules_are_one_block_and_change_no_other_byte() -> None:
         assert email.count(rules) == 1 and email.replace(rules, "") == plain
 
 
-def test_dispatch_still_refuses_email_tasks(h: Harness) -> None:
+def test_a_private_project_dispatches_email_tasks_without_the_email(
+    h: Harness,
+) -> None:
     h.intake(advance=0)
     h.vault.add("bob.md", *(gmail_task(form) for form in MAIL_WORDS))
     for _ in range(3):
         h.tick()
-    assert h.beads.all() == [] and list(h.ledger.requests()) == []
-    rows = [task.row or "" for task in h.vault.notes["bob.md"]]
-    assert all("mail tasks never dispatch" in row for row in rows)
+    assert [task.row for task in h.vault.notes["bob.md"]] == [None] * len(MAIL_WORDS)
+    requests = h.ledger.requests(S.CLAIMED)
+    assert {request.bead_id for request in requests} == {
+        bead.id for bead in h.beads.all()
+    }
+    assert len(requests) == len(MAIL_WORDS)
+    stored = repr([(b.title, b.description, b.fields) for b in h.beads.all()])
+    assert [word for form in MAIL_WORDS for word in leaked(form, stored)] == []
+
+
+@pytest.mark.parametrize("change", ["public", "older bob"])
+def test_an_email_task_that_no_longer_qualifies_is_never_drafted(
+    h: Harness, change: str
+) -> None:
+    h.block["allow_public"] = True
+    h.reserve(gmail_task("line"))
+    if change == "public":
+        h.directory.stores["bob-cli"] = StoreVisibility("o/r", "public", "gh")
+    else:
+        h.vault.mail_read = False
+    h.draft()
+    h.claim()
+    assert h.beads.all() == [] and h.request().state is S.HELD
 
 
 def test_a_blank_redo_is_refused_without_quoting_the_task(h: Harness) -> None:

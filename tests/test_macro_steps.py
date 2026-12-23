@@ -990,12 +990,14 @@ def test_a_machine_that_does_not_own_the_task_hides_the_email(
 
 @pytest.mark.parametrize("form", MAIL_WORDS)
 def test_a_refused_claim_hides_the_email(
-    claim_harness: _MacroClaimHarness, form: str
+    claim_harness: _MacroClaimHarness, monkeypatch: pytest.MonkeyPatch, form: str
 ) -> None:
+    public = StoreVisibility("o/r", "public", "gh")
+    monkeypatch.setattr(claim_harness.directory, "visibility", lambda *_: public)
     (task,) = claim_harness.vault.add("bob.md", gmail_task(form))
     payload = claim_harness.bind_step(f"bob.md#^{task.block_id}")
     assert payload["bound"] is False
-    assert _entries()[-1].code == "gmail"
+    assert _entries()[-1].code == "gmail_private_required"
     assert f"\n{MAIL_TITLES[form]}\n" in payload["prompt"]
     assert leaked(form, json.dumps(payload)) == []
 

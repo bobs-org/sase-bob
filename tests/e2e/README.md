@@ -36,9 +36,12 @@ answers a question task, harvests it, replaces the answer on a redo, and checks 
 question closed without an answer fails. It skips when that bob has no
 `bob questions`.
 
-`test_mail.py` needs only `BOB_E2E_BIN` too. It claims a bead for each way of linking a
-saved email, reads the right one with `sase bob mail`'s own code, and checks that the
-`#bob` prompt hides it. It skips when that bob has no `requests --mail`.
+`test_mail.py` needs only `BOB_E2E_BIN` too. For each way of linking a saved email, it
+takes a task from its tag to a claimed bead, reads the right email with `sase bob mail`'s
+own code, returns, and accepts. The task must stay open and start nothing until it is
+tagged again. Another case checks that a project that is public, or turns public before
+the launch, never runs an email task. The privacy scan looks for the made-up emails on
+every output. It skips when that bob has no `requests --mail`.
 
 Each real-SASE case launches a fresh `python -I` process with an explicit
 environment and a pytest-owned sandbox. It registers a local Git fixture with

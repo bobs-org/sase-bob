@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,7 @@ from bob_sase.visibility import (
 )
 from fakes.fake_bob import FakeBob, FakeCli, fixture_json, v2_envelope, v3_envelope
 from fakes.fake_vault import invalid_block, present_block
+from fakes.mail import RECIPES, recipe_analyzer
 from fakes.sase_data import PROJECTS, REPOS, project_row, repo_row
 
 pytestmark = pytest.mark.usefixtures("use_config")
@@ -273,7 +275,7 @@ def test_refusal_messages() -> None:
         "#agent_research is retired · replace it with #agent and add a bare sase "
         "block containing #research_swarm",
         "derived Blocked (unknown)",
-        "Gmail-derived task",
+        "this bob cannot read the task's email · update bob-cli",
         "recurring task",
         "a ^prj project line",
     ]
@@ -465,6 +467,94 @@ def test_a_private_source_covers_its_whole_subtree() -> None:
     assert _exposure(request, PUBLIC, {"private_sources": ["journal"]}) == [
         "private_source",
         "public_store",
+    ]
+
+
+def _email(request: AgentRequest) -> AgentRequest:
+    """``request`` as a Gmail Task from a bob that can read its email."""
+    flags = replace(request.flags, gmail=True)
+    return replace(request, flags=flags, mail_readable=True)
+
+
+@pytest.mark.parametrize("allow_public", [True, False])
+def test_an_email_task_only_goes_to_a_private_store(allow_public: bool) -> None:
+    request = _email(_request(chain=[("health",), ("bob", ["bob-cli"])]))
+    config: dict[str, Any] = {"allow_public": allow_public}
+    switch = [] if allow_public else ["public_store"]
+    assert _exposure(request, PRIVATE, config) == []
+    assert _exposure(request, PUBLIC, config) == ["gmail_private_required", *switch]
+    # An unreadable visibility keeps its own reason first: that one can pass.
+    assert _exposure(request, UNKNOWN, config) == [
+        "store_unknown",
+        "gmail_private_required",
+    ]
+    config["private_sources"] = ["health"]
+    assert _exposure(request, PUBLIC, config) == [
+        "private_source",
+        "gmail_private_required",
+        *switch,
+    ]
+
+
+#: Each store a mode writes to; opening any one of them must refuse.
+_MODE_STORES = [
+    ("direct", "beads"),
+    ("direct", "agents"),
+    ("direct", "primary"),
+    ("plan", "plans"),
+    ("plan", "primary"),
+    ("research", "research"),
+    ("research", "agents"),
+]
+
+
+@pytest.mark.parametrize("state", ["public", "unknown"])
+@pytest.mark.parametrize(("mode", "store"), _MODE_STORES)
+def test_one_open_store_refuses_an_email_task_at_scan_and_recheck(
+    mode: str, store: str, state: str
+) -> None:
+    ordinary = (
+        _request(chain=LIFE_CHAIN)
+        if mode == "direct"
+        else _block_request(RECIPES[mode], chain=LIFE_CHAIN)
+    )
+
+    def codes(request: AgentRequest, **stores: tuple[str, ...]) -> list[str]:
+        project, directory = _life_directory(**stores)
+        facts: dict[str, Any] = {
+            "projects": [project],
+            "config": _life_config(),
+            "visibility": directory.visibility,
+            "capabilities": READY_ALL,
+            "analyzer": recipe_analyzer(),
+        }
+        item = classify(request, **facts)
+        assert item.effective_mode == mode
+        rechecked = recheck_destination(request, Destination.of(project), **facts)
+        assert rechecked == item.refusals
+        return [refusal.code for refusal in item.refusals]
+
+    unknown = ["store_unknown"] if state == "unknown" else []
+    opened = {state: (store,)}
+    assert codes(_email(ordinary), **opened) == [*unknown, "gmail_private_required"]
+    assert codes(ordinary, **opened) == unknown
+    assert codes(_email(ordinary)) == []
+    # A store this mode never writes to does not matter.
+    elsewhere = {state: ("plans",) if mode == "research" else ("research",)}
+    assert codes(_email(ordinary), **elsewhere) == []
+
+
+def test_an_email_refusal_names_the_open_store_and_what_to_do() -> None:
+    project, directory = _life_directory(public=("agents",))
+    item = classify(
+        _email(_request(chain=LIFE_CHAIN)),
+        projects=[project],
+        config=_life_config(),
+        visibility=directory.visibility,
+    )
+    assert [refusal.message for refusal in item.refusals] == [
+        "an email task needs a project whose stores are all private (public store: "
+        "agents) · route it to a 🔒 project, or write a normal task in your own words"
     ]
 
 
@@ -718,7 +808,7 @@ def test_scan_json(
     data = json.loads(out)
     assert data["schema_version"] == 1
     assert data["dry_run"] is True
-    assert data["counts"] == {"tagged": 4, "launchable": 1, "refused": 3}
+    assert data["counts"] == {"tagged": 4, "launchable": 2, "refused": 2}
     first = data["tasks"][0]
     assert first == {
         "locator": "bob.md#^gkeep-images",
@@ -757,9 +847,10 @@ def test_scan_json(
         "refusal": None,
         "refusals": [],
     }
-    assert [task["refusal"]["code"] for task in data["tasks"][1:]] == [
+    # The third is an email task, and its project is private.
+    assert [(task["refusal"] or {}).get("code") for task in data["tasks"][1:]] == [
         "retired_agent_tag",
-        "gmail",
+        None,
         "retired_agent_tag",
     ]
     assert [r["code"] for r in data["tasks"][1]["refusals"]] == [
@@ -767,7 +858,10 @@ def test_scan_json(
         "blocked",
     ]
     # Write nothing anywhere: only read verbs, and the vault stays empty.
-    assert fake_bob.argvs() == [["agents", "requests", "-f", "json"]]
+    assert fake_bob.argvs() == [
+        ["agents", "requests", "-f", "json"],
+        ["agents", "requests", "--help"],
+    ]
     assert list(vault.iterdir()) == []
 
 
@@ -784,7 +878,7 @@ def test_scan_text(
     assert lines[1].startswith("🔒 bob-cli  agent")
     assert lines[1].endswith("✓ would launch")
     assert "#agent_plan is retired" in lines[2] and "(+1 more)" in lines[2]
-    assert lines[3].endswith("Gmail-derived task")
+    assert lines[3].endswith("✓ would launch")
     assert "#agent_research is retired" in lines[4]
     # Columns line up on screen even though the lock glyph is two cells wide.
     route_cell = lines[1][: lines[1].index("agent")]
@@ -793,7 +887,7 @@ def test_scan_text(
         "⚠ bob_sase.routez: unknown key (did you mean `routes`?); it is ignored" in out
     )
     assert lines[-1] == (
-        "4 tagged · 1 would launch · 3 refused · dry run: nothing was written "
+        "4 tagged · 2 would launch · 2 refused · dry run: nothing was written "
         "or launched"
     )
 
@@ -807,7 +901,7 @@ def test_scan_reports_the_dispatch_refusals_by_default(
     assert code == 0
     data = json.loads(out)
     assert data["schema_version"] == 1
-    assert data["counts"] == {"tagged": 4, "launchable": 1, "refused": 3}
+    assert data["counts"] == {"tagged": 4, "launchable": 2, "refused": 2}
     first = data["tasks"][0]
     assert first["refusal"] is None
     assert first["route"]["project_key"] == "gh_bobs-org__bob-cli"
@@ -815,6 +909,35 @@ def test_scan_reports_the_dispatch_refusals_by_default(
         "retired_agent_tag",
         "blocked",
     ]
+
+
+@pytest.mark.parametrize(
+    ("primary", "modern", "codes", "reason"),
+    [
+        ("PUBLIC", True, ["gmail_private_required"], "whose stores are all private"),
+        ("PRIVATE", False, ["gmail"], "cannot read the task's email · update bob-cli"),
+    ],
+)
+def test_scan_says_why_an_email_task_stays(
+    scan_world: Callable[..., tuple[int, str, str]],
+    fake_bob: FakeBob,
+    fake_gh: FakeCli,
+    capsys: pytest.CaptureFixture[str],
+    use_config: Callable[[Any], None],
+    primary: str,
+    modern: bool,
+    codes: list[str],
+    reason: str,
+) -> None:
+    use_config({"allow_public": True})
+    _gh_answers(fake_gh, "bobs-org/bob-cli", primary)
+    if not modern:
+        fake_bob.without_image_export()
+    _, out, _ = scan_world(capsys, "--dry-run", "-f", "json")
+    refusals = json.loads(out)["tasks"][2]["refusals"]
+    assert [refusal["code"] for refusal in refusals] == codes
+    _, out, _ = scan_world(capsys, "--dry-run")
+    assert reason in out.splitlines()[3]
 
 
 def test_scan_with_nothing_tagged_skips_sase(

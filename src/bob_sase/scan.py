@@ -27,10 +27,9 @@ A route resolves to a :class:`Destination` (the project key plus its display
 name). The dispatch loop persists it, then re-checks it with
 :func:`recheck_destination` before every write and launch.
 
-**Refusals**, in the order they are reported: retired tag, derived Blocked,
-Gmail-derived, recurring,
-a ``^prj`` line, the route's own refusals, then the exposure checks of
-:func:`qualify_exposure`.
+**Refusals**, in the order they are reported: retired tag, derived Blocked, a
+Gmail Task on a bob that cannot read its email, recurring, a ``^prj`` line, the
+route's own refusals, then the exposure checks of :func:`qualify_exposure`.
 """
 
 from __future__ import annotations
@@ -396,13 +395,21 @@ def task_refusals(
                         "research mode",
                     )
                 )
-    if request.flags.gmail:
-        refusals.append(Refusal("gmail", "Gmail-derived task"))
+    unreadable = unreadable_mail_refusal(request)
+    if unreadable is not None:
+        refusals.append(unreadable)
     if request.flags.recurring:
         refusals.append(Refusal("recurring", "recurring task"))
     if request.flags.prj_line:
         refusals.append(Refusal("prj_line", "a ^prj project line"))
     return refusals
+
+
+def unreadable_mail_refusal(request: AgentRequest) -> Refusal | None:
+    """Refuse a Gmail Task whose worker could not read the email."""
+    if not request.flags.gmail or request.mail_readable:
+        return None
+    return Refusal("gmail", "this bob cannot read the task's email · update bob-cli")
 
 
 def retired_tag_refusal(request: AgentRequest) -> Refusal | None:
@@ -464,7 +471,10 @@ def qualify_exposure(
        a note listed in ``bob_sase.private_sources``, even when the route came
        from a nearer note or a ``+project`` override (``private_source``).
        No public switch lifts this.
-    3. A 🌐 store must also have explicit owner opt-in via
+    3. A 🌐 store never takes a Gmail Task, wherever the task lives
+       (``gmail_private_required``). Its worker reads a stranger's email, and
+       anything it writes may quote it. No public switch lifts this.
+    4. A 🌐 store must also have explicit owner opt-in via
        ``bob_sase.allow_public: true`` (``public_store``).
 
     When ``stores`` is given, a ``VisibilityResolver`` aggregates exactly those
@@ -497,6 +507,15 @@ def qualify_exposure(
                 "private_source",
                 f"{note} is a private source · route it to a 🔒 project, or "
                 "remove the tag",
+            )
+        )
+    if request.flags.gmail and resolved.treated_public:
+        where = f" ({resolved.detail})" if resolved.detail else ""
+        refusals.append(
+            Refusal(
+                "gmail_private_required",
+                f"an email task needs a project whose stores are all private{where} · "
+                "route it to a 🔒 project, or write a normal task in your own words",
             )
         )
     if resolved.visibility == "public" and not _allow_public(config):
@@ -693,4 +712,5 @@ __all__ = [
     "route_request",
     "scan",
     "task_refusals",
+    "unreadable_mail_refusal",
 ]

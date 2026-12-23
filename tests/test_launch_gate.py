@@ -62,6 +62,7 @@ from bob_sase.visibility import StoreVisibility
 from fakes.fake_beads import FakeBeads
 from fakes.fake_gates import FakeGates, FakeLauncher
 from fakes.fake_vault import FakeVault, Task, present_block, tagged
+from fakes.mail import MAIL_WORDS, gmail_task, leaked
 from fakes.sase_data import PROJECTS
 
 S = LedgerState
@@ -733,6 +734,45 @@ def test_each_drift_class_holds_and_launches_nothing(
     assert request.launch_submitted_at is None
     if kind != "not_writer":
         assert h.vault.note("bob-cli-1") == ("held", reason)
+
+
+@pytest.mark.parametrize(
+    ("drift", "reason"),
+    [
+        (None, None),
+        ("went_public", "email needs a private project"),
+        ("unknown", "store visibility unknown"),
+        ("older_bob", "bob cannot read the email"),
+    ],
+)
+@pytest.mark.parametrize("form", MAIL_WORDS)
+def test_an_email_task_is_judged_again_before_it_launches(
+    h: Harness, form: str, drift: str | None, reason: str | None
+) -> None:
+    h.block["allow_public"] = True
+    h.intake(advance=0)
+    (task,) = h.vault.add("bob.md", gmail_task(form))
+    h.intake()
+    h.intake()
+    h.draft_and_claim()
+    h.gates_stage()
+    assert h.request().state is S.GATED
+    assert leaked(form, " ".join(h.gates.presentation(GATE))) == []
+
+    if drift == "older_bob":
+        h.vault.mail_read = False
+    elif drift is not None:
+        h.directory.stores["bob-cli"] = PUBLIC if drift == "went_public" else UNKNOWN
+    outcome = h.answer("launch")
+    if reason is None:
+        assert outcome.status == "ok"
+        assert h.launcher.submits == [(BOB_CLI, "bob-cli-1")]
+        return
+    assert outcome.detail == f"nothing launched: bob-cli-1 held ({reason})"
+    assert h.launcher.submits == []
+    assert (h.request().state, h.request().reason) == (S.HELD, reason)
+    assert h.vault.note("bob-cli-1") == ("held", reason)
+    assert leaked(form, repr((outcome, task.row))) == []
 
 
 def _busy_day(h: Harness) -> None:

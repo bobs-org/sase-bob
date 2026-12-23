@@ -8,6 +8,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from bob_sase.sase_api import (
+    FakeSaseBlockAnalyzer,
+    SaseBlockAnalysisFacts,
+    SaseBlockMacroFacts,
+    SaseBlockProjectRefFacts,
+    SaseBlockTaskDispatchFacts,
+)
 from fakes.fake_bob import fixture_json
 from fakes.fake_vault import Task, tagged
 
@@ -20,6 +27,13 @@ MAIL_WORDS: dict[str, tuple[str, ...]] = {
     "child": ("Quillon", "90 florins", "mail/2026"),
     "bare": ("Marrowby", "Brumaire", "letters/"),
     "missing": ("Quillon", "90 florins", "Threnody", "mail/2026"),
+}
+
+#: The ``sase`` recipes an email task is tried with, by what each one changes.
+RECIPES: dict[str, str] = {
+    "plan": "#plan\n",
+    "research": "#research_swarm Dig\n",
+    "override": "+sase\n",
 }
 
 
@@ -46,3 +60,46 @@ def gmail_task(form: str, **changes: Any) -> Task:
 def leaked(form: str, text: str) -> list[str]:
     """The words of ``form``'s emails that ``text`` holds."""
     return [word for word in MAIL_WORDS[form] if word.casefold() in text.casefold()]
+
+
+def recipe_analyzer() -> FakeSaseBlockAnalyzer:
+    """An analyzer that knows every recipe in :data:`RECIPES`."""
+    research = ("beads", "research", "agents")
+    swarm = SaseBlockMacroFacts(
+        name="#research_swarm",
+        is_dispatch=True,
+        resolved_name="#research_swarm",
+        task_dispatch=SaseBlockTaskDispatchFacts(
+            delivery_kind="research", output_stores=research
+        ),
+    )
+    sase = SaseBlockProjectRefFacts(
+        form="plus_tag",
+        name="sase",
+        target="sase",
+        workflow=None,
+        leading=True,
+        nested=False,
+        identity=None,
+        resolved=True,
+        disabled=False,
+        ambiguous=False,
+    )
+    override = SaseBlockAnalysisFacts(project_refs=(sase,))
+    return FakeSaseBlockAnalyzer(
+        discovery={text: SaseBlockAnalysisFacts() for text in RECIPES.values()}
+        | {RECIPES["override"]: override},
+        results={
+            RECIPES["plan"]: SaseBlockAnalysisFacts(
+                macros=(SaseBlockMacroFacts(name="#plan", is_planning_marker=True),),
+                plan_requested=True,
+                output_stores=("beads", "plans", "agents", "primary"),
+            ),
+            RECIPES["research"]: SaseBlockAnalysisFacts(
+                macros=(swarm,), output_stores=research
+            ),
+            RECIPES["override"]: SaseBlockAnalysisFacts(
+                output_stores=("beads", "agents", "primary")
+            ),
+        },
+    )

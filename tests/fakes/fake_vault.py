@@ -33,7 +33,7 @@ import base64
 import hashlib
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from bob_sase.errors import BobCommandError
@@ -228,6 +228,8 @@ class FakeVault:
         #: Per-index payloads so two-image tests can use distinct bytes.
         self.image_payloads: dict[int, bytes] = {}
         self.image_export = True
+        #: False plays a bob whose requests help has no ``--mail``.
+        self.mail_read = True
         #: Claimed agent notes by agent (bead) name: request, bead, and task.
         self.claims: dict[str, dict[str, Any]] = claims if claims is not None else {}
         #: Standalone agent notes for relink tests, by stem: full note rows
@@ -375,18 +377,27 @@ class FakeVault:
             if task.mode is not None and not task.closed
         ]
         machines = self.machines_record()
-        return RequestsReport.from_json(
+        report = RequestsReport.from_json(
             {"requests": records, "machines": machines.to_json()}, 3
+        )
+        return replace(
+            report, requests=tuple(map(self._with_mail_capability, report.requests))
         )
 
     def request_for_task(self, locator: str) -> AgentRequest:
         self.calls.append(("requests", "--task", locator))
         path, task = self.resolve(locator)
-        return AgentRequest.from_json(
-            self.record(path, task),
-            schema_version=3,
-            machines=self.machines_record(),
+        return self._with_mail_capability(
+            AgentRequest.from_json(
+                self.record(path, task),
+                schema_version=3,
+                machines=self.machines_record(),
+            )
         )
+
+    def _with_mail_capability(self, request: AgentRequest) -> AgentRequest:
+        """Mark a Gmail Task the way ``BobClient`` does."""
+        return replace(request, mail_readable=request.flags.gmail and self.mail_read)
 
     def image_export_available(self) -> bool:
         return self.image_export

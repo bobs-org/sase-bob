@@ -115,7 +115,14 @@ _ROW_COPY: Final[Mapping[str, tuple[str, str]]] = {
         "installed sase lacks the research swarm macro",
         "install sase-research-artifacts, or remove the tag",
     ),
-    "gmail": ("mail tasks never dispatch", "remove the tag"),
+    "gmail": (
+        "this machine's bob cannot read the task's email",
+        "update bob there, or remove the tag",
+    ),
+    "gmail_private_required": (
+        "an email task needs a private project",
+        "route it to a 🔒 project, or write a normal task in your own words",
+    ),
     "recurring": ("recurring tasks never dispatch", "remove the tag"),
     "prj_line": ("project lines never dispatch", "tag one of its tasks instead"),
     "route_unknown_project": (

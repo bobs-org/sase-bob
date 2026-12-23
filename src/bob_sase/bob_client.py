@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final
 
@@ -224,6 +224,7 @@ class BobClient:
         self.bob_bin = bob_bin
         self.env = dict(os.environ if env is None else env)
         self.timeout = timeout
+        self._mail_readable: bool | None = None
 
     # ------------------------------------------------------------------ #
     # Discovery
@@ -316,6 +317,17 @@ class BobClient:
         help_text = self.agents_requests_help()
         return bool(help_text and "--mail" in help_text)
 
+    def _with_mail_capability(self, request: AgentRequest) -> AgentRequest:
+        """``request``, marked when it is a Gmail Task this bob can serve.
+
+        Reads bob's help at most once per client, and only for a Gmail Task.
+        """
+        if not request.flags.gmail:
+            return request
+        if self._mail_readable is None:
+            self._mail_readable = self.mail_read_available()
+        return replace(request, mail_readable=self._mail_readable)
+
     # ------------------------------------------------------------------ #
     # Read verbs
     # ------------------------------------------------------------------ #
@@ -323,7 +335,11 @@ class BobClient:
     def requests(self) -> RequestsReport:
         """``bob agents requests``: every live task carrying a family tag."""
         data, version = self._run_json("agents requests", ())
-        return RequestsReport.from_json(data, version)
+        report = RequestsReport.from_json(data, version)
+        return replace(
+            report,
+            requests=tuple(map(self._with_mail_capability, report.requests)),
+        )
 
     def request_for_task(self, locator: str) -> AgentRequest:
         """``bob agents requests --task <locator>``: one task, tagged or not."""
@@ -333,7 +349,7 @@ class BobClient:
                 "`bob agents requests --task -f json` has no `request` object",
                 hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
             )
-        return _request_from_envelope(data, version)
+        return self._with_mail_capability(_request_from_envelope(data, version))
 
     def request_for_note_line(self, note: str, line: int) -> AgentRequest:
         """``bob agents requests --note <note> --line <line>``: one task by line."""
@@ -347,7 +363,7 @@ class BobClient:
                 "`bob agents requests --note --line -f json` has no `request` object",
                 hint=f"update bob-cli to {BOB_AGENTS_RELEASE} or newer",
             )
-        return _request_from_envelope(data, version)
+        return self._with_mail_capability(_request_from_envelope(data, version))
 
     def request_image(self, locator: str, *, expect: str, index: int) -> RequestImage:
         """``bob agents requests --task --image-index --expect``: one image.

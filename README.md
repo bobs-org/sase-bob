@@ -117,7 +117,9 @@ bob_sase:
 - `allow_public` ships `false`, so every public bead store refuses until you allow it
   (fail closed). Setting it `true` authorizes eligible **public** routes to receive
   sanitized Bob task mirrors, stored recipes and their verified attachments;
-  private bead stores keep attachments private either way.
+  private bead stores keep attachments private either way. It never lets a task that
+  links a saved email reach one: [email tasks](docs/dispatch.md#email-tasks) run only in
+  private projects.
 - The `#agent` dispatch keys ship inert: intake is off and `allow_public` is off.
   Every routed project dispatches once exposure passes. See
   [docs/dispatch.md](docs/dispatch.md) for every key, the machine-local dispatch

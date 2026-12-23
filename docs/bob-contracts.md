@@ -136,7 +136,8 @@ dispatch mode.
     bead; mirror bytes use the guarded attachment read below;
   - `flags`: `gmail`, `recurring`, `prj_line`. `gmail` marks a task that links a
     [saved email](https://github.com/bobs-org/bob-cli/blob/main/docs/agents.md#email-reads).
-    It adds the [email rules](dispatch.md#email-tasks) to the worker's instructions;
+    It adds the [email rules](dispatch.md#email-tasks) to the worker's instructions, and
+    keeps the task out of every project that is not private;
   - `agent_links[]`: objects with `target` (also `stem` and `alias`);
   - `todo_count`: how many unfinished
     [TODOs](https://github.com/bobs-org/bob-cli/blob/main/docs/task-todos.md) the task
@@ -288,6 +289,11 @@ never enter a bead, a prompt, the ledger, or the macro journal.
 `BobClient.mail_read_available` looks for `--mail` in the requests help. A bob with that
 flag also marks every link form as `gmail`, and can accept a run on an email task. A
 read on an older bob raises `BobMailUnavailableError`, with a hint to update bob-cli.
+
+`requests` and both single-task reads put that answer on each `gmail` record as
+`AgentRequest.mail_readable`. The client reads the help at most once, and never for a list
+with no email task. The field is false anywhere else, including after a failed help read,
+and a false value refuses the task.
 
 ## Agent notes (`list`, `show`, and `agent_note` in bind and update results)
 
