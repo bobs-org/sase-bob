@@ -90,6 +90,8 @@ class Task:
     sase_block: dict[str, Any] | None = None
     #: Named machine from the block (``None`` uses the vault's default).
     machine: str | None = None
+    #: Raw ``todo_count``. ``None`` omits it, as a bob older than the field does.
+    todo_count: Any = None
 
     @property
     def intent(self) -> str:
@@ -321,6 +323,8 @@ class FakeVault:
             task.sase_block if task.sase_block is not None else absent_block()
         )
         wire["machine"] = self._ownership(task).to_json()
+        if task.todo_count is not None:
+            wire["todo_count"] = task.todo_count
         return wire
 
     def machines_record(self) -> MachinesRecord:

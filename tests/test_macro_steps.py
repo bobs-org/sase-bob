@@ -139,6 +139,24 @@ def test_bind_binds_and_quotes_the_task(fake_bob: FakeBob, launch: Launch) -> No
     assert entry.message == "bound as bob-cli-k3 · lane ready -> in_progress"
 
 
+@pytest.mark.parametrize("bound", [True, False])
+def test_only_a_bound_agent_hears_about_the_todos(
+    fake_bob: FakeBob, launch: Launch, bound: bool
+) -> None:
+    fake_bob.modern()
+    answer = v3_envelope(fixture_json("agents_requests_task_migrated.json"))
+    answer["request"]["todo_count"] = 2
+    fake_bob.respond(["agents", "requests", "--task"], json_data=answer)
+    launch("bob-cli-k3" if bound else None, env_name=bound)
+
+    payload = _run(bind_step, "bob:gkeep-images")
+
+    assert payload["bound"] is bound
+    assert "Fix images from Google Keep!" in payload["prompt"]
+    rule = "This task still has 2 TODOs. Treat each as an open question"
+    assert payload["prompt"].count(rule) == int(bound)
+
+
 def test_bind_replay_is_reported(fake_bob: FakeBob, launch: Launch) -> None:
     fake_bob.modern().respond(["agents", "bind"], fixture="agents_bind_replay.json")
     launch()
@@ -746,6 +764,25 @@ def test_bind_claims_through_the_engine_on_the_writer_host(
     assert _entries()[-1].code == "attached"
 
 
+TWO_TODOS = "This task still has 2 TODOs. Treat each as an open question"
+
+
+def test_a_claimed_task_tells_its_agent_about_the_todos(
+    claim_harness: _MacroClaimHarness,
+) -> None:
+    claim_harness.vault.add(
+        "bob.md", tagged("Pictures copy", block_id="t1", todo_count=2)
+    )
+
+    for _ in ("attached", "replayed"):
+        payload = claim_harness.bind_step("bob.md#^t1")
+        assert payload["origin"] == "dispatch"
+        assert payload["prompt"].count(TWO_TODOS) == 1
+
+    (bead,) = claim_harness.beads.all()
+    assert bead.description.count(TWO_TODOS) == 1
+
+
 def test_bind_replay_is_already_attached(
     claim_harness: _MacroClaimHarness,
 ) -> None:
@@ -821,7 +858,9 @@ def test_claim_refusal_falls_back_to_an_unbound_prompt(
 def test_research_swarm_claims_once_for_the_lead(
     claim_harness: _MacroClaimHarness,
 ) -> None:
-    claim_harness.vault.add("bob.md", tagged("Swarm report", block_id="t1"))
+    claim_harness.vault.add(
+        "bob.md", tagged("Swarm report", block_id="t1", todo_count=2)
+    )
     clan = "research.s1"
     cdx = claim_harness.run_as(f"{clan}.cdx", clan=clan, tribe="research")
     final = claim_harness.run_as(f"{clan}.final", clan=clan, tribe="research")
@@ -834,12 +873,14 @@ def test_research_swarm_claims_once_for_the_lead(
     assert early["mode"] == "research"
     assert "Swarm report" in early["prompt"]
     assert "Attached bead" not in early["prompt"]
+    assert TWO_TODOS not in early["prompt"]
 
     claim_harness.monkeypatch.setenv("SASE_ARTIFACTS_DIR", str(final))
     claim_harness.monkeypatch.setenv("SASE_AGENT_NAME", f"{clan}.final")
     final_payload = claim_harness.bind_step("bob.md#^t1", env=dict(os.environ))
     assert final_payload["reason"] == "already attached (replay)"
     assert "__final.md" in final_payload["prompt"]
+    assert TWO_TODOS in final_payload["prompt"]
 
     claim_harness.monkeypatch.setenv("SASE_ARTIFACTS_DIR", str(linker))
     claim_harness.monkeypatch.setenv("SASE_AGENT_NAME", f"{clan}.linker")

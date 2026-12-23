@@ -448,10 +448,24 @@ and the rules about it are stored apart:
 
 - `description` holds worker rules only: the vault rules ("This task lives in Bryan's
   Bob vault. Never edit vault files. Read-only `bob query` is fine."), a pointer to the
-  task, any plan or research delivery text, and the return contract. It never holds
-  task text or feedback.
+  task, any plan or research delivery text, the TODO line, and the return contract. It
+  never holds task text or feedback.
 - `bob_task` holds the complete task mirror, unchanged and with no length cap.
 - `requested_changes` holds the feedback, on a redo only.
+
+**Unfinished TODOs.** When bob counts
+[TODOs](https://github.com/bobs-org/bob-cli/blob/main/docs/task-todos.md) in the task
+([`todo_count`](bob-contracts.md#request-records-requests)), one line before the return
+contract says so:
+
+> This task still has 2 TODOs. Treat each as an open question, and say how you resolved
+> it in your return.
+
+A redo counts them again. The line holds only the number: the TODOs themselves stay
+where Bryan wrote them, in the quoted task or recipe. The count never changes whether a
+task is dispatched, its launch gate, its digests, or its ledger row. At zero, or when
+bob sends no count, there is no line. A bound `#bob` launch gets the
+[same line](macro.md#the-prompt-part).
 
 The two fields are **sections**: sase shows them as **Bob Task** and **Feedback** above
 the description on every bead surface. People see plain text. `sase bead read` and

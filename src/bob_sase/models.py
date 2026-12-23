@@ -143,6 +143,14 @@ def _opt_int(data: Json, key: str, context: str) -> int | None:
     return value
 
 
+def _count_or_zero(data: Json, key: str) -> int:
+    """A count that only informs: anything but a nonnegative integer reads as 0."""
+    value = data.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(value, 0)
+
+
 def _req_positive_int(data: Json, key: str, context: str) -> int:
     value = data.get(key)
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -1030,6 +1038,9 @@ class AgentRequest:
     machine: MachineOwnership = field(default_factory=MachineOwnership.implicit)
     #: Configured machine names from the envelope, for refusal copy.
     configured_machines: tuple[str, ...] = ()
+    #: Unfinished TODOs bob counted in the task; 0 when bob did not say. It only
+    #: words the worker's instructions and never decides anything.
+    todo_count: int = 0
 
     @property
     def mirror_capable(self) -> bool:
@@ -1123,6 +1134,7 @@ class AgentRequest:
             schema_version=schema_version,
             machine=machine,
             configured_machines=configured,
+            todo_count=_count_or_zero(data, "todo_count"),
         )
 
 

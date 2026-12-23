@@ -214,6 +214,24 @@ def test_optional_collections_may_be_absent() -> None:
     assert request.mode is None
 
 
+@pytest.mark.parametrize("count", [0, 1, 12])
+def test_todo_count_reads_a_nonnegative_integer(count: int) -> None:
+    data = _request()
+    data["todo_count"] = count
+    assert AgentRequest.from_json(data).todo_count == count
+
+
+@pytest.mark.parametrize("value", [-1, True, False, 2.0, "2", "two", [2], {"n": 2}])
+def test_a_malformed_todo_count_reads_as_zero_and_changes_nothing(value: Any) -> None:
+    plain = AgentRequest.from_json(_request())
+    assert plain.todo_count == 0
+    data = _request()
+    data["todo_count"] = value
+    assert AgentRequest.from_json(data) == plain
+    data["todo_count"] = None
+    assert AgentRequest.from_json(data) == plain
+
+
 def test_agent_links_accept_objects() -> None:
     data = _request()
     data["agent_links"] = [{"target": "agents/2026/bob-cli-k3", "alias": "x"}]

@@ -14,10 +14,11 @@ its persisted destination project, through :mod:`bob_sase.sase_api`:
 - Otherwise the bead is created ``open`` (never ``ready``: that would race
   TaskTriage), size ``medium``, with ``bob_sase.dispatch.default_model`` as its
   model (a research swarm stores none), the ``bob`` fields, and a description the
-  worker reads through ``sase bead read``: the vault rules and the ``bob-return``
-  contract. The ordered task mirror, with stable attachment labels, goes into the
-  ``bob_task`` field, and a redo's feedback into ``requested_changes``. An installed
-  sase without section fields gets both quoted in the description instead.
+  worker reads through ``sase bead read``: the vault rules, how many TODOs the task
+  still has, and the ``bob-return`` contract. The ordered task mirror, with stable
+  attachment labels, goes into the ``bob_task`` field, and a redo's feedback into
+  ``requested_changes``. An installed sase without section fields gets both quoted in
+  the description instead.
 - The ledger records the bead ID and moves to ``drafted``. A bead whose
   commit did not reach its store's remote is recorded as ``unpublished``,
   and claim waits until a lookup sees it under that ID.
@@ -87,7 +88,7 @@ from bob_sase.models import (
     moved_reason,
     owner_of,
 )
-from bob_sase.prompt import quote, return_instructions
+from bob_sase.prompt import quote, return_instructions, todo_instructions
 from bob_sase.sase_api import (
     BeadDraft,
     BeadDraftLink,
@@ -725,6 +726,7 @@ def bead_description(
     mode: str = DIRECT_MODE,
     research_linker: bool = False,
     research_planner: bool = False,
+    todo_count: int = 0,
 ) -> str:
     """The description of a bead whose sase has no section fields.
 
@@ -737,6 +739,7 @@ def bead_description(
         mode=mode,
         research_linker=research_linker,
         research_planner=research_planner,
+        todo_count=todo_count,
     )
     return "\n".join(lines).rstrip("\n") + "\n"
 
@@ -747,11 +750,12 @@ def bead_rules_description(
     mode: str = DIRECT_MODE,
     research_linker: bool = False,
     research_planner: bool = False,
+    todo_count: int = 0,
 ) -> str:
     """The description of a bead whose task is in its own section field.
 
-    Worker rules only: it never holds task text or feedback, so a first
-    draft and its redo read the same.
+    Worker rules only: it never holds task text or feedback. A first draft
+    and its redo read the same unless the task's TODO count changed.
     """
     lines = [VAULT_INSTRUCTIONS, "", SECTION_LEAD_IN, ""]
     lines += _worker_contract(
@@ -759,14 +763,20 @@ def bead_rules_description(
         mode=mode,
         research_linker=research_linker,
         research_planner=research_planner,
+        todo_count=todo_count,
     )
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
 def _worker_contract(
-    *, enforced: bool, mode: str, research_linker: bool, research_planner: bool
+    *,
+    enforced: bool,
+    mode: str,
+    research_linker: bool,
+    research_planner: bool,
+    todo_count: int,
 ) -> list[str]:
-    """The delivery reminders and return contract every description ends with."""
+    """The delivery reminders, TODO count, and return contract that end every one."""
     lines: list[str] = []
     if mode == "research":
         lines += _research_delivery_instructions(
@@ -776,6 +786,7 @@ def _worker_contract(
     elif mode == "plan":
         lines += _plan_delivery_instructions()
         lines.append("")
+    lines += todo_instructions(todo_count)
     lines += return_instructions(enforced=enforced)
     return lines
 
@@ -839,6 +850,7 @@ def bead_redo_description(
     mode: str = DIRECT_MODE,
     research_linker: bool = False,
     research_planner: bool = False,
+    todo_count: int = 0,
 ) -> str:
     """A redo's description on a sase without section fields.
 
@@ -852,6 +864,7 @@ def bead_redo_description(
         mode=mode,
         research_linker=research_linker,
         research_planner=research_planner,
+        todo_count=todo_count,
     ).rstrip("\n")
     lines = [
         base,
@@ -936,6 +949,7 @@ def _bead_draft(
             mode=mode,
             research_linker=use_linker,
             research_planner=use_planner,
+            todo_count=line.todo_count,
         )
     elif feedback is None:
         description = bead_description(
@@ -944,6 +958,7 @@ def _bead_draft(
             mode=mode,
             research_linker=use_linker,
             research_planner=use_planner,
+            todo_count=line.todo_count,
         )
     else:
         description = bead_redo_description(
@@ -953,6 +968,7 @@ def _bead_draft(
             mode=mode,
             research_linker=use_linker,
             research_planner=use_planner,
+            todo_count=line.todo_count,
         )
     return BeadDraft(
         title=_cap(snapshot.text.split("\n", 1)[0], TITLE_CHARS),

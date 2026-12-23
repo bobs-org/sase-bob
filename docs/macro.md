@@ -120,9 +120,13 @@ fence:
 > Never edit vault files: bob writes every vault byte. Read-only `bob query` is fine.
 > Ask through questions when the request is ambiguous.
 
-When the bind did not happen, the "now links" sentence and the return instructions are
-left out. When bob could not read the task at all, the fence holds the locator and
-bob's reason instead of a snapshot.
+When the task still has [TODOs](dispatch.md#draft), a line between the fence and the
+return instructions gives their number and asks the agent to resolve each one. It never
+repeats their text.
+
+When the bind did not happen, the "now links" sentence, the TODO line, and the return
+instructions are left out. When bob could not read the task at all, the fence holds the
+locator and bob's reason instead of a snapshot.
 
 ## The return block
 

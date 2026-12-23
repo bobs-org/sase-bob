@@ -128,6 +128,11 @@ dispatch mode.
     bead; mirror bytes use the guarded attachment read below;
   - `flags`: `gmail`, `recurring`, `prj_line`;
   - `agent_links[]`: objects with `target` (also `stem` and `alias`);
+  - `todo_count`: how many unfinished
+    [TODOs](https://github.com/bobs-org/bob-cli/blob/main/docs/task-todos.md) the task
+    has. It only [words the worker's instructions](dispatch.md#draft). A missing value,
+    or anything but a nonnegative integer, reads as 0 and never refuses the answer, so
+    an older bob still works. sase-bob ignores the `todos[]` that bob sends with it;
   - the dispatch identity fields, which intake requires (a bob without them is too old
     for dispatch, and intake refuses to run):
     - `occurrence`: the 0-based index among the note's identical task lines (twins);

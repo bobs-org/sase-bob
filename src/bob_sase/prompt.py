@@ -39,7 +39,8 @@ def render_prompt_part(
     appends the generic ``bob-return`` contract for ``origin: bind`` notes,
     while ``delivery_instructions`` appends claim-engine text (which already
     carries the enforced bead contract) for ``origin: dispatch`` claims; pass
-    only one of them.
+    only one of them. Either one is a return contract, so it also brings the
+    task's TODO count.
     """
     intro = "This task lives in Bryan's Bob vault."
     if bound_as:
@@ -59,6 +60,8 @@ def render_prompt_part(
         )
     lines = ["### Bob task", "", intro, "", VAULT_RULES, "", lead_in, ""]
     lines += [*quote(quoted), ""]
+    if request is not None and (ask_return or delivery_instructions):
+        lines += todo_instructions(request.todo_count)
     if ask_return:
         lines += return_instructions(enforced=enforced, bead=bound_as)
     if delivery_instructions:
@@ -86,6 +89,26 @@ def quote(text: str) -> list[str]:
     """Fence ``text`` with a backtick fence no line inside can close."""
     fence = backtick_fence(text)
     return [f"{fence}text", *text.splitlines(), fence]
+
+
+def todo_instructions(count: int) -> list[str]:
+    """What a worker does about the task's unfinished TODOs; nothing at zero.
+
+    It takes only the count, so no vault text can reach the instructions.
+    """
+    if count < 1:
+        return []
+    if count == 1:
+        rule = (
+            "This task still has 1 TODO. Treat it as an open question, and say how "
+            "you resolved it in your return."
+        )
+    else:
+        rule = (
+            f"This task still has {count} TODOs. Treat each as an open question, and "
+            "say how you resolved it in your return."
+        )
+    return [rule, ""]
 
 
 def return_instructions(
@@ -135,4 +158,5 @@ __all__ = [
     "render_prompt_part",
     "return_instructions",
     "snapshot_text",
+    "todo_instructions",
 ]

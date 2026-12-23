@@ -806,6 +806,21 @@ def test_drop_recovers_when_gate_cancel_commits_before_ledger_write(
     assert h.beads.get(request.bead_id).status == "closed"
 
 
+def test_a_redo_counts_the_todos_the_task_has_now(h: Harness) -> None:
+    request = h.to_review(h.claim_one("Pictures copy into img/"))
+    assert request.bead_id is not None
+    assert "TODO" not in h.beads.get(request.bead_id).description
+    _path, task = h.vault.resolve(request.anchor)
+    task.todo_count = 1
+    h.vault.set_note_state(request.bead_id, "review")
+    h.vault.set_change_request(request.bead_id, "change-1", "make it blue")
+    assert h.react()["redo_claimed"] == 1
+    current = h.ledger.current_request(request.anchor)
+    assert current is not None and current.bead_id is not None
+    redo = h.beads.get(current.bead_id)
+    assert "This task still has 1 TODO. Treat it as an open" in redo.description
+
+
 def test_redo_mints_n_plus_one_with_feedback_and_link(h: Harness) -> None:
     request = h.claim_one("Pictures copy into img/")
     request = h.to_review(request)
