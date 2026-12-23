@@ -33,6 +33,7 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 | `… requests --note N --line L` | 3 | no | `request`, `machines`, `warnings[]` | `AgentRequest` |
 | `… requests --task L --image-index N --expect D` | 3 | no | `request`, `image`, `machines`, `warnings[]` | `RequestImage` |
 | `… requests --task L --attachment-index N --expect D` | 3 | no | `request`, `attachment`, `machines`, `warnings[]` | `RequestAttachment` |
+| `… requests --task L --mail` | 3 | no | `mail[]` | `MailEntry` |
 | `bob agents list`      | 1       | no     | `agents[]`, `warnings[]`               | `AgentList`      |
 | `bob agents show`      | 1       | no     | `agent_note`                           | `AgentNote`      |
 | `bob agents bind`      | 1       | yes    | top level + `agent_note`               | `BindResult`     |
@@ -101,7 +102,8 @@ so `status` and `doctor` keep judging a bob by the verbs every host needs. A cla
 commands ([commands.md](commands.md)), `sase bob bind` calls `bind` (and `update` for
 an agent that already finished), `sase bob refresh` calls `list` and `update`, and
 `sase bob scan --dry-run` calls only `requests`. `sase bob answer` calls `show` and
-`questions answer`. That write works on any machine, because bob ties no answer to a
+`questions answer`, and `sase bob mail` calls `show` and `requests --task --mail`. The
+answer's write works on any machine, because bob ties no answer to a
 writer; its contract is in `bob_client.QUESTION_CONTRACTS`, apart from the others for the
 same reason. The dispatch tick's intake
 ([dispatch.md](dispatch.md#intake)) calls `requests` (and `requests --task` to tell a
@@ -132,7 +134,9 @@ dispatch mode.
   - `snapshot.notes[]`: `{stamp, signer, depth, text}` (bare strings also accepted);
   - `snapshot.images[]` (legacy vault-relative paths). These paths never cross into a
     bead; mirror bytes use the guarded attachment read below;
-  - `flags`: `gmail`, `recurring`, `prj_line`;
+  - `flags`: `gmail`, `recurring`, `prj_line`. `gmail` marks a task that links a
+    [saved email](https://github.com/bobs-org/bob-cli/blob/main/docs/agents.md#email-reads).
+    It adds the [email rules](dispatch.md#email-tasks) to the worker's instructions;
   - `agent_links[]`: objects with `target` (also `stem` and `alias`);
   - `todo_count`: how many unfinished
     [TODOs](https://github.com/bobs-org/bob-cli/blob/main/docs/task-todos.md) the task
@@ -182,7 +186,8 @@ against dangling parent or embed references, inconsistent owners, and empty
 notes. The bridge never reconstructs the body from legacy `reqs` or `notes`.
 
 The quoted title and requirements are unabridged. Only the compact bead title
-has a 160-character limit. After the title, a bead mirror adds
+has a 160-character limit, and an email task whose title is only links gets
+[a title of its own](dispatch.md#email-tasks). After the title, a bead mirror adds
 `Task: <locator> · in <residence stem> ‹ <ancestor stems…>` unless the task
 chain is in `private_sources`. Pending requirements retain their paths, birth
 minutes and nested notes. Each met, moot, dropped, carried or excluded
@@ -217,9 +222,10 @@ every kind is empty. The draft writes a SASE `related` link (`why`:
 destination store.
 
 Remote media and embedded notes get labelled placeholders. The local prompt can
-show raw locators and read-only attachment paths. The renderer accounts for each
-row ID and attachment number as rendered, placeholdered, or held. A hold stops
-the entire draft before export or upload.
+show raw locators and read-only attachment paths, but a target whose `mail` is true
+becomes `[private link]` there too, because its label is an email's subject. The
+renderer accounts for each row ID and attachment number as rendered, placeholdered, or
+held. A hold stops the entire draft before export or upload.
 
 | Reason | Cause |
 | --- | --- |
@@ -263,6 +269,25 @@ The answer keeps the ordinary `request` object and adds `attachment`:
 
 The legacy `--image-index` entrypoint remains image-only and strict for callers
 that use it directly. Task mirrors use `--attachment-index` for every media kind.
+
+### Email reads
+
+`BobClient.request_mail` reads the saved emails that one task links:
+
+```bash
+bob agents requests --task <locator> --mail -f json
+```
+
+- **Required:** a `mail` list, and `path` in each entry.
+- **Optional:** `title`, `sender`, `thread_id`, `updated`, `text`, and `error`
+  (`{code, message}`). An entry with an `error` is an email bob could not read.
+
+Only [`sase bob mail`](commands.md) calls it. An email's words stay out of `repr`, and
+never enter a bead, a prompt, the ledger, or the macro journal.
+
+`BobClient.mail_read_available` looks for `--mail` in the requests help. A bob with that
+flag also marks every link form as `gmail`, and can accept a run on an email task. A
+read on an older bob raises `BobMailUnavailableError`, with a hint to update bob-cli.
 
 ## Agent notes (`list`, `show`, and `agent_note` in bind and update results)
 

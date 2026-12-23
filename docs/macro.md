@@ -108,7 +108,7 @@ it; the return block's `evidence` is the agent's own claim.
 
 ## The prompt part
 
-The task text is Bryan's own writing, so the macro treats it as data. All of it sits
+The macro treats the task text as data, because it comes from the vault. All of it sits
 inside one fenced block whose fence is longer than any backtick run in the task. SASE
 treats fenced code as a literal zone, so a `#name` macro, a `%` directive, or `$(...)`
 inside the task is never expanded. Only sase-bob's own sentences sit outside the
@@ -123,6 +123,13 @@ fence:
 When the task still has [TODOs](dispatch.md#draft), a line between the fence and the
 return instructions gives their number and asks the agent to resolve each one. It never
 repeats their text.
+
+A link to a saved email shows only as `[private link]`, whether the task was claimed,
+refused, or bound without a bead. Its label is the email's subject, so a stranger wrote
+it. When the task was claimed, the prompt names the command that prints the email,
+[`sase bob mail <bead>`](commands.md). Every member of a swarm gets that, and the bead's
+owner also gets the rest of the [email rules](dispatch.md#email-tasks). An agent that is
+only bound has no bead, so it cannot read the email this way.
 
 A claimed [question](dispatch.md#question-beads) gets `sase bob answer` in place of the
 return instructions. An agent that is only bound has no bead to answer from, so it keeps

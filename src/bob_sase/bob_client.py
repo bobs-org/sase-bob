@@ -28,6 +28,7 @@ from bob_sase.errors import (
     BobCommandError,
     BobContractError,
     BobImageUnavailableError,
+    BobMailUnavailableError,
     BobNotFoundError,
     BobQuestionsUnavailableError,
     BobSaseError,
@@ -41,6 +42,7 @@ from bob_sase.models import (
     AnswerResult,
     BindResult,
     MachinesRecord,
+    MailEntry,
     RefuseResult,
     RelinkResult,
     RequestAttachment,
@@ -66,6 +68,10 @@ _UNRECOGNIZED_IMAGE_INDEX = re.compile(
 _UNRECOGNIZED_ATTACHMENT_INDEX = re.compile(
     r"unexpected argument '--attachment-index'|"
     r"unrecognized arguments?:.*--attachment-index",
+    re.IGNORECASE,
+)
+_UNRECOGNIZED_MAIL = re.compile(
+    r"unexpected argument '--mail'|unrecognized arguments?:.*--mail",
     re.IGNORECASE,
 )
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:[-+]([0-9A-Za-z.+-]+))?")
@@ -301,6 +307,15 @@ class BobClient:
         help_text = self.agents_requests_help()
         return bool(help_text and "--attachment-index" in help_text)
 
+    def mail_read_available(self) -> bool:
+        """True when this bob's requests help lists ``--mail``.
+
+        A bob with that flag also marks every task that links a saved email, and
+        can accept a run on one.
+        """
+        help_text = self.agents_requests_help()
+        return bool(help_text and "--mail" in help_text)
+
     # ------------------------------------------------------------------ #
     # Read verbs
     # ------------------------------------------------------------------ #
@@ -425,6 +440,34 @@ class BobClient:
         attachment = RequestAttachment.from_json(data["attachment"], "attachment")
         _verify_exported_attachment(request, attachment, expect=expect, index=index)
         return attachment
+
+    def request_mail(self, locator: str) -> tuple[MailEntry, ...]:
+        """``bob agents requests --task <locator> --mail``: the emails it links.
+
+        In the task's own order, and empty for a task that links none. An email
+        bob could not read is an entry with an ``error_code``.
+        """
+        try:
+            data, _ = self._run_json("agents requests", ("--task", locator, "--mail"))
+        except BobCommandError as exc:
+            if _UNRECOGNIZED_MAIL.search(f"{exc.stderr}\n{exc.message}"):
+                raise BobMailUnavailableError(
+                    "this bob cannot read a task's saved emails",
+                    hint=(
+                        "update bob-cli so `bob agents requests --help` lists --mail"
+                    ),
+                ) from None
+            raise
+        mail = data.get("mail")
+        if not isinstance(mail, list):
+            raise BobContractError(
+                "`bob agents requests --mail -f json` has no `mail` list",
+                hint="update bob-cli to a release that reads saved emails",
+            )
+        return tuple(
+            MailEntry.from_json(item, f"mail[{index}]")
+            for index, item in enumerate(mail)
+        )
 
     def list_agents(self) -> AgentList:
         """``bob agents list``: every agent note in the vault."""

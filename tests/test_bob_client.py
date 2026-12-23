@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -23,6 +24,7 @@ from bob_sase.errors import (
     BobCommandError,
     BobContractError,
     BobImageUnavailableError,
+    BobMailUnavailableError,
     BobNotFoundError,
     BobSchemaVersionError,
 )
@@ -35,6 +37,7 @@ from fakes.fake_bob import (
     v2_envelope,
     v3_envelope,
 )
+from fakes.mail import mail_envelope
 
 
 def _client() -> BobClient:
@@ -1252,3 +1255,67 @@ def test_agents_update_help_reads_the_flag(fake_bob: FakeBob) -> None:
     help_text = _client().agents_update_help()
     assert help_text is not None and "--gate-id" in help_text
     assert fake_bob.argvs() == [["agents", "update", "--help"]]
+
+
+def test_mail_read_available(fake_bob: FakeBob) -> None:
+    fake_bob.modern()
+    assert _client().mail_read_available() is True
+    fake_bob.without_image_export()
+    assert _client().mail_read_available() is False
+    fake_bob.legacy()
+    assert _client().mail_read_available() is False
+
+
+def test_request_mail_reads_each_email_and_keeps_its_words_out_of_repr(
+    fake_bob: FakeBob,
+) -> None:
+    fake_bob.respond(["agents", "requests"], json_data=mail_envelope("missing"))
+    saved, gone = _client().request_mail("bob:pair")
+    assert saved.path == "mail/2026/quote.md"
+    assert (saved.sender, saved.thread_id) == ("Quillon Example", "18c0de0000000002")
+    assert saved.title == "Quote from Quillon Example"
+    assert saved.updated == "2026-12-21T10:30:00+00:00"
+    assert saved.text is not None and saved.text.endswith("The visit costs 90 florins.")
+    assert saved.error_code is None
+    assert (gone.path, gone.text) == ("mail/2026/gone", None)
+    assert gone.error_code == "mail_note_missing"
+    assert gone.error_message == "mail/2026/gone matches no note"
+    assert "Quillon" not in repr(saved) and "florins" not in repr(saved)
+    assert fake_bob.argvs() == [
+        ["agents", "requests", "--task", "bob:pair", "--mail", "-f", "json"]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("mail", "message"),
+    [
+        (None, "has no `mail` list"),
+        ("text", "has no `mail` list"),
+        ([{"title": "no path"}], r"mail\[0\]\.path"),
+        ([{"path": "a.md", "error": {"message": "no code"}}], r"error\.code"),
+    ],
+)
+def test_request_mail_checks_the_answer(
+    fake_bob: FakeBob, mail: Any, message: str
+) -> None:
+    fake_bob.respond(
+        ["agents", "requests"], json_data=mail_envelope("line") | {"mail": mail}
+    )
+    with pytest.raises(BobContractError, match=message):
+        _client().request_mail("bob:k7m2")
+
+
+def test_request_mail_on_an_older_bob_teaches_the_update(fake_bob: FakeBob) -> None:
+    fake_bob.respond(
+        ["agents", "requests"],
+        stderr="error: unexpected argument '--mail' found\n",
+        exit=2,
+    )
+    with pytest.raises(BobMailUnavailableError, match="lists --mail"):
+        _client().request_mail("bob:k7m2")
+    fake_bob.respond(
+        ["agents", "requests"], fixture="error_task_not_found.json", exit=2
+    )
+    with pytest.raises(BobCommandError) as excinfo:
+        _client().request_mail("bob:nope")
+    assert excinfo.value.error_code == "task_not_found"

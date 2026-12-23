@@ -27,12 +27,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, TextIO
 from unittest.mock import patch
 
-from bob_sase.answer import (
-    AnswerRefused,
-    AnswerReport,
-    ReturnNotRecorded,
-    answer_bead,
-)
+from bob_sase.answer import AnswerReport, ReturnNotRecorded, answer_bead
+from bob_sase.bead_task import BeadTaskRefused
 from bob_sase.bob_client import BobClient
 from bob_sase.bridge import (
     AgentNotFoundError,
@@ -45,6 +41,7 @@ from bob_sase.claim import ClaimResult, ClaimSource, claim_for_running_agent
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobAgentsUnavailableError, BobCommandError, BobSaseError
 from bob_sase.harvest import DispatchStatus, pause_dispatch, resume_dispatch
+from bob_sase.mail import mail_json, mail_text, read_mail
 from bob_sase.models import AgentRequest
 from bob_sase.relink import RelinkReport, relink_notes
 from bob_sase.sase_api import Admission
@@ -147,6 +144,44 @@ def _answer_json(report: AnswerReport) -> dict[str, Any]:
             "digest": result.question.digest,
         },
     }
+
+
+# --------------------------------------------------------------------------- #
+# mail
+# --------------------------------------------------------------------------- #
+
+
+def run_mail(
+    bead_id: str,
+    *,
+    fmt: str,
+    config: BobSaseConfig,
+    out: TextIO,
+    err: TextIO,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Print the emails a bead's task links. Read-only.
+
+    An email bob could not read is reported in its place, and still exits 0.
+    """
+    try:
+        report = read_mail(bead_id, bob=BobClient(config.bob_bin, env=env))
+    except BobSaseError as exc:
+        return _fail("mail", exc, fmt, out, err)
+    if fmt == "json":
+        _dump(
+            {
+                "schema_version": COMMANDS_SCHEMA_VERSION,
+                "command": "mail",
+                "ok": True,
+                "bead": report.bead_id,
+                "mail": mail_json(report.mail),
+            },
+            out,
+        )
+    else:
+        out.write(mail_text(report.mail))
+    return 0
 
 
 # --------------------------------------------------------------------------- #
@@ -1704,7 +1739,7 @@ def _print_dispatch_status(status: DispatchStatus, out: TextIO) -> None:
 
 def exit_code(exc: BobSaseError) -> int:
     """``2`` for refusals, ``1`` for problems on this host."""
-    if isinstance(exc, AgentNotFoundError | AnswerRefused):
+    if isinstance(exc, AgentNotFoundError | BeadTaskRefused):
         return 2
     # A refusal from bob carries its JSON error code; clap's usage errors
     # (an old bob without `bob agents`) also exit 2 but are a host problem.
@@ -1733,7 +1768,7 @@ def _fail(
             error["code"] = exc.error_code
         elif isinstance(exc, AgentNotFoundError):
             error["code"] = "agent_not_found"
-        elif isinstance(exc, AnswerRefused):
+        elif isinstance(exc, BeadTaskRefused):
             error["code"] = exc.code
         elif isinstance(exc, ReturnNotRecorded):
             error["code"] = "return_failed"
@@ -1783,6 +1818,7 @@ __all__ = [
     "run_dispatch_pause",
     "run_dispatch_resume",
     "run_dispatch_status",
+    "run_mail",
     "run_mirror",
     "run_refresh",
     "run_scan",

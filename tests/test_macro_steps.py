@@ -27,6 +27,7 @@ from fakes.fake_agents import FakeAgents
 from fakes.fake_beads import FakeBeads
 from fakes.fake_bob import FakeBob, fixture_json, v3_envelope
 from fakes.fake_vault import FakeVault, calls_of, tagged
+from fakes.mail import MAIL_WORDS, gmail_task, leaked, request_envelope
 from fakes.sase_data import PROJECTS
 
 RUN = "20261214183300"
@@ -934,3 +935,94 @@ def test_record_and_failure_steps_noop_on_dispatch(
         "reason": "harvest owns origin: dispatch notes",
     }
     assert fake_bob.argvs() == []
+
+
+# --------------------------------------------------------------------------- #
+# A Gmail Task's prompt never holds its email
+# --------------------------------------------------------------------------- #
+
+#: What each recorded task's title reads like in a prompt.
+MAIL_TITLES = {
+    "line": "[private link]",
+    "child": "Pick a plumber",
+    "bare": "Answer [private link]",
+    "missing": "[private link] [private link]",
+}
+
+
+@pytest.mark.parametrize("form", MAIL_WORDS)
+@pytest.mark.parametrize("bound", [True, False])
+def test_a_plain_bind_hides_the_email(
+    fake_bob: FakeBob, launch: Launch, form: str, bound: bool
+) -> None:
+    fake_bob.modern()
+    fake_bob.respond(["agents", "requests", "--task"], json_data=request_envelope(form))
+    if not bound:
+        fake_bob.respond(["agents", "bind"], fixture="error_task_closed.json", exit=2)
+    launch()
+    payload = _run(bind_step, "bob:mail-task")
+    assert payload["bound"] is bound and payload["origin"] == "bind"
+    assert f"\n{MAIL_TITLES[form]}\n" in payload["prompt"]
+    assert leaked(form, json.dumps(payload) + repr(_entries())) == []
+    # A plain bind has no bead to read the email from.
+    assert "sase bob mail" not in payload["prompt"]
+
+
+@pytest.mark.parametrize("form", MAIL_WORDS)
+def test_a_machine_that_does_not_own_the_task_hides_the_email(
+    fake_bob: FakeBob, launch: Launch, monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    from bob_sase.claim import ClaimResult
+
+    monkeypatch.setattr(macro_steps, "_enforcement_enabled", lambda *_a: True)
+    monkeypatch.setattr(
+        "bob_sase.claim.claim_for_running_agent",
+        lambda *_a, **_k: ClaimResult(status="skipped", reason="wrong_machine"),
+    )
+    fake_bob.modern()
+    fake_bob.respond(["agents", "requests", "--task"], json_data=request_envelope(form))
+    launch()
+    payload = _run(bind_step, "bob:mail-task")
+    assert payload["bound"] is True and payload["origin"] == "bind"
+    assert f"\n{MAIL_TITLES[form]}\n" in payload["prompt"]
+    assert leaked(form, json.dumps(payload)) == []
+
+
+@pytest.mark.parametrize("form", MAIL_WORDS)
+def test_a_refused_claim_hides_the_email(
+    claim_harness: _MacroClaimHarness, form: str
+) -> None:
+    (task,) = claim_harness.vault.add("bob.md", gmail_task(form))
+    payload = claim_harness.bind_step(f"bob.md#^{task.block_id}")
+    assert payload["bound"] is False
+    assert _entries()[-1].code == "gmail"
+    assert f"\n{MAIL_TITLES[form]}\n" in payload["prompt"]
+    assert leaked(form, json.dumps(payload)) == []
+
+
+@pytest.mark.parametrize("owner", [True, False])
+def test_a_claimed_email_task_names_the_command_that_reads_it(
+    claim_harness: _MacroClaimHarness, monkeypatch: pytest.MonkeyPatch, owner: bool
+) -> None:
+    """A swarm member that does not own the bead still has to read the email."""
+    from bob_sase.claim import ClaimResult
+
+    claim_harness.vault.add("bob.md", gmail_task("line"), tagged("Dig", block_id="d1"))
+
+    def claim(locator: str, **_: Any) -> ClaimResult:
+        return ClaimResult(
+            status="attached",
+            bead_id="bob-cli-1",
+            locator=locator,
+            delivery_instructions="OWNER RULES" if owner else None,
+        )
+
+    monkeypatch.setattr("bob_sase.claim.claim_for_running_agent", claim)
+    prompt = claim_harness.bind_step("bob.md#^k7m2")["prompt"]
+    assert "[private link]" in prompt and leaked("line", prompt) == []
+    assert ("OWNER RULES" in prompt) is owner
+    assert prompt.count("\nsase bob mail bob-cli-1\n") == int(not owner)
+    # Delivery is the owner's: the others only read.
+    assert "final response" not in prompt
+    ordinary = claim_harness.bind_step("bob.md#^d1")["prompt"]
+    assert "sase bob mail" not in ordinary

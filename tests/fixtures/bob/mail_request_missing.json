@@ -1,0 +1,131 @@
+{
+  "machines": {
+    "configured": [],
+    "current_host": "athena",
+    "default": "athena"
+  },
+  "mail": [
+    {
+      "error": null,
+      "path": "mail/2026/quote.md",
+      "sender": "Quillon Example",
+      "text": "# Quote from Quillon Example\n\n## Conversation\n\nThe visit costs 90 florins.",
+      "thread_id": "18c0de0000000002",
+      "title": "Quote from Quillon Example",
+      "updated": "2026-12-21T10:30:00+00:00"
+    },
+    {
+      "error": {
+        "code": "mail_note_missing",
+        "message": "mail/2026/gone matches no note"
+      },
+      "path": "mail/2026/gone",
+      "sender": null,
+      "text": null,
+      "thread_id": null,
+      "title": null,
+      "updated": null
+    }
+  ],
+  "ok": true,
+  "request": {
+    "agent_links": [],
+    "block_id": "pair",
+    "blocked_reason": null,
+    "digest": "817ce3f22cd1",
+    "eligible": true,
+    "flags": {
+      "gmail": true,
+      "prj_line": false,
+      "recurring": false
+    },
+    "intent_digest": "4c73e137868d",
+    "lane": "ready",
+    "line": 14,
+    "locator": "bob.md#^pair",
+    "machine": {
+      "known": true,
+      "name": "athena",
+      "owned": true,
+      "owner": "athena",
+      "source": "default"
+    },
+    "mode": "agent",
+    "note_revision": "5b06d0716c1eeeb0",
+    "occurrence": 0,
+    "parent_chain": [
+      {
+        "kind": "project",
+        "path": "bob.md",
+        "project_name_aliases": [
+          "bob-cli"
+        ],
+        "sase_project": "bob-cli",
+        "stem": "bob"
+      },
+      {
+        "kind": "project",
+        "path": "dev.md",
+        "project_name_aliases": [],
+        "sase_project": null,
+        "stem": "dev"
+      }
+    ],
+    "question": null,
+    "residence": "bob.md",
+    "sase_block": {
+      "diagnostics": [],
+      "line": null,
+      "revision": null,
+      "state": "absent",
+      "text": null
+    },
+    "snapshot": {
+      "attachments": [],
+      "images": [],
+      "metadata": {
+        "tags": []
+      },
+      "notes": [],
+      "relations": [],
+      "reqs": [],
+      "rows": [],
+      "title": "[[mail/2026/quote]] [[mail/2026/gone|Vanished Threnody]]",
+      "title_parts": [
+        {
+          "display": "quote",
+          "t": "link",
+          "target": {
+            "agent_stems": [],
+            "chain_stems": [
+              "quote"
+            ],
+            "kind": "note",
+            "mail": true,
+            "path": "mail/2026/quote.md",
+            "stem": "quote"
+          }
+        },
+        {
+          "t": "text",
+          "text": " "
+        },
+        {
+          "display": "Vanished Threnody",
+          "t": "link",
+          "target": {
+            "agent_stems": [],
+            "chain_stems": [],
+            "kind": "missing",
+            "mail": true
+          }
+        }
+      ]
+    },
+    "status_symbol": " ",
+    "todo_count": 0,
+    "todos": []
+  },
+  "schema_version": 3,
+  "warnings": []
+}

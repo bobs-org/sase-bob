@@ -76,6 +76,8 @@ problems from the last 7 days as a warning.
 
 - **`answer <bead-id> <text>`** puts a question task's answer on the task and records
   the bead's return. The worker of a question runs it; the answer never enters the bead.
+- **`mail <bead-id>`** prints the saved emails a bead's task links. The worker of an email
+  task runs it, because the bead shows only `[private link]`. It writes nothing.
 - **`bind <locator> <agent>`** binds an agent this host launched without `#bob`. It
   reads the agent from `sase agent list -j -a`, runs `bob agents bind`, and, if the
   agent already finished, records its end from the run's artifacts, as the macro's

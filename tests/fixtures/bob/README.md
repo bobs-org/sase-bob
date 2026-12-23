@@ -61,6 +61,15 @@ whenever bob-cli changes a `bob agents` contract, then reconcile
 | `error_question_answer_exists.json` | another answer without `--replace`    | 2    |
 | `error_question_digest_mismatch.json` | another answer with a stale digest  | 3    |
 | `error_question_not_a_question.json` | an answer to an ordinary task        | 2    |
+| `mail_request_line.json`     | `requests -t bob:k7m2 --mail`, an email linked on the task line | 0 |
+| `mail_request_child.json`    | the same for one linked in a child bullet    | 0    |
+| `mail_request_bare.json`     | the same for one linked by bare name, outside the mail folder | 0 |
+| `mail_request_missing.json`  | the same for a saved email and one that is missing | 0 |
+| `mail_agents_show.json`      | `show -a sase-q1` once `bob:k7m2` is claimed | 0    |
+
+The `mail_*` files were recorded from a debug build of bob-cli `f4227af1`, the first with
+`--mail`, against a fourth throwaway vault. Every sender, subject, and body is made up.
+Tests use their words to check that no email reaches a bead or a prompt.
 
 The `question_*` and `error_question_*` files were recorded from a debug build of
 bob-cli `01b2dac2`, the first with `bob questions`, against a third throwaway vault.

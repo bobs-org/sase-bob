@@ -756,6 +756,46 @@ class RequestAttachment:
         )
 
 
+@dataclass(frozen=True)
+class MailEntry:
+    """One saved email a task links, as ``requests --task L --mail`` reports it.
+
+    A stranger wrote ``title``, ``sender``, and most of ``text``, so ``repr``
+    leaves them out. An email bob could not read has an ``error_code`` and no
+    facts besides its ``path``.
+    """
+
+    path: str
+    title: str | None = field(default=None, repr=False)
+    sender: str | None = field(default=None, repr=False)
+    thread_id: str | None = None
+    updated: str | None = None
+    text: str | None = field(default=None, repr=False)
+    error_code: str | None = None
+    error_message: str | None = field(default=None, repr=False)
+
+    @classmethod
+    def from_json(cls, value: object, context: str = "mail") -> MailEntry:
+        data = require_mapping(value, context)
+        code: str | None = None
+        message: str | None = None
+        if data.get("error") is not None:
+            where = _where(context, "error")
+            error = require_mapping(data["error"], where)
+            code = _req_str(error, "code", where)
+            message = _opt_str(error, "message", where)
+        return cls(
+            path=_req_str(data, "path", context),
+            title=_opt_str(data, "title", context),
+            sender=_opt_str(data, "sender", context),
+            thread_id=_opt_str(data, "thread_id", context),
+            updated=_opt_str(data, "updated", context),
+            text=_opt_str(data, "text", context),
+            error_code=code,
+            error_message=message,
+        )
+
+
 def sase_block_digest(text: str) -> str:
     """The ``sha256:<64-hex>`` digest of an exact ``sase`` block payload.
 
@@ -1732,6 +1772,7 @@ __all__ = [
     "LinkTarget",
     "MachineOwnership",
     "MachinesRecord",
+    "MailEntry",
     "ParentChainEntry",
     "QuestionFacts",
     "RefuseResult",

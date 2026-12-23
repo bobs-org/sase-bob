@@ -76,6 +76,10 @@ class BobImageUnavailableError(BobSaseError):
     """This bob cannot export a task-owned attachment."""
 
 
+class BobMailUnavailableError(BobSaseError):
+    """This bob cannot report the emails a task links."""
+
+
 class BobSchemaVersionError(BobContractError):
     """``bob`` reported a ``schema_version`` this sase-bob does not understand."""
 
@@ -99,6 +103,7 @@ __all__ = [
     "BobCommandError",
     "BobContractError",
     "BobImageUnavailableError",
+    "BobMailUnavailableError",
     "BobNotFoundError",
     "BobQuestionsUnavailableError",
     "BobSaseError",

@@ -34,7 +34,7 @@ LEGACY_VERSION = "bob 0.9.0+24.g2f5437d"
 #: ship every ``bob agents`` verb.
 DEV_BUILD_VERSION = "bob 0.9.1+17.g2a10fd6"
 
-#: ``bob agents requests --help`` including the image-export flags.
+#: ``bob agents requests --help`` including the file and email read flags.
 REQUESTS_HELP = """\
 List live #agent requests and retired-tag refusal candidates
 
@@ -46,6 +46,7 @@ Options:
   -h, --help                 Show help
   -i, --image-index <N>      Read one 1-based image from this targeted task (JSON only)
   --attachment-index <N>     Read one 1-based attachment from this task (JSON only)
+  -m, --mail                 Also read the saved emails this --task links
   -t, --task <LOCATOR>       Report this one task, tagged or not
 """
 

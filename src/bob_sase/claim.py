@@ -81,6 +81,7 @@ from bob_sase.models import (
 )
 from bob_sase.prompt import (
     answer_instructions,
+    email_instructions,
     return_instructions,
     todo_instructions,
 )
@@ -1845,6 +1846,7 @@ def _drive_attach_pipeline(
             is_owner=target.caller_owns_bead,
             is_linker=caller.facts.agent == caller.linker_agent,
             question=claim_line.question is not None,
+            email=claim_line.flags.gmail,
             todo_count=claim_line.todo_count,
         ),
         locator=req.anchor,
@@ -1925,6 +1927,7 @@ def _replay_launched(
             is_owner=target.caller_owns_bead,
             is_linker=caller.facts.agent == caller.linker_agent,
             question=claim_line.question is not None,
+            email=claim_line.flags.gmail,
             todo_count=claim_line.todo_count,
         ),
         locator=req.anchor,
@@ -2035,14 +2038,18 @@ def _delivery_instructions(
     is_owner: bool,
     is_linker: bool,
     question: bool,
+    email: bool,
     todo_count: int,
 ) -> str | None:
     """What the bead's owner does to deliver it; nothing for any other agent.
 
-    The number of TODOs left in the task comes right before the return contract.
+    A Gmail Task's rules come first, because the email is the task. The number of
+    TODOs left in the task comes right before the return contract.
     """
     if not is_owner:
         return None
+    # A paragraph of its own, below the line that names the bead.
+    email_rules = ["", *email_instructions(bead_id)] if email else []
     planning_swarm = mode == "research" and planner_owns
     # A question's bead finishes with its answer, which records the return too.
     finish = "run `sase bob answer" if question else "record `sase bead return"
@@ -2058,6 +2065,7 @@ def _delivery_instructions(
     if mode == "plan" or planning_swarm:
         lines = [
             f"Attached bead: {bead_id} (mode: {mode}).",
+            *email_rules,
             (
                 'Keep this bead open (`bead_action: "keep"` in /sase_final) '
                 "while proposing your plan."
@@ -2072,7 +2080,7 @@ def _delivery_instructions(
         ]
         return "\n".join(lines)
     if mode == "research":
-        lines = [f"Attached bead: {bead_id} (mode: research)."]
+        lines = [f"Attached bead: {bead_id} (mode: research).", *email_rules]
         who = "You run it, after registering the report."
         if research_linker and not is_linker:
             lines.append(
@@ -2099,6 +2107,7 @@ def _delivery_instructions(
         return "\n".join(lines)
     lines = [
         f"Attached bead: {bead_id} (mode: direct).",
+        *email_rules,
         *contract(answer_runner(mode)),
         "",
         "If you made repo edits, finish via `/sase_final` with "

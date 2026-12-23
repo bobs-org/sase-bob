@@ -131,9 +131,18 @@ def _locator_header(request: AgentRequest, private: frozenset[str]) -> str | Non
     return f"Task: {request.locator} · in {stems[0]}{tail}"
 
 
+#: What stands in for a link whose label and target must not be shown.
+PRIVATE_LINK: Final = "[private link]"
+
+
 def _local_link(part: InlinePart) -> str:
-    """Local prompts retain raw locators and URLs."""
+    """Local prompts retain raw locators and URLs, except for a link to an email.
+
+    A mail link's label is the email's subject, so a stranger wrote it.
+    """
     target = part.target
+    if target and target.mail:
+        return PRIVATE_LINK
     address = part.url
     if target:
         address = target.locator or target.path
@@ -190,7 +199,7 @@ class SurgicalLinks:
         self, display: str, target: LinkTarget, *, with_lane: bool
     ) -> str:
         if self._is_private(target):
-            return "[private link]"
+            return PRIVATE_LINK
         if target.kind in {"missing", "ambiguous"}:
             body = display or target.kind
         else:
@@ -199,13 +208,13 @@ class SurgicalLinks:
                 body = f"{display} (bead:{bead_id})".strip()
             else:
                 body = display or target.stem or ""
-        if with_lane and target.lane and body != "[private link]":
+        if with_lane and target.lane and body != PRIVATE_LINK:
             return f"{body} [{target.lane}]".strip()
         return body or "[link withheld]"
 
 
 def _link(part: InlinePart, policy: MirrorPolicy) -> str:
-    """Default renderer: surgical on beads, raw locators on local prompts."""
+    """Default renderer: surgical on beads, raw non-mail locators on local prompts."""
     return SurgicalLinks()(part, policy)
 
 

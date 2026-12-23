@@ -22,22 +22,15 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol
 
+from bob_sase.bead_task import NoteBob, task_of_bead
 from bob_sase.errors import BobSaseError
-from bob_sase.models import AgentNote, AnswerResult
+from bob_sase.models import AnswerResult
 
 #: The return's own words. They never hold the answer, the task's title, or its
 #: locator.
 ANSWER_SUMMARY: Final = "Answered in Bob"
 ANSWER_VERIFY: Final = "Open the task in Bob and read its ANSWER bullet"
 ANSWER_NO_EVIDENCE: Final = "The answer is on the Bob task"
-
-
-class AnswerRefused(BobSaseError):
-    """This bead has no Bob task to answer; nothing was written."""
-
-    def __init__(self, code: str, message: str, *, hint: str | None = None) -> None:
-        super().__init__(message, hint=hint)
-        self.code = code
 
 
 class ReturnNotRecorded(BobSaseError):
@@ -54,10 +47,8 @@ class ReturnNotRecorded(BobSaseError):
         self.result = result
 
 
-class AnswerBob(Protocol):
+class AnswerBob(NoteBob, Protocol):
     """The ``bob`` verbs this needs (:class:`~bob_sase.bob_client.BobClient`)."""
-
-    def show_agent(self, stem: str) -> AgentNote: ...
 
     def answer_question(
         self,
@@ -107,22 +98,8 @@ def answer_bead(
     Raises bob's own error when it refuses the answer, in which case no return
     is recorded either.
     """
-    note = bob.show_agent(bead_id)
-    if note.bead != bead_id:
-        raise AnswerRefused(
-            "not_a_task_bead",
-            f"{bead_id} is an agent note in Bob, not the bead of a Bob task",
-            hint="pass the ID of the bead this agent is working on",
-        )
-    if note.task is None:
-        raise AnswerRefused(
-            "no_task",
-            f"{bead_id}'s agent note no longer names a Bob task",
-            hint="ask Bryan where the task went, or record a partial return",
-        )
-    result = bob.answer_question(
-        task=note.task, text=text, notes=notes, replace=replace
-    )
+    task = task_of_bead(bead_id, bob)
+    result = bob.answer_question(task=task, text=text, notes=notes, replace=replace)
     try:
         sase.record_return(
             bead_id,
@@ -142,7 +119,6 @@ __all__ = [
     "ANSWER_SUMMARY",
     "ANSWER_VERIFY",
     "AnswerBob",
-    "AnswerRefused",
     "AnswerReport",
     "AnswerSase",
     "ReturnNotRecorded",

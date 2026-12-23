@@ -516,6 +516,30 @@ def test_surgical_relation_headings(kind: str, heading: str) -> None:
     assert f"{heading}:\n- Peer" in mirror.text
 
 
+@pytest.mark.parametrize("kind", ["note", "task", "missing", "ambiguous"])
+def test_a_mail_link_is_hidden_from_beads_and_local_prompts(kind: str) -> None:
+    def link(display: str, **target: Any) -> dict[str, Any]:
+        return {
+            "t": "link",
+            "display": display,
+            "target": _link_target(kind=kind, **target),
+        }
+
+    request = _capable(
+        title_parts=[
+            {"t": "text", "text": "Answer "},
+            link("SUBJECT", mail=True, path="mail/SUBJECT.md", locator="mail/S.md#^x"),
+            {"t": "text", "text": " and "},
+            link("Garden", path="garden.md"),
+        ]
+    )
+    bead = render_task_mirror(request, MirrorPolicy.bead).text
+    local = snapshot_text(request, Path("/vault"))
+    assert bead.startswith("Answer [private link] and Garden\n")
+    assert local.startswith("Answer [private link] and Garden (garden.md)")
+    assert "SUBJECT" not in bead + local and "mail/" not in bead + local
+
+
 def test_unknown_relation_kind_holds_the_mirror() -> None:
     request = _request(
         relations=[

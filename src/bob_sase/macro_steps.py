@@ -51,7 +51,7 @@ from bob_sase.evidence_links import (
 from bob_sase.launch import LaunchFacts, resolve_launch
 from bob_sase.models import AgentRequest, BindResult, normalize_locator
 from bob_sase.paths import vault_dir
-from bob_sase.prompt import render_prompt_part
+from bob_sase.prompt import email_reading_instructions, render_prompt_part
 from bob_sase.returns import read_return, settle
 from bob_sase.run_end import FAILED_EVENT
 from bob_sase.sase_client import SaseClient
@@ -369,6 +369,10 @@ def _dispatch_payload(
     snapshot = request if not isinstance(request, _Problem) else None
     if isinstance(request, _Problem):
         _journal("bind", "error", request, facts, result.locator or "", env=env)
+    instructions = result.delivery_instructions
+    if instructions is None and bead_id and snapshot and snapshot.flags.gmail:
+        # A swarm member that does not own the bead still has to read the email.
+        instructions = "\n".join(email_reading_instructions(bead_id))
     verb = "attached" if result.status == "attached" else "already attached (replay)"
     _journal(
         "bind",
@@ -395,7 +399,7 @@ def _dispatch_payload(
             bound_as=None,
             ask_return=False,
             unread_reason=request.message if isinstance(request, _Problem) else None,
-            delivery_instructions=result.delivery_instructions,
+            delivery_instructions=instructions,
         ),
     }
 

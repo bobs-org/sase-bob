@@ -21,6 +21,7 @@ from bob_sase.ledger import (
     open_ledger,
 )
 from bob_sase.models import AnchorResult
+from bob_sase.prompt import email_instructions
 from bob_sase.sase_api import SaseApiError, TurnBeadConflictError, bind_turn_bead
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import Destination
@@ -34,6 +35,7 @@ from fakes.fake_vault import (
     present_block,
     tagged,
 )
+from fakes.mail import gmail_task, leaked
 from fakes.sase_data import PROJECTS
 
 S = LedgerState
@@ -716,6 +718,51 @@ def test_a_claim_tells_only_the_owner_about_the_todos(h: ClaimHarness) -> None:
     assert texts["cdx"] is None
     for member in ("final", "linker"):
         assert (texts[member] or "").count(TWO_TODOS) == 1
+
+
+@pytest.fixture
+def claims_email(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip the check that still refuses Gmail Tasks, to see what a claim gives."""
+    monkeypatch.setattr(
+        "bob_sase.claim._read_and_check_task",
+        lambda locator, bob: bob.request_for_task(locator),
+    )
+
+
+@pytest.mark.parametrize("mode", ["direct", "plan"])
+def test_a_claimed_email_task_starts_with_the_email_rules(
+    h: ClaimHarness, claims_email: None, mode: str
+) -> None:
+    h.vault.add("bob.md", gmail_task("line", todo_count=2))
+    first, replay = (h.claim("bob.md#^k7m2", mode=mode) for _ in range(2))
+    assert (first.status, replay.status) == ("attached", "already_attached")
+    text = first.delivery_instructions
+    assert text is not None and replay.delivery_instructions == text
+    rules = "\n".join(email_instructions("bob-cli-1"))
+    attached = f"Attached bead: bob-cli-1 (mode: {mode})."
+    assert text.startswith(f"{attached}\n\n{rules}\n")
+    assert "\nsase bob mail bob-cli-1\n" in text
+    assert TWO_TODOS in text.partition(rules)[2]
+
+    bead = h.beads.get("bob-cli-1")
+    assert bead.title == "Email task · k7m2"
+    assert bead.description.count("sase bob mail <this-bead-id>") == 1
+    stored = repr((bead.title, bead.description, bead.fields, first, replay))
+    assert leaked("line", stored) == []
+
+
+def test_a_claimed_email_swarm_gives_its_owners_the_email_rules(
+    h: ClaimHarness, claims_email: None
+) -> None:
+    h.vault.add("bob.md", gmail_task("child"))
+    rules = "\n".join(email_instructions("bob-cli-1"))
+    texts = {}
+    for member in ("cdx", "final", "linker"):
+        h.setup_swarm(clan="research.s1", agent=f"research.s1.{member}")
+        texts[member] = h.claim("bob.md#^plumber", source="macro").delivery_instructions
+    assert texts["cdx"] is None
+    for member in ("final", "linker"):
+        assert (texts[member] or "").count(rules) == 1
 
 
 def test_a_claimed_bead_never_takes_the_default_model(h: ClaimHarness) -> None:
