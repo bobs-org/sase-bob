@@ -661,6 +661,63 @@ def test_plan_mode_attach_uses_large_size_and_plan_instructions(
     assert h.vault.claims["bob-cli-1"]["mode"] == "plan"
 
 
+ONE_TODO = "This task still has 1 TODO. Treat it as an open question"
+TWO_TODOS = "This task still has 2 TODOs. Treat each as an open question"
+
+
+@pytest.mark.parametrize(("count", "rule"), [(1, ONE_TODO), (2, TWO_TODOS)])
+@pytest.mark.parametrize(
+    ("mode", "enforced"), [("direct", True), ("direct", False), ("plan", True)]
+)
+@pytest.mark.parametrize("question", [None, UNANSWERED])
+def test_a_claim_counts_the_todos_before_its_return_contract(
+    tmp_path: Path,
+    question: Any,
+    mode: str,
+    enforced: bool,
+    count: int,
+    rule: str,
+) -> None:
+    def instructions(todo_count: int) -> str:
+        h = ClaimHarness(tmp_path / str(todo_count), Clock())
+        h.block["enforcement"] = {"enabled": enforced}
+        h.vault.add(
+            "bob.md",
+            tagged(
+                "Pick a host", block_id="t1", question=question, todo_count=todo_count
+            ),
+        )
+        first, replay = (h.claim("bob.md#^t1", mode=mode) for _ in range(2))
+        assert (first.status, replay.status) == ("attached", "already_attached")
+        text = first.delivery_instructions
+        assert text is not None and replay.delivery_instructions == text
+        return text
+
+    plain = instructions(0)
+    assert "TODO" not in plain
+    where = "in a detail (`-n`) of your answer" if question else "in your return"
+    line = f"{rule}, and say how you resolved it {where}."
+    # One paragraph of its own, and not another byte moves.
+    before, found, after = instructions(count).partition(f"\n{line}\n\n")
+    assert found and before.endswith("\n")
+    assert before + after == plain
+    if question:
+        assert "sase bob answer bob-cli-1" in after
+    else:
+        assert ("sase bead return bob-cli-1" if enforced else "bob-return") in after
+
+
+def test_a_claim_tells_only_the_owner_about_the_todos(h: ClaimHarness) -> None:
+    h.vault.add("bob.md", tagged("Compare editors", block_id="r1", todo_count=2))
+    texts = {}
+    for member in ("cdx", "final", "linker"):
+        h.setup_swarm(clan="research.s1", agent=f"research.s1.{member}")
+        texts[member] = h.claim("bob.md#^r1", source="macro").delivery_instructions
+    assert texts["cdx"] is None
+    for member in ("final", "linker"):
+        assert (texts[member] or "").count(TWO_TODOS) == 1
+
+
 def test_a_claimed_bead_never_takes_the_default_model(h: ClaimHarness) -> None:
     """The claiming agent already runs on a model of its own."""
     h.block["dispatch"] = {"default_model": "@xlarge"}

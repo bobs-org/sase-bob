@@ -203,7 +203,11 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
    whose recovered bead's stored block drifted, returns `status: "conflict"` with
    reason `reservation_changed` and creates or binds nothing; restoring the reserved
    block lets the same generation attach.
-4. **`--dry-run`:** read-only preview that never calls `bob agents anchor`, acquires no
+4. **Delivery instructions:** `attached` and `already_attached` give the bead's owner
+   its instructions (`delivery_instructions` in the JSON): how to deliver in this mode,
+   one line with the number of [unfinished TODOs](dispatch.md#draft) when the task has
+   any, and the return contract. Any other agent gets `null`.
+5. **`--dry-run`:** read-only preview that never calls `bob agents anchor`, acquires no
    ledger writer lock, and writes nothing.
 
 **Exit codes:** `0` on `attached`, `already_attached`, `dry_run`, or `skipped` with

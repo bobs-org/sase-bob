@@ -137,33 +137,23 @@ def test_todo_instructions_use_the_singular_for_one_and_nothing_for_zero() -> No
 
 
 @pytest.mark.parametrize(("count", "rule"), [(0, ""), (1, ONE_TODO), (2, TWO_TODOS)])
-@pytest.mark.parametrize("contract", ["bob-return", "bead return", "delivery"])
+@pytest.mark.parametrize("enforced", [False, True])
 def test_a_bound_prompt_counts_the_todos_before_its_return_contract(
-    contract: str, count: int, rule: str
+    enforced: bool, count: int, rule: str
 ) -> None:
-    delivery = "Attached bead: bob-cli-1 (mode: direct)."
-    bound = contract != "delivery"
-
     def render(request: AgentRequest) -> str:
         return render_prompt_part(
             locator="bob:gkeep-images",
             request=request,
             vault=Path("/vault"),
-            bound_as="bob-cli-k3" if bound else None,
-            ask_return=bound,
-            enforced=contract == "bead return",
-            delivery_instructions=None if bound else delivery,
+            bound_as="bob-cli-k3",
+            ask_return=True,
+            enforced=enforced,
         )
 
     plain = render(_request())
     assert "TODO" not in plain
-    ending = (
-        "\n".join(
-            return_instructions(enforced=contract == "bead return", bead="bob-cli-k3")
-        )
-        if bound
-        else delivery
-    )
+    ending = "\n".join(return_instructions(enforced=enforced, bead="bob-cli-k3"))
     before, found, after = plain.rpartition(ending)
     assert found
     counted = render(replace(_request(), todo_count=count))
@@ -171,24 +161,35 @@ def test_a_bound_prompt_counts_the_todos_before_its_return_contract(
     assert counted == before + (f"{rule}\n\n" if rule else "") + found + after
 
 
-def test_a_claimed_question_resolves_its_todos_in_the_answer() -> None:
-    def render(request: AgentRequest, *, claimed: bool) -> str:
+def test_a_bound_question_returns_like_any_other_task() -> None:
+    """A plain bind has no bead to answer from."""
+
+    def render(request: AgentRequest) -> str:
         return render_prompt_part(
             locator="bob:pair",
             request=request,
             vault=Path("/vault"),
-            bound_as=None if claimed else "bob-cli-k3",
-            ask_return=not claimed,
-            delivery_instructions="Attached bead: bob-cli-1." if claimed else None,
+            bound_as="bob-cli-k3",
+            ask_return=True,
         )
 
     ordinary = replace(_request(), todo_count=2)
     question = replace(ordinary, question=QuestionFacts("unanswered"))
-    in_answer = TWO_TODOS.replace("in your return", "in a detail (`-n`) of your answer")
-    assert in_answer in render(question, claimed=True)
-    assert TWO_TODOS in render(ordinary, claimed=True)
-    # A plain bind has no bead to answer from, so its return block stays as it was.
-    assert render(question, claimed=False) == render(ordinary, claimed=False)
+    assert render(question) == render(ordinary)
+
+
+def test_a_claimed_prompt_leaves_the_todo_count_to_the_claim() -> None:
+    delivery = f"Attached bead: bob-cli-1 (mode: direct).\n\n{TWO_TODOS}\n\nReturn it."
+    text = render_prompt_part(
+        locator="bob:gkeep-images",
+        request=replace(_request(), todo_count=2),
+        vault=Path("/vault"),
+        bound_as=None,
+        ask_return=False,
+        delivery_instructions=delivery,
+    )
+    assert text.count("This task still has") == 1
+    assert text.rstrip().endswith(delivery)
 
 
 @pytest.mark.parametrize("bead", [None, "bob-cli-1"])

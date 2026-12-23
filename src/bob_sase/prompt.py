@@ -38,9 +38,8 @@ def render_prompt_part(
     the quoted fence; only sase-bob's own words are outside it. ``ask_return``
     appends the generic ``bob-return`` contract for ``origin: bind`` notes,
     while ``delivery_instructions`` appends claim-engine text (which already
-    carries the enforced bead contract) for ``origin: dispatch`` claims; pass
-    only one of them. Either one is a return contract, so it also brings the
-    task's TODO count.
+    carries the task's TODO count and the enforced bead contract) for
+    ``origin: dispatch`` claims; pass only one of them.
     """
     intro = "This task lives in Bryan's Bob vault."
     if bound_as:
@@ -60,11 +59,9 @@ def render_prompt_part(
         )
     lines = ["### Bob task", "", intro, "", VAULT_RULES, "", lead_in, ""]
     lines += [*quote(quoted), ""]
-    if request is not None and (ask_return or delivery_instructions):
-        # Only a bead's contract asks for an answer on the task.
-        question = bool(delivery_instructions) and request.question is not None
-        lines += todo_instructions(request.todo_count, question=question)
     if ask_return:
+        if request is not None:
+            lines += todo_instructions(request.todo_count)
         lines += return_instructions(enforced=enforced, bead=bound_as)
     if delivery_instructions:
         lines += [delivery_instructions.strip(), ""]

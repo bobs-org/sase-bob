@@ -79,7 +79,11 @@ from bob_sase.models import (
     normalize_locator,
     owner_of,
 )
-from bob_sase.prompt import answer_instructions, return_instructions
+from bob_sase.prompt import (
+    answer_instructions,
+    return_instructions,
+    todo_instructions,
+)
 from bob_sase.sase_api import (
     Agents,
     BeadDraft,
@@ -1841,6 +1845,7 @@ def _drive_attach_pipeline(
             is_owner=target.caller_owns_bead,
             is_linker=caller.facts.agent == caller.linker_agent,
             question=claim_line.question is not None,
+            todo_count=claim_line.todo_count,
         ),
         locator=req.anchor,
     )
@@ -1920,6 +1925,7 @@ def _replay_launched(
             is_owner=target.caller_owns_bead,
             is_linker=caller.facts.agent == caller.linker_agent,
             question=claim_line.question is not None,
+            todo_count=claim_line.todo_count,
         ),
         locator=req.anchor,
     )
@@ -2029,7 +2035,12 @@ def _delivery_instructions(
     is_owner: bool,
     is_linker: bool,
     question: bool,
+    todo_count: int,
 ) -> str | None:
+    """What the bead's owner does to deliver it; nothing for any other agent.
+
+    The number of TODOs left in the task comes right before the return contract.
+    """
     if not is_owner:
         return None
     planning_swarm = mode == "research" and planner_owns
@@ -2037,9 +2048,12 @@ def _delivery_instructions(
     finish = "run `sase bob answer" if question else "record `sase bead return"
 
     def contract(who: str) -> list[str]:
+        todos = todo_instructions(todo_count, question=question)
+        # A paragraph of its own, below the lines about the bead.
+        lines = ["", *todos] if todos else []
         if question:
-            return answer_instructions(who, enforced=enforced, bead=bead_id)
-        return return_instructions(enforced=enforced, bead=bead_id)
+            return lines + answer_instructions(who, enforced=enforced, bead=bead_id)
+        return lines + return_instructions(enforced=enforced, bead=bead_id)
 
     if mode == "plan" or planning_swarm:
         lines = [

@@ -465,8 +465,9 @@ In a [question's bead](#question-beads) it says "in a detail (`-n`) of your answ
 instead of "in your return". A redo counts them again. The line holds only the number:
 the TODOs themselves stay where Bryan wrote them, in the quoted task or recipe. The count
 never changes whether a task is dispatched, its launch gate, its digests, or its ledger
-row. At zero, or when bob sends no count, there is no line. A bound `#bob` launch gets the
-[same line](macro.md#the-prompt-part).
+row. At zero, or when bob sends no count, there is no line. A `#bob` launch gets the
+[same line](macro.md#the-prompt-part), and so does an agent that
+[claims the task](commands.md#sase-bob-claim-locator---mode-autodirectplanresearch---source-cliskill---dry-run---if-writer--f-json) with `sase bob claim`.
 
 The two fields are **sections**: sase shows them as **Bob Task** and **Feedback** above
 the description on every bead surface. People see plain text. `sase bead read` and

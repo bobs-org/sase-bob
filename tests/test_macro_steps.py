@@ -880,12 +880,13 @@ def test_research_swarm_claims_once_for_the_lead(
     final_payload = claim_harness.bind_step("bob.md#^t1", env=dict(os.environ))
     assert final_payload["reason"] == "already attached (replay)"
     assert "__final.md" in final_payload["prompt"]
-    assert TWO_TODOS in final_payload["prompt"]
+    assert final_payload["prompt"].count(TWO_TODOS) == 1
 
     claim_harness.monkeypatch.setenv("SASE_ARTIFACTS_DIR", str(linker))
     claim_harness.monkeypatch.setenv("SASE_AGENT_NAME", f"{clan}.linker")
     linker_payload = claim_harness.bind_step("bob.md#^t1", env=dict(os.environ))
     assert "Publish canonical" in linker_payload["prompt"]
+    assert linker_payload["prompt"].count(TWO_TODOS) == 1
     assert json.loads((cdx / "agent_meta.json").read_text()).get("bead_id") is None
 
 
