@@ -124,6 +124,10 @@ When the task still has [TODOs](dispatch.md#draft), a line between the fence and
 return instructions gives their number and asks the agent to resolve each one. It never
 repeats their text.
 
+A claimed [question](dispatch.md#question-beads) gets `sase bob answer` in place of the
+return instructions. An agent that is only bound has no bead to answer from, so it keeps
+its [return block](#the-return-block).
+
 When the bind did not happen, the "now links" sentence, the TODO line, and the return
 instructions are left out. When bob could not read the task at all, the fence holds the
 locator and bob's reason instead of a snapshot.

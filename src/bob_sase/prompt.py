@@ -61,7 +61,9 @@ def render_prompt_part(
     lines = ["### Bob task", "", intro, "", VAULT_RULES, "", lead_in, ""]
     lines += [*quote(quoted), ""]
     if request is not None and (ask_return or delivery_instructions):
-        lines += todo_instructions(request.todo_count)
+        # Only a bead's contract asks for an answer on the task.
+        question = bool(delivery_instructions) and request.question is not None
+        lines += todo_instructions(request.todo_count, question=question)
     if ask_return:
         lines += return_instructions(enforced=enforced, bead=bound_as)
     if delivery_instructions:
@@ -91,24 +93,82 @@ def quote(text: str) -> list[str]:
     return [f"{fence}text", *text.splitlines(), fence]
 
 
-def todo_instructions(count: int) -> list[str]:
+def todo_instructions(count: int, *, question: bool = False) -> list[str]:
     """What a worker does about the task's unfinished TODOs; nothing at zero.
 
-    It takes only the count, so no vault text can reach the instructions.
+    It takes only the count, so no vault text can reach the instructions. A
+    ``question`` task's worker writes no return of its own, so the details of
+    the answer say how each TODO was resolved.
     """
     if count < 1:
         return []
+    where = "in a detail (`-n`) of your answer" if question else "in your return"
     if count == 1:
         rule = (
             "This task still has 1 TODO. Treat it as an open question, and say how "
-            "you resolved it in your return."
+            f"you resolved it {where}."
         )
     else:
         rule = (
             f"This task still has {count} TODOs. Treat each as an open question, and "
-            "say how you resolved it in your return."
+            f"say how you resolved it {where}."
         )
     return [rule, ""]
+
+
+def answer_instructions(
+    who: str, *, enforced: bool = False, bead: str | None = None
+) -> list[str]:
+    """How a question task's bead is finished, in place of the usual return.
+
+    ``who`` is one sentence naming the agent that runs the command in this mode.
+    Without enforcement the worker's ``bob-return`` block follows, because
+    harvest reads that instead of the bead's return.
+    """
+    target = bead or "<this-bead-id>"
+    lines = [
+        "This task is a question, and its answer goes on the Bob task. Before "
+        "closing this bead, run:",
+        "",
+        f"sase bob answer {target} '<the answer, in one line>' \\",
+        "  -n '<one detail, in one line>' \\",
+        "  -e <commit SHA, SASE ref, or https URL>",
+        "",
+        who,
+        "",
+        "- This is the one exception to never editing vault files: bob writes the "
+        "answer.",
+        "- Repeat `-n` and `-e` as needed, or leave them out.",
+        "- It also records this bead's return, so do not run `sase bead return` "
+        "after it. If it fails, fix what it reports and run the same command again.",
+        "- If the task already has another answer, bob says how to read it. Read it, "
+        "and add `-r <digest>` if yours should replace it.",
+        "- Keep the answer out of this bead, including its close note. A bead page "
+        "can be public.",
+        "",
+    ]
+    if not enforced:
+        return [
+            *lines,
+            "If you cannot find the answer, do not run it, and use outcome partial or "
+            "declined below.",
+            "",
+            *return_instructions(),
+        ]
+    return [
+        *lines,
+        "If you cannot find the answer, do not run it. Record what is missing "
+        "instead, with outcome partial or declined:",
+        "",
+        f"sase bead return {target} -o partial "
+        f"-s '<one line, at most {SUMMARY_MAX} characters>' \\",
+        f"  -v '<one line, at most {VERIFY_MAX} characters: what Bryan can do "
+        "next>' \\",
+        "  -n '<why there is no answer>'",
+        "",
+        "A done close without a return is refused while you are still alive. A "
+        "done close without an answer shows as Failed (`no answer`).",
+    ]
 
 
 def return_instructions(
@@ -154,6 +214,7 @@ def _one_line(text: str) -> str:
 
 __all__ = [
     "VAULT_RULES",
+    "answer_instructions",
     "quote",
     "render_prompt_part",
     "return_instructions",

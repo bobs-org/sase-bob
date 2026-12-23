@@ -59,6 +59,58 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
     )
     _add_format(doctor)
 
+    answer = commands.add_parser(
+        "answer",
+        help="Answer a question task from its bead, and record the bead's return",
+        description=(
+            "Write the answer on the Bob task this bead was made for, then record\n"
+            "the bead's done return. bob writes the answer and signs it with this\n"
+            "agent's name. The return only says that the answer is in Bob, so the\n"
+            "answer never enters the bead. If the return fails, run the same\n"
+            "command again: the answer is not written twice."
+        ),
+        epilog=(
+            "examples:\n"
+            "  sase bob answer bob-cli-x7 'Run the pair command on athena.' \\\n"
+            "    -n 'Pairing is per device.' -e abcdef1\n"
+            "  sase bob answer bob-cli-x7 -r 3f9a0c1d2e4b 'Pair from the phone.'\n"
+            "\n"
+            "Put -- before a TEXT that starts with a dash."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    answer.add_argument("bead", metavar="bead-id", help="this agent's bead, in full")
+    answer.add_argument("text", metavar="TEXT", help="the answer, in one line")
+    answer.add_argument(
+        "-e",
+        "--evidence",
+        action="append",
+        default=[],
+        metavar="REF",
+        help=(
+            "a commit SHA, SASE ref, or https URL that backs the answer; it goes on "
+            "the bead (repeatable)"
+        ),
+    )
+    _add_format(answer)
+    answer.add_argument(
+        "-n",
+        "--note",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="one detail to put under the answer, in one line (repeatable)",
+    )
+    answer.add_argument(
+        "-r",
+        "--replace",
+        metavar="DIGEST",
+        help=(
+            "replace the answer with this digest (12 or more hex digits); "
+            "`bob questions list -t` shows it"
+        ),
+    )
+
     bind = commands.add_parser(
         "bind",
         help="Bind an agent that already launched to a Bob task",
@@ -371,7 +423,7 @@ def main(argv: Sequence[str] | None = None, prog: str = "sase bob") -> int:
             else (_run_area_check(args, fmt, load_config()))
         )
 
-    if command in ("bind", "claim", "mirror", "refresh", "scan"):
+    if command in ("answer", "bind", "claim", "mirror", "refresh", "scan"):
         return _run_bridge(parser, args, command, fmt, load_config())
 
     if command == "evidence":
@@ -443,6 +495,18 @@ def _run_bridge(
     from bob_sase import commands
 
     out, err = sys.stdout, sys.stderr
+    if command == "answer":
+        return commands.run_answer(
+            args.bead,
+            args.text,
+            notes=args.note,
+            evidence=args.evidence,
+            replace=args.replace,
+            fmt=fmt,
+            config=config,
+            out=out,
+            err=err,
+        )
     if command == "bind":
         return commands.run_bind(
             args.locator,

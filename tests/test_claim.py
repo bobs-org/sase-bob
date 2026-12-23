@@ -27,7 +27,13 @@ from bob_sase.scan import Destination
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_agents import FakeAgents
 from fakes.fake_beads import FakeBeads, StoredBead
-from fakes.fake_vault import FakeVault, invalid_block, present_block, tagged
+from fakes.fake_vault import (
+    UNANSWERED,
+    FakeVault,
+    invalid_block,
+    present_block,
+    tagged,
+)
 from fakes.sase_data import PROJECTS
 
 S = LedgerState
@@ -701,6 +707,57 @@ def test_research_swarm_cdx_claims_then_final_and_linker_attach_turn(
     )
     assert linker_res.delivery_instructions is not None
     assert "sase artifact create" in linker_res.delivery_instructions
+
+
+@pytest.mark.parametrize("mode", ["direct", "plan"])
+def test_a_claimed_question_is_told_to_answer_on_every_replay(
+    h: ClaimHarness, mode: str
+) -> None:
+    task = tagged("How do I pair it?", block_id="q1", question=UNANSWERED)
+    if mode == "plan":
+        h.block["modes"] = {"plan": True}
+        task.sase_block = present_block("#plan\n")
+    h.vault.add("bob.md", task)
+    first = h.claim("bob.md#^q1")
+    replay = h.claim("bob.md#^q1")
+    assert (first.status, replay.status) == ("attached", "already_attached")
+    assert first.mode == mode
+    assert h.beads.get("bob-cli-1").fields["question"] == "true"
+    text = first.delivery_instructions
+    assert text is not None and replay.delivery_instructions == text
+    assert "\nsase bob answer bob-cli-1 '<the answer, in one line>' " in text
+    if mode == "plan":
+        assert "The agent that finishes the approved plan runs it" in text
+    else:
+        assert "Make the plan's final step run `sase bob answer bob-cli-1 …`" in text
+    assert "sase bead return bob-cli-1 -o …" not in text
+    assert "sase bead return bob-cli-1 -o done" not in text
+
+
+def test_a_claimed_question_swarm_names_who_answers(h: ClaimHarness) -> None:
+    h.vault.add("bob.md", tagged("Which cache?", block_id="r1", question=UNANSWERED))
+    texts = {}
+    for member in ("cdx", "final", "linker"):
+        h.setup_swarm(clan="research.s1", agent=f"research.s1.{member}")
+        texts[member] = h.claim("bob.md#^r1", source="macro").delivery_instructions
+    assert texts["cdx"] is None
+    lead, linker = texts["final"] or "", texts["linker"] or ""
+    assert "run `sase bob answer bob-cli-1`, and keep bob-cli-1 open" in lead
+    assert "run `sase bob answer bob-cli-1` citing both" in linker
+    for text in (lead, linker):
+        assert "You run it, after registering the report." in text
+        assert "record `sase bead return" not in text
+
+
+def test_a_claimed_planning_swarm_question_goes_to_its_planner(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add("bob.md", tagged("Which cache?", block_id="r1", question=UNANSWERED))
+    h.setup_swarm(agent="research.s1.plan", members=PLANNING)
+    text = h.claim("bob.md#^r1", source="macro").delivery_instructions or ""
+    assert "The planner (.plan) runs it when the report settles the question." in text
+    assert "No plan: when the report settles the question, run `sase bob" in text
+    assert "record a done return" not in text
 
 
 PLANNING = ("cdx", "final", "linker", "plan")

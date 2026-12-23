@@ -1,0 +1,50 @@
+{
+  "agent_note": {
+    "agent": "sase-q1",
+    "bead": "sase-q1",
+    "change_request": null,
+    "ended_at": null,
+    "evidence": 0,
+    "evidence_items": [],
+    "evidence_links": [],
+    "evidence_reported": false,
+    "gate_id": null,
+    "host": null,
+    "host_artifacts": null,
+    "host_commits": null,
+    "host_outcome": null,
+    "launched_at": null,
+    "mode": "direct",
+    "model": null,
+    "next": null,
+    "no_evidence": null,
+    "observed_at": null,
+    "origin": "dispatch",
+    "outcome": null,
+    "parent": "[[bob]]",
+    "path": "agents/2026/sase-q1.md",
+    "progress": null,
+    "project": "bob-cli",
+    "reason": null,
+    "report_artifact": null,
+    "request": "00000000-0000-4000-8000-000000000001",
+    "run": "00000000-0000-4000-8000-000000000001",
+    "size": null,
+    "state": "claimed",
+    "state_since": "2026-12-22T18:00:00+00:00",
+    "stem": "sase-q1",
+    "summary": null,
+    "task": "[[bob#^pair]]",
+    "terminal": false,
+    "timeline": [
+      {
+        "at": "2026-12-22 18:00",
+        "text": "claimed · picked up"
+      }
+    ],
+    "verify": null,
+    "visibility": null
+  },
+  "ok": true,
+  "schema_version": 1
+}

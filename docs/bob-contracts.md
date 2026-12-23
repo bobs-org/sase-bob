@@ -1,6 +1,7 @@
 # The bob contracts sase-bob reads
 
-sase-bob talks to the Bob vault only through `bob agents … -f json`, via
+sase-bob talks to the Bob vault only through `bob agents … -f json` and
+`bob questions answer … -f json`, via
 `bob_sase.bob_client.BobClient`. This page lists the fields sase-bob reads from each
 answer. bob-cli documents the full contracts in its `docs/reference/json-outputs.md`.
 
@@ -20,7 +21,8 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
   refusal: `invalid_locator`, `task_not_found`, `task_closed`, `agent_run_bound`,
   `agent_note_missing`, `state_regression`, `vault_missing`, ….
 - A bob without the `agents` noun (clap's `unrecognized subcommand 'agents'`) raises
-  `BobAgentsUnavailableError`.
+  `BobAgentsUnavailableError`. One without the `questions` noun raises
+  `BobQuestionsUnavailableError`, and only `sase bob answer` can meet it.
 - Fields sase-bob does not name below are kept in each model's `raw` mapping, so bob
   can add fields within a `schema_version` without breaking the bridge.
 
@@ -37,6 +39,7 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 | `bob agents update`    | 1       | yes    | top level + `agent_note`               | `UpdateResult`   |
 | `bob agents anchor`    | 1       | yes    | top level                              | `AnchorResult`   |
 | `bob agents refuse`    | 1       | yes    | top level                              | `RefuseResult`   |
+| `bob questions answer` | 1       | yes    | top level + `question`                 | `AnswerResult`   |
 
 ### Requests `schema_version` 3, `sase_block`, and `machine`
 
@@ -97,7 +100,10 @@ so `status` and `doctor` keep judging a bob by the verbs every host needs. A cla
 ([macro.md](macro.md)) calls `requests --task`, `bind`, and `update`. Of the bridge
 commands ([commands.md](commands.md)), `sase bob bind` calls `bind` (and `update` for
 an agent that already finished), `sase bob refresh` calls `list` and `update`, and
-`sase bob scan --dry-run` calls only `requests`. The dispatch tick's intake
+`sase bob scan --dry-run` calls only `requests`. `sase bob answer` calls `show` and
+`questions answer`. That write works on any machine, because bob ties no answer to a
+writer; its contract is in `bob_client.QUESTION_CONTRACTS`, apart from the others for the
+same reason. The dispatch tick's intake
 ([dispatch.md](dispatch.md#intake)) calls `requests` (and `requests --task` to tell a
 restored line from a twin), `anchor`, and `refuse`; the tick calls `list` for the
 review count in its source report. Its
@@ -133,6 +139,12 @@ dispatch mode.
     has. It only [words the worker's instructions](dispatch.md#draft). A missing value,
     or anything but a nonnegative integer, reads as 0 and never refuses the answer, so
     an older bob still works. sase-bob ignores the `todos[]` that bob sends with it;
+  - `question`: `{state, signer, stamp, digest}` when the task is a
+    [question](https://github.com/bobs-org/bob-cli/blob/main/docs/questions.md#requests),
+    else null. It never holds the answer's text. It
+    [marks the bead](dispatch.md#question-beads) at draft, and tells harvest whether the
+    question has an answer: every `state` except `unanswered` does. An older bob does not
+    send it, and then every task is an ordinary one. Any other shape is refused;
   - the dispatch identity fields, which intake requires (a bob without them is too old
     for dispatch, and intake refuses to run):
     - `occurrence`: the 0-based index among the note's identical task lines (twins);
@@ -412,6 +424,17 @@ intent exits 3 (`digest_mismatch`) and writes nothing; a replay is byte-identica
 Intake passes `--task`, `--origin dispatch`, and either `--reason` and `--fix` or
 `--clear`. bob writes exactly one `⚠️ AGENT: <reason> · <fix>` child row, replaces it in
 place, or deletes it; a closed task refuses (`task_closed`), even with `--clear`.
+
+## Answer results
+
+- **Required:** `action` (`answered`, `replaced`, or `unchanged`), `question.locator`,
+  `question.state`, and `question.answer`.
+- **Optional:** `changed`, and the answer's `signer` (null means Bryan), `stamp`, and
+  `digest`.
+
+[`sase bob answer`](commands.md) passes the agent note's `task` as the locator, one
+`--note` per detail, `--replace` when it has a digest, and the answer after `--`. The
+answer's text and details stay in `raw`, and are never printed or logged.
 
 ## Fixtures
 

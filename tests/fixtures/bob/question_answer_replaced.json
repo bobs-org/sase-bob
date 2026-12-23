@@ -1,0 +1,25 @@
+{
+  "action": "replaced",
+  "changed": true,
+  "ok": true,
+  "question": {
+    "age_days": null,
+    "answer": {
+      "details": [],
+      "digest": "sha256:f1d00abc7b590abd0bcad0afe361bb6619e9ad5b8d977ace9e067f037416d6c7",
+      "record": null,
+      "signer": "athena.k3",
+      "stamp": "2026-12-22 19:35",
+      "text": "Pair from the phone."
+    },
+    "block_id": "pair",
+    "created": null,
+    "lane": "in_progress",
+    "line": 10,
+    "locator": "bob.md#^pair",
+    "note": "bob.md",
+    "state": "answered",
+    "title": "How do I pair the gateway?"
+  },
+  "schema_version": 1
+}

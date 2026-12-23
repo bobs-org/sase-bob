@@ -40,6 +40,7 @@ from bob_sase.task_types import (
     BOB_DEFAULT_SIZE,
     BOB_TASK_TYPE,
     PROSE_FIELDS,
+    QUESTION_FIELD,
     task_type_spec,
 )
 
@@ -739,9 +740,11 @@ def _bridge_facts(fields: Mapping[str, str]) -> dict[str, str]:
     """``fields`` without the prose: what identifies one drafted generation.
 
     A bead drafted before the prose fields existed, or before a vault edit,
-    is still the same generation.
+    is still the same generation. An edit can also change whether the task is a
+    question, so that marker is left out too.
     """
-    return {name: value for name, value in fields.items() if name not in PROSE_FIELDS}
+    volatile = {*PROSE_FIELDS, QUESTION_FIELD}
+    return {name: value for name, value in fields.items() if name not in volatile}
 
 
 def draft_in_store(

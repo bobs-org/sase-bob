@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from bob_sase.config import parse_config
 from bob_sase.enforcement import (
     REASON_FINALIZER,
+    REASON_NO_ANSWER,
     REASON_NO_RETURN,
     REASON_REPORT_NOT_REGISTERED,
     REASON_RUN_FAILED,
+    EnforcedMapping,
     EnforcementSupport,
     Epic4Support,
     ModeCapabilities,
@@ -24,6 +28,7 @@ from bob_sase.enforcement import (
     is_explicit_artifact_ref,
     is_research_planner,
     map_enforced_note,
+    map_question_note,
     map_research_note,
     research_clan_from_lead,
     research_clan_name,
@@ -111,6 +116,54 @@ def test_settled_closed_done_without_evidence_is_review_thin() -> None:
     assert mapped.state == "review_thin"
     assert mapped.reason == "no commit; the vault already had the file"
     assert mapped.write_return is True
+
+
+@pytest.mark.parametrize("outcome", ["done", "partial"])
+@pytest.mark.parametrize("evidence", [(), ("abc1234",)])
+def test_an_answered_question_is_review_even_without_evidence(
+    outcome: str, evidence: tuple[str, ...]
+) -> None:
+    returned = BeadReturnFacts(
+        outcome=outcome, summary="s", evidence=evidence, no_evidence="in Bob"
+    )
+    bead = _bead(recorded=returned)
+    mapped = map_enforced_note(HostCompletionRecord(verdict="settled"), bead)
+    judged = map_question_note(mapped, bead, answered=True)
+    assert judged == EnforcedMapping("review", None, write_return=True)
+
+
+def test_a_done_question_without_an_answer_is_failed() -> None:
+    settled = HostCompletionRecord(verdict="settled")
+    done = BeadReturnFacts(outcome="done", summary="s", evidence=("abc1234",))
+    bead = _bead(recorded=done)
+    mapped = map_enforced_note(settled, bead)
+    judged = map_question_note(mapped, bead, answered=False)
+    assert judged == EnforcedMapping("failed", REASON_NO_ANSWER, write_return=True)
+    # An agent that says it found no answer keeps its ordinary Review.
+    partial = _bead(
+        recorded=BeadReturnFacts(outcome="partial", summary="s", no_evidence="none")
+    )
+    thin = map_enforced_note(settled, partial)
+    assert thin.state == "review_thin"
+    assert map_question_note(thin, partial, answered=False) == thin
+
+
+@pytest.mark.parametrize("answered", [True, False, None])
+def test_only_a_known_answer_changes_a_finished_question(
+    answered: bool | None,
+) -> None:
+    done = BeadReturnFacts(outcome="done", summary="s", no_evidence="none")
+    bead = _bead(recorded=done)
+    for mapped in (
+        EnforcedMapping("running", None),
+        EnforcedMapping("needs_you", "waiting"),
+        EnforcedMapping("declined", "out of scope", write_return=True),
+        EnforcedMapping("failed", REASON_NO_RETURN),
+        EnforcedMapping(None, None, checking=True),
+    ):
+        assert map_question_note(mapped, bead, answered=answered) == mapped
+    thin = EnforcedMapping("review_thin", "none", write_return=True)
+    assert map_question_note(thin, bead, answered=None) == thin
 
 
 def test_thin_reason_is_inert_and_capped() -> None:

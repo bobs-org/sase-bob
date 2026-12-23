@@ -19,13 +19,14 @@ The loop spans three codebases, and each one owns one thing:
 
 The boundary this repo keeps:
 
-- **sase-bob calls only `bob` verbs** (`bob agents … -f json`), through one typed
-  client, `bob_sase.bob_client.BobClient`. It never opens, parses, or writes a vault
-  file itself.
+- **sase-bob calls only `bob` verbs** (`bob agents … -f json`, and
+  `bob questions answer`), through one typed client, `bob_sase.bob_client.BobClient`.
+  It never opens, parses, or writes a vault file itself.
 - **sase-bob never writes the vault.** Even the bind that puts an agent link on a task
   line is a `bob agents bind` call; bob performs the write.
 - **The LLM agent never writes the vault either.** Macro steps are host-side workflow
-  steps, not agent actions.
+  steps, not agent actions. The one exception is the answer to a question task, which an
+  agent writes through `sase bob answer`.
 - **bob knows nothing about SASE.** bob-cli has zero SASE imports; routing a Bob task
   to a SASE project is this repo's job.
 - **No personal data lives here.** Route overrides, private sources, and host choices live
@@ -73,6 +74,8 @@ fixes anything) and exits 1 when any check is an error, so scripts can gate on i
 Running `sase bob` with no command runs `status`. Both also report `#bob` macro
 problems from the last 7 days as a warning.
 
+- **`answer <bead-id> <text>`** puts a question task's answer on the task and records
+  the bead's return. The worker of a question runs it; the answer never enters the bead.
 - **`bind <locator> <agent>`** binds an agent this host launched without `#bob`. It
   reads the agent from `sase agent list -j -a`, runs `bob agents bind`, and, if the
   agent already finished, records its end from the run's artifacts, as the macro's

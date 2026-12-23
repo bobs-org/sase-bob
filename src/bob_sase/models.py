@@ -1006,6 +1006,42 @@ def machine_suffix(request: AgentRequest) -> str:
     return f" on {name}"
 
 
+#: The one ``question.state`` that means nobody has answered yet.
+UNANSWERED: Final = "unanswered"
+
+
+@dataclass(frozen=True)
+class QuestionFacts:
+    """What bob says about a question task's answer, never the answer itself.
+
+    ``state`` is ``unanswered``, ``answered``, ``filed``, or
+    ``duplicate_answer``. A null ``signer`` on an answer means Bryan wrote it.
+    """
+
+    state: str
+    signer: str | None = None
+    stamp: str | None = None
+    digest: str | None = None
+
+    @property
+    def has_answer(self) -> bool:
+        """Any state but ``unanswered``, including one a newer bob adds."""
+        return self.state != UNANSWERED
+
+    @classmethod
+    def from_json(cls, value: object, context: str) -> QuestionFacts | None:
+        """``None`` for a task that is no question, or a bob that cannot say."""
+        if value is None:
+            return None
+        data = require_mapping(value, context)
+        return cls(
+            state=_req_str(data, "state", context),
+            signer=_opt_str(data, "signer", context),
+            stamp=_opt_str(data, "stamp", context),
+            digest=_opt_str(data, "digest", context),
+        )
+
+
 @dataclass(frozen=True)
 class AgentRequest:
     """One task record from ``bob agents requests``."""
@@ -1041,6 +1077,9 @@ class AgentRequest:
     #: Unfinished TODOs bob counted in the task; 0 when bob did not say. It only
     #: words the worker's instructions and never decides anything.
     todo_count: int = 0
+    #: The answer facts of a question task; ``None`` for any other task, and
+    #: when bob is older than question tasks or has them switched off.
+    question: QuestionFacts | None = None
 
     @property
     def mirror_capable(self) -> bool:
@@ -1135,6 +1174,9 @@ class AgentRequest:
             machine=machine,
             configured_machines=configured,
             todo_count=_count_or_zero(data, "todo_count"),
+            question=QuestionFacts.from_json(
+                data.get("question"), f"{context}.question"
+            ),
         )
 
 
@@ -1604,6 +1646,49 @@ class RefuseResult:
         )
 
 
+#: What ``bob questions answer`` can say it did.
+ANSWER_ACTIONS: Final = frozenset({"answered", "replaced", "unchanged"})
+
+
+@dataclass(frozen=True)
+class AnswerResult:
+    """``bob questions answer -f json``: whose answer the task holds now.
+
+    ``question`` leaves the answer's text out, like the request record does.
+    ``raw`` still has it, so never log or print that.
+    """
+
+    schema_version: int
+    changed: bool
+    action: str
+    locator: str
+    question: QuestionFacts
+    raw: Json = field(default_factory=dict, repr=False, compare=False)
+
+    @classmethod
+    def from_json(cls, data: Json, schema_version: int) -> AnswerResult:
+        action = _req_str(data, "action", "")
+        if action not in ANSWER_ACTIONS:
+            raise BobContractError(
+                f"action: expected one of {sorted(ANSWER_ACTIONS)}, got {action!r}"
+            )
+        question = require_mapping(data.get("question"), "question")
+        answer = require_mapping(question.get("answer"), "question.answer")
+        return cls(
+            schema_version=schema_version,
+            changed=_opt_bool(data, "changed", "", False),
+            action=action,
+            locator=_req_str(question, "locator", "question"),
+            question=QuestionFacts(
+                state=_req_str(question, "state", "question"),
+                signer=_opt_str(answer, "signer", "question.answer"),
+                stamp=_opt_str(answer, "stamp", "question.answer"),
+                digest=_opt_str(answer, "digest", "question.answer"),
+            ),
+            raw=data,
+        )
+
+
 def normalize_locator(text: str) -> str:
     """Trim a macro or CLI argument down to the locator bob reads.
 
@@ -1622,6 +1707,7 @@ def normalize_locator(text: str) -> str:
 __all__ = [
     "ACTIVE_AGENT_STATES",
     "AGENT_STATES",
+    "ANSWER_ACTIONS",
     "IMAGE_OWNER_KINDS",
     "MACHINE_SOURCES",
     "REFUSE_ACTIONS",
@@ -1633,10 +1719,12 @@ __all__ = [
     "SASE_BLOCK_REVISION_PATTERN",
     "SASE_BLOCK_SCHEMA_VERSION",
     "SASE_BLOCK_STATES",
+    "UNANSWERED",
     "AgentList",
     "AgentNote",
     "AgentRequest",
     "AnchorResult",
+    "AnswerResult",
     "BindResult",
     "EvidenceLink",
     "ImagePosition",
@@ -1645,6 +1733,7 @@ __all__ = [
     "MachineOwnership",
     "MachinesRecord",
     "ParentChainEntry",
+    "QuestionFacts",
     "RefuseResult",
     "RelationTarget",
     "RelinkResult",

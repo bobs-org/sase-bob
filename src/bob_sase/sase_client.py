@@ -1,4 +1,4 @@
-"""``SaseClient``: what the bridge commands read from SASE on this host.
+"""``SaseClient``: the ``sase`` commands the bridge commands run on this host.
 
 bob knows nothing about SASE, so routing and agent facts come from SASE's own
 machine-readable CLI outputs, run as subprocesses:
@@ -8,6 +8,8 @@ machine-readable CLI outputs, run as subprocesses:
 - ``sase project list --json``: the enabled SASE projects;
 - ``sase repo list --all --json``: every project's repos, including the bead
   store (the ``beads`` sidecar).
+
+``sase bob answer`` also runs ``sase bead return``, the only write here.
 
 Like :class:`~bob_sase.bob_client.BobClient`, parsing is strict about the
 fields sase-bob acts on and keeps everything else in ``raw``. The CLI is used
@@ -32,6 +34,8 @@ from bob_sase.models import Json, require_mapping
 
 DEFAULT_SASE_BIN: Final = "sase"
 DEFAULT_TIMEOUT_SECONDS: Final = 60.0
+#: Recording a return can wait for other writers of the same bead store.
+RETURN_TIMEOUT_SECONDS: Final = 300.0
 
 #: How an agent's run stands, from SASE's status bucket.
 RunPhase = Literal["live", "done", "failed", "stopped"]
@@ -214,7 +218,7 @@ class SaseRepo:
 
 
 class SaseClient:
-    """Runs read-only ``sase`` commands and parses their JSON."""
+    """Runs ``sase`` commands. All but :meth:`record_return` are read-only."""
 
     def __init__(
         self,
@@ -335,15 +339,50 @@ class SaseClient:
             return None
         return data
 
-    def _run_json(self, args: Sequence[str]) -> Any:
+    def record_return(
+        self,
+        bead_id: str,
+        *,
+        summary: str,
+        verify: str,
+        evidence: Sequence[str] = (),
+        no_evidence: str = "",
+    ) -> None:
+        """``sase bead return``: record this agent's ``done`` return on its bead.
+
+        Runs in the caller's directory and environment, which is where sase
+        finds the bead's store and the agent's name. Without ``evidence``,
+        ``no_evidence`` says why. Recording again on an open bead replaces the
+        return. Errors carry sase's own message.
+        """
+        args = ["bead", "return", bead_id, "-o", "done"]
+        args += [f"--summary={summary}", f"--verify={verify}"]
+        if evidence:
+            args += [f"--evidence={item}" for item in evidence]
+        else:
+            args.append(f"--no-evidence={no_evidence}")
+        proc = self._run(
+            args,
+            command=f"sase bead return {bead_id}",
+            timeout=max(self.timeout, RETURN_TIMEOUT_SECONDS),
+        )
+        if proc.returncode != 0:
+            detail = proc.stderr.strip().removeprefix("Error:").strip()
+            raise SaseError(
+                f"`sase bead return {bead_id}` failed (exit {proc.returncode}): "
+                f"{detail or 'no error output'}"
+            )
+
+    def _run(
+        self, args: Sequence[str], *, command: str, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
         argv = [self.executable(), *args]
-        command = f"sase {' '.join(args)}"
         try:
-            proc = subprocess.run(
+            return subprocess.run(
                 argv,
                 capture_output=True,
                 text=True,
-                timeout=self.timeout,
+                timeout=timeout,
                 env=self.env,
                 stdin=subprocess.DEVNULL,
                 check=False,
@@ -352,9 +391,13 @@ class SaseClient:
             raise SaseNotFoundError(f"could not run `{argv[0]}`: {exc}") from exc
         except subprocess.TimeoutExpired as exc:
             raise SaseError(
-                f"`{command}` timed out after {self.timeout:g}s",
+                f"`{command}` timed out after {timeout:g}s",
                 hint="rerun it by hand to see where sase stalls",
             ) from exc
+
+    def _run_json(self, args: Sequence[str]) -> Any:
+        command = f"sase {' '.join(args)}"
+        proc = self._run(args, command=command, timeout=self.timeout)
         if proc.returncode != 0:
             lines = [line for line in proc.stderr.splitlines() if line.strip()]
             detail = lines[-1].strip() if lines else "no error output"

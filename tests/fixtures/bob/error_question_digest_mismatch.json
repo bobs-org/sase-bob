@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": "digest_mismatch",
+    "message": "the answer changed since you read it; read it again with `bob questions list -t '[[bob#^pair]]'` and pass the new digest if yours should still replace it"
+  },
+  "ok": false,
+  "schema_version": 1
+}

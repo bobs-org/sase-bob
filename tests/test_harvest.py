@@ -6,6 +6,7 @@ import json
 from collections import Counter
 from collections.abc import Iterator
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -17,12 +18,14 @@ from bob_sase.config import BobSaseConfig, parse_config
 from bob_sase.draft import run_claim, run_draft
 from bob_sase.enforcement import (
     REASON_FINALIZER,
+    REASON_NO_ANSWER,
     REASON_NO_RETURN,
     REASON_REPORT_NOT_REGISTERED,
     EnforcementSupport,
     PlanSupport,
     ResearchSupport,
 )
+from bob_sase.errors import BobCommandError
 from bob_sase.gateway import GatewaySupport
 from bob_sase.harvest import (
     LAST_TICK_KEY,
@@ -72,7 +75,14 @@ from fakes.fake_agents import FakeAgents, FakeNotifier
 from fakes.fake_beads import FakeBeads, StoredBead
 from fakes.fake_gates import FakeGates, FakeLauncher
 from fakes.fake_host_completion import FakeHostCompletion
-from fakes.fake_vault import FakeVault, present_block, tagged
+from fakes.fake_vault import (
+    UNANSWERED,
+    FakeVault,
+    Task,
+    answered,
+    present_block,
+    tagged,
+)
 from fakes.sase_data import PROJECTS, write_done
 
 S = LedgerState
@@ -174,9 +184,11 @@ class Harness:
         run_draft(**kw)
         run_claim(**kw)
 
-    def claim(self, *titles: str, path: str = "bob.md") -> list[Request]:
+    def claim(
+        self, *titles: str, path: str = "bob.md", question: Any = None
+    ) -> list[Request]:
         self.intake(advance=0)
-        self.vault.add(path, *(tagged(title) for title in titles))
+        self.vault.add(path, *(tagged(title, question=question) for title in titles))
         self.intake()
         self.intake()
         self.draft_and_claim()
@@ -184,10 +196,13 @@ class Harness:
         assert len(claimed) == len(titles)
         return list(claimed)
 
-    def claim_plan(self, title: str = "Plan the work") -> Request:
+    def claim_plan(
+        self, title: str = "Plan the work", *, question: Any = None
+    ) -> Request:
         self.block.update({"enforcement": {"enabled": True}, "modes": {"plan": True}})
         self.intake(advance=0)
-        self.vault.add("bob.md", tagged(title, sase_block=present_block("#plan\n")))
+        block = present_block("#plan\n")
+        self.vault.add("bob.md", tagged(title, sase_block=block, question=question))
         self.intake()
         self.intake()
         self.draft_and_claim()
@@ -632,9 +647,9 @@ def test_a_revoked_live_agent_moves_to_launched_then_running(
 # --------------------------------------------------------------------------- #
 
 
-def _enforced(h: Harness) -> Request:
+def _enforced(h: Harness, *, question: Any = None) -> Request:
     h.block["enforcement"] = {"enabled": True}
-    req = h.to_launching(h.claim("Water")[0], acked=True)
+    req = h.to_launching(h.claim("Water", question=question)[0], acked=True)
     assert req.enforced
     assert req.bead_id is not None
     return req
@@ -751,6 +766,204 @@ def test_enforced_settled_without_evidence_is_review_thin(h: Harness) -> None:
     assert h.vault.recorded(req.bead_id)["evidence"] == {
         "no_evidence": "no commit this time"
     }
+
+
+def _finish_question(h: Harness, mode: str) -> tuple[Request, Task]:
+    """A question bead whose worker recorded a done return and closed it.
+
+    ``mode`` is every way a question can be delivered. Nobody has answered yet.
+    """
+    returned = THIN_RETURN
+    if mode == "direct":
+        req = _enforced(h, question=UNANSWERED)
+        h.host_completion.seed(req.bead_id, "settled")
+    elif mode in ("tale", "epic"):
+        req = h.to_launching(h.claim_plan(question=UNANSWERED), acked=True)
+        h.host_completion.seed(req.bead_id, "settled")
+        if mode == "epic":
+            epic = _seed_plan_epic(h, req, status="closed", resolution="done")
+            _seed_plan_phase(h, req, epic, status="closed", resolution="done")
+            h.host_completion.seed(f"{epic.id}.land", "settled")
+    else:
+        linker = mode == "research linker"
+        req, clan, lead = _launch_research(h, linker=linker, question=UNANSWERED)
+        publisher = f"{clan}.linker" if linker else lead
+        report = ResearchReportFacts(
+            artifact_id="rep001",
+            ref="file:explicit:rep001",
+            label="research:202612/cache/cache.md",
+            agent_name=publisher,
+        )
+        settled = HostCompletionRecord(verdict="settled", outcome="completed")
+        h.research_clan.seed_clan(
+            clan,
+            lead_name=lead,
+            lead=settled,
+            linker_name=publisher if linker else None,
+            linker=settled if linker else None,
+            canonical_report=report,
+        )
+        h.research_clan.seed_report(publisher, report)
+        returned = replace(DONE_RETURN, evidence=(report.ref, report.label))
+    assert req.bead_id is not None
+    assert h.beads.get(req.bead_id).fields["question"] == "true"
+    h.beads.close_done(req.bead_id, return_record=returned)
+    _path, task = h.vault.resolve(req.anchor)
+    return req, task
+
+
+QUESTION_MODES = ("direct", "tale", "epic", "research", "research linker")
+
+
+@pytest.mark.parametrize("mode", QUESTION_MODES)
+def test_a_done_question_without_an_answer_fails_until_someone_answers(
+    h: Harness, mode: str
+) -> None:
+    req, task = _finish_question(h, mode)
+    h.harvest()
+    failed = h._req(req.request_id)
+    assert (failed.state, failed.reason) == (S.FAILED, REASON_NO_ANSWER)
+    assert h.vault.note(req.bead_id) == ("failed", "no answer")
+    assert h.vault.recorded(req.bead_id)["outcome"] == "done"
+    assert len(h.notifier.posts) == 1
+    assert "no answer" in str(h.notifier.posts[0])
+
+    h.harvest()  # Nothing changed, so nothing is written or posted again.
+    assert h._req(req.request_id).state is S.FAILED
+    assert len(h.notifier.posts) == 1
+
+    task.question = answered()
+    h.harvest()
+    assert h._req(req.request_id).state is S.REVIEW
+    assert h.vault.note(req.bead_id) == ("review", "")
+    assert len(h.notifier.posts) == 1
+    assert h.ledger.active_trip() is None
+
+
+@pytest.mark.parametrize("mode", QUESTION_MODES)
+@pytest.mark.parametrize(
+    "facts",
+    [
+        answered(),
+        answered(None),
+        answered(state="filed"),
+        {"state": "duplicate_answer"},
+    ],
+    ids=["agent", "bryan", "filed", "duplicate"],
+)
+def test_an_answered_question_is_review_without_other_evidence(
+    h: Harness, mode: str, facts: Any
+) -> None:
+    req, task = _finish_question(h, mode)
+    task.question = facts
+    h.harvest()
+    assert h._req(req.request_id).state is S.REVIEW
+    assert h.vault.note(req.bead_id) == ("review", "")
+    assert h.vault.recorded(req.bead_id)["outcome"] == "done"
+    assert h.notifier.posts == []
+
+
+@pytest.mark.parametrize("mode", QUESTION_MODES)
+def test_a_bob_that_stops_reporting_questions_keeps_the_ordinary_mapping(
+    h: Harness, mode: str
+) -> None:
+    """An older bob, a switched-off config, and a retyped task all say nothing."""
+    req, task = _finish_question(h, mode)
+    task.question = None
+    h.harvest()
+    expected = (
+        ("review", "")
+        if mode.startswith("research")
+        else ("review_thin", "no commit this time")
+    )
+    assert h.vault.note(req.bead_id) == expected
+    assert h.notifier.posts == []
+
+
+def test_an_ordinary_bead_never_asks_bob_about_an_answer(h: Harness) -> None:
+    req = _enforced(h)
+    _path, task = h.vault.resolve(req.anchor)
+    task.question = UNANSWERED  # Retyped after its bead was drafted.
+    assert "question" not in h.beads.get(req.bead_id).fields
+    h.beads.close_done(req.bead_id, return_record=THIN_RETURN)
+    h.host_completion.seed(req.bead_id, "settled")
+    before = len(h.vault.calls)
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("review_thin", "no commit this time")
+    asked = [call for call in h.vault.calls[before:] if req.anchor in call]
+    assert asked == []
+
+
+@pytest.mark.parametrize("facts", [UNANSWERED, answered()])
+def test_a_question_whose_worker_found_no_answer_reads_as_it_said(
+    h: Harness, facts: Any
+) -> None:
+    req, task = _finish_question(h, "direct")
+    task.question = facts
+    h.beads.close_done(req.bead_id, return_record=DECLINED_RETURN)
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("declined", "out of scope")
+
+
+def test_a_partial_question_without_an_answer_is_a_thin_review(h: Harness) -> None:
+    req, _task = _finish_question(h, "direct")
+    partial = replace(THIN_RETURN, outcome="partial", no_evidence="nothing in the docs")
+    h.beads.close_done(req.bead_id, return_record=partial)
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("review_thin", "nothing in the docs")
+
+
+def test_a_research_question_still_needs_its_report(h: Harness) -> None:
+    req, task = _finish_question(h, "research")
+    task.question = answered()
+    h.beads.close_done(req.bead_id, return_record=THIN_RETURN)
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("failed", "report not registered")
+
+
+def test_bob_trouble_never_guesses_about_an_answer(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    req, task = _finish_question(h, "direct")
+    task.question = answered()
+    read = h.vault.request_for_task
+
+    def stalled(locator: str) -> Any:
+        raise BobCommandError("timed out", argv=("agents",), returncode=None)
+
+    monkeypatch.setattr(h.vault, "request_for_task", stalled)
+    note = h.vault.note(req.bead_id)
+    assert h.harvest()["deferred"] == 1
+    assert h._req(req.request_id).state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == note
+
+    monkeypatch.setattr(h.vault, "request_for_task", read)
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("review", "")
+
+
+@pytest.mark.parametrize("facts", [UNANSWERED, answered()])
+def test_a_question_that_moved_is_found_through_its_agent_note(
+    h: Harness, facts: Any
+) -> None:
+    req, task = _finish_question(h, "direct")
+    task.question = facts
+    h.vault.notes["bob.md"].remove(task)
+    h.vault.add("garden.md", task)
+    assert req.bead_id is not None
+    h.vault.claims[req.bead_id]["task"] = h.vault.locator("garden.md", task)
+    h.harvest()
+    expected = (
+        ("review", "") if facts["state"] == "answered" else ("failed", "no answer")
+    )
+    assert h.vault.note(req.bead_id) == expected
+
+
+def test_a_deleted_question_keeps_the_ordinary_mapping(h: Harness) -> None:
+    req, task = _finish_question(h, "direct")
+    h.vault.notes["bob.md"].remove(task)
+    h.harvest()
+    assert h._req(req.request_id).state is S.REVIEW_THIN
 
 
 def test_enforced_declined_return(h: Harness) -> None:
@@ -2053,6 +2266,7 @@ def _launch_research(
     linker: bool = False,
     assignee: str | None = None,
     plan: bool = False,
+    question: Any = None,
 ) -> tuple[Request, str, str]:
     """Launch a swarm; a planning swarm is assigned to its planner."""
     h.block["enforcement"] = {"enabled": True}
@@ -2067,7 +2281,8 @@ def _launch_research(
         recipe = (
             f"#research_swarm({', '.join(args)})\n" if args else "#research_swarm\n"
         )
-        h.vault.add("bob.md", tagged(title, sase_block=present_block(recipe)))
+        block = present_block(recipe)
+        h.vault.add("bob.md", tagged(title, sase_block=block, question=question))
         h.intake()
         h.intake()
         h.draft_and_claim()
@@ -2174,11 +2389,18 @@ def test_research_harvest_default_path_running_needs_you_and_verified_review(
 class _PlanningSwarm:
     """A launched ``#research_swarm(plan=true)`` and what the host says of it."""
 
-    def __init__(self, h: Harness, tmp_path: Path, *, linker: bool = False) -> None:
+    def __init__(
+        self,
+        h: Harness,
+        tmp_path: Path,
+        *,
+        linker: bool = False,
+        question: Any = None,
+    ) -> None:
         self.h = h
         self.runs = tmp_path / "runs"
         self.request, self.clan, self.owner = _launch_research(
-            h, linker=linker, plan=True
+            h, linker=linker, plan=True, question=question
         )
         assert self.request.bead_id is not None
         self.bead_id = self.request.bead_id
@@ -2495,6 +2717,22 @@ def test_planning_swarm_no_plan_return_is_delivered_work(
     swarm.planner("settled")
     assert swarm.harvest() == ("review", "")
     assert h.vault.recorded(swarm.bead_id)["outcome"] == "done"
+
+
+@pytest.mark.parametrize("facts", [UNANSWERED, answered()])
+def test_planning_swarm_question_is_judged_by_its_answer(
+    h: Harness, tmp_path: Path, facts: Any
+) -> None:
+    swarm = _PlanningSwarm(h, tmp_path, question=UNANSWERED)
+    _path, task = h.vault.resolve(swarm.request.anchor)
+    task.question = facts
+    swarm.research("settled", cdx="settled")
+    h.beads.close_done(swarm.bead_id, return_record=THIN_RETURN)
+    swarm.planner("settled")
+    expected = (
+        ("review", "") if facts["state"] == "answered" else ("failed", "no answer")
+    )
+    assert swarm.harvest() == expected
 
 
 def test_planning_swarm_planner_without_a_return_fails(swarm: _PlanningSwarm) -> None:

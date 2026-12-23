@@ -14,7 +14,9 @@ from bob_sase.models import (
     AgentList,
     AgentNote,
     AgentRequest,
+    AnswerResult,
     BindResult,
+    QuestionFacts,
     RequestImage,
     RequestsReport,
     SaseBlock,
@@ -230,6 +232,52 @@ def test_a_malformed_todo_count_reads_as_zero_and_changes_nothing(value: Any) ->
     assert AgentRequest.from_json(data) == plain
     data["todo_count"] = None
     assert AgentRequest.from_json(data) == plain
+
+
+def test_question_reads_the_facts_of_a_recorded_answer() -> None:
+    before = AgentRequest.from_json(fixture_json("question_request.json")["request"])
+    assert before.question == QuestionFacts("unanswered")
+    assert not before.question.has_answer
+    data = fixture_json("question_request_answered.json")["request"]
+    after = AgentRequest.from_json(data)
+    assert after.question is not None and after.question.has_answer
+    assert after.question.state == "answered"
+    assert after.question.signer == "athena.k3"
+    assert after.question.stamp == "2026-12-22 19:30"
+    assert after.question.digest == data["question"]["digest"]
+
+
+@pytest.mark.parametrize("state", ["answered", "filed", "duplicate_answer", "newer"])
+def test_every_state_but_unanswered_has_an_answer(state: str) -> None:
+    data = {**_request(), "question": {"state": state}}
+    question = AgentRequest.from_json(data).question
+    assert question == QuestionFacts(state) and question.has_answer
+
+
+def test_an_older_bob_and_an_ordinary_task_have_no_question() -> None:
+    assert "question" not in _request()
+    plain = AgentRequest.from_json(_request())
+    assert plain.question is None
+    assert AgentRequest.from_json({**_request(), "question": None}) == plain
+
+
+@pytest.mark.parametrize("value", [True, "answered", [], {}, {"state": ""}])
+def test_a_malformed_question_is_a_contract_error(value: Any) -> None:
+    with pytest.raises(BobContractError, match="question"):
+        AgentRequest.from_json({**_request(), "question": value})
+
+
+@pytest.mark.parametrize("action", ["answered", "replaced", "unchanged"])
+def test_answer_result_keeps_the_text_out_of_its_facts(action: str) -> None:
+    name = "question_answer" + ("" if action == "answered" else f"_{action}")
+    data = fixture_json(f"{name}.json")
+    result = AnswerResult.from_json(data, 1)
+    assert (result.action, result.changed) == (action, action != "unchanged")
+    assert result.locator == "bob.md#^pair"
+    assert result.question.signer == "athena.k3"
+    assert data["question"]["answer"]["text"] not in repr(result)
+    with pytest.raises(BobContractError, match="action"):
+        AnswerResult.from_json({**data, "action": "filed"}, 1)
 
 
 def test_agent_links_accept_objects() -> None:

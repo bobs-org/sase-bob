@@ -29,7 +29,13 @@ from fakes.fake_agents import FakeAgents, FakeNotifier
 from fakes.fake_beads import FakeBeads
 from fakes.fake_gates import FakeGates, FakeLauncher
 from fakes.fake_host_completion import FakeHostCompletion
-from fakes.fake_vault import FakeVault, present_block, tagged
+from fakes.fake_vault import (
+    UNANSWERED,
+    FakeVault,
+    answered,
+    present_block,
+    tagged,
+)
 from fakes.sase_data import PROJECTS
 
 S = LedgerState
@@ -112,9 +118,11 @@ class Harness:
         run_draft(**kw)
         run_claim(**kw)
 
-    def claim_one(self, title: str = "Fix the leak", path: str = "bob.md") -> Request:
+    def claim_one(
+        self, title: str = "Fix the leak", path: str = "bob.md", **changes: Any
+    ) -> Request:
         self.intake(advance=0)
-        self.vault.add(path, tagged(title))
+        self.vault.add(path, tagged(title, **changes))
         self.intake()
         self.intake()
         self.draft_and_claim()
@@ -819,6 +827,29 @@ def test_a_redo_counts_the_todos_the_task_has_now(h: Harness) -> None:
     assert current is not None and current.bead_id is not None
     redo = h.beads.get(current.bead_id)
     assert "This task still has 1 TODO. Treat it as an open" in redo.description
+
+
+@pytest.mark.parametrize("was_question", [True, False])
+def test_a_redo_of_an_answered_question_says_how_to_replace_it(
+    h: Harness, was_question: bool
+) -> None:
+    """A redo reads the task again, so it also follows a change of type."""
+    asked = UNANSWERED if was_question else None
+    request = h.to_review(h.claim_one("How do I pair the gateway?", question=asked))
+    assert request.bead_id is not None
+    prior = h.beads.get(request.bead_id)
+    _path, task = h.vault.resolve(request.anchor)
+    task.question = answered()
+    h.vault.set_note_state(request.bead_id, "review")
+    h.vault.set_change_request(request.bead_id, "change-1", "name the port too")
+    assert h.react()["redo_claimed"] == 1
+    current = h.ledger.current_request(request.anchor)
+    assert current is not None and current.bead_id is not None
+    redo = h.beads.get(current.bead_id)
+    assert redo.fields["question"] == "true"
+    assert "sase bob answer <this-bead-id>" in redo.description
+    assert "add `-r <digest>` if yours should replace it" in redo.description
+    assert ("question" in prior.fields) is was_question
 
 
 def test_redo_mints_n_plus_one_with_feedback_and_link(h: Harness) -> None:

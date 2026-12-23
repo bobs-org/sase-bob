@@ -15,9 +15,11 @@ from bob_sase.task_types import (
     BOB_TASK_TYPE,
     BOB_TASK_TYPES,
     PROSE_FIELDS,
+    QUESTION_VALUES,
     RESEARCH_LINKER_VALUES,
     SASE_BLOCK_DIGEST_PATTERN,
     bob_task_fields,
+    is_question_bead,
     mode_size,
     request_tag_mode,
     task_type_spec,
@@ -47,10 +49,11 @@ def test_fields_hold_only_bridge_set_data() -> None:
         "research_linker",
         "sase_block",
         "sase_block_digest",
+        "question",
     }
     for name in ("request_digest", "mode", "generation"):
         assert fields[name]["required"] is True
-    for name in ("research_linker", "sase_block", "sase_block_digest"):
+    for name in ("research_linker", "sase_block", "sase_block_digest", "question"):
         assert fields[name]["required"] is False
     assert fields["sase_block"]["type"] == "string"
     assert fields["sase_block_digest"]["type"] == "string"
@@ -58,6 +61,8 @@ def test_fields_hold_only_bridge_set_data() -> None:
     assert fields["sase_block"]["label"] == "SASE block"
     assert fields["sase_block_digest"]["label"] == "SASE block digest"
     assert fields["research_linker"]["values"] == list(RESEARCH_LINKER_VALUES)
+    assert fields["question"]["type"] == "enum"
+    assert fields["question"]["values"] == list(QUESTION_VALUES)
     assert all(field["role"] == ["data"] for field in fields.values())
     assert fields["mode"]["values"] == list(BOB_MODES) == ["direct", "plan", "research"]
     assert fields["generation"]["type"] == "integer"
@@ -89,7 +94,7 @@ def test_the_spec_follows_the_probe(no_section_fields: None) -> None:
 def test_each_call_returns_a_fresh_copy() -> None:
     spec = task_type_spec(enforcement=False)
     spec["fields"].clear()
-    assert len(task_type_spec(enforcement=False)["fields"]) == 8
+    assert len(task_type_spec(enforcement=False)["fields"]) == 9
 
 
 def test_the_hook_returns_the_spec() -> None:
@@ -231,6 +236,13 @@ def test_bob_task_fields() -> None:
         "mode": "plan",
         "generation": "1",
     }
+    for mode in BOB_MODES:
+        plain = bob_task_fields(request_digest=digest, generation=1, mode=mode)
+        marked = bob_task_fields(
+            request_digest=digest, generation=1, mode=mode, question=True
+        )
+        assert marked == {**plain, "question": "true"}
+        assert is_question_bead(marked) and not is_question_bead(plain)
     with pytest.raises(ValueError, match="unknown bob dispatch mode"):
         bob_task_fields(request_digest=digest, generation=1, mode="bogus")
     assert mode_size("direct") == BOB_DEFAULT_SIZE == "medium"
@@ -274,6 +286,10 @@ def test_installed_sase_validates_the_bridge_fields() -> None:
     spec = task_type_spec(enforcement=False)
     good = bob_task_fields(request_digest="0123456789ab", generation=1)
     assert task_type_field_problems(spec, good) == []
+    question = bob_task_fields(
+        request_digest="0123456789ab", generation=1, question=True
+    )
+    assert task_type_field_problems(spec, question) == []
     good_research = bob_task_fields(
         request_digest="0123456789ab",
         generation=1,

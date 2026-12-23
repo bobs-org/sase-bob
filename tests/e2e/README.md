@@ -31,6 +31,11 @@ SASE_PYTHON_PATH=<sase-source-checkout> \
 SASE_RUST_CORE_PATH=<sase-core-checkout> just e2e
 ```
 
+`test_questions.py` uses the fake SASE adapters and needs only `BOB_E2E_BIN`. It
+answers a question task, harvests it, replaces the answer on a redo, and checks that a
+question closed without an answer fails. It skips when that bob has no
+`bob questions`.
+
 Each real-SASE case launches a fresh `python -I` process with an explicit
 environment and a pytest-owned sandbox. It registers a local Git fixture with
 source `sase project add`, initializes and reads its bead store through the

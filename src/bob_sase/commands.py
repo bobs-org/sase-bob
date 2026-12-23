@@ -9,7 +9,8 @@ which always prints its counts-only JSON contract. A failure prints
 
 Exit codes: ``0`` done; ``1`` a problem on this host (bob or sase missing,
 a timeout, an unreadable answer, or a per-agent refresh error); ``2`` a
-refusal (no such agent, or bob refused the bind).
+refusal (no such agent, or bob refused the bind). ``answer`` exits with bob's
+own code when bob refuses.
 """
 
 from __future__ import annotations
@@ -26,6 +27,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, TextIO
 from unittest.mock import patch
 
+from bob_sase.answer import (
+    AnswerRefused,
+    AnswerReport,
+    ReturnNotRecorded,
+    answer_bead,
+)
 from bob_sase.bob_client import BobClient
 from bob_sase.bridge import (
     AgentNotFoundError,
@@ -66,6 +73,80 @@ if TYPE_CHECKING:
 COMMANDS_SCHEMA_VERSION: Final = 1
 TITLE_WIDTH: Final = 44
 _AREA_SENTINEL: Final = "SASE_PRIVATE_SENTINEL_SYNTHETIC"
+
+
+# --------------------------------------------------------------------------- #
+# answer
+# --------------------------------------------------------------------------- #
+
+#: What each ``bob questions answer`` action reads like.
+_ANSWER_LINES: Final[Mapping[str, str]] = {
+    "answered": "answered the Bob task",
+    "replaced": "replaced the answer on the Bob task",
+    "unchanged": "the Bob task already has this answer",
+}
+
+
+def run_answer(
+    bead_id: str,
+    text: str,
+    *,
+    notes: Sequence[str],
+    evidence: Sequence[str],
+    replace: str | None,
+    fmt: str,
+    config: BobSaseConfig,
+    out: TextIO,
+    err: TextIO,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Answer a question bead's task and record its return.
+
+    Neither output repeats the answer.
+    """
+    try:
+        report = answer_bead(
+            bead_id,
+            text,
+            bob=BobClient(config.bob_bin, env=env),
+            sase=SaseClient(env=env),
+            notes=notes,
+            evidence=evidence,
+            replace=replace,
+        )
+    except BobCommandError as exc:
+        # bob's refusals pass through with its own exit code.
+        refused = exc.returncode if exc.error_code is not None else None
+        return _fail("answer", exc, fmt, out, err, code=refused)
+    except BobSaseError as exc:
+        return _fail("answer", exc, fmt, out, err)
+    if fmt == "json":
+        _dump(_answer_json(report), out)
+    else:
+        out.write(
+            f"✓ {_ANSWER_LINES[report.result.action]}\n"
+            f"✓ recorded the return on {report.bead_id}; close it as usual\n"
+        )
+    return 0
+
+
+def _answer_json(report: AnswerReport) -> dict[str, Any]:
+    result = report.result
+    return {
+        "schema_version": COMMANDS_SCHEMA_VERSION,
+        "command": "answer",
+        "ok": True,
+        "bead": report.bead_id,
+        "changed": result.changed,
+        "action": result.action,
+        "question": {
+            "locator": result.locator,
+            "state": result.question.state,
+            "signer": result.question.signer,
+            "stamp": result.question.stamp,
+            "digest": result.question.digest,
+        },
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -1623,7 +1704,7 @@ def _print_dispatch_status(status: DispatchStatus, out: TextIO) -> None:
 
 def exit_code(exc: BobSaseError) -> int:
     """``2`` for refusals, ``1`` for problems on this host."""
-    if isinstance(exc, AgentNotFoundError):
+    if isinstance(exc, AgentNotFoundError | AnswerRefused):
         return 2
     # A refusal from bob carries its JSON error code; clap's usage errors
     # (an old bob without `bob agents`) also exit 2 but are a host problem.
@@ -1636,14 +1717,26 @@ def exit_code(exc: BobSaseError) -> int:
     return 1
 
 
-def _fail(command: str, exc: BobSaseError, fmt: str, out: TextIO, err: TextIO) -> int:
-    code = exit_code(exc)
+def _fail(
+    command: str,
+    exc: BobSaseError,
+    fmt: str,
+    out: TextIO,
+    err: TextIO,
+    *,
+    code: int | None = None,
+) -> int:
+    code = exit_code(exc) if code is None else code
     if fmt == "json":
         error: dict[str, Any] = {"message": exc.message, "hint": exc.hint}
         if isinstance(exc, BobCommandError):
             error["code"] = exc.error_code
         elif isinstance(exc, AgentNotFoundError):
             error["code"] = "agent_not_found"
+        elif isinstance(exc, AnswerRefused):
+            error["code"] = exc.code
+        elif isinstance(exc, ReturnNotRecorded):
+            error["code"] = "return_failed"
         _dump(
             {
                 "schema_version": COMMANDS_SCHEMA_VERSION,
@@ -1684,6 +1777,7 @@ __all__ = [
     "claim_exit_code",
     "display_width",
     "exit_code",
+    "run_answer",
     "run_bind",
     "run_claim",
     "run_dispatch_pause",

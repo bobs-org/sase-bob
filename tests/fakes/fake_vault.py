@@ -92,6 +92,9 @@ class Task:
     machine: str | None = None
     #: Raw ``todo_count``. ``None`` omits it, as a bob older than the field does.
     todo_count: Any = None
+    #: Raw ``question`` facts. ``None`` omits them, as a bob older than question
+    #: tasks does; ``answered()`` and ``UNANSWERED`` are the usual values.
+    question: Any = None
 
     @property
     def intent(self) -> str:
@@ -325,6 +328,8 @@ class FakeVault:
         wire["machine"] = self._ownership(task).to_json()
         if task.todo_count is not None:
             wire["todo_count"] = task.todo_count
+        if task.question is not None:
+            wire["question"] = task.question
         return wire
 
     def machines_record(self) -> MachinesRecord:
@@ -459,6 +464,19 @@ class FakeVault:
         """``bob agents show --agent <stem>``: one note's facts and evidence."""
         self.calls.append(("show", stem))
         row = self.agent_notes.get(stem)
+        claimed = self.claims.get(stem)
+        if row is None and claimed is not None:
+            return AgentNote.from_json(
+                {
+                    "stem": stem,
+                    "state": claimed.get("state", "claimed"),
+                    "origin": "dispatch",
+                    "bead": claimed["bead"],
+                    "request": claimed["request"],
+                    "task": claimed["task"],
+                },
+                "agent_note",
+            )
         if row is None:
             raise self._error("show", "agent_note_missing", f"no agent note {stem}")
         return AgentNote.from_json(
@@ -993,6 +1011,25 @@ class FakeVault:
 
 def tagged(title: str, **changes: Any) -> Task:
     return Task(title=title, **changes)
+
+
+#: The ``question`` facts of a question task nobody has answered.
+UNANSWERED: dict[str, Any] = {
+    "state": "unanswered",
+    "signer": None,
+    "stamp": None,
+    "digest": None,
+}
+
+
+def answered(signer: str | None = "athena.k3", state: str = "answered") -> Any:
+    """The ``question`` facts of an answered question (no signer means Bryan)."""
+    return {
+        "state": state,
+        "signer": signer,
+        "stamp": "2026-12-15 12:30",
+        "digest": "sha256:" + "ab" * 32,
+    }
 
 
 def absent_block() -> dict[str, Any]:

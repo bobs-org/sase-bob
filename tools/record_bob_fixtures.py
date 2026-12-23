@@ -24,7 +24,9 @@ block bytes into ``digest`` and ``intent_digest``, so those values are
 recorded, never copied from the v1 files. Record only that file with
 ``--only agents_requests_v2``: a current bob answers every ``requests`` call at
 ``schema_version: 2``. Tests wrap that recording with ``v3_envelope`` so
-sase-bob's client path reads schema 3. The v1 request files pin the pre-v2
+sase-bob's client path reads schema 3. The ``question_*`` files come from a third
+vault that has question tasks switched on, and need a bob with ``bob questions``.
+The v1 request files pin the pre-v2
 wire and stay byte-identical as explicit rejection coverage; this sase-bob
 reads only schema 3 for successes.
 
@@ -126,6 +128,44 @@ sase_project: bob-cli
 - [x] #task Already done #agent ^finished
 """  # noqa: E501
 
+#: The question vault: one claimed question task and an ordinary one beside it.
+QUESTION_NOTE = """---
+type: "[[project]]"
+parent: "[[dev]]"
+project_name_aliases: [bob-cli]
+sase_project: bob-cli
+---
+
+## Tasks
+
+- [ ] #task How do I pair the gateway? #agent [type:: QUESTION] ^pair
+  - It worked on the old phone
+- [ ] #task Water the plants #agent ^plants
+"""
+QUESTION_CONFIG = """agents:
+  writer: athena
+agent:
+  name_env: [SASE_AGENT_NAME]
+types:
+  QUESTION: {}
+questions:
+  type: QUESTION
+  album: question
+"""
+QUESTION_FIXTURES = frozenset(
+    {
+        "question_request",
+        "question_request_answered",
+        "question_agents_show",
+        "question_answer",
+        "question_answer_unchanged",
+        "question_answer_replaced",
+        "error_question_answer_exists",
+        "error_question_digest_mismatch",
+        "error_question_not_a_question",
+    }
+)
+
 #: Fixtures recorded from the ``schema_version: 2`` vault (see ``record_v2``).
 V2_FIXTURES = frozenset({"agents_requests_v2"})
 
@@ -156,7 +196,7 @@ class Recorder:
         self.only = only
         self.exits: dict[str, int] = {}
 
-    def setup(self, bob_note: str = BOB_NOTE) -> None:
+    def setup(self, bob_note: str = BOB_NOTE, config: str = BOB_CONFIG) -> None:
         (self.vault / "img").mkdir(parents=True)
         (self.vault / "mail" / "2026").mkdir(parents=True)
         (self.root / "home").mkdir()
@@ -164,7 +204,7 @@ class Recorder:
         (self.vault / "mail" / "2026" / "lease.md").write_text("# lease thread\n")
         (self.vault / "dev.md").write_text(DEV_NOTE)
         (self.vault / "bob.md").write_text(bob_note)
-        (self.root / "bob-config.yml").write_text(BOB_CONFIG)
+        (self.root / "bob-config.yml").write_text(config)
 
     def run(
         self,
@@ -174,6 +214,9 @@ class Recorder:
         *,
         keep: bool = True,
         host: str = "athena",
+        noun: str = "agents",
+        operands: Sequence[str] = (),
+        agent: str | None = None,
     ) -> dict[str, object]:
         env = {
             "PATH": "/usr/bin:/bin",
@@ -188,8 +231,10 @@ class Recorder:
             "BOB_VAULT_SYNC_STATE_FILE": str(self.root / "sync.json"),
             "XDG_STATE_HOME": str(self.root / "state"),
         }
+        if agent is not None:
+            env["SASE_AGENT_NAME"] = agent
         proc = subprocess.run(
-            [self.bob, "agents", *args, "-f", "json"],
+            [self.bob, noun, *args, "-f", "json", *operands],
             capture_output=True,
             text=True,
             env=env,
@@ -198,7 +243,7 @@ class Recorder:
         try:
             payload: dict[str, object] = json.loads(proc.stdout)
         except json.JSONDecodeError:
-            sys.exit(f"bob agents {' '.join(args)}: no JSON\n{proc.stderr}")
+            sys.exit(f"bob {noun} {' '.join(args)}: no JSON\n{proc.stderr}")
         if name is not None and (self.only is None or name in self.only):
             self.exits[name] = proc.returncode
             if keep:
@@ -216,6 +261,46 @@ class Recorder:
         states = [item["sase_block"]["state"] for item in items]
         if states != ["present", "absent", "invalid", "absent"]:
             sys.exit(f"agents_requests_v2: unexpected sase_block states {states}")
+
+    def record_questions(self) -> None:
+        """A question task's request, claim, and answers, and three refusals."""
+        t0 = "2026-12-22 18:00"
+        read = ["requests", "-t", "bob:pair"]
+        before = self.run("question_request", t0, read)
+        claim = ["bind", "-t", "bob:pair", "-a", CLAIM_BEAD, "-r", CLAIM_REQUEST]
+        claim += ["-s", "claimed", "-o", "dispatch", "-q", CLAIM_REQUEST]
+        claim += ["-B", CLAIM_BEAD, "-p", "bob-cli", "-m", "direct"]
+        claim += ["-e", str(before["request"]["digest"])]  # type: ignore[index]
+        self.run(None, t0, claim)
+        shown = self.run("question_agents_show", t0, ["show", "-a", CLAIM_BEAD])
+        task = str(shown["agent_note"]["task"])  # type: ignore[index]
+
+        def answer(
+            name: str, now: str, text: str, *extra: str, locator: str = task
+        ) -> dict[str, object]:
+            return self.run(
+                name,
+                now,
+                ["answer", locator, *extra],
+                noun="questions",
+                operands=("--", text),
+                agent="k3",
+            )
+
+        first = ("Run the pair command on athena.", "--note=Pairing is per device.")
+        written = answer("question_answer", "2026-12-22 19:30", *first)
+        self.run("question_request_answered", "2026-12-22 19:31", read)
+        answer("question_answer_unchanged", "2026-12-22 19:32", *first)
+        other = "Pair from the phone."
+        answer("error_question_answer_exists", "2026-12-22 19:33", other)
+        stale = "--replace=000000000000"
+        answer("error_question_digest_mismatch", "2026-12-22 19:34", other, stale)
+        digest = written["question"]["answer"]["digest"]  # type: ignore[index]
+        current = f"--replace={digest}"
+        answer("question_answer_replaced", "2026-12-22 19:35", other, current)
+        answer(
+            "error_question_not_a_question", t0, "Weekly.", locator="[[bob#^plants]]"
+        )
 
     def record(self) -> None:
         t0 = "2026-12-14 18:33"
@@ -399,7 +484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     only = frozenset(args.only) if args.only else None
     args.out.mkdir(parents=True, exist_ok=True)
     exits: dict[str, int] = {}
-    if only is None or only - V2_FIXTURES:
+    if only is None or only - V2_FIXTURES - QUESTION_FIXTURES:
         with tempfile.TemporaryDirectory(prefix="sase-bob-fixture-vault-") as tmp:
             recorder = Recorder(bob, Path(tmp), args.out, only=only)
             recorder.setup()
@@ -410,6 +495,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             recorder = Recorder(bob, Path(tmp), args.out, only=only)
             recorder.setup(BOB_V2_NOTE)
             recorder.record_v2()
+            exits.update(recorder.exits)
+    if only is None or only & QUESTION_FIXTURES:
+        with tempfile.TemporaryDirectory(prefix="sase-bob-fixture-vault-q-") as tmp:
+            recorder = Recorder(bob, Path(tmp), args.out, only=only)
+            recorder.setup(QUESTION_NOTE, QUESTION_CONFIG)
+            recorder.record_questions()
             exits.update(recorder.exits)
     if only is not None and only - set(exits):
         sys.exit(f"unknown fixture names: {sorted(only - set(exits))}")

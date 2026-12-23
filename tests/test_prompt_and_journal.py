@@ -12,8 +12,9 @@ from typing import Any
 import pytest
 
 from bob_sase import journal
-from bob_sase.models import AgentRequest
+from bob_sase.models import AgentRequest, QuestionFacts
 from bob_sase.prompt import (
+    answer_instructions,
     quote,
     render_prompt_part,
     return_instructions,
@@ -168,6 +169,39 @@ def test_a_bound_prompt_counts_the_todos_before_its_return_contract(
     counted = render(replace(_request(), todo_count=count))
     # The count adds one paragraph and moves no other byte.
     assert counted == before + (f"{rule}\n\n" if rule else "") + found + after
+
+
+def test_a_claimed_question_resolves_its_todos_in_the_answer() -> None:
+    def render(request: AgentRequest, *, claimed: bool) -> str:
+        return render_prompt_part(
+            locator="bob:pair",
+            request=request,
+            vault=Path("/vault"),
+            bound_as=None if claimed else "bob-cli-k3",
+            ask_return=not claimed,
+            delivery_instructions="Attached bead: bob-cli-1." if claimed else None,
+        )
+
+    ordinary = replace(_request(), todo_count=2)
+    question = replace(ordinary, question=QuestionFacts("unanswered"))
+    in_answer = TWO_TODOS.replace("in your return", "in a detail (`-n`) of your answer")
+    assert in_answer in render(question, claimed=True)
+    assert TWO_TODOS in render(ordinary, claimed=True)
+    # A plain bind has no bead to answer from, so its return block stays as it was.
+    assert render(question, claimed=False) == render(ordinary, claimed=False)
+
+
+@pytest.mark.parametrize("bead", [None, "bob-cli-1"])
+def test_answer_instructions_give_the_exact_commands(bead: str | None) -> None:
+    lines = answer_instructions("You run it.", enforced=True, bead=bead)
+    target = bead or "<this-bead-id>"
+    commands = [line for line in lines if line.startswith("sase ")]
+    assert [line.split(" '")[0].split(" -s")[0] for line in commands] == [
+        f"sase bob answer {target}",
+        f"sase bead return {target} -o partial",
+    ]
+    assert lines.count("You run it.") == 1
+    assert "bob-return" not in "\n".join(lines)
 
 
 def test_an_unbound_prompt_never_mentions_the_todo_count() -> None:

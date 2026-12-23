@@ -348,7 +348,10 @@ def test_a_redo_draft_repairs_an_interrupted_canonical_lineage_link(
 
 
 @pytest.mark.contract
-@pytest.mark.parametrize("stored", ["before the upgrade", "before a vault edit"])
+@pytest.mark.parametrize(
+    "stored",
+    ["before the upgrade", "before a vault edit", "before it became a question"],
+)
 def test_a_redo_is_repaired_whatever_its_stored_prose_says(
     store: Path, stored: str
 ) -> None:
@@ -370,6 +373,8 @@ def test_a_redo_is_repaired_whatever_its_stored_prose_says(
     assert orphan is not None
 
     new = {**facts, "bob_task": "New text", "requested_changes": "again"}
+    if stored == "before it became a question":
+        new["question"] = "true"
     redo = _draft("Redo", external_ref=ref, fields=new, derives_from=prior.id)
     wrong = {**new, "generation": "3"}
     refused = draft_in_store(

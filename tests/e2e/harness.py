@@ -39,6 +39,7 @@ from e2e.privacy import (
 from fakes.fake_agents import FakeAgents, FakeNotifier
 from fakes.fake_beads import FakeBeads
 from fakes.fake_gates import FakeGates, FakeLauncher
+from fakes.fake_host_completion import FakeHostCompletion
 from fakes.sase_data import project_row, write_done
 
 S = LedgerState
@@ -195,6 +196,10 @@ class Suite:
             "settle_seconds": SETTLE,
         }
         self.allow_public: bool = True
+        #: Enforced generations need seeded host verdicts; ``None`` keeps it off.
+        self.host_completion: FakeHostCompletion | None = None
+        #: Extra Bob config, such as a ``questions:`` block.
+        self.bob_config: str = ""
         self.private_sources: list[str] = []
         self.env: dict[str, str] = {}
         self._faults: dict[str, str] = {}
@@ -240,7 +245,7 @@ class Suite:
                 f"    - name: {name}\n      label: {name.title()}\n"
                 f"      color: {color}\n      key: {key}\n"
             )
-        (self.root / "bob-config.yml").write_text(text)
+        (self.root / "bob-config.yml").write_text(text + self.bob_config)
 
     def _apply_env(self) -> None:
         env = {
@@ -417,6 +422,7 @@ class Suite:
                 "allow_public": self.allow_public,
                 "private_sources": list(self.private_sources),
                 "dispatch": dict(self.dispatch),
+                "enforcement": {"enabled": self.host_completion is not None},
             },
             source="e2e",
         )
@@ -436,6 +442,7 @@ class Suite:
             launcher=self.launcher,
             agents=self.agents,
             notifier=self.notifier,
+            host_completion=self.host_completion,
             image_uploader=self.image_uploader,
         )
         self.ticks.append(result)

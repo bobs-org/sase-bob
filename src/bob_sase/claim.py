@@ -48,6 +48,7 @@ from bob_sase.draft import (
     _no_plan_delivery_instructions,
     _plan_delivery_instructions,
     _research_delivery_instructions,
+    answer_runner,
     bead_draft,
     prepare_task_mirror,
 )
@@ -78,7 +79,7 @@ from bob_sase.models import (
     normalize_locator,
     owner_of,
 )
-from bob_sase.prompt import return_instructions
+from bob_sase.prompt import answer_instructions, return_instructions
 from bob_sase.sase_api import (
     Agents,
     BeadDraft,
@@ -1187,6 +1188,7 @@ def _attach_with_lock(
         if req.state is S.LAUNCHED:
             return _replay_launched(
                 req=req,
+                claim_line=line,
                 target=target,
                 caller=caller,
                 config=config,
@@ -1265,6 +1267,7 @@ def _attach_with_lock(
             if req.state is S.LAUNCHED:
                 return _replay_launched(
                     req=req,
+                    claim_line=anchored.claim_line,
                     target=target,
                     caller=caller,
                     config=config,
@@ -1837,6 +1840,7 @@ def _drive_attach_pipeline(
             planner_owns=caller.planner_owns,
             is_owner=target.caller_owns_bead,
             is_linker=caller.facts.agent == caller.linker_agent,
+            question=claim_line.question is not None,
         ),
         locator=req.anchor,
     )
@@ -1876,6 +1880,7 @@ def _bind_turn_or_conflict(
 def _replay_launched(
     *,
     req: Request,
+    claim_line: AgentRequest,
     target: _ResolvedTarget,
     caller: _CallerContext,
     config: BobSaseConfig,
@@ -1914,6 +1919,7 @@ def _replay_launched(
             planner_owns=caller.planner_owns,
             is_owner=target.caller_owns_bead,
             is_linker=caller.facts.agent == caller.linker_agent,
+            question=claim_line.question is not None,
         ),
         locator=req.anchor,
     )
@@ -2022,10 +2028,19 @@ def _delivery_instructions(
     planner_owns: bool,
     is_owner: bool,
     is_linker: bool,
+    question: bool,
 ) -> str | None:
     if not is_owner:
         return None
     planning_swarm = mode == "research" and planner_owns
+    # A question's bead finishes with its answer, which records the return too.
+    finish = "run `sase bob answer" if question else "record `sase bead return"
+
+    def contract(who: str) -> list[str]:
+        if question:
+            return answer_instructions(who, enforced=enforced, bead=bead_id)
+        return return_instructions(enforced=enforced, bead=bead_id)
+
     if mode == "plan" or planning_swarm:
         lines = [
             f"Attached bead: {bead_id} (mode: {mode}).",
@@ -2033,17 +2048,22 @@ def _delivery_instructions(
                 'Keep this bead open (`bead_action: "keep"` in /sase_final) '
                 "while proposing your plan."
             ),
-            *_plan_delivery_instructions(),
-            *(_no_plan_delivery_instructions() if planning_swarm else ()),
-            *return_instructions(enforced=enforced, bead=bead_id),
+            *_plan_delivery_instructions(question=question),
+            *(
+                _no_plan_delivery_instructions(question=question)
+                if planning_swarm
+                else ()
+            ),
+            *contract(answer_runner(mode, research_planner=planning_swarm)),
         ]
         return "\n".join(lines)
     if mode == "research":
         lines = [f"Attached bead: {bead_id} (mode: research)."]
+        who = "You run it, after registering the report."
         if research_linker and not is_linker:
             lines.append(
                 "Write and register `<YYYYMM>/<name>/<name>__final.md` for .linker, "
-                f"record `sase bead return {bead_id}`, and keep {bead_id} open "
+                f"{finish} {bead_id}`, and keep {bead_id} open "
                 '(`bead_action: "keep"`).'
             )
         elif research_linker and is_linker:
@@ -2051,17 +2071,21 @@ def _delivery_instructions(
                 "Publish canonical `<YYYYMM>/<name>/<name>.md`, register it with "
                 '`sase artifact create -p "<absolute-report-path>" '
                 '-l "research:<YYYYMM>/<name>/<name>.md"`, '
-                f"record `sase bead return {bead_id}` citing both "
+                f"{finish} {bead_id}` citing both "
                 "`file:explicit:<id>` and `research:<YYYYMM>/<name>/<name>.md`, "
                 f"and close {bead_id}."
             )
         else:
-            lines.extend(_research_delivery_instructions(research_linker=False))
-        lines.extend(return_instructions(enforced=enforced, bead=bead_id))
+            lines.extend(
+                _research_delivery_instructions(
+                    research_linker=False, question=question
+                )
+            )
+        lines.extend(contract(who))
         return "\n".join(lines)
     lines = [
         f"Attached bead: {bead_id} (mode: direct).",
-        *return_instructions(enforced=enforced, bead=bead_id),
+        *contract(answer_runner(mode)),
         "",
         "If you made repo edits, finish via `/sase_final` with "
         '`bead_action: "close"`. '
@@ -2069,8 +2093,9 @@ def _delivery_instructions(
         f'`sase bead close {bead_id} --note "<summary>"`. '
         f"If escalating to `/sase_plan`, keep {bead_id} open "
         '(`bead_action: "keep"`) while proposing. Make the plan\'s '
-        f"final step record `sase bead return {bead_id} -o … -s … "
-        f"-v … -e …` and close {bead_id} through the coder's "
+        "final step "
+        f"{finish} {bead_id} {'…' if question else '-o … -s … -v … -e …'}` "
+        f"and close {bead_id} through the coder's "
         "`/sase_final` with "
         '`bead_action: "close"` (the approved coder inherits the bead).',
     ]

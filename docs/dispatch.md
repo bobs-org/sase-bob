@@ -461,10 +461,11 @@ contract says so:
 > This task still has 2 TODOs. Treat each as an open question, and say how you resolved
 > it in your return.
 
-A redo counts them again. The line holds only the number: the TODOs themselves stay
-where Bryan wrote them, in the quoted task or recipe. The count never changes whether a
-task is dispatched, its launch gate, its digests, or its ledger row. At zero, or when
-bob sends no count, there is no line. A bound `#bob` launch gets the
+In a [question's bead](#question-beads) it says "in a detail (`-n`) of your answer"
+instead of "in your return". A redo counts them again. The line holds only the number:
+the TODOs themselves stay where Bryan wrote them, in the quoted task or recipe. The count
+never changes whether a task is dispatched, its launch gate, its digests, or its ledger
+row. At zero, or when bob sends no count, there is no line. A bound `#bob` launch gets the
 [same line](macro.md#the-prompt-part).
 
 The two fields are **sections**: sase shows them as **Bob Task** and **Feedback** above
@@ -480,7 +481,7 @@ validator accepts `section` and `quoted_data`. When it does not, the two fields 
 declared or written, and the description quotes the task (and a redo's feedback, under
 "Requested changes") as it did before the fields existed. Beads drafted that way stay
 as they are. A retry still adopts or repairs its own bead after an update or a vault
-edit, because the two prose fields never take part in that comparison.
+edit, because the two prose fields and `question` never take part in that comparison.
 
 What those parts contain:
 
@@ -516,7 +517,39 @@ What those parts contain:
   `bob-return` block (`outcome`, `summary` ≤ 160, `verify` ≤ 240, `evidence` or
   `no_evidence: <reason>`). With it on, the fence is dropped and the worker is told
   to run `sase bead return <bead> -o … -s … -v … -e …` (or `-n '<reason>'`) before
-  closing.
+  closing. A question's bead asks for its [answer](#question-beads) instead.
+
+#### Question beads
+
+A [question task](https://github.com/bobs-org/bob-cli/blob/main/docs/questions.md) is
+finished by an answer on the task, not by a return. When bob reports a
+[`question`](bob-contracts.md#request-records-requests) for the line, the drafted bead
+gets `question: "true"` in its fields. Its return contract becomes this command:
+
+```bash
+sase bob answer <bead> '<the answer>' -n '<detail>' -e <ref>
+```
+
+[`sase bob answer`](commands.md) writes the answer through bob and also records the
+bead's return. The description calls it the one exception to "never edit vault files",
+and says who runs it:
+
+| Mode | Who runs it |
+| ---- | ----------- |
+| `direct` | the worker, or the agent that finishes its plan if it proposes one |
+| `plan` | the agent that finishes the approved plan: the coder, or the child epic's land agent before it closes that epic |
+| `research` | the lead after it registers the report, or the linker after it publishes one. They pass the report's two refs with `-e` |
+| `research` with a planner | the planner when the report settles the question, else the agent that finishes its plan |
+
+An agent that finds no answer records a `partial` or `declined` return as usual. With
+`enforcement.enabled` off, the worker still ends with its `bob-return` block, because
+harvest reads that and not the bead.
+
+A redo reads the task again. The earlier answer stays on the task, so bob asks for its
+digest before it is replaced. The new bead holds neither the answer nor the digest.
+
+Beads that already exist are not changed. A task that is not a question, an older bob,
+and a vault with questions switched off all draft the same beads as before.
 
 **Attachment recovery and holds.** A preflight lookup happens before attachment export or upload.
 An exact existing generation is adopted only after its note, manifest, and stored bytes
@@ -780,6 +813,25 @@ fresh timestamp.
 | `failed` | any | Failed · run failed (or the host reason) |
 | bare `unknown` or no session match, with a confirmed stop and no child plan | matching sponsor closed `canceled` | Dropped · bead canceled |
 | unavailable named lookup or other gaps without a current marker | any | Preserve the note without renewing `observed_at` |
+
+**Questions.** The table's Review rows also depend on the answer when a
+[question's bead](#question-beads) finishes. Harvest asks bob for the task and reads
+whether it has one, never what it says:
+
+| Return | Answer on the task | Note |
+| ------ | ------------------ | ---- |
+| `done` or `partial` | yes, whoever wrote it | Review, even without evidence |
+| `done` | no | Failed · no answer |
+| `partial` | no | the table above |
+| `declined` | either | Declined · reason |
+
+- This covers every mode. A research question must also register its report, and a
+  missing report is still `report not registered`.
+- `Failed · no answer` moves to Review if the question is answered within 7 days, like
+  the other late corrections.
+- The task is found through its agent note when it has moved. If it is gone, or bob no
+  longer reports it as a question, the table above applies unchanged. If bob cannot be
+  read, harvest writes nothing and asks again on the next tick.
 
 **Canceled sponsors.** For a launched plan or enforced direct request, harvest checks
 that the closed `bob` bead matches both the bead ID and the request's external
@@ -1209,6 +1261,7 @@ exist only when the installed sase supports section fields (see [Draft](#draft))
 | `generation`        | integer                  | the request generation                             |
 | `sase_block`        | string                   | the exact vault block text (only when reserved with one) |
 | `sase_block_digest` | string, `^sha256:[0-9a-f]{64}$` | SHA-256 of the block text (paired with `sase_block`) |
+| `question`          | enum                     | `true` when the task is a [question](#question-beads), else absent |
 | `bob_task`          | string, section, quoted data | the complete sanitized task mirror              |
 | `requested_changes` | string, section, quoted data | the redo's feedback, on one line (redo only)    |
 

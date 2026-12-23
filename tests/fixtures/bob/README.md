@@ -52,6 +52,20 @@ whenever bob-cli changes a `bob agents` contract, then reconcile
 | `error_request_conflict.json` | a claim of that twin by another request     | 2    |
 | `agents_update_dispatch.json` | `update -a sase-q1 … -s needs_you -R launch -q … -O dispatch` | 0 |
 | `agents_update_dispatch_older.json` | the same note updated for another request (`stale_run`) | 0 |
+| `question_request.json`      | `requests -t bob:pair`, a question nobody answered | 0 |
+| `question_agents_show.json`  | `show -a sase-q1` once that question is claimed | 0 |
+| `question_answer.json`       | `bob questions answer '[[bob#^pair]]' …`     | 0    |
+| `question_request_answered.json` | `requests -t bob:pair` after that answer | 0    |
+| `question_answer_unchanged.json` | the same answer again                    | 0    |
+| `question_answer_replaced.json` | another answer with `--replace <digest>`  | 0    |
+| `error_question_answer_exists.json` | another answer without `--replace`    | 2    |
+| `error_question_digest_mismatch.json` | another answer with a stale digest  | 3    |
+| `error_question_not_a_question.json` | an answer to an ordinary task        | 2    |
+
+The `question_*` and `error_question_*` files were recorded from a debug build of
+bob-cli `01b2dac2`, the first with `bob questions`, against a third throwaway vault.
+Its Bob config has a `questions:` block, and the answers are signed by `athena.k3`.
+An older bob sends no `question` field, as every other file here shows.
 
 Successful `agents requests` answers this sase-bob reads are schema 3. The v1
 and v2 files above stay byte-identical as explicit rejection coverage (missing,

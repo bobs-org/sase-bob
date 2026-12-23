@@ -29,6 +29,7 @@ from bob_sase.errors import (
     BobContractError,
     BobImageUnavailableError,
     BobNotFoundError,
+    BobQuestionsUnavailableError,
     BobSaseError,
     BobSchemaVersionError,
 )
@@ -37,6 +38,7 @@ from bob_sase.models import (
     AgentNote,
     AgentRequest,
     AnchorResult,
+    AnswerResult,
     BindResult,
     MachinesRecord,
     RefuseResult,
@@ -56,6 +58,7 @@ BOB_AGENTS_RELEASE: Final = "0.10.0"
 DEFAULT_TIMEOUT_SECONDS: Final = 60.0
 
 _UNRECOGNIZED_AGENTS = re.compile(r"unrecognized subcommand '?agents'?")
+_UNRECOGNIZED_QUESTIONS = re.compile(r"unrecognized subcommand '?questions'?")
 _UNRECOGNIZED_IMAGE_INDEX = re.compile(
     r"unexpected argument '--image-index'|unrecognized arguments?:.*--image-index",
     re.IGNORECASE,
@@ -119,6 +122,14 @@ RELINK_CONTRACTS: Final[Mapping[str, Contract]] = {
     for contract in (Contract("agents relink", (1,), writes=True),)
 }
 
+#: The answer write for question tasks. Kept apart from :data:`CONTRACTS` too:
+#: only ``sase bob answer`` calls it, and only for a question task, which an
+#: older bob never reports.
+QUESTION_CONTRACTS: Final[Mapping[str, Contract]] = {
+    contract.verb: contract
+    for contract in (Contract("questions answer", (1,), writes=True),)
+}
+
 #: The ``--origin`` every dispatch write passes (bob checks its writer pin).
 DISPATCH_ORIGIN: Final = "dispatch"
 #: The agent-note state a dispatch claim writes (``bind --state``).
@@ -128,6 +139,7 @@ _ALL_CONTRACTS: Final[Mapping[str, Contract]] = {
     **CONTRACTS,
     **DISPATCH_CONTRACTS,
     **RELINK_CONTRACTS,
+    **QUESTION_CONTRACTS,
 }
 
 _HELP_COMMANDS_HEADER = re.compile(r"^(?:sub)?commands:\s*$", re.IGNORECASE)
@@ -194,7 +206,7 @@ def parse_release(text: str) -> tuple[int, int, int] | None:
 
 
 class BobClient:
-    """A typed wrapper around the ``bob`` CLI's ``agents`` verbs."""
+    """A typed wrapper around the ``bob`` CLI's ``agents`` and ``questions`` verbs."""
 
     def __init__(
         self,
@@ -546,6 +558,32 @@ class BobClient:
         data, version = self._run_json_stdin("agents relink", args, payload)
         return RelinkResult.from_json(data, version)
 
+    def answer_question(
+        self,
+        *,
+        task: str,
+        text: str,
+        notes: Sequence[str] = (),
+        replace: str | None = None,
+    ) -> AnswerResult:
+        """``bob questions answer``: write one question task's answer.
+
+        bob signs it with the calling agent's name, so ``self.env`` must be the
+        agent's own. The same text and notes again change nothing. A different
+        answer needs ``replace``, the digest of the one it replaces. Errors
+        carry bob's own message and never quote the answer.
+        """
+        args = [task, *(f"--note={note}" for note in notes)]
+        if replace is not None:
+            args.append(f"--replace={replace}")
+        try:
+            data, version = self._run_json(
+                "questions answer", args, operands=("--", text)
+            )
+        except BobCommandError as exc:
+            raise _answer_error(exc) from None
+        return AnswerResult.from_json(data, version)
+
     # ------------------------------------------------------------------ #
     # Dispatch writes (``--origin dispatch``; bob checks the owning machine)
     # ------------------------------------------------------------------ #
@@ -685,10 +723,10 @@ class BobClient:
             ) from exc
 
     def _run_json(
-        self, verb: str, extra: Sequence[str]
+        self, verb: str, extra: Sequence[str], *, operands: Sequence[str] = ()
     ) -> tuple[Mapping[str, Any], int]:
         contract = _ALL_CONTRACTS[verb]
-        args = (*contract.args, *extra, "-f", "json")
+        args = (*contract.args, *extra, "-f", "json", *operands)
         proc = self._run(args)
         if proc.returncode != 0:
             raise self._command_error(args, proc, _try_json(proc.stdout))
@@ -769,6 +807,31 @@ class BobClient:
             stderr=stderr,
             payload=_redact_attachment_payload(mapping) if mapping else None,
         )
+
+
+def _answer_error(exc: BobCommandError) -> BobCommandError:
+    """``exc`` in bob's own words, without the argv that holds the answer."""
+    if _UNRECOGNIZED_QUESTIONS.search(exc.stderr):
+        return BobQuestionsUnavailableError(
+            "this bob has no `bob questions` command",
+            argv=("questions", "answer"),
+            returncode=exc.returncode,
+            hint="update bob-cli on this machine, then run the same command again",
+        )
+    message = _error_message(exc.payload)
+    if message is None:
+        outcome = (
+            "timed out" if exc.returncode is None else f"failed (exit {exc.returncode})"
+        )
+        message = f"`bob questions answer` {outcome}"
+    return BobCommandError(
+        message,
+        argv=("questions", "answer"),
+        returncode=exc.returncode,
+        payload=exc.payload,
+        hint=exc.hint
+        or (None if exc.payload else "run it by hand to see what bob prints"),
+    )
 
 
 def _request_from_envelope(data: Mapping[str, Any], version: int) -> AgentRequest:
@@ -959,6 +1022,7 @@ __all__ = [
     "CONTRACTS",
     "DISPATCH_CONTRACTS",
     "DISPATCH_ORIGIN",
+    "QUESTION_CONTRACTS",
     "RELINK_CONTRACTS",
     "BobClient",
     "BobVersion",

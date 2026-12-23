@@ -1,0 +1,110 @@
+{
+  "machines": {
+    "configured": [],
+    "current_host": "athena",
+    "default": "athena"
+  },
+  "ok": true,
+  "request": {
+    "agent_links": [],
+    "block_id": "pair",
+    "blocked_reason": null,
+    "digest": "b2334f4441be",
+    "eligible": true,
+    "flags": {
+      "gmail": false,
+      "prj_line": false,
+      "recurring": false
+    },
+    "intent_digest": "302dc8cf77a0",
+    "lane": "ready",
+    "line": 10,
+    "locator": "bob.md#^pair",
+    "machine": {
+      "known": true,
+      "name": "athena",
+      "owned": true,
+      "owner": "athena",
+      "source": "default"
+    },
+    "mode": "agent",
+    "note_revision": "1a92db628ab8eb34",
+    "occurrence": 0,
+    "parent_chain": [
+      {
+        "kind": "project",
+        "path": "bob.md",
+        "project_name_aliases": [
+          "bob-cli"
+        ],
+        "sase_project": "bob-cli",
+        "stem": "bob"
+      },
+      {
+        "kind": "project",
+        "path": "dev.md",
+        "project_name_aliases": [],
+        "sase_project": null,
+        "stem": "dev"
+      }
+    ],
+    "question": {
+      "digest": null,
+      "signer": null,
+      "stamp": null,
+      "state": "unanswered"
+    },
+    "residence": "bob.md",
+    "sase_block": {
+      "diagnostics": [],
+      "line": null,
+      "revision": null,
+      "state": "absent",
+      "text": null
+    },
+    "snapshot": {
+      "attachments": [],
+      "images": [],
+      "metadata": {
+        "tags": [],
+        "type": "QUESTION"
+      },
+      "notes": [
+        {
+          "depth": 1,
+          "signer": null,
+          "stamp": null,
+          "text": "It worked on the old phone"
+        }
+      ],
+      "relations": [],
+      "reqs": [],
+      "rows": [
+        {
+          "depth": 1,
+          "id": "r1",
+          "parent": null,
+          "parts": [
+            {
+              "t": "text",
+              "text": "It worked on the old phone"
+            }
+          ],
+          "role": "note"
+        }
+      ],
+      "title": "How do I pair the gateway?",
+      "title_parts": [
+        {
+          "t": "text",
+          "text": "How do I pair the gateway?"
+        }
+      ]
+    },
+    "status_symbol": " ",
+    "todo_count": 0,
+    "todos": []
+  },
+  "schema_version": 3,
+  "warnings": []
+}

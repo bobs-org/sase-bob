@@ -50,7 +50,15 @@ from bob_sase.store import MemoryUploader
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_beads import FakeBeads, StoredBead
 from fakes.fake_bob import FakeBob, attachment_export_envelope, fixture_json
-from fakes.fake_vault import FakeVault, Task, calls_of, present_block, tagged
+from fakes.fake_vault import (
+    UNANSWERED,
+    FakeVault,
+    Task,
+    answered,
+    calls_of,
+    present_block,
+    tagged,
+)
 from fakes.sase_data import PROJECTS
 
 S = LedgerState
@@ -467,6 +475,101 @@ def test_a_dispatched_bead_tells_the_worker_about_its_todos(h: Harness) -> None:
     assert bead.description == bead_rules_description(todo_count=2)
     assert TWO_TODOS in bead.description
     assert h.request().state is S.DRAFTED
+
+
+ANSWER_COMMAND = "sase bob answer <this-bead-id> '<the answer, in one line>' "
+RUNNERS = {
+    ("direct", False, False): "You run it yourself.",
+    ("plan", False, False): "The agent that finishes the approved plan runs it",
+    ("research", False, False): "The lead (.final) runs it",
+    ("research", True, False): "The linker (.linker) runs it",
+    ("research", False, True): "The planner (.plan) runs it",
+}
+
+
+@pytest.mark.parametrize("sections", [True, False])
+@pytest.mark.parametrize(("mode", "linker", "planner"), RUNNERS)
+def test_a_question_bead_is_marked_and_says_how_to_answer(
+    h: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    sections: bool,
+    mode: str,
+    linker: bool,
+    planner: bool,
+) -> None:
+    from bob_sase import sase_api
+
+    monkeypatch.setattr(sase_api, "task_type_sections_available", lambda: sections)
+    task = tagged("How do I pair the gateway?", todo_count=1)
+    request = replace(h.reserve(task), mode=mode)
+
+    def drafts() -> list[BeadDraft]:
+        line = h.vault.request_for_task(request.anchor)
+        kw: dict[str, Any] = {"enforced": True, "research_linker": linker}
+        first = bead_draft(request, line, research_planner=planner, **kw)
+        if planner:
+            return [first]
+        return [first, bead_redo_draft(request, line, "bob-cli-1", "again", **kw)]
+
+    ordinary = drafts()  # A bob that does not send the field.
+    task.question = UNANSWERED
+    contract = "\n".join(return_instructions(enforced=True))
+    for old, new in zip(ordinary, drafts(), strict=True):
+        assert "question" not in old.fields
+        assert "sase bob answer" not in old.description
+        assert old.description.count(contract) == 1
+        assert new.fields == {**old.fields, "question": "true"}
+
+        text = new.description
+        assert text.count(ANSWER_COMMAND) == 1
+        assert contract not in text
+        assert RUNNERS[mode, linker, planner] in text
+        assert "one exception to never editing vault files" in text
+        assert "Keep the answer out of this bead" in text
+        # The only return it still teaches is the one for a missing answer.
+        assert text.count("sase bead return <this-bead-id>") == 1
+        assert "sase bead return <this-bead-id> -o partial" in text
+        assert "in a detail (`-n`) of your answer" in text
+        assert not leaks_links(text)
+
+
+@pytest.mark.parametrize(
+    ("mode", "linker", "expected"),
+    [
+        ("plan", False, "its land agent must run `sase bob answer <this-bob-bead-id>`"),
+        ("research", False, "with `-e` in `sase bob answer`"),
+        ("research", True, "runs `sase bob answer` with an `-e` for both"),
+    ],
+)
+def test_a_question_swaps_the_return_out_of_the_mode_reminders(
+    mode: str, linker: bool, expected: str
+) -> None:
+    kw: dict[str, Any] = {"enforced": True, "mode": mode, "research_linker": linker}
+    text = bead_rules_description(question=True, **kw)
+    assert expected in text
+    reminders, _, _ = text.partition("This task is a question")
+    assert "sase bead return" not in reminders
+    assert expected not in bead_rules_description(**kw)
+
+
+def test_a_question_without_enforcement_keeps_its_return_block() -> None:
+    text = bead_rules_description(question=True)
+    assert text.count(ANSWER_COMMAND) == 1
+    assert text.rstrip().endswith("\n".join(return_instructions()))
+    assert "sase bead return <this-bead-id>" not in text
+
+
+def test_a_dispatched_question_bead_answers_even_when_already_answered(
+    h: Harness,
+) -> None:
+    h.reserve(tagged("How do I pair it?", question=answered()))
+    Counter(h.draft())
+    (bead,) = h.beads.all()
+    assert bead.fields["question"] == "true"
+    assert bead.description == bead_rules_description(question=True)
+    assert "add `-r <digest>` if yours should replace it" in bead.description
+    # The digest and the signer stay in Bob.
+    assert "abab" not in bead.description and "athena.k3" not in bead.description
 
 
 def test_a_blank_redo_is_refused_without_quoting_the_task(h: Harness) -> None:

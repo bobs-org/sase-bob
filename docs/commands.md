@@ -1,10 +1,11 @@
-# `sase bob bind`, `claim`, `refresh`, `preview`, `area-check`, `scan`, `dispatch`, and `evidence`
+# `sase bob answer`, `bind`, `claim`, `refresh`, `preview`, `area-check`, `scan`, `dispatch`, and `evidence`
 
 Commands that work alongside the [`#bob` macro](macro.md) and the
 [`#agent` dispatch loop](dispatch.md):
 
 | Command                        | What it does                                                         | Writes (through bob)        |
 | ------------------------------ | -------------------------------------------------------------------- | --------------------------- |
+| `sase bob answer <bead> <text>` | Answers a question task, then records its bead's return             | the answer + the bead's return |
 | `sase bob bind <loc> <agent>`  | Binds an agent that already launched to a Bob task                   | the task line + agent note  |
 | `sase bob claim <loc>`         | Attaches the running root agent through the guarded dispatch engine  | task line + `bob` bead + note |
 | `sase bob refresh [<agent>…]`  | Records the end of agents that never reported back                   | agent notes only            |
@@ -13,7 +14,7 @@ Commands that work alongside the [`#bob` macro](macro.md) and the
 | `sase bob scan --dry-run`      | Classifies every `#agent`-tagged task: route, privacy, refusals      | nothing                     |
 | `sase bob dispatch`            | Status, pause, or resume the `#agent` dispatch loop                  | the ledger trip only        |
 
-Every vault write is a `bob agents …` call: sase-bob never opens a vault file. Each
+Every vault write is a `bob` call: sase-bob never opens a vault file. Each
 command prints text, or one JSON object with `-f json` (`schema_version: 1`, except
 `dispatch status`, which is 2). Preview
 errors are deliberately generic so a failing `bob` command cannot echo task text.
@@ -25,6 +26,7 @@ errors are deliberately generic so a failing `bob` command cannot echo task text
   a per-agent error during `refresh`.
 - `2`: a refusal. Either no such agent exists, or bob refused the bind (for example a
   closed task). `scan` without `--dry-run` also exits 2.
+- `answer` exits with bob's own code when bob refuses, so it can also exit 3.
 
 A failure prints `error:` and `hint:` lines on stderr. With `-f json`, it prints
 `{"schema_version": 1, "command", "ok": false, "error": {"code", "message", "hint"}}`
@@ -40,6 +42,9 @@ this host:
 | `sase agent list -j -a`      | `bind`, `refresh` | `name`, `status`, `status_bucket`, `project`, `model`, `started_at`, `artifacts_dir` |
 | `sase project list --json`   | `scan`, `preview`, `area-check` | `project_name`, `display_name`, `effective_project_name`, `aliases` |
 | `sase repo list --all --json`| `scan`, `preview`, `area-check` | `repos[]`: `project_key`, `name`, `kind`, `remote_url`, visibility |
+
+`sase bob answer` is the one command here that writes to SASE: it runs
+`sase bead return`.
 
 An agent's **run key** is its artifacts dir name, the same key the macro records. Its
 **phase** comes from `status_bucket`: `Starting`, `Running`, `Queued`, and `Waiting`
@@ -60,6 +65,54 @@ post-steps would have recorded it:
 The event also carries the host-attested end facts, for example
 `run ended 2026-12-14 18:40 EST · sase DONE · 3 commits`. The event text has no
 wall-clock stamp of its own, so replaying a bind or refresh adds nothing.
+
+## `sase bob answer <bead-id> TEXT [-n TEXT]… [-e REF]… [-r DIGEST] [-f json]`
+
+The worker of a [question task](https://github.com/bobs-org/bob-cli/blob/main/docs/questions.md)
+runs this in place of `sase bead return`. The bead's description gives the exact command
+and says [which agent runs it](dispatch.md#question-beads).
+
+```bash
+sase bob answer bob-cli-x7 'Run the pair command on athena.' \
+  -n 'Pairing is per device.' -e abc1234
+```
+
+1. **Find the task.** It reads the bead's agent note. bob keeps that note pointing at the
+   task even after the task moves to another note.
+2. **Write the answer.** `bob questions answer` writes `TEXT` and one detail for each
+   `-n`/`--note`, and signs them with this agent's name.
+3. **Record the return.** `sase bead return` gets `done`, the summary "Answered in Bob",
+   and where to look. Each `-e`/`--evidence` goes on the bead. Without one, the reason is
+   that the answer is on the Bob task.
+
+Then close the bead as usual.
+
+- **The answer never enters the bead**, because a bead page can be public. Neither the
+  command's output nor its errors repeat it.
+- **If the return fails, run the same command again.** The first try left the answer on
+  the task, bob reports it as unchanged, and only the return is recorded.
+- **Replacing an answer needs its digest.** bob refuses a second, different answer and
+  names the command that reads the first one. Pass its digest with `-r`/`--replace`. An
+  agent can never replace an answer that Bryan wrote.
+- **No answer?** Don't run it. Record a `partial` or `declined` return with
+  `sase bead return`.
+
+Put `--` before a `TEXT` that starts with a dash.
+
+bob's refusals pass through with their own code, message, and exit code
+([the list](https://github.com/bobs-org/bob-cli/blob/main/docs/questions.md#refusals)).
+After a refusal, no return is recorded. These codes are sase-bob's own:
+
+| Code | Exit | Cause |
+| --- | --- | --- |
+| `not_a_task_bead` | 2 | The name belongs to an agent note, but not to a Bob task's bead |
+| `no_task` | 2 | The agent note no longer names a task |
+| `return_failed` | 1 | The answer is on the task, but the return is not recorded |
+
+An older bob without `bob questions` exits 1 and says to update it.
+
+**JSON:** `bead`, `changed`, `action` (`answered`, `replaced`, or `unchanged`), and
+`question` (`locator`, `state`, `signer`, `stamp`, `digest`).
 
 ## `sase bob bind <locator> <agent-name> [--run KEY] [-f json]`
 

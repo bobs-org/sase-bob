@@ -88,7 +88,12 @@ from bob_sase.models import (
     moved_reason,
     owner_of,
 )
-from bob_sase.prompt import quote, return_instructions, todo_instructions
+from bob_sase.prompt import (
+    answer_instructions,
+    quote,
+    return_instructions,
+    todo_instructions,
+)
 from bob_sase.sase_api import (
     BeadDraft,
     BeadDraftLink,
@@ -635,12 +640,13 @@ def prepare_dispatch_mirror(
 
 
 def _research_delivery_instructions(
-    *, research_linker: bool = False, planner: bool = False
+    *, research_linker: bool = False, planner: bool = False, question: bool = False
 ) -> list[str]:
     """Bead-bound delivery reminders for ``#research_swarm`` recipes.
 
     With ``planner``, the swarm's planner owns the bead, so the plan-mode
     contract applies and registering a report no longer decides the result.
+    A ``question`` is delivered with ``sase bob answer``.
     Deliberately free of Markdown/wikilink/autolink syntax so ``leaks_links``
     stays clean.
     """
@@ -652,8 +658,8 @@ def _research_delivery_instructions(
             "- The lead (.final) registers its report. The linker (.linker), "
             "when it runs, publishes and registers the canonical report. Neither "
             "records a return on this bead or closes it.",
-            *_plan_delivery_instructions(),
-            *_no_plan_delivery_instructions(),
+            *_plan_delivery_instructions(question=question),
+            *_no_plan_delivery_instructions(question=question),
         ]
     lines = [
         "Research mode delivery (mandatory canonical artifact registration):",
@@ -667,9 +673,13 @@ def _research_delivery_instructions(
                 "- The linker (.linker) publishes canonical "
                 "`<YYYYMM>/<name>/<name>.md`, registers it with "
                 '`sase artifact create -p "<absolute-report-path>" '
-                '-l "research:<YYYYMM>/<name>/<name>.md"`, records '
-                "`sase bead return` citing both the returned "
-                "`file:explicit:<id>` and `research:<YYYYMM>/<name>/<name>.md`, "
+                '-l "research:<YYYYMM>/<name>/<name>.md"`, '
+                + (
+                    "runs `sase bob answer` with an `-e` for both the returned "
+                    if question
+                    else "records `sase bead return` citing both the returned "
+                )
+                + "`file:explicit:<id>` and `research:<YYYYMM>/<name>/<name>.md`, "
                 "and closes this bead.",
             ]
         )
@@ -682,9 +692,15 @@ def _research_delivery_instructions(
                 '  `sase artifact create -p "<absolute-report-path>" '
                 '-l "research:<YYYYMM>/<name>/<name>.md"`',
                 "- Cite both the printed `file:explicit:<id>` reference and "
-                "`research:<YYYYMM>/<name>/<name>.md` in `sase bead return` "
-                "(never `--no-evidence` when a report exists) before closing "
-                "this bead.",
+                "`research:<YYYYMM>/<name>/<name>.md` "
+                + (
+                    "with `-e` in `sase bob answer` (never leave them out when a "
+                    "report exists) "
+                    if question
+                    else "in `sase bead return` (never `--no-evidence` when a "
+                    "report exists) "
+                )
+                + "before closing this bead.",
             ]
         )
     lines.append(
@@ -694,12 +710,23 @@ def _research_delivery_instructions(
     return lines
 
 
-def _plan_delivery_instructions() -> list[str]:
+def _plan_delivery_instructions(*, question: bool = False) -> list[str]:
     """Plan-mode handoff reminders for the planner and any child epic lander."""
-    return [
+    lines = [
         "Plan mode delivery:",
         "- Draft and propose the implementation plan through `/sase_plan`; pause "
         "for the human PlanApproval or EpicApproval gate.",
+    ]
+    if question:
+        return [
+            *lines,
+            "- If the approved plan creates a child epic, its land agent must run "
+            "`sase bob answer <this-bob-bead-id>` before closing that child epic.",
+            "- Make that command the last step of any other plan, before this bead "
+            "closes. A child epic's close does not answer the question.",
+        ]
+    return [
+        *lines,
         "- If the approved plan creates a child epic, its land agent must record "
         "`sase bead return <this-bob-bead-id>` before closing that child epic.",
         "- Record this bead's own return before closing it. A child epic's close "
@@ -707,8 +734,16 @@ def _plan_delivery_instructions() -> list[str]:
     ]
 
 
-def _no_plan_delivery_instructions() -> list[str]:
+def _no_plan_delivery_instructions(*, question: bool = False) -> list[str]:
     """How a planning swarm's planner finishes without proposing a plan."""
+    if question:
+        return [
+            "- No plan: when the report settles the question, run "
+            "`sase bob answer` with an `-e` for the report's registered "
+            "`file:explicit:<id>` ref and its `research:` label, then close this "
+            "bead. Keep it open when handing off a question.",
+            "- Missing or ambiguous report: write no answer and leave this bead open.",
+        ]
     return [
         "- No plan: when the report recommends not building, record a done "
         "return that cites the report's registered `file:explicit:<id>` ref and "
@@ -719,6 +754,30 @@ def _no_plan_delivery_instructions() -> list[str]:
     ]
 
 
+def answer_runner(
+    mode: str, *, research_linker: bool = False, research_planner: bool = False
+) -> str:
+    """Who runs ``sase bob answer`` for a question bead dispatched in ``mode``."""
+    if mode == "plan":
+        return (
+            "The agent that finishes the approved plan runs it: the coder, or the "
+            "child epic's land agent."
+        )
+    if mode != "research":
+        return (
+            "You run it yourself. If you propose a plan instead, the agent that "
+            "finishes the approved plan runs it."
+        )
+    if research_planner:
+        return (
+            "The planner (.plan) runs it when the report settles the question. "
+            "Otherwise the agent that finishes its approved plan runs it."
+        )
+    if research_linker:
+        return "The linker (.linker) runs it, after publishing the report."
+    return "The lead (.final) runs it, after registering the report."
+
+
 def bead_description(
     snapshot: MirrorRender,
     *,
@@ -727,6 +786,7 @@ def bead_description(
     research_linker: bool = False,
     research_planner: bool = False,
     todo_count: int = 0,
+    question: bool = False,
 ) -> str:
     """The description of a bead whose sase has no section fields.
 
@@ -740,6 +800,7 @@ def bead_description(
         research_linker=research_linker,
         research_planner=research_planner,
         todo_count=todo_count,
+        question=question,
     )
     return "\n".join(lines).rstrip("\n") + "\n"
 
@@ -751,11 +812,12 @@ def bead_rules_description(
     research_linker: bool = False,
     research_planner: bool = False,
     todo_count: int = 0,
+    question: bool = False,
 ) -> str:
     """The description of a bead whose task is in its own section field.
 
     Worker rules only: it never holds task text or feedback. A first draft
-    and its redo read the same unless the task's TODO count changed.
+    and its redo read the same unless the task's TODO count or type changed.
     """
     lines = [VAULT_INSTRUCTIONS, "", SECTION_LEAD_IN, ""]
     lines += _worker_contract(
@@ -764,6 +826,7 @@ def bead_rules_description(
         research_linker=research_linker,
         research_planner=research_planner,
         todo_count=todo_count,
+        question=question,
     )
     return "\n".join(lines).rstrip("\n") + "\n"
 
@@ -775,20 +838,30 @@ def _worker_contract(
     research_linker: bool,
     research_planner: bool,
     todo_count: int,
+    question: bool,
 ) -> list[str]:
-    """The delivery reminders, TODO count, and return contract that end every one."""
+    """The delivery reminders, TODO count, and return contract that end every one.
+
+    A question's contract is ``sase bob answer``, which records the return too.
+    """
     lines: list[str] = []
     if mode == "research":
         lines += _research_delivery_instructions(
-            research_linker=research_linker, planner=research_planner
+            research_linker=research_linker,
+            planner=research_planner,
+            question=question,
         )
         lines.append("")
     elif mode == "plan":
-        lines += _plan_delivery_instructions()
+        lines += _plan_delivery_instructions(question=question)
         lines.append("")
-    lines += todo_instructions(todo_count)
-    lines += return_instructions(enforced=enforced)
-    return lines
+    lines += todo_instructions(todo_count, question=question)
+    if question:
+        who = answer_runner(
+            mode, research_linker=research_linker, research_planner=research_planner
+        )
+        return lines + answer_instructions(who, enforced=enforced)
+    return lines + return_instructions(enforced=enforced)
 
 
 def _draft_links(snapshot: MirrorRender) -> tuple[BeadDraftLink, ...]:
@@ -851,6 +924,7 @@ def bead_redo_description(
     research_linker: bool = False,
     research_planner: bool = False,
     todo_count: int = 0,
+    question: bool = False,
 ) -> str:
     """A redo's description on a sase without section fields.
 
@@ -865,6 +939,7 @@ def bead_redo_description(
         research_linker=research_linker,
         research_planner=research_planner,
         todo_count=todo_count,
+        question=question,
     ).rstrip("\n")
     lines = [
         base,
@@ -929,6 +1004,7 @@ def _bead_draft(
         else research_linker
     )
     use_planner = mode == "research" and (request.planner_owned or research_planner)
+    question = line.question is not None
     block_text: str | None = None
     if request.sase_block_digest is not None:
         if (
@@ -950,6 +1026,7 @@ def _bead_draft(
             research_linker=use_linker,
             research_planner=use_planner,
             todo_count=line.todo_count,
+            question=question,
         )
     elif feedback is None:
         description = bead_description(
@@ -959,6 +1036,7 @@ def _bead_draft(
             research_linker=use_linker,
             research_planner=use_planner,
             todo_count=line.todo_count,
+            question=question,
         )
     else:
         description = bead_redo_description(
@@ -969,6 +1047,7 @@ def _bead_draft(
             research_linker=use_linker,
             research_planner=use_planner,
             todo_count=line.todo_count,
+            question=question,
         )
     return BeadDraft(
         title=_cap(snapshot.text.split("\n", 1)[0], TITLE_CHARS),
@@ -983,6 +1062,7 @@ def _bead_draft(
             sase_block_digest=request.sase_block_digest,
             bob_task=bob_task,
             requested_changes=requested_changes,
+            question=question,
         ),
         size=request.effective_size,
         # A declared swarm picks a model for each role.
@@ -1555,6 +1635,7 @@ __all__ = [
     "ProjectedAttachment",
     "ProjectedImage",
     "TaskProjection",
+    "answer_runner",
     "bead_description",
     "bead_draft",
     "bead_redo_description",

@@ -41,8 +41,10 @@ from bob_sase.bridge import refresh
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import leaks_links
 from bob_sase.enforcement import (
+    REASON_NO_ANSWER,
     REASON_NO_RETURN,
     REASON_REPORT_NOT_REGISTERED,
+    REASON_RUN_FAILED,
     EnforcedMapping,
     EnforcementSupport,
     PlanSupport,
@@ -55,6 +57,7 @@ from bob_sase.enforcement import (
     is_explicit_artifact_ref,
     is_research_planner,
     map_enforced_note,
+    map_question_note,
     map_research_note,
     research_clan_from_lead,
     research_stage_clan,
@@ -103,6 +106,7 @@ from bob_sase.ledger import (
 from bob_sase.ledger.rows import iso
 from bob_sase.models import (
     AgentList,
+    AgentNote,
     AgentRequest,
     UpdateResult,
     moved_reason,
@@ -133,7 +137,7 @@ from bob_sase.sase_api import (
 )
 from bob_sase.sase_client import SaseClient
 from bob_sase.swarm_owner import research_owner_name
-from bob_sase.task_types import BOB_TASK_TYPE, PROSE_FIELDS
+from bob_sase.task_types import BOB_TASK_TYPE, PROSE_FIELDS, is_question_bead
 
 S = LedgerState
 
@@ -147,6 +151,10 @@ BEAD_CANCELED: Final = "bead canceled"
 REFUSAL_HOLD: Final = timedelta(days=1)
 #: Agent-note states that need a ``done.json`` (a write without one is a trip).
 REVIEW_NOTES: Final = frozenset({"review", "review_thin"})
+#: Failed reasons a later tick may still correct to a Review.
+CORRECTABLE_REASONS: Final = frozenset(
+    {REASON_NO_RETURN, REASON_RUN_FAILED, REASON_NO_ANSWER}
+)
 #: Meta key for the last tick's counts-only summary (no schema bump).
 LAST_TICK_KEY: Final = "last_tick"
 #: Meta key for the reason the last ``resume`` cleared a trip.
@@ -188,6 +196,8 @@ class HarvestBob(GateBob, Protocol):
     """The ``bob`` verbs harvest calls, including host-attested update flags."""
 
     def list_agents(self) -> AgentList: ...
+
+    def show_agent(self, stem: str) -> AgentNote: ...
 
     def request_for_task(self, locator: str) -> AgentRequest: ...
 
@@ -395,7 +405,7 @@ class Harvest:
     def _failed_card_correction_due(self, request: Request) -> bool:
         if (
             request.state is not S.FAILED
-            or request.reason not in {"ended without a return", "run failed"}
+            or request.reason not in CORRECTABLE_REASONS
             or request.note_state == "dropped"
         ):
             return False
@@ -414,7 +424,7 @@ class Harvest:
         if bead is None:
             return
         completion = self._host().lookup(_worker_agent_for(request))
-        mapped = map_enforced_note(completion, bead)
+        mapped = self._judge_answer(request, bead, map_enforced_note(completion, bead))
         if mapped.checking or mapped.state not in REVIEW_NOTES | {"declined"}:
             return
         assert mapped.state is not None
@@ -1156,7 +1166,9 @@ class Harvest:
                         progress="",
                     )
                     return
-                mapped = map_enforced_note(completion, bead)
+                mapped = self._judge_answer(
+                    request, bead, map_enforced_note(completion, bead)
+                )
                 if mapped.checking or mapped.state is None:
                     return
                 self._write_plan_note(
@@ -1321,7 +1333,7 @@ class Harvest:
                     progress=progress,
                 )
                 return
-            mapped = map_enforced_note(land, bead)
+            mapped = self._judge_answer(request, bead, map_enforced_note(land, bead))
             if mapped.checking or mapped.state is None:
                 return
             self._write_plan_note(
@@ -2051,7 +2063,7 @@ class Harvest:
             # A matched bare unknown is not a reason to refresh a stale note.
             return
 
-        mapped = map_enforced_note(completion, bead)
+        mapped = self._judge_answer(request, bead, map_enforced_note(completion, bead))
         if mapped.checking:
             return
         assert mapped.state is not None
@@ -2162,6 +2174,7 @@ class Harvest:
         )
         if mapped is None:
             return
+        mapped = self._judge_answer(request, bead, mapped)
         self._write_research_note(
             request,
             mapped,
@@ -2266,6 +2279,40 @@ class Harvest:
         self.counts["harvested"] += 1
         if mapped.state == "failed" and not was_failed:
             self._notify_failed_card(request, mapped.reason or REASON_NO_RETURN)
+
+    def _judge_answer(
+        self, request: Request, bead: BeadRecord | None, mapped: EnforcedMapping
+    ) -> EnforcedMapping:
+        """``mapped``, checked against the answer when a question bead finishes."""
+        if (
+            bead is None
+            or not is_question_bead(bead.fields)
+            or mapped.state not in REVIEW_NOTES
+        ):
+            return mapped
+        line = self._question_line(request)
+        question = None if line is None else line.question
+        return map_question_note(
+            mapped, bead, answered=None if question is None else question.has_answer
+        )
+
+    def _question_line(self, request: Request) -> AgentRequest | None:
+        """The bead's task, or ``None`` when it is gone.
+
+        A task that moved after its claim is no longer at the anchor, but bob
+        keeps the agent note pointing at it. Trouble that can pass, such as a
+        timeout, raises, so the next tick asks again.
+        """
+        try:
+            return self.bob.request_for_task(request.anchor)
+        except BobCommandError as exc:
+            _require_refusal(exc)
+        try:
+            task = self.bob.show_agent(request.bead_id or "").task
+            return None if task is None else self.bob.request_for_task(task)
+        except BobCommandError as exc:
+            _require_refusal(exc)
+        return None
 
     def _enforcement_ready(self) -> bool:
         if self.support is None:
@@ -3065,6 +3112,12 @@ def _return_write(recorded: BeadReturnFacts | None, *, write: bool) -> _ReturnWr
         verify=recorded.verify or None,
         evidence=recorded.evidence_payload(),
     )
+
+
+def _require_refusal(exc: BobCommandError) -> None:
+    """Re-raise ``exc`` unless bob read the vault and refused the locator."""
+    if exc.error_code is None or exc.returncode != 2:
+        raise exc
 
 
 def _has_correctable_failed_return(bead: BeadRecord | None) -> bool:

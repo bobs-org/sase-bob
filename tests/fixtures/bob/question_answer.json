@@ -1,0 +1,30 @@
+{
+  "action": "answered",
+  "changed": true,
+  "ok": true,
+  "question": {
+    "age_days": null,
+    "answer": {
+      "details": [
+        {
+          "depth": 1,
+          "text": "Pairing is per device."
+        }
+      ],
+      "digest": "sha256:b7eeaf9070dff3cce6d6f82daed82125a32f03e55401e01d9792efe12dbe3fa1",
+      "record": null,
+      "signer": "athena.k3",
+      "stamp": "2026-12-22 19:30",
+      "text": "Run the pair command on athena."
+    },
+    "block_id": "pair",
+    "created": null,
+    "lane": "in_progress",
+    "line": 10,
+    "locator": "bob.md#^pair",
+    "note": "bob.md",
+    "state": "answered",
+    "title": "How do I pair the gateway?"
+  },
+  "schema_version": 1
+}

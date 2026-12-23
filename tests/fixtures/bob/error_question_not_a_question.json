@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": "not_a_question",
+    "message": "the task at bob.md line 15 is not a question; only a task of type QUESTION can be answered"
+  },
+  "ok": false,
+  "schema_version": 1
+}

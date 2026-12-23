@@ -42,6 +42,10 @@ BOB_PLAN_SIZE: Final = "large"
 BOB_MODES: Final = ("direct", "plan", "research")
 #: Allowed values for the optional ``research_linker`` bead data field.
 RESEARCH_LINKER_VALUES: Final = ("false", "true")
+#: The data field that marks a bead whose task is a question.
+QUESTION_FIELD: Final = "question"
+#: Its allowed values. The bridge leaves the field out rather than write ``false``.
+QUESTION_VALUES: Final = ("false", "true")
 #: ``request_digest`` is ``digest12``: 12 hex of SHA-256 over the request ID.
 REQUEST_DIGEST_PATTERN: Final = "^[0-9a-f]{12}$"
 #: ``sase_block_digest`` is ``sha256:`` plus 64 hex over the exact block text.
@@ -169,6 +173,14 @@ def task_type_spec(
                 label="SASE block digest",
                 help="SHA-256 digest of the exact sase_block payload (sha256:<64-hex>)",
             ),
+            _field(
+                QUESTION_FIELD,
+                required=False,
+                type="enum",
+                values=list(QUESTION_VALUES),
+                label="Question",
+                help="Whether the task is a question, which `sase bob answer` answers",
+            ),
         ],
     }
     if sections is None:
@@ -217,6 +229,7 @@ def bob_task_fields(
     sase_block_digest: str | None = None,
     bob_task: str | None = None,
     requested_changes: str | None = None,
+    question: bool = False,
 ) -> dict[str, str]:
     """The ``task_type_fields`` the bridge stores on a drafted ``bob`` bead.
 
@@ -227,6 +240,9 @@ def bob_task_fields(
     ``bob_task`` and ``requested_changes`` are stored exactly as given, with
     no length cap; pass them only when the spec declares them. A blank value
     is refused. Errors never quote the block, the task, or the feedback.
+
+    ``question`` marks a question task's bead. An ordinary bead's fields are the
+    same as before the marker existed.
     """
     if mode not in BOB_MODES:
         raise ValueError(f"unknown bob dispatch mode {mode!r}")
@@ -251,8 +267,15 @@ def bob_task_fields(
     if sase_block is not None and sase_block_digest is not None:
         fields["sase_block"] = sase_block
         fields["sase_block_digest"] = sase_block_digest
+    if question:
+        fields[QUESTION_FIELD] = "true"
     fields.update({name: value for name, value in prose.items() if value is not None})
     return fields
+
+
+def is_question_bead(fields: Mapping[str, str]) -> bool:
+    """Whether a ``bob`` bead was drafted from a question task."""
+    return fields.get(QUESTION_FIELD) == "true"
 
 
 class BobTaskTypes:
@@ -274,6 +297,8 @@ __all__ = [
     "BOB_TASK_TYPE",
     "BOB_TASK_TYPES",
     "PROSE_FIELDS",
+    "QUESTION_FIELD",
+    "QUESTION_VALUES",
     "REQUESTED_CHANGES_FIELD",
     "REQUEST_DIGEST_PATTERN",
     "RESEARCH_LINKER_VALUES",
@@ -281,6 +306,7 @@ __all__ = [
     "BobTaskTypes",
     "bob_task_fields",
     "hookimpl",
+    "is_question_bead",
     "mode_size",
     "request_tag_mode",
     "task_type_spec",

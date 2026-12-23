@@ -64,6 +64,10 @@ class BobAgentsUnavailableError(BobCommandError):
     """The installed ``bob`` predates the ``bob agents`` noun."""
 
 
+class BobQuestionsUnavailableError(BobCommandError):
+    """The installed ``bob`` predates ``bob questions``."""
+
+
 class BobContractError(BobSaseError):
     """``bob`` answered, but its JSON does not match the contract sase-bob reads."""
 
@@ -96,6 +100,7 @@ __all__ = [
     "BobContractError",
     "BobImageUnavailableError",
     "BobNotFoundError",
+    "BobQuestionsUnavailableError",
     "BobSaseError",
     "BobSchemaVersionError",
 ]

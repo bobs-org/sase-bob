@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": "answer_exists",
+    "message": "athena.k3 already answered this question; read the answer with `bob questions list -t '[[bob#^pair]]'`, then pass its digest with --replace to replace it"
+  },
+  "ok": false,
+  "schema_version": 1
+}

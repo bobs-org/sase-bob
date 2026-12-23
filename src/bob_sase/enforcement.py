@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final, Literal
 
 from bob_sase.draft import clean_line
@@ -32,6 +32,7 @@ REASON_NO_RETURN: Final = "ended without a return"
 REASON_FINALIZER: Final = "finalizer failed"
 REASON_RUN_FAILED: Final = "run failed"
 REASON_REPORT_NOT_REGISTERED: Final = "report not registered"
+REASON_NO_ANSWER: Final = "no answer"
 
 _CANONICAL_RESEARCH_LABEL_RE: Final = re.compile(
     r"^research:(?P<ym>\d{6})/(?P<dir>[^/]+)/(?P<stem>[^/]+)\.md$"
@@ -316,6 +317,26 @@ def map_enforced_note(
     )
 
 
+def map_question_note(
+    mapped: EnforcedMapping, bead: BeadRecord | None, *, answered: bool | None
+) -> EnforcedMapping:
+    """Judge a finished question bead by the answer on its task.
+
+    A ``done`` return with no answer is ``Failed · no answer``. With one, the
+    answer is the evidence, so a thin Review becomes a full one. ``answered`` is
+    ``None`` when bob cannot say, which changes nothing. Neither do a mapping
+    that is not a Review and an agent that said it found no answer.
+    """
+    if answered is None or mapped.state not in ("review", "review_thin"):
+        return mapped
+    if answered:
+        return replace(mapped, state="review", reason=None)
+    recorded = None if bead is None else bead.return_record
+    if recorded is None or recorded.outcome != "done":
+        return mapped
+    return replace(mapped, state="failed", reason=REASON_NO_ANSWER)
+
+
 def map_research_note(
     clan: ResearchClanRecord | None,
     bead: BeadRecord | None,
@@ -523,6 +544,7 @@ def _has_research_swarm_macro() -> bool:
 
 __all__ = [
     "REASON_FINALIZER",
+    "REASON_NO_ANSWER",
     "REASON_NO_RETURN",
     "REASON_REPORT_NOT_REGISTERED",
     "REASON_RUN_FAILED",
@@ -545,6 +567,7 @@ __all__ = [
     "is_explicit_artifact_ref",
     "is_research_planner",
     "map_enforced_note",
+    "map_question_note",
     "map_research_note",
     "research_clan_from_lead",
     "research_clan_name",
