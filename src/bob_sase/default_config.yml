@@ -69,6 +69,12 @@ bob_sase:
     enabled: true
     # Total resolver seconds per harvest pass; notes past it stay plain.
     budget_seconds: 30
+  # The tasks a Bob task links to. On: each one that has a bead becomes a
+  # bead link, and its bead ID shows next to the link in the task text. A
+  # task that could not have gone to the bead's own project stays hidden.
+  linked_tasks:
+    # Kill switch: false reads no linked task and writes no bead link.
+    enabled: true
 
 # The `#agent` dispatch tick, an axe routine for each machine in bob's
 # agents.machines. Its job ships disabled: that machine's own sase config

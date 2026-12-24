@@ -35,7 +35,7 @@ from bob_sase.draft import (
     run_claim,
     run_draft,
 )
-from bob_sase.errors import BobImageUnavailableError
+from bob_sase.errors import BobCommandError, BobImageUnavailableError
 from bob_sase.intake import CHANGED, NotWriterError, run_intake
 from bob_sase.ledger import Ledger, LedgerState, Request, request_digest
 from bob_sase.mirror import MirrorRender
@@ -47,7 +47,12 @@ from bob_sase.models import (
 )
 from bob_sase.prompt import email_instructions, return_instructions
 from bob_sase.returns import FENCE_INFO
-from bob_sase.sase_api import BeadDraft, FakeSaseBlockAnalyzer, SaseBlockAnalysisFacts
+from bob_sase.sase_api import (
+    BeadDraft,
+    BeadDraftLink,
+    FakeSaseBlockAnalyzer,
+    SaseBlockAnalysisFacts,
+)
 from bob_sase.sase_client import SaseProject
 from bob_sase.store import MemoryUploader
 from bob_sase.visibility import StoreVisibility
@@ -59,6 +64,7 @@ from fakes.fake_vault import (
     Task,
     answered,
     calls_of,
+    link_mirror,
     present_block,
     tagged,
     told,
@@ -2320,6 +2326,67 @@ def test_a_note_that_goes_bad_before_the_draft_gets_no_bead(h: Harness) -> None:
     h.vault.instruct("bob.md", "dev", untellable())
     assert Counter(h.draft())["held"] == 1
     assert h.request().state is S.HELD and h.beads.all() == []
+
+
+def _linked_peer(h: Harness, *, audience: str, project: str = "bob-cli") -> Task:
+    """A task that another machine already claimed, so no ledger here knows it."""
+    peer = tagged("Synthetic peer title", mode=None, block_id="peer")
+    peer.links.append("agents/2026/bob-cli-7")
+    h.vault.add("peers.md", peer, project=project)
+    h.vault.claimed_elsewhere("bob-cli-7", audience)
+    return peer
+
+
+def _draft_linking(h: Harness, peer: Task) -> StoredBead:
+    """Draft a task that links ``peer`` on a managed line and in its title."""
+    task = tagged("Ship after", block_id="ship")
+    target = h.vault.target(peer, "the peer")
+    link_mirror(task, ("links", {**target, "label": "implemented by"}), text=[target])
+    h.reserve(task)
+    assert h.draft()["drafted"] == 1
+    (bead,) = h.beads.all()
+    return bead
+
+
+def test_a_draft_links_the_beads_of_its_linked_tasks(h: Harness) -> None:
+    bead = _draft_linking(h, _linked_peer(h, audience="private"))
+    assert bead.bob_links == (BeadDraftLink("bead:bob-cli-7", "implemented by"),)
+    assert "the peer (bead:bob-cli-7)" in bead.fields["bob_task"]
+
+
+def test_a_public_draft_names_no_private_linked_bead(h: Harness) -> None:
+    h.block["allow_public"] = True
+    h.directory.stores["bob-cli"] = PUBLIC
+    bead = _draft_linking(h, _linked_peer(h, audience="private"))
+    assert bead.bob_links == ()
+    assert "bob-cli-7" not in repr(bead)
+    assert "Synthetic peer title" not in repr(bead)
+
+
+@pytest.mark.parametrize("why", ["switched off", "failing list", "failing read"])
+def test_a_draft_goes_on_without_its_linked_tasks(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    def broken(*_args: Any) -> Any:
+        raise BobCommandError(["agents"], 1, "", "boom")
+
+    peer = _linked_peer(h, audience="private")
+    if why == "switched off":
+        h.block["linked_tasks"] = {"enabled": False}
+    elif why == "failing list":
+        monkeypatch.setattr(h.vault, "list_agents", broken)
+    else:
+        real = h.vault.request_for_task
+        monkeypatch.setattr(
+            h.vault,
+            "request_for_task",
+            lambda locator: broken() if "peer" in locator else real(locator),
+        )
+    bead = _draft_linking(h, peer)
+    assert bead.bob_links == ()
+    assert "the peer" in bead.fields["bob_task"]
+    assert "bead:bob-cli-7" not in repr(bead)
+    assert h.request().state is S.DRAFTED
 
 
 def test_a_private_chain_keeps_the_instructions_but_names_no_note(h: Harness) -> None:

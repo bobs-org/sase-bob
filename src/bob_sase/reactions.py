@@ -27,7 +27,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, Protocol
 
 from bob_sase.block_reservation import (
@@ -53,6 +53,7 @@ from bob_sase.intake import CHANGED, DIRECT_MODE
 from bob_sase.launch import read_agent_meta
 from bob_sase.launch_gate import journal_rows, lookup_owned_grant, read_admission_status
 from bob_sase.ledger import Ledger, LedgerState, Request
+from bob_sase.linked_tasks import LinkedTaskFinder
 from bob_sase.models import (
     AgentList,
     AgentNote,
@@ -155,6 +156,8 @@ class Reactor:
     #: ``sase`` block analyzer for live re-checks (``None``: the real one).
     analyzer: Any | None = None
     counts: Counter[str] = None  # type: ignore[assignment]
+    _agents: Sequence[AgentNote] | None = field(default=None, init=False, repr=False)
+    _finder: LinkedTaskFinder | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.counts is None:
@@ -174,6 +177,7 @@ class Reactor:
         except (BobCommandError, BobSaseError):
             self.counts["deferred"] += 1
             return dict(self.counts)
+        self._agents = notes.agents
         by_stem = {note.stem: note for note in notes.agents}
         for request in self.ledger.requests():
             try:
@@ -603,6 +607,19 @@ class Reactor:
                 return
             self.counts["redo_claimed"] += 1
 
+    def _linked_task_finder(self, directory: ReactionDirectory) -> LinkedTaskFinder:
+        """One finder for the whole pass, over the notes it already listed."""
+        if self._finder is None:
+            self._finder = LinkedTaskFinder(
+                bob=self.bob,
+                directory=directory,
+                config=self.config,
+                ledger=self.ledger,
+                agents=self._agents,
+                analyzer=self.analyzer,
+            )
+        return self._finder
+
     def _draft_redo(self, made: Request, prior: Request, feedback: str) -> bool:
         if prior.bead_id is None:
             return False
@@ -652,6 +669,7 @@ class Reactor:
                 line=line,
                 directory=directory,
                 config=self.config,
+                finder=self._linked_task_finder(directory),
                 image_uploader=self.image_uploader,
             )
             try:

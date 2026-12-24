@@ -17,6 +17,7 @@ from bob_sase.ledger import Ledger, LedgerState, Request
 from bob_sase.models import sase_block_digest
 from bob_sase.reactions import run_reactions
 from bob_sase.sase_api import (
+    BeadDraftLink,
     FakeAdmission,
     FakeSaseBlockAnalyzer,
     SaseApiError,
@@ -33,6 +34,7 @@ from fakes.fake_vault import (
     UNANSWERED,
     FakeVault,
     answered,
+    link_mirror,
     present_block,
     tagged,
     told,
@@ -865,6 +867,28 @@ def test_a_redo_reads_the_instructions_again(h: Harness) -> None:
     redo = h.beads.get(made.bead_id)
     assert redo.fields["agent_instructions"] == "From dev:\n- Added since."
     assert "Follow this bead's Instructions section too" in redo.description
+
+
+def test_a_redo_gathers_the_linked_tasks_again(h: Harness) -> None:
+    h.intake(advance=0)
+    prior = _prepare_redo(h)
+    assert h.beads.get(prior.bead_id).bob_links == ()
+    peer = tagged("Peer", mode=None, block_id="peer", links=["agents/2026/bob-cli-7"])
+    h.vault.add("peers.md", peer)
+    h.vault.claimed_elsewhere("bob-cli-7", "private")
+    _path, task = h.vault.resolve(prior.anchor)
+    target = h.vault.target(peer, "the peer")
+    link_mirror(task, ("linked-from", {**target, "label": "tested by"}), text=[target])
+
+    assert h.react()["redo_claimed"] == 1
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.bead_id is not None
+    redo = h.beads.get(made.bead_id)
+    assert redo.bob_links == (
+        BeadDraftLink("bead:bob-cli-7", "tested by", incoming=True),
+    )
+    assert "the peer (bead:bob-cli-7)" in redo.fields["bob_task"]
+    assert h.beads.get(prior.bead_id).bob_links == ()
 
 
 def test_a_redo_waits_for_unreadable_instructions(h: Harness) -> None:

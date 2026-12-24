@@ -152,6 +152,12 @@ def _count_or_zero(data: Json, key: str) -> int:
     return max(value, 0)
 
 
+def _text_or_none(data: Json, key: str) -> str | None:
+    """One line that only informs: anything but text reads as absent."""
+    value = data.get(key)
+    return (" ".join(value.split()) or None) if isinstance(value, str) else None
+
+
 def _req_positive_int(data: Json, key: str, context: str) -> int:
     value = data.get(key)
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -359,6 +365,12 @@ class RelationTarget:
 
     display: str
     target: LinkTarget
+    #: Bob's label for the link, and the label's one sentence. On ``linked-from`` it
+    #: is the other task's label, read from that task's side.
+    label: str | None = None
+    label_description: str | None = None
+    #: A generated ``💬 mentions`` entry, which never has a label.
+    mention: bool = False
 
     @classmethod
     def from_json(cls, value: object) -> RelationTarget:
@@ -366,6 +378,9 @@ class RelationTarget:
         return cls(
             display=_opt_str(data, "display", "relation target") or "",
             target=LinkTarget.from_json(data),
+            label=_text_or_none(data, "label"),
+            label_description=_text_or_none(data, "label_description"),
+            mention=data.get("mention") is True,
         )
 
     @property

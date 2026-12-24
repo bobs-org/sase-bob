@@ -176,7 +176,7 @@ Four additive schema-2 fields on `snapshot` supply the task body.
 | `rows[]` | Authored rows in document order. Each carries `id`, `parent`, `depth`, and a role. Requirements, notes, drawers, checklists, continuations and subtask stubs use inline parts. Code carries `info` and `text`. |
 | `attachments[]` | One entry per distinct target with `n`, `kind`, `ext`, `status`, `owners`, and optional `path` and `size_bytes`. |
 | `metadata` | Type, priority, created, scheduled, start and due dates, and authored tags. Only populated fields appear. |
-| `relations[]` | Managed Depends-On, Blocks, Links, and Linked-from lines. Each entry has `kind`, `origin` (`authored` or `generated`), and `targets[]` (display plus the same facts as an inline link target). Optional: older snapshots without the field stay mirror-capable. An unknown kind or origin holds the request. |
+| `relations[]` | Managed Depends-On, Blocks, Links, and Linked-from lines. Each entry has `kind`, `origin` (`authored` or `generated`), and `targets[]` (display plus the same facts as an inline link target, and optional `label`, `label_description` and `mention`, which [say how the tasks are linked](#linked-tasks)). Optional: older snapshots without the field stay mirror-capable. An unknown kind or origin holds the request. |
 
 `AgentRequest.mirror_capable` requires the four core fields and known row roles,
 requirement states, part types, link target kinds, attachment kinds and statuses.
@@ -195,8 +195,8 @@ minutes and nested notes. Each met, moot, dropped, carried or excluded
 requirement gets a marked line under **Retired requirements**. Task notes
 retain source order. The direct SASE block stays separate from these rows.
 
-Beads keep inline link display text. A task target with a bound bead becomes
-`display (bead:<id>)`. Vetted `https://` URLs (no userinfo, not an IP literal,
+Beads keep inline link display text. A linked task whose bead
+[this bead may show](#linked-tasks) becomes `display (bead:<id>)`. Vetted `https://` URLs (no userinfo, not an IP literal,
 not `localhost` / `*.local` / `*.ts.net`, no credential-like query keys) are
 kept as `display <url>`. Other URLs keep display plus `[link withheld]`. A
 target whose `chain_stems` meets `private_sources`, or whose `mail` is true,
@@ -210,17 +210,80 @@ line names that target:
 | --- | --- |
 | Private source or mail | No |
 | `missing` or `ambiguous` | No |
-| Task with a bound bead | Yes, as `display (bead:<id>)` |
+| Task whose bead [may be shown](#linked-tasks) | Yes, as `display (bead:<id>)` |
 | Whole note | Yes, unless its label is blank |
-| Unbound task, or a block or heading in a note | Only when its display text is not blank and differs from the note stem |
+| Any other task, or a block or heading in a note | Only when its display text is not blank and differs from the note stem |
 
 The first matching row decides. Bob labels a link that has no alias with the
-note stem, so an unaliased link to an unbound task is left out rather than
-shown as a bare note name; the task's title and locator never reach the bead. A
+note stem, so an unaliased link to a task with no bead to show is left out rather
+than shown as a bare note name; the task's title and locator never reach the bead. A
 kind with no listed targets loses its heading, and `Related:` is omitted when
-every kind is empty. The draft writes a SASE `related` link (`why`:
-`Bob <kind>`) to each bound bead that `project.show` can resolve in the
-destination store.
+every kind is empty.
+
+#### Linked tasks
+
+Each draft, redo, and claim reads the tasks that its task links to, on a managed line or
+inside its text, and records a SASE link to each one's bead. `sase bob mirror` reads them
+too, so its preview shows the same bead IDs. Links are followed one step.
+
+**How they are linked.** The task that holds the link is on the left. When several links
+join the same two tasks, the first row here that matches speaks for them:
+
+| Link | Reads as |
+| --- | --- |
+| Links or Linked-from line with a `label` | `A — <label> → B`, then `label_description` |
+| Depends-On or Blocks line | `A — depends on → B` |
+| Links or Linked-from line without a label | `A — links to → B` |
+| Inside the text, or a managed line with `mention: true` | `A — mentions → B` |
+
+An older bob sends none of the three label fields, so its managed links read as
+`links to`. A value of the wrong type reads as absent.
+
+**Whose bead.** `bob agents list` gives it, whichever machine claimed the task: the
+target's `agent_stems` name its agent notes, and `next` leads to the newest generation.
+The local ledger answers for a task drafted moments ago, which has no agent note yet. A
+linked task without a bead gets no link.
+
+**What a bead may show.** Only a task that could have been dispatched to the bead's own
+project:
+
+1. It passes the same exposure checks as the bead's own task, against the visibility the
+   bead was reserved for. A private bead can therefore show any task.
+2. On a public bead, it must itself route to one project whose bead store is public,
+   both by its notes and by its own `sase` block.
+3. On a public bead, a linked bead stays hidden unless its agent note says
+   `visibility: public`.
+
+A hidden task is never named: its link keeps only the text Bob displays for it. Links in
+[inherited instructions](#inherited-instructions) follow the same rules, and show a bead
+ID only when the task itself links to that task too.
+
+**The SASE link.** It has origin `derived`. Its reason names both beads, because SASE
+shows one reason on both, and is cut to 240 characters without cutting an ID:
+
+```text
+sase-24k — implemented by → sase-24m · The right task builds what the left one asks for.
+```
+
+| Label | Stored as |
+| --- | --- |
+| `A — implemented by → B` | B `implements` A |
+| `A — superseded by → B` | B `supersedes` A |
+| Anything else | `related` |
+
+- The bridge writes only to the bead's own store. When the other bead lives in another
+  one and would have to hold the link, this bead gets `related` with the same words.
+- It never changes an existing link. If either bead already links to the other with a
+  `manual`, `migrated`, or `derived` link, nothing is written. For a bead in another
+  store, only this bead's own links are checked.
+- An ID with this store's own prefix that the store does not have is skipped.
+
+**Never in the way.** A linked task never holds or fails its bead. A task that cannot be
+read, or whose label holds a raw link, is skipped. One bead reads at most 20 linked tasks,
+and one pass spends at most 30 seconds on them. `bob_sase.linked_tasks.enabled: false`
+reads none: no links are written, and links in the text keep only what Bob displays.
+
+#### Media and holds
 
 Remote media and embedded notes get labelled placeholders. The local prompt can
 show raw locators and read-only attachment paths, but a target whose `mail` is true

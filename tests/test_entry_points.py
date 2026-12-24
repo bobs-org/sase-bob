@@ -209,6 +209,7 @@ def test_installed_sase_merges_the_plugin_defaults(tmp_path: Path) -> None:
         "research": {"linker": False},
         "gateway": {"gate_id": False},
         "evidence_links": {"enabled": True, "budget_seconds": 30},
+        "linked_tasks": {"enabled": True},
         "issues": [],
     }
 

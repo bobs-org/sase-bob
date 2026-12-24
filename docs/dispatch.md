@@ -39,6 +39,8 @@ bob_sase:
     research: false # #research_swarm recipe; requires enforcement and research APIs
   gateway:
     gate_id: false # sparse Agent Note gate_id; harvest ignores it when off
+  linked_tasks:
+    enabled: true # link each bead to the beads of the tasks its task links to
 ```
 
 | Key                            | Type                | Meaning                                                                    |
@@ -56,6 +58,7 @@ bob_sase:
 | `modes.plan`                   | `true` / `false`    | allow `#plan` recipes; requires enforcement and delegated-parent-close support |
 | `modes.research`               | `true` / `false`    | allow `#research_swarm` recipes; requires enforcement and research APIs       |
 | `gateway.gate_id`              | `true` / `false`    | publish the pending SASE notification ID on `needs_you` notes               |
+| `linked_tasks.enabled`         | `true` / `false`    | the kill switch for [linked tasks](bob-contracts.md#linked-tasks): off writes no bead links and shows no linked bead IDs |
 
 A bad value never crashes anything: that one key keeps its default and
 `sase bob doctor` names the problem. An unknown key under `dispatch:` is reported with
@@ -501,8 +504,9 @@ What those parts contain:
   line names its target; a bare note name that points at some task inside the
   note is left out ([the rule](bob-contracts.md#task-mirrors)). The header is
   omitted if the residence or any ancestor is listed in `private_sources`. Inline
-  links keep their display text. A task with a bound bead becomes
-  `display (bead:<id>)`. Vetted `https://` URLs are kept as autolinks; every other
+  links keep their display text. A linked task whose bead
+  [this bead may show](bob-contracts.md#linked-tasks) becomes `display (bead:<id>)`, and
+  the bead gets a SASE link to it. Vetted `https://` URLs are kept as autolinks; every other
   scheme, private-source target, and mail link is a labelled placeholder
   (`[link withheld]` or `[private link]`). Media embeds are represented by names
   numbered separately by kind, such as `image-1.png` and `video-1.mp4`. The initial note links to each mirrored attachment. Attachment

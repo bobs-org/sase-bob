@@ -22,7 +22,12 @@ from bob_sase.ledger import (
 )
 from bob_sase.models import AnchorResult
 from bob_sase.prompt import email_instructions
-from bob_sase.sase_api import SaseApiError, TurnBeadConflictError, bind_turn_bead
+from bob_sase.sase_api import (
+    BeadDraftLink,
+    SaseApiError,
+    TurnBeadConflictError,
+    bind_turn_bead,
+)
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import Destination
 from bob_sase.visibility import StoreVisibility
@@ -32,6 +37,7 @@ from fakes.fake_vault import (
     UNANSWERED,
     FakeVault,
     invalid_block,
+    link_mirror,
     present_block,
     tagged,
     told,
@@ -219,6 +225,22 @@ def test_invalid_source_and_mode(h: ClaimHarness) -> None:
     res = h.claim("bob.md#^t1", mode="turbo")
     assert res.status == "refused" and res.reason == "invalid_mode"
     h.assert_zero_mutations()
+
+
+def test_an_agent_claim_links_the_beads_of_its_linked_tasks(h: ClaimHarness) -> None:
+    peer = tagged("Peer", mode=None, block_id="peer", links=["agents/2026/bob-cli-7"])
+    h.vault.add("peers.md", peer)
+    h.vault.claimed_elsewhere("bob-cli-7", "private")
+    task = tagged("Task", block_id="t1")
+    target = h.vault.target(peer, "the peer")
+    link_mirror(task, ("depends-on", target), text=[target])
+    h.vault.add("bob.md", task)
+
+    result = h.claim("bob.md#^t1")
+    assert result.bead_id is not None
+    bead = h.beads.get(result.bead_id)
+    assert bead.bob_links == (BeadDraftLink("bead:bob-cli-7", "depends on"),)
+    assert "the peer (bead:bob-cli-7)" in bead.fields["bob_task"]
 
 
 @pytest.mark.parametrize("marker", ["1", "true", "yes", "ON"])

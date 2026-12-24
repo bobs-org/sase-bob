@@ -27,6 +27,7 @@ from bob_sase.models import AgentRequest, RequestAttachment
 from bob_sase.scan import Destination
 from fakes.fake_bob import fixture_json
 from fakes.fake_vault import CUT_SHORT, told, untellable
+from fakes.linked_world import LinkWorld
 
 S = LedgerState
 _NEW_KEYS = ("title_parts", "rows", "attachments", "metadata", "relations")
@@ -367,6 +368,43 @@ def test_run_mirror_stale_bob_holds_media_capability(
 # --------------------------------------------------------------------------- #
 # Privacy sweep across the mirror surfaces
 # --------------------------------------------------------------------------- #
+
+
+@pytest.mark.usefixtures("use_config")
+@pytest.mark.parametrize("listing", ["one bead", "failing"])
+def test_run_mirror_names_a_linked_bead(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], listing: str
+) -> None:
+    """The preview needs no ledger row to name the bead another machine claimed."""
+    from bob_sase import commands
+    from bob_sase.bob_client import BobClient
+    from bob_sase.errors import BobCommandError
+    from bob_sase.models import AgentList
+    from bob_sase.visibility import StoreVisibility
+
+    world = LinkWorld(project="project")
+    peer = world.peer(bead="project-7")
+    world.link(text=[world.vault.target(peer, "the peer")])
+    _install_mirror_clients(monkeypatch, world.request())
+    monkeypatch.setattr(
+        BobClient, "request_for_task", lambda self, at: world.vault.request_for_task(at)
+    )
+
+    def agents(_client: Any) -> AgentList:
+        if listing == "failing":
+            raise BobCommandError(["agents", "list"], 1, "", "boom")
+        return world.vault.list_agents()
+
+    monkeypatch.setattr(BobClient, "list_agents", agents)
+    private = StoreVisibility("o/r", "private", "gh")
+    for read in ("for_project_mode", "for_stores"):
+        monkeypatch.setattr(
+            commands.VisibilityResolver, read, lambda *_a, **_k: private
+        )
+    assert main(["mirror", "work.md#^ship"], prog="sase bob") == 0
+    out = capsys.readouterr().out
+    assert "the peer" in out
+    assert ("the peer (bead:project-7)" in out) is (listing == "one bead")
 
 
 def test_mirror_surfaces_carry_no_vault_syntax_paths_or_private_names() -> None:

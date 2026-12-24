@@ -72,6 +72,7 @@ from bob_sase.intake import (
 )
 from bob_sase.ledger import Ledger, LedgerState, Request
 from bob_sase.ledger.states import HOLDABLE
+from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
 from bob_sase.mirror import (
     HOLD_MESSAGES,
     MirrorPolicy,
@@ -82,6 +83,7 @@ from bob_sase.mirror import (
     render_task_mirror,
 )
 from bob_sase.models import (
+    AgentList,
     AgentRequest,
     BindResult,
     InlinePart,
@@ -189,6 +191,8 @@ class DispatchBob(IntakeBob, Protocol):
         self, locator: str, *, expect: str, index: int
     ) -> RequestAttachment: ...
 
+    def list_agents(self) -> AgentList: ...
+
     def claim(
         self,
         *,
@@ -250,6 +254,8 @@ class TaskProjection:
     initial_note: str | None = None
     manifest: tuple[ProjectedAttachment, ...] = ()
     instructions: str | None = field(default=None, repr=False)
+    #: The tasks this one links to, as far as its bead may show them.
+    linked: LinkedTasks = field(default_factory=LinkedTasks)
 
     def digest(self) -> str:
         """Bind the rendered mirror to the bytes behind each attachment label.
@@ -353,12 +359,15 @@ def prepare_bead_projection(
     *,
     render: MirrorRender | None = None,
     private_sources: Iterable[str] = (),
-    bound_beads: Mapping[str, str] | None = None,
+    linked: LinkedTasks | None = None,
 ) -> TaskProjection:
     """Build the stable attachment note, deduplicating identical bytes.
 
     The task's inherited instructions are rendered here too, as they read now.
+    ``linked`` names the beads that links in either text may show.
     """
+    linked = linked or LinkedTasks()
+    bound_beads = linked.bound_beads
     worker = _require_complete(
         render
         or render_task_mirror(
@@ -394,7 +403,9 @@ def prepare_bead_projection(
         private_sources=private_sources,
         bound_beads=bound_beads,
     )
-    return TaskProjection(worker, _initial_bead_note(manifest), manifest, instructions)
+    return TaskProjection(
+        worker, _initial_bead_note(manifest), manifest, instructions, linked
+    )
 
 
 def load_task_attachments(
@@ -514,18 +525,6 @@ def load_task_attachments(
     return tuple(exported)
 
 
-def bound_beads_from_ledger(ledger: Ledger | None) -> dict[str, str]:
-    """Map a bound task locator or bead id onto the ledger's bead id."""
-    mapping: dict[str, str] = {}
-    if ledger is None:
-        return mapping
-    for request in ledger.requests():
-        if request.bead_id:
-            mapping[request.bead_id] = request.bead_id
-            mapping[request.anchor] = request.bead_id
-    return mapping
-
-
 def prepare_task_mirror(
     *,
     bob: AttachmentBob,
@@ -533,12 +532,15 @@ def prepare_task_mirror(
     line: AgentRequest,
     directory: Directory,
     config: BobSaseConfig,
+    finder: LinkedTaskFinder,
     image_uploader: Any = None,
     caller: Literal["host", "agent"] = "host",
     authorized_visibility: str | None = None,
-    ledger: Ledger | None = None,
 ) -> tuple[TaskProjection, PreparedMirror, Uploader]:
     """Export and validate the current snapshot without uploading bytes.
+
+    ``finder`` gathers the tasks this one links to, for its bead links and the bead
+    IDs in its text.
 
     ``authorized_visibility`` is the visibility that authorized this write:
     the reservation's saved scope for dispatch, or the live
@@ -561,7 +563,12 @@ def prepare_task_mirror(
     private_sources = frozenset(
         stem.casefold() for stem in (getattr(config, "private_sources", ()) or ())
     )
-    bound_beads = bound_beads_from_ledger(ledger)
+    project = next(
+        (item for item in directory.projects() if item.key == destination_key),
+        None,
+    )
+    linked = finder.find(line, project=project, visibility=authorized_visibility)
+    bound_beads = linked.bound_beads
     render = _require_complete(
         render_task_mirror(
             line,
@@ -595,11 +602,7 @@ def prepare_task_mirror(
         attachments,
         render=render,
         private_sources=private_sources,
-        bound_beads=bound_beads,
-    )
-    project = next(
-        (item for item in directory.projects() if item.key == destination_key),
-        None,
+        linked=linked,
     )
     if project is None:
         raise StoreError("store_unknown", "destination project is unknown")
@@ -662,8 +665,8 @@ def prepare_dispatch_mirror(
     line: AgentRequest,
     directory: Directory,
     config: BobSaseConfig,
+    finder: LinkedTaskFinder,
     image_uploader: Any = None,
-    ledger: Ledger | None = None,
 ) -> tuple[TaskProjection, PreparedMirror, Uploader]:
     """Export and validate a ledger request's snapshot without uploading bytes."""
     return prepare_task_mirror(
@@ -672,8 +675,8 @@ def prepare_dispatch_mirror(
         line=line,
         directory=directory,
         config=config,
+        finder=finder,
         image_uploader=image_uploader,
-        ledger=ledger,
         authorized_visibility=request.visibility,
     )
 
@@ -918,10 +921,17 @@ def _worker_contract(
     return lines + return_instructions(enforced=enforced)
 
 
-def _draft_links(snapshot: MirrorRender) -> tuple[BeadDraftLink, ...]:
+def _draft_links(linked: LinkedTasks) -> tuple[BeadDraftLink, ...]:
+    """One bead link per linked task that has a bead."""
     return tuple(
-        BeadDraftLink(target=f"bead:{bead_id}", why=f"Bob {kind}")
-        for kind, bead_id in snapshot.related_beads
+        BeadDraftLink(
+            target=f"bead:{task.bead_id}",
+            label=task.link.label,
+            sentence=task.link.sentence,
+            incoming=task.link.incoming,
+        )
+        for task in linked.tasks
+        if task.bead_id is not None
     )
 
 
@@ -1156,7 +1166,7 @@ def _bead_draft(
             else _creation_reason(mode)
         ),
         derives_from=derives_from,
-        links=_draft_links(snapshot),
+        links=_draft_links(projection.linked),
     )
 
 
@@ -1186,6 +1196,13 @@ class Drafter:
         self.beads = beads
         self.image_uploader = image_uploader
         self.analyzer = analyzer
+        self.finder = LinkedTaskFinder(
+            bob=bob,
+            directory=directory,
+            config=config,
+            ledger=ledger,
+            analyzer=analyzer,
+        )
         self.counts: Counter[str] = Counter()
 
     # ------------------------------------------------------------------ #
@@ -1328,8 +1345,8 @@ class Drafter:
             line=line,
             directory=self.directory,
             config=self.config,
+            finder=self.finder,
             image_uploader=self.image_uploader,
-            ledger=self.ledger,
         )
         base = bead_draft(
             request,
@@ -1725,7 +1742,6 @@ __all__ = [
     "bead_redo_description",
     "bead_redo_draft",
     "bead_rules_description",
-    "bound_beads_from_ledger",
     "clean_line",
     "leaks_links",
     "load_task_attachments",

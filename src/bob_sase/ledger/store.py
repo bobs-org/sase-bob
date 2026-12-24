@@ -10,7 +10,7 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -1172,6 +1172,29 @@ def open_ledger(
             ledger.close()
 
 
+@contextmanager
+def readonly_ledger(path: Path) -> Iterator[Ledger | None]:
+    """The ledger at ``path`` without the writer lock, or ``None`` without a usable one.
+
+    It never creates, migrates, or writes the file.
+    """
+    conn: sqlite3.Connection | None = None
+    try:
+        ledger: Ledger | None = None
+        with suppress(sqlite3.Error):
+            if path.is_file():
+                conn = sqlite3.connect(
+                    f"file:{path}?mode=ro", uri=True, isolation_level=None
+                )
+                conn.row_factory = sqlite3.Row
+                if schema_version(conn) >= 1:
+                    ledger = Ledger(conn)
+        yield ledger
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 __all__ = [
     "ANNOTATIONS",
     "BUSY_TIMEOUT_SECONDS",
@@ -1186,5 +1209,6 @@ __all__ = [
     "LedgerBusyError",
     "Synchronous",
     "open_ledger",
+    "readonly_ledger",
     "writer_lock",
 ]

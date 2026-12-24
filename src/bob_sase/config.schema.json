@@ -199,6 +199,18 @@
               "default": 30
             }
           }
+        },
+        "linked_tasks": {
+          "type": "object",
+          "description": "The tasks a Bob task links to, on its bead.",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Record linked tasks as bead links; false reads none and writes none.",
+              "default": true
+            }
+          }
         }
       }
     }

@@ -62,8 +62,6 @@ class MirrorRender:
     attachments: tuple[MirrorAttachment, ...] = ()
     holds: tuple[str, ...] = ()
     parity: MirrorParity = field(default_factory=MirrorParity)
-    #: Bob relation kind plus bound bead id, in first-seen order.
-    related_beads: tuple[tuple[str, str], ...] = ()
 
 
 _CREDENTIAL_QUERY_KEYS: Final = frozenset(
@@ -106,14 +104,9 @@ def _public_https(url: str) -> bool:
 
 
 def _bound_bead_id(target: LinkTarget, bound: Mapping[str, str]) -> str | None:
-    if target.kind != "task":
+    if target.kind != "task" or target.locator is None:
         return None
-    if target.locator and target.locator in bound:
-        return bound[target.locator]
-    for stem in target.agent_stems:
-        if stem in bound:
-            return bound[stem]
-    return None
+    return bound.get(target.locator)
 
 
 def _chain_stems(request: AgentRequest) -> tuple[str, ...]:
@@ -161,6 +154,7 @@ class SurgicalLinks:
     """Bead link policy: display, vetted https, bead rewrites, withheld labels."""
 
     private_sources: frozenset[str] = frozenset()
+    #: Task locator to the bead a link to it may name.
     bound_beads: Mapping[str, str] = field(default_factory=dict)
 
     def __call__(self, part: InlinePart, policy: MirrorPolicy) -> str:
@@ -340,7 +334,6 @@ class _Renderer:
         self.labels: dict[int, str] = {}
         self.attachment_states: dict[int, Disposition] = {}
         self.row_states: dict[str, Disposition] = {}
-        self.related_beads: tuple[tuple[str, str], ...] = ()
         snap = request.snapshot
         paths = {request.residence, *snap.images}
         paths.update(item.path for item in snap.attachments or () if item.path)
@@ -445,7 +438,6 @@ class _Renderer:
         if self.policy != MirrorPolicy.bead or not snap.relations:
             return []
         groups: dict[str, list[str]] = {kind: [] for kind, _ in RELATION_HEADINGS}
-        related: list[tuple[str, str]] = []
         for relation in snap.relations:
             bucket = groups.get(relation.kind)
             if bucket is None:
@@ -457,10 +449,6 @@ class _Renderer:
                     item.display, item.target, with_lane=True
                 )
                 bucket.append("- " + rendered)
-                bead_id = _bound_bead_id(item.target, self.surgical.bound_beads)
-                if bead_id:
-                    related.append((relation.kind, bead_id))
-        self.related_beads = tuple(dict.fromkeys(related))
         lines: list[str] = []
         for kind, heading in RELATION_HEADINGS:
             items = groups[kind]
@@ -548,7 +536,6 @@ class _Renderer:
             attachments=tuple(self.attachments),
             holds=tuple(dict.fromkeys(self.holds)),
             parity=MirrorParity(self.row_states, self.attachment_states),
-            related_beads=self.related_beads,
         )
 
 

@@ -36,6 +36,7 @@ from bob_sase.returns import FENCE_INFO
 from bob_sase.sase_api import (
     CREATION_REASON,
     DRAFT_WORKFLOW,
+    LINK_REASON_CHARS,
     NOTIFY_SENDER,
     BeadDraft,
     BeadDraftLink,
@@ -60,6 +61,7 @@ from bob_sase.sase_api import (
 from bob_sase.sase_api import task_type_sections_available as section_probe
 from bob_sase.sase_client import SaseClient
 from bob_sase.task_types import bob_task_fields
+from fakes.linked_world import LinkWorld
 
 DIGEST = request_digest("00000000-0000-4000-8000-000000000001")
 REF = f"bob:req:{DIGEST}"
@@ -393,37 +395,208 @@ def test_a_redo_is_repaired_whatever_its_stored_prose_says(
     assert [dict(match.fields) for match in recovered.matches] == [old]
 
 
+def _drafted(
+    store: Path, n: int, links: tuple[BeadDraftLink, ...] = (), **changes: Any
+) -> str:
+    """Draft the bead of synthetic request ``n`` and return its ID."""
+    digest = request_digest(f"00000000-0000-4000-8000-{n:012d}")
+    values: dict[str, Any] = {
+        "external_ref": f"bob:req:{digest}",
+        "fields": bob_task_fields(request_digest=digest, generation=1),
+        "links": links,
+    }
+    draft = _draft(f"Task {n}", **(values | changes))
+    created = draft_in_store(store, draft.external_ref, draft).created
+    assert created is not None
+    return created.id
+
+
+def _links_of(store: Path, bead_id: str) -> list[tuple[str, str, str, str]]:
+    """``(relation, target, reason, origin)`` for each link the bead itself stores."""
+    from sase.bead.cli_common import bead_store_mutation
+
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        links = mutation.project.show(bead_id).links
+    return sorted((x.relation, x.target_ref, x.description, x.origin) for x in links)
+
+
+def _bob_links(kind: str, bead: str | None, **target: Any) -> tuple[BeadDraftLink, ...]:
+    """What production drafts for one managed line of ``kind`` to a task with a bead."""
+    world = LinkWorld()
+    peer = world.peer(bead=bead)
+    world.link((kind, world.vault.target(peer, **target)))
+    return world.bead_links()
+
+
 @pytest.mark.contract
-def test_related_bead_links_are_written_and_missing_targets_are_skipped(
-    store: Path,
+@pytest.mark.parametrize(
+    ("kind", "words", "relation", "held_by"),
+    [
+        # A — implemented by → B is stored as B implements A.
+        ("links", "implemented by", "implements", "peer"),
+        ("linked-from", "implemented by", "implements", "new"),
+        ("links", "Superseded by", "supersedes", "peer"),
+        ("linked-from", "superseded by", "supersedes", "new"),
+        ("links", "tested by", "related", "new"),
+        ("linked-from", "tested by", "related", "new"),
+        ("depends-on", "depends on", "related", "new"),
+        ("blocks", "depends on", "related", "new"),
+        ("links", "links to", "related", "new"),
+        ("linked-from", "mentions", "related", "new"),
+    ],
+)
+def test_a_bob_link_becomes_one_sase_link(
+    store: Path, kind: str, words: str, relation: str, held_by: str
+) -> None:
+    peer = _drafted(store, 2)
+    target: dict[str, Any] = {"mention": True} if words == "mentions" else {}
+    sentence = ""
+    if words.casefold().endswith(" by"):
+        target = {"label": words, "label_description": "The epic built it."}
+        sentence = " · The epic built it."
+    new = _drafted(store, 3, _bob_links(kind, peer, **target))
+
+    left, right = (peer, new) if kind in {"linked-from", "blocks"} else (new, peer)
+    holder, other = (new, peer) if held_by == "new" else (peer, new)
+    reason = f"{left} — {words} → {right}{sentence}"
+    assert _links_of(store, holder) == [(relation, f"bead:{other}", reason, "derived")]
+    assert _links_of(store, other) == []
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("label", ["implemented by", "tested by", None])
+def test_a_bead_in_another_store_gets_this_side_only(
+    store: Path, label: str | None
+) -> None:
+    extra = {} if label is None else {"label": label}
+    new = _drafted(store, 3, _bob_links("links", "bob-cli-15m.1", **extra))
+    assert _links_of(store, new) == [
+        (
+            "related",
+            "bead:bob-cli-15m.1",
+            f"{new} — {label or 'links to'} → bob-cli-15m.1",
+            "derived",
+        )
+    ]
+    # Read from the other end, this bead does the implementing, so it can say so.
+    if label == "implemented by":
+        links = _bob_links("linked-from", "bob-cli-15m.1", label=label)
+        ((relation, ref, why, _origin),) = _links_of(
+            store, own := _drafted(store, 4, links)
+        )
+        assert (relation, ref) == ("implements", "bead:bob-cli-15m.1")
+        assert why == f"bob-cli-15m.1 — implemented by → {own}"
+
+
+@pytest.mark.contract
+def test_a_link_to_no_bead_of_this_store_is_skipped(store: Path) -> None:
+    peer = _drafted(store, 2)
+    gone = f"{peer.rpartition('-')[0]}-zzzz"
+    new = _drafted(store, 3, (*_bob_links("links", gone), *_bob_links("links", peer)))
+    # The dead ID leaves nothing dangling, and never stops the next link.
+    assert [link[1] for link in _links_of(store, new)] == [f"bead:{peer}"]
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("held_by", ["own", "peer"])
+@pytest.mark.parametrize("relation", ["related", "implements"])
+@pytest.mark.parametrize("label", ["implemented by", "tested by"])
+def test_a_hand_made_link_keeps_its_reason(
+    store: Path, held_by: str, relation: str, label: str
 ) -> None:
     from sase.bead.cli_common import bead_store_mutation
 
-    peer = draft_in_store(store, REF, _draft("Peer task")).created
-    assert peer is not None
-    other_digest = request_digest("00000000-0000-4000-8000-000000000003")
-    other_ref = f"bob:req:{other_digest}"
-    drafted = draft_in_store(
-        store,
-        other_ref,
-        _draft(
-            "Related task",
-            external_ref=other_ref,
-            fields=bob_task_fields(request_digest=other_digest, generation=1),
-            links=(
-                BeadDraftLink(target=peer.id, why="Bob depends-on"),
-                BeadDraftLink(target="missing-bead-id", why="Bob links"),
-            ),
-        ),
-    ).created
-    assert drafted is not None
+    own, peer = _drafted(store, 2), _drafted(store, 3)
+    source, target = (own, peer) if held_by == "own" else (peer, own)
     with bead_store_mutation(cwd=store, no_push=True) as mutation:
-        persisted = mutation.project.show(drafted.id)
-    related = [link for link in persisted.links if link.relation == "related"]
-    assert len(related) == 1
-    assert related[0].target_ref == f"bead:{peer.id}"
-    assert related[0].direction == "out"
-    assert related[0].origin == "derived"
+        mutation.project.add_link(source, f"bead:{target}", relation, "Mine, by hand.")
+        mutation.commit("link by hand")
+    before = _links_of(store, own), _links_of(store, peer)
+    assert [link[2:] for links in before for link in links] == [
+        ("Mine, by hand.", "manual")
+    ]
+
+    for bead, other in ((own, peer), (peer, own)):
+        with bead_store_mutation(cwd=store, no_push=True) as mutation:
+            sase_api._write_bob_links(
+                mutation.project, bead, _bob_links("links", other, label=label)
+            )
+    assert (_links_of(store, own), _links_of(store, peer)) == before
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_a_redo_of_a_bead_with_implements_links(store: Path, interrupted: bool) -> None:
+    """The new generation gets its own links, and the prior one keeps its own."""
+    peer = _drafted(store, 2)
+    links = _bob_links("links", peer, label="implemented by")
+    prior = _drafted(store, 3, links)
+
+    digest = request_digest("00000000-0000-4000-8000-000000000004")
+    fields = bob_task_fields(request_digest=digest, generation=2)
+    if interrupted:
+        # A crash left the bead without its lineage; the retry writes both.
+        new = _drafted(store, 4, fields=fields)
+        retry = _draft(
+            "Task 4",
+            external_ref=f"bob:req:{digest}",
+            fields=fields,
+            links=links,
+            derives_from=prior,
+        )
+        assert draft_in_store(store, retry.external_ref, retry).repaired is True
+    else:
+        new = _drafted(store, 4, links, fields=fields, derives_from=prior)
+
+    assert _links_of(store, peer) == [
+        (
+            "implements",
+            f"bead:{bead}",
+            f"{bead} — implemented by → {peer}",
+            "derived",
+        )
+        for bead in (prior, new)
+    ]
+    assert [link[:2] for link in _links_of(store, new)] == [
+        ("derives-from", f"bead:{prior}")
+    ]
+    assert _links_of(store, prior) == []
+
+
+@pytest.mark.contract
+def test_the_longest_reason_fits_the_store(store: Path) -> None:
+    peer = _drafted(store, 2)
+    words = {"label": "tested by", "label_description": "word " * 100}
+    new = _drafted(store, 3, _bob_links("links", peer, **words))
+    ((*_, why, _origin),) = _links_of(store, new)
+    assert LINK_REASON_CHARS - 1 <= len(why) <= LINK_REASON_CHARS
+    assert why.endswith("…")
+    assert why.startswith(f"{new} — tested by → {peer} · word word")
+
+
+def test_a_reason_never_cuts_an_id() -> None:
+    (link,) = _bob_links(
+        "linked-from", "sase-2", label="é" * 300, label_description="Never shown."
+    )
+    why = link.reason("sase-99z.1.4")
+    assert len(why) == LINK_REASON_CHARS
+    assert why.startswith("sase-2 — éé") and why.endswith("é… → sase-99z.1.4")
+
+
+@pytest.mark.contract
+def test_a_failing_link_never_fails_the_draft(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sase.bead.project import BeadProject
+
+    peer = _drafted(store, 2)
+
+    def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("no links today")
+
+    monkeypatch.setattr(BeadProject, "add_link", broken)
+    new = _drafted(store, 3, _bob_links("links", peer))
+    assert _links_of(store, new) == []
 
 
 @pytest.mark.contract

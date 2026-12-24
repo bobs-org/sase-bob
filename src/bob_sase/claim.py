@@ -34,9 +34,7 @@ from __future__ import annotations
 
 import os
 import re
-import sqlite3
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
@@ -70,11 +68,13 @@ from bob_sase.ledger import (
     Request,
     ledger_path,
     open_ledger,
-    schema_version,
+    readonly_ledger,
 )
 from bob_sase.ledger.rows import iso
+from bob_sase.linked_tasks import LinkedTaskFinder
 from bob_sase.mirror import instruction_sources, unreadable_instructions
 from bob_sase.models import (
+    AgentList,
     AgentRequest,
     AnchorResult,
     BindResult,
@@ -187,6 +187,8 @@ class ClaimBob(Protocol):
     ) -> RequestAttachment: ...
 
     def request_for_task(self, locator: str) -> AgentRequest: ...
+
+    def list_agents(self) -> AgentList: ...
 
     def anchor(
         self,
@@ -606,7 +608,7 @@ def _keep_claimed_owner(
     """
     if not caller.is_fanout or not line.block_id:
         return caller
-    with _readonly_ledger(ledger_path(env)) as ledger:
+    with readonly_ledger(ledger_path(env)) as ledger:
         current = None if ledger is None else ledger.current_request(line.locator)
     if (
         current is None
@@ -921,24 +923,6 @@ def _resolve_route_and_privacy(
 # --------------------------------------------------------------------------- #
 
 
-@contextmanager
-def _readonly_ledger(path: Path) -> Iterator[Ledger | None]:
-    if not path.is_file():
-        yield None
-        return
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    try:
-        if schema_version(conn) < 1:
-            yield None
-            return
-        yield Ledger(conn)
-    except sqlite3.Error:
-        yield None
-    finally:
-        conn.close()
-
-
 def _run_dry_run(
     *,
     env: Mapping[str, str],
@@ -947,7 +931,7 @@ def _run_dry_run(
     target: _ResolvedTarget,
     caller: _CallerContext,
 ) -> ClaimResult:
-    with _readonly_ledger(ledger_path(env)) as ledger:
+    with readonly_ledger(ledger_path(env)) as ledger:
         inspected = _inspect_ledger_state(
             ledger=ledger,
             line=line,
@@ -1479,10 +1463,12 @@ def _prepare_claim_mirror(
             line=line,
             directory=directory,
             config=config,
+            finder=LinkedTaskFinder(
+                bob=bob, directory=directory, config=config, ledger=ledger
+            ),
             image_uploader=image_uploader,
             caller="agent",
             authorized_visibility=target.store.visibility,
-            ledger=ledger,
         )
     except BobImageUnavailableError:
         return ClaimResult(

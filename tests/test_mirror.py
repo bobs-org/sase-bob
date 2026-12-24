@@ -367,7 +367,7 @@ def test_surgical_rewrites_bound_beads_and_renders_relations() -> None:
     mirror = render_task_mirror(
         request,
         MirrorPolicy.bead,
-        bound_beads={"k3": "k3", "projects/other.md#^prep": "k3"},
+        bound_beads={"projects/other.md#^prep": "k3"},
     )
     assert "Related:" in mirror.text
     assert "Depends on:" in mirror.text
@@ -376,7 +376,6 @@ def test_surgical_rewrites_bound_beads_and_renders_relations() -> None:
     assert "Links:" not in mirror.text
     assert "follow-up" not in mirror.text
     assert "[private link]" not in mirror.text
-    assert mirror.related_beads == (("depends-on", "k3"),)
     quoted = bead_description(mirror)
     assert not leaks_links(quoted)
     assert "bead:k3" in quoted
@@ -618,11 +617,10 @@ def test_private_link_omits_bound_bead_from_related() -> None:
         request,
         MirrorPolicy.bead,
         private_sources={"journal"},
-        bound_beads={"k9": "k9", "projects/secret.md#^prep": "k9"},
+        bound_beads={"projects/secret.md#^prep": "k9"},
     )
     assert "Related:" not in mirror.text
     assert "[private link]" not in mirror.text
-    assert mirror.related_beads == ()
 
 
 BARE_TASK = {
@@ -689,25 +687,23 @@ def test_related_omits_a_task_named_only_by_its_note() -> None:
     assert mirror.text == _related_text()
     assert "Synthetic peer title" not in mirror.text
     assert "synthetic-peer" not in mirror.text
-    assert mirror.related_beads == ()
 
 
-@pytest.mark.parametrize(
-    ("fields", "bound"),
-    [
-        ({}, {"bob.md#^synthetic-peer": "k3"}),
-        ({"locator": None, "agent_stems": ["worker"]}, {"worker": "k3"}),
-    ],
-    ids=["locator", "agent-stem"],
-)
-def test_related_keeps_a_bare_task_with_a_bound_bead(
-    fields: dict[str, Any], bound: dict[str, str]
-) -> None:
+def test_related_keeps_a_bare_task_with_a_bound_bead() -> None:
     mirror = _related_mirror(
-        _relation("links", ("bob", {**BARE_TASK, **fields})), bound_beads=bound
+        _relation("links", ("bob", BARE_TASK)),
+        bound_beads={"bob.md#^synthetic-peer": "k3"},
     )
     assert mirror.text == _related_text("Links:", "- bob (bead:k3) [next]")
-    assert mirror.related_beads == (("links", "k3"),)
+
+
+def test_an_agent_name_alone_never_binds_a_bead() -> None:
+    """Only a locator the finder cleared may put a bead ID in the text."""
+    peer = {**BARE_TASK, "agent_stems": ["k3"]}
+    mirror = _related_mirror(
+        _relation("links", ("Peer", peer)), bound_beads={"k3": "k3"}
+    )
+    assert mirror.text == _related_text("Links:", "- Peer [next]")
 
 
 @pytest.mark.parametrize(
@@ -732,7 +728,6 @@ def test_related_keeps_only_the_named_task_in_a_mixed_group(
         _relation(other, ("bob", BARE_TASK)),
     )
     assert mirror.text == _related_text(f"{heading}:", "- Ship the installer [done]")
-    assert mirror.related_beads == ()
 
 
 @pytest.mark.parametrize(

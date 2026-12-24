@@ -277,6 +277,32 @@ class FakeVault:
     def task(self, path: str, index: int = 0) -> Task:
         return self.notes[path][index]
 
+    def claimed_elsewhere(self, bead: str, visibility: str) -> None:
+        """An agent note another machine's claim wrote, which no ledger here knows."""
+        self.claims[bead] = {
+            "request": f"elsewhere-{bead}",
+            "bead": bead,
+            "visibility": visibility,
+        }
+
+    def target(self, task: Task, display: str = "", **extra: Any) -> dict[str, Any]:
+        """A resolved link to ``task``, for a relation target or an inline part."""
+        path = next(path for path, tasks in self.notes.items() if task in tasks)
+        chain = [entry["stem"] for entry in self.chains[path]]
+        return {
+            "display": display or chain[0],
+            "kind": "task",
+            "path": path,
+            "stem": chain[0],
+            "fragment_kind": "block",
+            "locator": self.locator(path, task),
+            "title": task.title,
+            "lane": task.lane,
+            "chain_stems": chain,
+            "agent_stems": [link.rsplit("/", 1)[-1] for link in task.links],
+            "mail": False,
+        } | extra
+
     def writes(self) -> list[tuple[str, ...]]:
         return [call for call in self.calls if call[0] in WRITE_VERBS]
 
@@ -1033,6 +1059,33 @@ class FakeVault:
             returncode=exit,
             payload={"ok": False, "error": {"code": code, "message": message}},
         )
+
+
+def link_mirror(
+    task: Task, *relations: tuple[str, dict[str, Any]], text: Sequence[Any] = ()
+) -> None:
+    """Give ``task`` one managed line per relation, and links in its title.
+
+    Each relation is ``(kind, target)`` and each item of ``text`` is a target, all from
+    :meth:`FakeVault.target`.
+    """
+    links = [{"t": "link", "display": item["display"], "target": item} for item in text]
+    task.mirror = {
+        "title_parts": [{"t": "text", "text": f"{task.title} "}, *links],
+        "rows": [],
+        "attachments": [],
+        "metadata": {"tags": []},
+        "relations": [
+            {
+                "kind": kind,
+                "origin": "authored"
+                if kind in {"depends-on", "links"}
+                else "generated",
+                "targets": [target],
+            }
+            for kind, target in relations
+        ],
+    }
 
 
 def tagged(title: str, **changes: Any) -> Task:

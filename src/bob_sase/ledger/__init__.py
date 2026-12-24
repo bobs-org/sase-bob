@@ -83,6 +83,7 @@ from bob_sase.ledger.store import (
     Ledger,
     LedgerBusyError,
     open_ledger,
+    readonly_ledger,
     writer_lock,
 )
 
@@ -125,6 +126,7 @@ __all__ = [
     "migrate",
     "new_york_day",
     "open_ledger",
+    "readonly_ledger",
     "request_digest",
     "request_fingerprint",
     "schema_version",

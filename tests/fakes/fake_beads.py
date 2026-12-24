@@ -24,6 +24,7 @@ from typing import Any
 
 from bob_sase.sase_api import (
     BeadDraft,
+    BeadDraftLink,
     BeadRecord,
     BeadReturnFacts,
     DraftResult,
@@ -49,6 +50,8 @@ class StoredBead:
     creation_reason: str = ""
     derives_from: str | None = None
     links: list[tuple[str, str, str]] = field(default_factory=list)
+    #: The Bob links the draft carried. A real store decides how to record them.
+    bob_links: tuple[BeadDraftLink, ...] = ()
     initial_note: str = ""
     attachments: list[dict[str, Any]] = field(default_factory=list)
     #: The generated note's own descriptors at creation; later additions,
@@ -176,6 +179,7 @@ class FakeBeads:
                 if draft.derives_from
                 else []
             ),
+            bob_links=draft.links,
             initial_note=draft.initial_note or "",
             attachments=[dict(item) for item in draft.attachments],
             initial_attachments=[dict(item) for item in draft.attachments],

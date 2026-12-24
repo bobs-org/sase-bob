@@ -50,8 +50,19 @@ DRAFT_WORKFLOW: Final = "bob_dispatch:draft"
 DRAFT_AUTHOR: Final = "bob-dispatch"
 #: Why a drafted bead exists (its ``creation_reason``).
 CREATION_REASON: Final = "Bob #agent request"
-#: Catalog slug for Bob managed-line targets rewritten onto a bound bead.
+#: The relation of every Bob link that sase has no directed relation for.
 RELATED_RELATION: Final = "related"
+#: Bob labels that sase knows from the other end: ``A implemented by B`` is stored as
+#: ``B implements A``.
+INVERSE_RELATIONS: Final = {
+    "implemented by": "implements",
+    "superseded by": "supersedes",
+}
+#: Origins of a link that a person, a migration, or a rule wrote on purpose. The rest
+#: only record that an agent read or cited something.
+CURATED_LINK_ORIGINS: Final = frozenset({"manual", "migrated", "derived"})
+#: sase's limit on a link's reason.
+LINK_REASON_CHARS: Final = 240
 #: The resolution a dropped or cancelled ``bob`` bead closes with. sase's
 #: resolutions are ``done``, ``canceled``, and ``superseded``.
 CANCELED_RESOLUTION: Final = "canceled"
@@ -394,11 +405,46 @@ def _return_facts(value: object) -> BeadReturnFacts | None:
 
 @dataclass(frozen=True)
 class BeadDraftLink:
-    """One typed SASE link the draft writes after the bead is created."""
+    """One Bob link the draft records as a SASE link once the bead has an ID.
+
+    ``target`` is ``bead:<id>``. The bead whose task holds the link is on the left:
+    the drafted one, unless ``incoming``.
+    """
 
     target: str
-    relation: str = RELATED_RELATION
-    why: str = ""
+    label: str
+    sentence: str = field(default="", repr=False)
+    incoming: bool = False
+
+    @property
+    def target_id(self) -> str:
+        return self.target.removeprefix("bead:")
+
+    @property
+    def inverse_relation(self) -> str | None:
+        """sase's name for the label as read from its right-hand end, if any."""
+        key = " ".join(self.label.split()).rstrip(": ").casefold()
+        return INVERSE_RELATIONS.get(key)
+
+    def reason(self, bead_id: str) -> str:
+        """``<left bead> — <label> → <right bead>``, then the label's sentence.
+
+        It names both beads because sase shows one reason on both. The sentence is cut
+        to fit, then the label, and never an ID.
+        """
+        left, right = bead_id, self.target_id
+        if self.incoming:
+            left, right = right, left
+        room = LINK_REASON_CHARS - len(f"{left} —  → {right}")
+        head = f"{left} — {_clip(self.label, room)} → {right}"
+        room = LINK_REASON_CHARS - len(f"{head} · ")
+        if not self.sentence or room < 2:
+            return head
+        return f"{head} · {_clip(self.sentence, room)}"
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
 @dataclass(frozen=True)
@@ -631,39 +677,80 @@ def _ensure_derives_from_link(
     return True
 
 
-def _ensure_related_link(project: Any, issue_id: str, link: BeadDraftLink) -> bool:
-    """Write one Bob-relation edge when the target bead is in this store.
+def _write_bob_links(
+    project: Any, issue_id: str, links: Sequence[BeadDraftLink]
+) -> None:
+    """Record every Bob link that can be recorded; none of them can fail a draft."""
+    for link in links:
+        with suppress(SaseApiError):
+            _ensure_bob_link(project, issue_id, link)
 
-    Other-store or missing beads are skipped so a related task in a different
-    project cannot fail the draft.
+
+def _ensure_bob_link(project: Any, issue_id: str, link: BeadDraftLink) -> bool:
+    """Record one Bob link in this store. Returns whether it wrote anything.
+
+    An existing link is never touched: ``related`` has one copy per pair in a store, so
+    a second write would replace its reason and origin. A target in another project
+    gets this bead's side only, and only that side is checked for an existing link.
     """
-    relation = link.relation or RELATED_RELATION
-    try:
-        target_issue = project.show(link.target)
-    except Exception:
-        return False
-    target_ref = f"bead:{target_issue.id}"
     try:
         issue = project.show(issue_id)
+        other = _show_or_none(project, link.target_id)
     except Exception as exc:
         raise SaseApiError("bead_link", exc) from exc
-    already = [
-        item
-        for item in issue.links
-        if item.relation == relation
-        and getattr(item, "direction", "out") == "out"
-        and item.target_ref == target_ref
-    ]
-    if already:
+    own_id = str(issue.id)
+    other_id = link.target_id if other is None else str(other.id)
+    if own_id == other_id:
         return False
-    project.add_link(
-        str(issue.id),
-        target_ref,
-        relation,
-        link.why,
-        origin="derived",
-    )
+    if other is None and _bead_prefix(other_id) == _bead_prefix(own_id):
+        # This store owns the ID and has no such bead, so a link would dangle.
+        return False
+    own_ref, other_ref = f"bead:{own_id}", f"bead:{other_id}"
+    source, target, relation = own_id, other_ref, link.inverse_relation
+    if relation is not None and not link.incoming:
+        # The other bead is the source, and only its own store can say so.
+        if other is None:
+            relation = None
+        else:
+            source, target = other_id, own_ref
+    relation = relation or RELATED_RELATION
+    if _links_to(issue, other_ref, relation) or (
+        other is not None and _links_to(other, own_ref, relation)
+    ):
+        return False
+    try:
+        project.add_link(
+            source,
+            target,
+            relation,
+            replace(link, target=other_ref).reason(own_id),
+            origin="derived",
+        )
+    except Exception as exc:
+        raise SaseApiError("bead_link", exc) from exc
     return True
+
+
+def _show_or_none(project: Any, bead_id: str) -> Any | None:
+    """The bead, or ``None`` when this store has none by that ID."""
+    try:
+        return project.show(bead_id)
+    except KeyError:
+        return None
+
+
+def _bead_prefix(bead_id: str) -> str:
+    """The project part of a bead ID: ``bob-cli`` for ``bob-cli-15m.1``."""
+    return bead_id.partition(".")[0].rpartition("-")[0]
+
+
+def _links_to(issue: Any, target_ref: str, relation: str) -> bool:
+    """Whether ``issue`` holds a curated link to ``target_ref``, or this very one."""
+    return any(
+        item.target_ref == target_ref
+        and (item.origin in CURATED_LINK_ORIGINS or item.relation == relation)
+        for item in issue.links
+    )
 
 
 StoreOpener = Callable[[str], AbstractContextManager[tuple[Path, Path, Any]]]
@@ -841,6 +928,7 @@ def draft_in_store(
                     generation=draft.fields.get("generation", "?"),
                 ):
                     repaired = matches[0]
+                    _write_bob_links(project, repaired.id, draft.links)
                     mutation.commit(
                         f"chore(beads): repair bob redo lineage {repaired.id}"
                     )
@@ -879,8 +967,7 @@ def draft_in_store(
                     target_id,
                     generation=draft.fields.get("generation", "?"),
                 )
-            for link in draft.links:
-                _ensure_related_link(project, str(issue.id), link)
+            _write_bob_links(project, str(issue.id), draft.links)
             created_id = str(issue.id)
             record = BeadRecord.of(issue)
             mutation.commit(f"chore(beads): draft bob bead {created_id}")
@@ -2929,7 +3016,9 @@ __all__ = [
     "DRAFT_WORKFLOW",
     "GATE_KIND",
     "GATE_SOURCE",
+    "INVERSE_RELATIONS",
     "LAUNCH_ORIGIN",
+    "LINK_REASON_CHARS",
     "NOTIFY_SENDER",
     "PENDING_QUESTION_FILE",
     "READY_STATUS",

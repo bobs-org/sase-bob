@@ -18,12 +18,14 @@ from bob_sase.config import (
     EVIDENCE_LINKS_KEYS,
     GATEWAY_KEYS,
     KNOWN_KEYS,
+    LINKED_TASKS_KEYS,
     MODES_KEYS,
     RESEARCH_KEYS,
     DispatchConfig,
     EnforcementConfig,
     EvidenceLinksConfig,
     GatewayConfig,
+    LinkedTasksConfig,
     ModesConfig,
     ResearchConfig,
     load_config,
@@ -45,6 +47,7 @@ INERT_MODES = {"plan": False, "research": False}
 INERT_RESEARCH = {"linker": False}
 INERT_GATEWAY = {"gate_id": False}
 INERT_EVIDENCE_LINKS = {"enabled": True, "budget_seconds": 30}
+INERT_LINKED_TASKS = {"enabled": True}
 
 
 def test_packaged_defaults_are_clean_and_fail_closed() -> None:
@@ -77,6 +80,7 @@ def test_packaged_dispatch_defaults_are_inert() -> None:
     assert defaults.evidence_links == EvidenceLinksConfig()
     assert defaults.evidence_links.enabled is True
     assert defaults.evidence_links.summary() == INERT_EVIDENCE_LINKS
+    assert defaults.linked_tasks == LinkedTasksConfig(enabled=True)
 
 
 def test_default_config_declares_exactly_the_known_keys() -> None:
@@ -93,6 +97,7 @@ def test_default_config_declares_exactly_the_known_keys() -> None:
     assert tuple(raw["bob_sase"]["research"]) == RESEARCH_KEYS
     assert tuple(raw["bob_sase"]["gateway"]) == GATEWAY_KEYS
     assert tuple(raw["bob_sase"]["evidence_links"]) == EVIDENCE_LINKS_KEYS
+    assert tuple(raw["bob_sase"]["linked_tasks"]) == LINKED_TASKS_KEYS
 
 
 def test_packaged_config_schema_matches_the_config_contract() -> None:
@@ -118,6 +123,7 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
     assert set(properties["research"]["properties"]) == set(RESEARCH_KEYS)
     assert set(properties["gateway"]["properties"]) == set(GATEWAY_KEYS)
     assert set(properties["evidence_links"]["properties"]) == set(EVIDENCE_LINKS_KEYS)
+    assert set(properties["linked_tasks"]["properties"]) == set(LINKED_TASKS_KEYS)
     allow_description = properties["allow_public"]["description"].casefold()
     assert "public" in allow_description
     assert properties["allow_public"]["type"] == "boolean"
@@ -144,6 +150,7 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
             "research": {"linker": True},
             "gateway": {"gate_id": True},
             "evidence_links": {"enabled": False, "budget_seconds": 5},
+            "linked_tasks": {"enabled": False},
         }
     )
     # Retired lists still validate when well-formed (back-compat).
@@ -179,6 +186,8 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
         (("evidence_links",), True),
         (("evidence_links", "enabled"), "yes"),
         (("evidence_links", "budget_seconds"), -1),
+        (("linked_tasks",), True),
+        (("linked_tasks", "enabled"), "yes"),
     ],
 )
 def test_config_schema_rejects_invalid_plugin_values(
@@ -198,6 +207,7 @@ def test_config_schema_rejects_invalid_plugin_values(
         "research": dict(INERT_RESEARCH),
         "gateway": dict(INERT_GATEWAY),
         "evidence_links": dict(INERT_EVIDENCE_LINKS),
+        "linked_tasks": dict(INERT_LINKED_TASKS),
     }
     target = config
     for key in path[:-1]:
@@ -234,6 +244,7 @@ def test_custom_values() -> None:
         "research": INERT_RESEARCH,
         "gateway": INERT_GATEWAY,
         "evidence_links": INERT_EVIDENCE_LINKS,
+        "linked_tasks": INERT_LINKED_TASKS,
         "issues": [],
     }
 
@@ -400,6 +411,21 @@ def test_custom_gateway_values() -> None:
     assert flat.issues == (
         "bob_sase.gateway: expected a mapping, got bool; using the defaults",
     )
+
+
+def test_the_linked_tasks_switch() -> None:
+    off = parse_config({"linked_tasks": {"enabled": False}}, source="test")
+    assert off.linked_tasks.enabled is False and off.issues == ()
+    assert off.summary()["linked_tasks"] == {"enabled": False}
+
+    for block, issue in (
+        ({"enabled": "no"}, "bob_sase.linked_tasks.enabled: expected true or false"),
+        ({"enabeld": False}, "bob_sase.linked_tasks.enabeld: unknown key"),
+        (False, "bob_sase.linked_tasks: expected a mapping, got bool"),
+    ):
+        bad = parse_config({"linked_tasks": block}, source="test")
+        assert bad.linked_tasks.enabled is True
+        assert bad.issues[0].startswith(issue)
 
 
 def test_custom_evidence_links_values() -> None:

@@ -1235,6 +1235,7 @@ def test_agent_prepare_task_mirror_round_trips_png_under_agent_marker(
 
     from bob_sase.config import parse_config
     from bob_sase.draft import prepare_task_mirror
+    from bob_sase.linked_tasks import LinkedTaskFinder
     from bob_sase.sase_client import SaseProject
     from fakes.fake_vault import FakeVault, tagged
 
@@ -1258,12 +1259,14 @@ def test_agent_prepare_task_mirror_round_trips_png_under_agent_marker(
             return StoreVisibility("jpegdest-beads", "private", "gh")
 
     config = parse_config({}, source="test")
+    finder = LinkedTaskFinder(bob=vault, directory=_Directory(), config=config)
     _projection, prepared, uploader = prepare_task_mirror(
         bob=vault,
         destination_key="jpegdest",
         line=line,
         directory=_Directory(),
         config=config,
+        finder=finder,
         caller="agent",
     )
     assert isinstance(uploader, AgentUploader)
@@ -1284,6 +1287,7 @@ def test_agent_prepare_task_mirror_round_trips_png_under_agent_marker(
         line=line,
         directory=_Directory(),
         config=config,
+        finder=finder,
         caller="host",
     )
     assert isinstance(host, HostUploader)

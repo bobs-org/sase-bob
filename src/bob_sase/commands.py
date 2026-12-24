@@ -41,6 +41,7 @@ from bob_sase.claim import ClaimResult, ClaimSource, claim_for_running_agent
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobAgentsUnavailableError, BobCommandError, BobSaseError
 from bob_sase.harvest import DispatchStatus, pause_dispatch, resume_dispatch
+from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
 from bob_sase.mail import mail_json, mail_text, read_mail
 from bob_sase.mirror import (
     HOLD_MESSAGES,
@@ -54,7 +55,7 @@ from bob_sase.mirror import (
 from bob_sase.models import AgentRequest
 from bob_sase.relink import RelinkReport, relink_notes
 from bob_sase.sase_api import Admission
-from bob_sase.sase_client import SaseClient
+from bob_sase.sase_client import SaseClient, SaseProject
 from bob_sase.scan import (
     Refusal,
     Route,
@@ -1026,64 +1027,43 @@ def _read_only_stored_digest(
     request: AgentRequest, env: Mapping[str, str] | None
 ) -> str | None:
     """Best-effort stored mirror digest; ``None`` when no ledger row exists."""
-    import sqlite3
+    from bob_sase.ledger import ledger_path, readonly_ledger
 
-    from bob_sase.ledger import Ledger, schema_version
-    from bob_sase.ledger.rows import ledger_path
-
-    path = ledger_path(env)
-    if not path.is_file():
+    try:
+        with readonly_ledger(ledger_path(env)) as ledger:
+            current = ledger.current_request(request.locator) if ledger else None
+    except Exception:
         return None
-    try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None)
-    except sqlite3.Error:
-        return None
-    try:
-        conn.row_factory = sqlite3.Row
-        try:
-            if schema_version(conn) < 1:
-                return None
-            ledger = Ledger(conn)
-        except sqlite3.Error:
-            return None
-        try:
-            current = ledger.current_request(request.locator)
-        except Exception:
-            return None
-        return current.mirror_digest if current is not None else None
-    finally:
-        conn.close()
+    return current.mirror_digest if current is not None else None
 
 
-def _bound_beads_read_only(env: Mapping[str, str] | None) -> dict[str, str]:
-    """Best-effort bead bindings for link rewrites; empty without a ledger."""
-    import sqlite3
+def _mirror_linked_tasks(
+    request: AgentRequest,
+    *,
+    bob: BobClient,
+    projects: Sequence[SaseProject],
+    resolver: VisibilityResolver,
+    config: BobSaseConfig,
+    destination: object,
+    visibility: object,
+    env: Mapping[str, str] | None,
+) -> LinkedTasks:
+    """The linked tasks a bead drafted now would show, read without any lock."""
+    from bob_sase.intake import SaseDirectory
+    from bob_sase.ledger import ledger_path, readonly_ledger
 
-    from bob_sase.draft import bound_beads_from_ledger
-    from bob_sase.ledger import Ledger, schema_version
-    from bob_sase.ledger.rows import ledger_path
-
-    path = ledger_path(env)
-    if not path.is_file():
-        return {}
-    try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None)
-    except sqlite3.Error:
-        return {}
-    try:
-        conn.row_factory = sqlite3.Row
-        try:
-            if schema_version(conn) < 1:
-                return {}
-            ledger = Ledger(conn)
-        except sqlite3.Error:
-            return {}
-        try:
-            return bound_beads_from_ledger(ledger)
-        except Exception:
-            return {}
-    finally:
-        conn.close()
+    project = next((item for item in projects if item.name == destination), None)
+    with readonly_ledger(ledger_path(env)) as ledger:
+        return LinkedTaskFinder(
+            bob=bob,
+            directory=SaseDirectory(lambda: projects, lambda: resolver),
+            config=config,
+            ledger=ledger,
+        ).find(
+            request,
+            project=project,
+            visibility=visibility if isinstance(visibility, str) else None,
+        )
 
 
 def _mirror_instructions(
@@ -1159,7 +1139,17 @@ def run_mirror(
     private_sources = frozenset(
         stem.casefold() for stem in config.private_sources or ()
     )
-    bound = _bound_beads_read_only(env)
+    linked = _mirror_linked_tasks(
+        request,
+        bob=bob,
+        projects=projects,
+        resolver=resolver,
+        config=config,
+        destination=project_name,
+        visibility=visibility,
+        env=env,
+    )
+    bound = linked.bound_beads
     render = render_task_mirror(
         request,
         MirrorPolicy.bead,
@@ -1177,7 +1167,7 @@ def run_mirror(
                 attachments,
                 render=render,
                 private_sources=private_sources,
-                bound_beads=bound,
+                linked=linked,
             )
         except (BobSaseError, StoreError):
             return _mirror_failure(fmt, out, err)
