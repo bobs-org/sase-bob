@@ -898,6 +898,8 @@ def test_an_ordinary_bead_never_asks_bob_about_an_answer(h: Harness) -> None:
     assert "question" not in h.beads.get(req.bead_id).fields
     h.beads.close_done(req.bead_id, return_record=THIN_RETURN)
     h.host_completion.seed(req.bead_id, "settled")
+    # The check for later links reads every task, whatever its type.
+    h.block["linked_tasks"] = {"enabled": False}
     before = len(h.vault.calls)
     h.harvest()
     assert h.vault.note(req.bead_id) == ("review_thin", "no commit this time")

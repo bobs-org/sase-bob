@@ -18,6 +18,7 @@ from typing import Any, Final, Literal
 from bob_sase.ledger.rows import (
     CLAIM_SOURCES,
     BaselineEntry,
+    LinkedTarget,
     Observation,
     ObservedLine,
     Request,
@@ -902,6 +903,64 @@ class Ledger:
             if cursor.rowcount != 1:
                 return None
         return self.request(request_id)
+
+    def linked_targets(self, request_id: str) -> tuple[LinkedTarget, ...]:
+        """The linked tasks this request's bead already has, oldest first."""
+        rows = self._conn.execute(
+            "SELECT * FROM linked_targets WHERE request_id = ? ORDER BY rowid",
+            (request_id,),
+        )
+        return tuple(
+            LinkedTarget(row["locator"], row["bead_id"], row["file"]) for row in rows
+        )
+
+    def record_linked_targets(
+        self,
+        request_id: str,
+        targets: Iterable[LinkedTarget],
+        *,
+        drafted: bool = False,
+    ) -> None:
+        """Remember linked tasks that this request's bead has now.
+
+        A target already there keeps its file, and its bead unless this names another.
+        ``drafted`` marks these as everything the new bead has, even when it is nothing.
+        """
+        at = iso(self.now())
+        with self._write() as conn:
+            conn.executemany(
+                "INSERT INTO linked_targets "
+                "(request_id, locator, bead_id, file, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT (request_id, locator) DO UPDATE "
+                "SET bead_id = COALESCE(excluded.bead_id, bead_id), "
+                "file = COALESCE(file, excluded.file)",
+                [
+                    (request_id, item.locator, item.bead_id, item.file, at)
+                    for item in targets
+                ],
+            )
+            if drafted:
+                conn.execute(
+                    "UPDATE requests SET links_recorded = 1 WHERE request_id = ?",
+                    (request_id,),
+                )
+
+    def move_linked_target(self, request_id: str, old: str, new: str) -> None:
+        """Follow a linked task to its new locator."""
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE linked_targets SET locator = ? "
+                "WHERE request_id = ? AND locator = ?",
+                (new, request_id, old),
+            )
+
+    def mark_links_checked(self, request_id: str) -> None:
+        """Record that the late check has read this request's task."""
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE requests SET links_checked_at = ? WHERE request_id = ?",
+                (iso(self.now()), request_id),
+            )
 
     def request(self, request_id: str) -> Request | None:
         row = self._one("SELECT * FROM requests WHERE request_id = ?", request_id)

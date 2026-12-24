@@ -174,7 +174,8 @@ class LinkedTasksConfig:
     """The ``bob_sase.linked_tasks:`` block: a Bob task's links on its bead."""
 
     #: ``False`` reads no linked task, writes no bead link or section for one, copies
-    #: none, and leaves links in the task's text as Bob displays them.
+    #: none, checks for no later links, and leaves links in the task's text as Bob
+    #: displays them.
     enabled: bool = True
 
     def summary(self) -> dict[str, Any]:

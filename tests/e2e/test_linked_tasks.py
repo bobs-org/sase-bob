@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import replace
 
 import pytest
 
 from bob_sase.config import LinkedTasksConfig
 from bob_sase.draft import bead_rules_description
+from bob_sase.late_links import LATE_COUNT_KEYS
 from bob_sase.linked_copies import COPY_INTRO, plan_copies
 from bob_sase.linked_tasks import LinkedTaskFinder
 from bob_sase.mirror import leaks_links
@@ -137,3 +139,118 @@ def test_a_public_bead_only_counts_a_task_of_no_public_project(world: Suite) -> 
     assert bead.fields["linked_tasks"] == "1 linked task is private and is not shown."
     assert bead.fields["bob_task"].startswith("Ship after attic\n")
     assert "SECRET" not in repr(bead)
+
+
+# --------------------------------------------------------------------------- #
+# Links added after dispatch
+# --------------------------------------------------------------------------- #
+
+
+def _tagged(block: str) -> str:
+    return f"- [ ] #task Do the {block} #agent ^{block}"
+
+
+def _relink(world: Suite, block: str, *rows: str) -> None:
+    """Add ``rows`` under a dispatched task, as Bryan would in his editor."""
+    lines = world.read_note().splitlines()
+    at = next(n for n, line in enumerate(lines) if line.endswith(f"^{block}"))
+    lines[at + 1 : at + 1] = [f"  - {row}" for row in rows]
+    world.replace_note("\n".join(lines) + "\n")
+
+
+def _beads(world: Suite) -> dict[str, StoredBead]:
+    """Each dispatched task's bead, by the task's block ID."""
+    return {
+        request.block_id: world.beads.get(request.bead_id or "")
+        for request in world.requests()
+    }
+
+
+def test_links_added_after_dispatch_reach_the_bead(world: Suite) -> None:
+    world.write_tasks(
+        _tagged("ship"),
+        _tagged("mix"),
+        "- [ ] #task Plan the beds ^plan\n  - [ ] Measure them",
+    )
+    world.tick()
+    world.advance(SETTLE)
+    world.tick()
+    beads = _beads(world)
+    ship, mix = beads["ship"], beads["mix"]
+    assert ship.bob_links == mix.bob_links == ()
+
+    _relink(world, "ship", "🪢 **LINKS:** tested by [[#^mix]] • [[#^plan]]")
+    world.advance(3600)
+    counts = world.tick().counts
+    assert (counts["late_links"], counts["late_notes"]) == (1, 1)
+    assert counts["late_failed"] == 0
+    (link,) = ship.bob_links
+    assert (link.target_id, link.label, link.sentence) == (
+        mix.id,
+        "tested by",
+        SENTENCE,
+    )
+    (note,) = ship.late_notes
+    assert "“Plan the beds”\n  ready · snapshot: linked-plan.md" in note
+    assert "Do the mix" not in note and not leaks_links(note)
+    (wire,) = ship.late_files
+    assert world.image_uploader.verify(wire)
+
+    world.advance(3600)
+    counts = world.tick().counts
+    assert not any(counts[key] for key in LATE_COUNT_KEYS)
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_an_archived_task_still_gains_links(world: Suite, stale: bool) -> None:
+    """Both ends move to ``done/``, and only the new link reaches the bead."""
+    world.write_tasks(
+        f"{_tagged('ship')}\n  - 🪢 **LINKS:** [[#^plan]]",
+        _tagged("mix"),
+        "- [x] #task Plan the beds ✅ 2026-01-02 ^plan\n  - [x] Measure them",
+    )
+    world.tick()
+    world.advance(SETTLE)
+    world.tick()
+    ship = _beads(world)["ship"]
+    assert [wire["name"] for wire in ship.copies] == ["linked-plan.md"]
+    world.answer_launch(f"bob-launch-{ship.id}")
+    world.start_worker(ship.id, done=True)
+    world.tick()
+
+    card = next(world.vault.glob(f"agents/*/{ship.id}.md"))
+    live = card.read_text()
+    lines = world.read_note().splitlines()
+    at = next(n for n, line in enumerate(lines) if line.endswith("^ship"))
+    lines[at] = (
+        lines[at].replace("- [/]", "- [x]").replace(" ^ship", " ✅ 2026-01-02 ^ship")
+    )
+    _write(world, lines)
+    _relink(world, "ship", "Ask [[#^mix]]")
+    _archive(world)
+    assert "^ship" not in world.read_note() and "^plan" not in world.read_note()
+    if stale:
+        # Some cards kept the address of the live note.
+        card.write_text(live)
+
+    world.advance(3600)
+    counts = world.tick().counts
+    assert (counts["late_links"], counts["late_notes"]) == (1, 0), counts
+    assert ship.late_notes == []
+
+
+def _write(world: Suite, lines: list[str]) -> None:
+    world.replace_note("\n".join(lines) + "\n")
+
+
+def _archive(world: Suite) -> None:
+    text = world.read_note().replace("---\n", "---\narchive_keep: 1\n", 1)
+    world.replace_note(text)
+    done = subprocess.run(
+        [str(world.bob_bin), "task", "archive", "--threshold", "1", "-f", "json"],
+        env=world.env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr

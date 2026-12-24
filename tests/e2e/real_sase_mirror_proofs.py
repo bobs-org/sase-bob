@@ -531,6 +531,17 @@ remote_visibility.set_remote_visibility_prober(probe)
             assert residence in expected
             assert isinstance(block_id, str) and re.fullmatch("[a-z0-9-]+", block_id)
             assert row.pop(field) == f"{residence}#^{block_id}"
+    # A linked task is known by its locator too, and by the file that copies it. The one
+    # whose copy the secret scan refused has no file. Two tasks here link to both.
+    home = seeds["flicker"].relative_to(mixed.vault).as_posix()
+    linked = [
+        (row.pop("locator"), row.pop("file"), row.pop("bead_id"))
+        for row in ledger["linked_targets"]
+    ]
+    assert linked == 2 * [
+        (f"{home}#^plan-beds", "linked-plan-beds.md", None),
+        (f"{home}#^label-shed", None, None),
+    ], linked
     if len(ledger["requests"]) != len(expected) or not ledger["observations"]:
         raise AssertionError("missing ledger evidence")
     ledger_dump = json.dumps(ledger)

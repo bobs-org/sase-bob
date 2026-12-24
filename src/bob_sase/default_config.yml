@@ -72,10 +72,12 @@ bob_sase:
   # The tasks a Bob task links to. On: the bead names them in its Linked Tasks
   # section. Each one that has a bead becomes a bead link, and one without a
   # bead is attached as a file when it is more than a title. A task that could
-  # not have gone to the bead's own project is only counted.
+  # not have gone to the bead's own project is only counted. Links added later
+  # are picked up once an hour, until 3 days after the run ended.
   linked_tasks:
     # Kill switch: false reads no linked task, writes no bead link, copies
-    # nothing, and leaves links in the task text as Bob displays them.
+    # nothing, checks for no later links, and leaves links in the task text as
+    # Bob displays them.
     enabled: true
 
 # The `#agent` dispatch tick, an axe routine for each machine in bob's

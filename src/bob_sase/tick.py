@@ -115,6 +115,8 @@ ACTION_KEYS: Final = frozenset(
         "unproven",
         "closed_tasks",
         "granted",
+        "late_links",
+        "late_notes",
     }
 )
 #: Every count the admission report adds to the tick's.
@@ -241,6 +243,7 @@ def _harvest_stage(ctx: TickContext) -> Mapping[str, int]:
         directory=ctx.directory,
         launcher=ctx.launcher,
         sase=SaseClient(),
+        image_uploader=ctx.image_uploader,
     )
 
 

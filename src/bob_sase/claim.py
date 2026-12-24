@@ -52,6 +52,7 @@ from bob_sase.draft import (
     answer_runner,
     bead_draft,
     prepare_task_mirror,
+    record_linked_targets,
 )
 from bob_sase.errors import (
     BobCommandError,
@@ -71,7 +72,7 @@ from bob_sase.ledger import (
     readonly_ledger,
 )
 from bob_sase.ledger.rows import iso
-from bob_sase.linked_tasks import LinkedTaskFinder
+from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
 from bob_sase.mirror import instruction_sources, unreadable_instructions
 from bob_sase.models import (
     AgentList,
@@ -1525,9 +1526,11 @@ def _draft_or_recover_claim_bead(
     ledger: Ledger,
     req: Request,
     draft: BeadDraft,
+    linked: LinkedTasks,
     prepared: PreparedMirror,
     uploader: Uploader,
     directory: Directory,
+    config: BobSaseConfig,
     target: _ResolvedTarget,
     caller: _CallerContext,
     beads: Beads,
@@ -1638,6 +1641,15 @@ def _draft_or_recover_claim_bead(
         draft = with_linked_copies(draft, prepared)
 
         found = beads.draft(req.destination.key, req.external_ref, draft)
+        record_linked_targets(
+            ledger,
+            req,
+            linked=linked,
+            draft=draft,
+            prepared=prepared,
+            found=found,
+            config=config,
+        )
         bead_id = _drafted_bead_id(req, found)
         if found.matches:
             match = next((item for item in found.matches if item.id == bead_id), None)
@@ -1723,9 +1735,11 @@ def _drive_attach_pipeline(
             ledger=ledger,
             req=req,
             draft=draft,
+            linked=projection.linked,
             prepared=prepared,
             uploader=uploader,
             directory=directory,
+            config=config,
             target=target,
             caller=caller,
             beads=beads,

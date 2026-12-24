@@ -216,7 +216,8 @@ Managed lines never enter the mirror text. They become rows of the bead's
 Each draft, redo, and claim reads the tasks that its task links to, on a managed line or
 inside its text. It names them in the bead's Linked Tasks section, and records a SASE
 link to each one's bead. `sase bob mirror` reads them too, so its preview shows the same
-rows, titles, and bead IDs. Links are followed one step.
+rows, titles, and bead IDs. Links are followed one step. A link that Bryan adds
+[after dispatch](#links-added-after-dispatch) reaches the bead too.
 
 **How they are linked.** The task that holds the link is on the left. When several links
 join the same two tasks, the first row here that matches speaks for them:
@@ -355,6 +356,51 @@ Notes:
 - **A retry ignores that note.** It compares only the task's own files, so a linked task that
   changed since a crash never holds the request. The bead keeps the copies it has.
 - An older sase without section fields gets no files.
+
+##### Links added after dispatch
+
+[Harvest](dispatch.md#late-links) reads each dispatched task again, once an hour, until 3 days
+after its run ended. It only adds. It never edits or removes a link, a row, or a file.
+
+| New link | While the agent runs | Before or after the run |
+| --- | --- | --- |
+| The linked task has a bead | adds the bead link | adds the bead link |
+| It has no bead | waits | adds one note that names every such task, with their copies |
+
+Nothing makes an agent read a new bead link. A new note does, because
+[running agents follow the live bead](https://github.com/sase-org/sase/blob/master/sase/memory/decisions/live-bead-not-snapshot.md),
+so a linked task without a bead waits until the run is over.
+
+The note says what the section would have said:
+
+````text
+Linked since dispatch, for context.
+
+```text
+Other tasks, for context. They are not part of this one.
+
+“Group links by label” — extended by → this task
+  Its own work is done; the other task takes it further.
+  ready · snapshot: linked-group-links.md
+```
+
+@attachment:linked-group-links.md
+````
+
+- **The same rules apply.** A linked task passes the privacy rule above, and a file the
+  limits. The 20 tasks and 8 files are per bead, counting what it was drafted with. A new
+  file never takes the name of an earlier one.
+- **A bead that comes later** adds the bead link. The earlier row and copy stay.
+- **Archived and moved tasks** are followed by their block ID, so neither counts as new. When
+  the agent note still gives a task's old address, the check also looks in `done/`.
+- **A task the bead could not show before** counts as new once it can, for example one that
+  Bob could not read at dispatch.
+- **A bead without a record of its rows gets bead links only.** That is one drafted before
+  this check existed, while linked tasks were off, or adopted after a crash.
+- **The note has origin `bridge`**, because Bryan made the change in Bob. A bead that an agent
+  has taken in the meantime gets none.
+- **Nothing is written twice**, even when a check is interrupted. A write that fails is tried
+  again an hour later.
 
 #### Media and holds
 

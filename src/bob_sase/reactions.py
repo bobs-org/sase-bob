@@ -47,6 +47,7 @@ from bob_sase.draft import (
     bead_redo_draft,
     persist_mirror_digest,
     prepare_dispatch_mirror,
+    record_linked_targets,
 )
 from bob_sase.errors import BobCommandError, BobImageUnavailableError, BobSaseError
 from bob_sase.intake import CHANGED, DIRECT_MODE
@@ -725,6 +726,15 @@ class Reactor:
             if not matches:
                 draft = with_linked_copies(draft, prepared)
             found = self.beads.draft(made.destination.key, made.external_ref, draft)
+            record_linked_targets(
+                self.ledger,
+                made,
+                linked=projection.linked,
+                draft=draft,
+                prepared=prepared,
+                found=found,
+                config=self.config,
+            )
         except BobImageUnavailableError:
             self._hold_redo(made, "attachment_capability")
             return False

@@ -51,21 +51,26 @@ class LinkedCopy:
 
 
 def plan_copies(
-    linked: LinkedTasks, *, private_sources: Iterable[str] = ()
+    linked: LinkedTasks,
+    *,
+    private_sources: Iterable[str] = (),
+    existing: Iterable[str] = (),
 ) -> tuple[LinkedCopy, ...]:
     """The files this bead should carry, in row order. Never raises.
 
     A copy that is too long, or would hold a raw link, is left out, and so is every one
-    past :data:`COPY_LIMIT`.
+    past :data:`COPY_LIMIT`. ``existing`` names the copies the bead has already. They
+    count toward that limit, and no new file takes one of their names.
     """
     private = tuple(private_sources)
     copies: list[LinkedCopy] = []
-    taken: set[str] = set()
+    taken = {name.casefold() for name in existing}
+    room = COPY_LIMIT - len(taken)
     for task in linked.tasks:
         locator = task.link.target.locator
         if not task.needs_copy or locator is None:
             continue
-        if len(copies) == COPY_LIMIT:
+        if len(copies) >= room:
             break
         try:
             text = _copy_text(task, private)

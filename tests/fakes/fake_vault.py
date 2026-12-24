@@ -325,11 +325,30 @@ class FakeVault:
         return key if n == 0 else f"{key}~{n + 1}"
 
     def resolve(self, locator: str) -> tuple[str, Task]:
+        locator = self._keyed(locator)
         for path, tasks in self.notes.items():
             for task in tasks:
                 if self.locator(path, task) == locator:
                     return path, task
         raise self._error("requests", "task_not_found", f"no task {locator}")
+
+    def _keyed(self, locator: str) -> str:
+        """``[[note#^id]]`` as ``path#^id``, for the live note of that name if any."""
+        if not locator.startswith("[["):
+            return locator
+        note, _, block = locator[2:-2].partition("#^")
+        paths = [path for path in self.notes if path.rsplit("/", 1)[-1] == f"{note}.md"]
+        paths.sort(key=lambda path: path.startswith("done/"))
+        return f"{paths[0]}#^{block}" if paths else locator
+
+    def archive(self, task: Task) -> str:
+        """Move a task to its note's ``done/`` archive. Links to it follow by hand."""
+        path = next(path for path, tasks in self.notes.items() if task in tasks)
+        home = self.chains[path][0].get("sase_project")
+        self.notes[path].remove(task)
+        new = f"done/{path.removesuffix('.md')}_done.md"
+        self.add(new, task, project=home)
+        return self.locator(new, task)
 
     def record(self, path: str, task: Task) -> dict[str, Any]:
         intent = _hex(task.intent, 12)
@@ -513,7 +532,10 @@ class FakeVault:
         return row
 
     def show_agent(self, stem: str) -> AgentNote:
-        """``bob agents show --agent <stem>``: one note's facts and evidence."""
+        """``bob agents show --agent <stem>``: one note's facts and evidence.
+
+        Only this gives a claimed note's ``ended_at``; ``bob agents list`` does not.
+        """
         self.calls.append(("show", stem))
         row = self.agent_notes.get(stem)
         claimed = self.claims.get(stem)
@@ -526,6 +548,7 @@ class FakeVault:
                     "bead": claimed["bead"],
                     "request": claimed["request"],
                     "task": claimed["task"],
+                    "ended_at": claimed.get("ended_at"),
                 },
                 "agent_note",
             )
@@ -654,6 +677,7 @@ class FakeVault:
                 "report_artifact",
                 "gate_id",
                 "mode",
+                "state_since",
             ):
                 if note.get(key) is not None:
                     row[key] = note[key]

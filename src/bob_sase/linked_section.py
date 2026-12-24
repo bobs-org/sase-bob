@@ -6,7 +6,7 @@ decided which ones the bead may show. The rest are counted here and never named.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -18,6 +18,8 @@ from bob_sase.linked_tasks import (
     TaskLink,
 )
 from bob_sase.mirror import leaks_links
+from bob_sase.prompt import quote
+from bob_sase.sase_api import LATE_LINKS_LEAD
 
 #: How the section opens when it names any task.
 LINKED_INTRO: Final = "Other tasks, for context. They are not part of this one."
@@ -44,9 +46,9 @@ def render_linked_tasks(
     A task without a usable title, and a row that would put a raw link on the bead, are
     left out and counted as unreadable.
     """
-    rows = [_task_row(task, files or {}) for task in linked.tasks]
+    rows = [task_row(task, files) for task in linked.tasks]
     rows += [_note_row(note) for note in linked.notes]
-    shown = [row for row in rows if row is not None and not leaks_links(row)]
+    shown = [row for row in rows if row is not None]
     unreadable = linked.unreadable + len(rows) - len(shown)
     left_out = [
         _left_out(count, one, many, more=bool(shown))
@@ -73,9 +75,25 @@ def render_linked_tasks(
     )
 
 
-def _task_row(task: LinkedTask, files: Mapping[str, str]) -> str | None:
+def late_note(tasks: Iterable[LinkedTask], files: Mapping[str, str]) -> str:
+    """The note that adds ``tasks`` to a bead after its dispatch, or nothing to add.
+
+    Its rows read as the section's do. They stand in a fence, so words in a title that
+    look like a macro or an attachment stay words.
+    """
+    rows = [row for task in tasks if (row := task_row(task, files)) is not None]
+    if not rows:
+        return ""
+    names = "\n".join(f"@attachment:{name}" for name in files.values())
+    text = "\n".join([LATE_LINKS_LEAD, "", *quote("\n\n".join([LINKED_INTRO, *rows]))])
+    return f"{text}\n\n{names}" if names else text
+
+
+def task_row(task: LinkedTask, files: Mapping[str, str] | None = None) -> str | None:
+    """One task's row, or ``None`` when it has no title that is safe to show."""
     if not task.title:
         return None
+    files = files or {}
     lines = [_reads(task.link, f"“{task.title}”")]
     if task.link.sentence:
         lines.append(task.link.sentence)
@@ -86,11 +104,15 @@ def _task_row(task: LinkedTask, files: Mapping[str, str]) -> str | None:
         file = files.get(task.link.target.locator or "")
         facts.append("not copied" if file is None else f"snapshot: {file}")
     lines.append(" · ".join(facts))
-    return "\n  ".join(lines)
+    return _safe("\n  ".join(lines))
 
 
-def _note_row(note: LinkedNote) -> str:
-    return _reads(note.link, f"{note.name} (note)")
+def _note_row(note: LinkedNote) -> str | None:
+    return _safe(_reads(note.link, f"{note.name} (note)"))
+
+
+def _safe(row: str) -> str | None:
+    return None if leaks_links(row) else row
 
 
 def _reads(link: TaskLink, other: str) -> str:
@@ -104,4 +126,10 @@ def _left_out(count: int, one: str, many: str, *, more: bool) -> str:
     return f"{count} {'more ' if more else ''}{noun} {one if count == 1 else many}."
 
 
-__all__ = ["LINKED_INTRO", "LinkedSection", "render_linked_tasks"]
+__all__ = [
+    "LINKED_INTRO",
+    "LinkedSection",
+    "late_note",
+    "render_linked_tasks",
+    "task_row",
+]

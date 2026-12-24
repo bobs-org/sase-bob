@@ -403,26 +403,7 @@ def with_linked_copies(draft: BeadDraft, prepared: PreparedMirror) -> BeadDraft:
     plan = prepared.copy_plan
     if plan is None or LINKED_TASKS_FIELD not in draft.fields:
         return draft
-    wires: dict[str, Mapping[str, Any]] = {}
-    try:
-        if plan.audience() != prepared.visibility:
-            return draft
-        uploader = plan.uploader()
-    except Exception:
-        return draft
-    for copy in plan.copies:
-        if plan.budget.spent:
-            break
-        with suppress(Exception), plan.budget.step():
-            wire = uploader.prepare(
-                data=copy.data,
-                candidate_name=copy.name,
-                visibility=prepared.visibility,
-                expected_kind="text",
-            )
-            _check_wire(copy, wire, prepared.visibility)
-            _upload_confirmed(wire, uploader)
-            wires[copy.locator] = wire
+    wires = upload_copies(plan, prepared.visibility)
     files = {locator: str(wire["name"]) for locator, wire in wires.items()}
     section = render_linked_tasks(plan.linked, files).text
     if not wires or section is None:
@@ -432,6 +413,34 @@ def with_linked_copies(draft: BeadDraft, prepared: PreparedMirror) -> BeadDraft:
         fields={**draft.fields, LINKED_TASKS_FIELD: section},
         copies=tuple(wires.values()),
     )
+
+
+def upload_copies(plan: CopyPlan, visibility: str) -> dict[str, Mapping[str, Any]]:
+    """The wire of each copy that arrived, by its task's locator. Never raises.
+
+    Nothing goes up unless the store's audience is still ``visibility``.
+    """
+    wires: dict[str, Mapping[str, Any]] = {}
+    try:
+        if plan.audience() != visibility:
+            return wires
+        uploader = plan.uploader()
+    except Exception:
+        return wires
+    for copy in plan.copies:
+        if plan.budget.spent:
+            break
+        with suppress(Exception), plan.budget.step():
+            wire = uploader.prepare(
+                data=copy.data,
+                candidate_name=copy.name,
+                visibility=visibility,
+                expected_kind="text",
+            )
+            _check_wire(copy, wire, visibility)
+            _upload_confirmed(wire, uploader)
+            wires[copy.locator] = wire
+    return wires
 
 
 def recovered_draft_matches(draft: BeadDraft, record: BeadRecord) -> bool:
@@ -800,6 +809,7 @@ __all__ = [
     "preflight_lookup",
     "recovered_draft_matches",
     "upload_all",
+    "upload_copies",
     "verify_recovered",
     "with_linked_copies",
 ]

@@ -9,7 +9,8 @@ fact the bridge must not forget across ticks, crashes, and restarts:
 - ``requests``: one row per request generation, from reserve to terminal;
 - ``budget``: New York day (``America/New_York``) -> requests counted;
 - ``notifications``: the dedupe key of each failure notification posted;
-- ``trips``: the automatic intake kill switch and its reason.
+- ``trips``: the automatic intake kill switch and its reason;
+- ``linked_targets``: the linked tasks each bead already has.
 
 **One writer.** Every writer holds an exclusive ``flock`` on
 ``state_dir()/dispatch.lock`` (:func:`open_ledger` takes it). A second writer
@@ -42,6 +43,7 @@ from bob_sase.ledger.rows import (
     LOCK_FILE,
     NEW_YORK,
     BaselineEntry,
+    LinkedTarget,
     Observation,
     ObservedLine,
     Request,
@@ -114,6 +116,7 @@ __all__ = [
     "LedgerError",
     "LedgerSchemaError",
     "LedgerState",
+    "LinkedTarget",
     "Observation",
     "ObservedLine",
     "Request",

@@ -77,6 +77,12 @@ from bob_sase.gateway import (
     resolve_pending_gate_id,
 )
 from bob_sase.intake import Directory, NotWriterError
+from bob_sase.late_links import (
+    LATE_COUNT_KEYS,
+    LateCheck,
+    load_late_check,
+    run_late_check,
+)
 from bob_sase.launch import host_slug, read_agent_meta
 from bob_sase.launch_gate import (
     CLOSED_LANES,
@@ -184,6 +190,7 @@ HARVEST_COUNT_KEYS: Final = (
     "acked",
     "unproven",
     "closed_tasks",
+    *LATE_COUNT_KEYS,
 )
 
 TRIP_DUPLICATE: Final = "duplicate launch"
@@ -265,6 +272,7 @@ class Harvest:
     plan_support: PlanSupport | None = None
     gateway_support: GatewaySupport | None = None
     sase: SaseClient | None = None
+    image_uploader: object | None = None
     counts: Counter[str] = field(default_factory=Counter)
     _tripped: bool = False
     _grant_decisions: dict[tuple[str, str], dict[str, object]] | None = None
@@ -289,6 +297,7 @@ class Harvest:
                 self.counts["deferred"] += 1
         self._refresh_binds()
         self._notify_trip()
+        self._check_late_links()
         return dict(self.counts)
 
     def _harvest_one(self, request: Request) -> None:
@@ -2778,6 +2787,23 @@ class Harvest:
         )
         self.counts["refreshed"] += report.count("updated")
 
+    def _check_late_links(self) -> None:
+        """Pick up links added after dispatch. No trouble here reaches the tick."""
+        if self.directory is None:
+            return
+        try:
+            found = run_late_check(
+                ledger=self.ledger,
+                bob=self.bob,
+                directory=self.directory,
+                config=self.config,
+                beads=self.beads,
+                image_uploader=self.image_uploader,
+            )
+        except Exception:
+            found = {"late_failed": 1}
+        self.counts.update(found)
+
     def _notify_stale_refusals(self) -> None:
         cutoff = self.ledger.now() - REFUSAL_HOLD
         for obs in self.ledger.observations(S.REFUSED):
@@ -3524,11 +3550,13 @@ def run_harvest(
     directory: Directory | None = None,
     launcher: Launcher | None = None,
     sase: SaseClient | None = None,
+    image_uploader: object | None = None,
 ) -> Mapping[str, int]:
     """One harvest pass; raises :class:`NotWriterError` on bob's writer pin.
 
     ``sase`` is the host resolver for evidence links; without one (tests),
-    evidence writes stay today's plain strings.
+    evidence writes stay today's plain strings. ``image_uploader`` replaces the bead's
+    own attachment store.
     """
     return Harvest(
         ledger=ledger,
@@ -3548,6 +3576,7 @@ def run_harvest(
         directory=directory,
         launcher=launcher,
         sase=sase,
+        image_uploader=image_uploader,
     ).run()
 
 
@@ -3578,6 +3607,8 @@ class DispatchStatus:
     budget_used: int
     counts: Mapping[str, int]
     last_tick: Mapping[str, object] | None
+    #: The last check for links added after dispatch.
+    late_links: LateCheck | None = None
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -3596,6 +3627,7 @@ class DispatchStatus:
             },
             "counts": dict(self.counts),
             "last_tick": dict(self.last_tick) if self.last_tick else None,
+            "late_links": self.late_links.to_json() if self.late_links else None,
         }
 
 
@@ -3633,6 +3665,7 @@ def dispatch_status(
             budget_used=ledger.budget_used(day),
             counts=ledger.counts_by_state(),
             last_tick=load_last_tick(ledger),
+            late_links=load_late_check(ledger),
         )
     finally:
         ledger.close()

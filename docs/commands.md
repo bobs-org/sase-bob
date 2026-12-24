@@ -359,7 +359,10 @@ Operate the `#agent` dispatch loop. With no subcommand this prints **status**: c
 by ledger state, whether a trip is set, how many requests today's New York day has
 (`today   11 requests (2026-12-21)`), and the last tick. Counts only; no locators or
 vault text. JSON `schema_version` is 2 (`command: dispatch.status`): `budget` has `day`
-and `used`, and no longer `left` or `cap`, because there is no daily cap.
+and `used`, and no longer `left` or `cap`, because there is no daily cap. `late_links` has the
+last [check for links added after dispatch](dispatch.md#late-links): `started_at`,
+`finished_at` (`null` while beads are left for the next tick), `watched`, `links`, `notes`,
+and `failed`.
 
 ```bash
 sase bob dispatch
@@ -547,7 +550,8 @@ cannot report blocks) and reports whether the installed sase provides
 `sase_block_analyzer_unavailable` without it. When `dispatch.default_model` is set,
 doctor's `dispatch.default_model` check asks the installed sase whether it knows that
 model: an unknown one is an error with sase's own message, and a sase that cannot
-answer is a warning.
+answer is a warning. `dispatch.late_links` reports the last
+[check for links added after dispatch](dispatch.md#late-links), and warns when a write failed.
 
 ## `sase bob area-check <area> [<area> ...] [-f text|json]`
 

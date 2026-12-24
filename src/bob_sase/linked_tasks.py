@@ -3,7 +3,8 @@
 A link counts wherever it sits: on a managed Depends-On, Blocks, Links, or
 Linked-from line, or inside the title, a requirement, or a note. Links are followed
 one step only. :mod:`bob_sase.linked_section` turns the result into bead text, and
-:mod:`bob_sase.linked_copies` into files.
+:mod:`bob_sase.linked_copies` into files. :mod:`bob_sase.late_links` looks again after
+the bead was drafted.
 
 **Privacy.** A linked task appears on a bead only if it could have been dispatched to
 that bead's project itself (:meth:`LinkedTaskFinder._may_show`). The rest are counted
@@ -19,7 +20,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, Protocol
@@ -264,7 +265,8 @@ class LinkedTaskFinder:
 
     It lists the agent notes at most once, and only when a task links to another.
     Pass ``agents`` when the caller has already listed them. ``ledger`` finds the bead
-    of a task drafted moments ago, whose agent note does not exist yet.
+    of a task drafted moments ago, whose agent note does not exist yet. ``gathering``
+    replaces the finder's own time limit for reading.
     """
 
     def __init__(
@@ -277,13 +279,14 @@ class LinkedTaskFinder:
         agents: Iterable[AgentNote] | None = None,
         analyzer: Any | None = None,
         clock: Callable[[], float] = time.monotonic,
+        gathering: TimeBudget | None = None,
     ) -> None:
         self._bob = bob
         self._directory = directory
         self._config = config
         self._ledger = ledger
         self._analyzer = analyzer
-        self._gathering = TimeBudget(GATHER_SECONDS, clock)
+        self._gathering = gathering or TimeBudget(GATHER_SECONDS, clock)
         #: What the beads of this pass may spend uploading copies of linked tasks.
         self.copying = TimeBudget(COPY_SECONDS, clock)
         self._beads_unknown = False
@@ -308,9 +311,26 @@ class LinkedTaskFinder:
         if not self._config.linked_tasks.enabled or project is None:
             return LinkedTasks()
         links = task_links(request)
+        found = self.read(
+            links[:LINKED_TASK_LIMIT], project=project, visibility=visibility
+        )
+        return replace(
+            found,
+            notes=linked_notes(request, self._private_sources),
+            over_limit=max(0, len(links) - LINKED_TASK_LIMIT),
+        )
+
+    def read(
+        self,
+        links: Iterable[TaskLink],
+        *,
+        project: SaseProject,
+        visibility: str | None,
+    ) -> LinkedTasks:
+        """The tasks at the other end of ``links``, under the rules of :meth:`find`."""
         tasks: list[LinkedTask] = []
         private = unreadable = 0
-        for link in links[:LINKED_TASK_LIMIT]:
+        for link in links:
             if self._gathering.spent:
                 unreadable += 1
                 continue
@@ -327,13 +347,12 @@ class LinkedTaskFinder:
                 unreadable += 1
             else:
                 tasks.append(found)
-        return LinkedTasks(
-            tuple(tasks),
-            linked_notes(request, self._private_sources),
-            private,
-            unreadable,
-            max(0, len(links) - LINKED_TASK_LIMIT),
-        )
+        return LinkedTasks(tuple(tasks), private=private, unreadable=unreadable)
+
+    def bead_of(self, target: LinkTarget) -> str | None:
+        """The bead of ``target``'s newest generation, whoever may see it."""
+        bead = self._bead_of(target)
+        return None if bead is None else bead.id
 
     def _read(
         self, link: TaskLink, project: SaseProject, visibility: str | None

@@ -280,6 +280,10 @@ class Request:
     mirror_digest: str | None = None
     #: This request can only launch through its recovered individual gate (v12).
     gate_only: bool = False
+    #: The draft recorded which linked tasks its bead has (schema v13).
+    links_recorded: bool = False
+    #: When the late check last read this task's links (v13).
+    links_checked_at: datetime | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -401,7 +405,25 @@ class Request:
             research_linker=bool(_maybe_column_int(row, "research_linker", 0)),
             mirror_digest=_maybe_column(row, "mirror_digest"),
             gate_only=bool(_maybe_column_int(row, "gate_only", 0)),
+            links_recorded=bool(_maybe_column_int(row, "links_recorded", 0)),
+            links_checked_at=maybe_when(_maybe_column(row, "links_checked_at")),
         )
+
+
+@dataclass(frozen=True)
+class LinkedTarget:
+    """One linked task that a request's bead already has: a row, a link, or both."""
+
+    locator: str
+    #: The linked task's bead, once this bead links to it.
+    bead_id: str | None = None
+    #: The file on this bead that copies the linked task.
+    file: str | None = None
+
+    @property
+    def block_id(self) -> str:
+        """What a task keeps when it is archived or moved. Empty without one."""
+        return self.locator.partition("#^")[2]
 
 
 @dataclass(frozen=True)
@@ -438,6 +460,7 @@ __all__ = [
     "LOCK_FILE",
     "NEW_YORK",
     "BaselineEntry",
+    "LinkedTarget",
     "Observation",
     "ObservedLine",
     "Request",

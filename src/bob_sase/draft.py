@@ -70,10 +70,10 @@ from bob_sase.intake import (
     IntakeBob,
     NotWriterError,
 )
-from bob_sase.ledger import Ledger, LedgerState, Request
+from bob_sase.ledger import Ledger, LedgerState, LinkedTarget, Request
 from bob_sase.ledger.states import HOLDABLE
 from bob_sase.linked_copies import plan_copies
-from bob_sase.linked_section import render_linked_tasks
+from bob_sase.linked_section import render_linked_tasks, task_row
 from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
 from bob_sase.mirror import (
     HOLD_MESSAGES,
@@ -1309,6 +1309,15 @@ class Drafter:
                 found = self.beads.draft(
                     request.destination.key, request.external_ref, draft
                 )
+                record_linked_targets(
+                    self.ledger,
+                    request,
+                    linked=projection.linked,
+                    draft=draft,
+                    prepared=prepared,
+                    found=found,
+                    config=self.config,
+                )
                 bead, reason = self._bead_of(request, found)
                 if bead is not None and found.matches:
                     match = next(
@@ -1686,6 +1695,39 @@ def persist_mirror_digest(
     ledger.record_mirror_digest(request_id, projection.digest())
 
 
+def record_linked_targets(
+    ledger: Ledger,
+    request: Request,
+    *,
+    linked: LinkedTasks,
+    draft: BeadDraft,
+    prepared: PreparedMirror,
+    found: DraftResult,
+    config: BobSaseConfig,
+) -> None:
+    """Remember which linked tasks the bead just created has, for the late check.
+
+    An adopted bead was drafted from an older reading, so nothing says what it has. The
+    late check then only links it to beads, as it does when linked tasks were off.
+    """
+    if found.created is None or not config.linked_tasks.enabled:
+        return
+    attached = {str(wire["name"]) for wire in draft.copies}
+    plan = prepared.copy_plan
+    files = {
+        copy.locator: copy.name
+        for copy in (() if plan is None else plan.copies)
+        if copy.name in attached
+    }
+    targets = []
+    for task in linked.tasks:
+        locator = task.link.target.locator
+        bead = None if task.bead_id in found.unlinked else task.bead_id
+        if locator is not None and (bead is not None or task_row(task) is not None):
+            targets.append(LinkedTarget(locator, bead, files.get(locator)))
+    ledger.record_linked_targets(request.request_id, targets, drafted=True)
+
+
 def run_draft(
     *,
     ledger: Ledger,
@@ -1763,6 +1805,7 @@ __all__ = [
     "prepare_bead_projection",
     "prepare_dispatch_mirror",
     "prepare_task_mirror",
+    "record_linked_targets",
     "run_claim",
     "run_draft",
 ]

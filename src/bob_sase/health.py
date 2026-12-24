@@ -38,6 +38,7 @@ from bob_sase.enforcement import (
 )
 from bob_sase.errors import BobSaseError
 from bob_sase.gateway import GatewaySupport, detect_gateway_support
+from bob_sase.late_links import LateCheck
 from bob_sase.models import (
     AGENT_STATES,
     SASE_BLOCK_SCHEMA_VERSION,
@@ -531,6 +532,7 @@ def _dispatch_checks(
     else:
         checks.append(Check("dispatch.trip", "ok", "intake is not tripped"))
     checks.append(Check("dispatch.intake", "ok", f"intake {status.intake}"))
+    checks.append(_late_links_check(config, status.late_links))
     checks.append(
         Check(
             "dispatch.routine",
@@ -548,6 +550,33 @@ def _dispatch_checks(
         )
     )
     return snapshot, checks
+
+
+def _late_links_check(config: BobSaseConfig, last: LateCheck | None) -> Check:
+    """Report the last check for links added after dispatch, in counts only."""
+    name = "dispatch.late_links"
+    if not config.linked_tasks.enabled:
+        return Check(name, "ok", "linked tasks are off; no late check runs")
+    if last is None:
+        return Check(name, "ok", "no check for links added after dispatch yet")
+    state = "checked" if last.finished_at is not None else "check under way since"
+    facts = ", ".join(
+        [
+            f"{_count(last.watched, 'bead')} watched",
+            f"{_count(last.links, 'link')} and {_count(last.notes, 'note')} added",
+            f"{last.failed} failed",
+        ]
+    )
+    return Check(
+        name,
+        "warn" if last.failed else "ok",
+        f"late links {state} {last.started_at:%Y-%m-%d %H:%M} UTC: {facts}",
+        hint="the next hourly check tries again" if last.failed else None,
+    )
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}{'' if number == 1 else 's'}"
 
 
 def _enforcement_check(

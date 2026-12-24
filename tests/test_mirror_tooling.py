@@ -119,7 +119,7 @@ def test_v11_adds_mirror_digest_defaulting_to_null(tmp_path: Path) -> None:
     conn.close()
     ledger = Ledger.connect(path, synchronous="OFF")
     try:
-        assert ledger.schema_version == SCHEMA_VERSION == 11
+        assert ledger.schema_version == SCHEMA_VERSION
         columns = {
             row[1] for row in ledger._conn.execute("PRAGMA table_info(requests)")
         }

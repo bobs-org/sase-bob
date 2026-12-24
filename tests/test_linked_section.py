@@ -6,14 +6,21 @@ never sends.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
 
 from bob_sase.draft import TITLE_CHARS, TaskProjection, prepare_bead_projection
-from bob_sase.linked_section import LINKED_INTRO, LinkedSection, render_linked_tasks
+from bob_sase.linked_section import (
+    LINKED_INTRO,
+    LinkedSection,
+    late_note,
+    render_linked_tasks,
+)
 from bob_sase.linked_tasks import LINKED_TASK_LIMIT, LinkedTasks
 from bob_sase.mirror import leaks_links
+from bob_sase.sase_api import LATE_LINKS_LEAD
 from fakes.fake_vault import Task
 from fakes.linked_world import LinkWorld
 
@@ -296,3 +303,33 @@ def test_a_linked_task_never_moves_the_digest(world: LinkWorld) -> None:
     world.holder.title = "Ship the other notes"
     world.link(text=[target])
     assert _projection(world).digest() != before.digest()
+
+
+# --------------------------------------------------------------------------- #
+# The note about tasks linked after dispatch
+# --------------------------------------------------------------------------- #
+
+
+def test_a_late_note_reads_as_the_section_does(world: LinkWorld) -> None:
+    label = {"label": "extended by", "label_description": "It goes further."}
+    world.link(
+        ("linked-from", world.vault.target(world.peer("one"), **label)),
+        ("depends-on", world.vault.target(world.peer("two"))),
+    )
+    tasks = world.find().tasks
+    section = render_linked_tasks(world.find()).text
+    assert late_note(tasks, {}) == f"{LATE_LINKS_LEAD}\n\n```text\n{section}\n```"
+
+
+def test_a_late_note_fences_whatever_a_title_holds(world: LinkWorld) -> None:
+    _titled(world, "Close ``` and [[ then see http://")
+    text = late_note(world.find().tasks, {})
+    assert text.count("````") == 2 and "Close ``` and [ [ then see http" in text
+    assert not leaks_links(text)
+
+
+def test_a_late_note_without_a_row_is_not_written(world: LinkWorld) -> None:
+    world.link(("links", world.vault.target(world.peer())))
+    (task,) = world.find().tasks
+    assert late_note([replace(task, title="")], {}) == ""
+    assert late_note([], {}) == ""

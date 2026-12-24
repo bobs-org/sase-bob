@@ -32,6 +32,7 @@ from bob_sase.launch_gate import (
     gate_spec,
 )
 from bob_sase.ledger import request_digest
+from bob_sase.linked_section import late_note
 from bob_sase.mirror import MirrorRender
 from bob_sase.returns import FENCE_INFO
 from bob_sase.sase_api import (
@@ -44,6 +45,8 @@ from bob_sase.sase_api import (
     BeadRecord,
     DraftResult,
     FieldProblemError,
+    LateLinks,
+    LateResult,
     LaunchAck,
     SaseAgents,
     SaseApiError,
@@ -51,6 +54,7 @@ from bob_sase.sase_api import (
     SaseGates,
     SaseLauncher,
     SaseNotifier,
+    add_late_links_in_store,
     bead_in_store,
     close_in_store,
     draft_bead,
@@ -599,6 +603,197 @@ def test_a_failing_link_never_fails_the_draft(
     monkeypatch.setattr(BeadProject, "add_link", broken)
     new = _drafted(store, 3, _bob_links("links", peer))
     assert _links_of(store, new) == []
+
+
+@pytest.mark.contract
+def test_a_draft_names_the_links_it_could_not_write(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sase.bead.project import BeadProject
+
+    peer = _drafted(store, 2)
+    gone = f"{peer.rpartition('-')[0]}-zzzz"
+    links = (*_bob_links("links", gone), *_bob_links("links", peer))
+
+    def unlinked(n: int) -> frozenset[str]:
+        digest = request_digest(f"00000000-0000-4000-8000-{n:012d}")
+        fields = bob_task_fields(request_digest=digest, generation=1)
+        draft = _draft(external_ref=f"bob:req:{digest}", fields=fields, links=links)
+        return draft_in_store(store, draft.external_ref, draft).unlinked
+
+    assert unlinked(3) == {gone}
+    monkeypatch.setattr(BeadProject, "add_link", _refuses)
+    assert unlinked(4) == {gone, peer}
+
+
+# --------------------------------------------------------------------------- #
+# Links that arrive after the draft
+# --------------------------------------------------------------------------- #
+
+
+def _refuses(*_args: Any, **_kwargs: Any) -> Any:
+    raise RuntimeError("not today")
+
+
+def _notes_of(store: Path, bead_id: str) -> list[tuple[str, list[str]]]:
+    """``(text, attachment names)`` of each note."""
+    from sase.bead.cli_common import bead_store_mutation
+
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        notes = mutation.project.show(bead_id).notes
+    return [(note.text, [item.name for item in note.attachments]) for note in notes]
+
+
+def _origins(store: Path, bead_id: str) -> list[tuple[str, str]]:
+    """``(operation, origin)`` of each event of the bead, as the store holds them."""
+    found = []
+    for path in sorted(_beads_dir(store).rglob("*.jsonl")):
+        for line in path.read_text().splitlines():
+            event = json.loads(line)
+            if event.get("issue_id") == bead_id:
+                found.append((event["operation"], event.get("origin")))
+    return found
+
+
+def _late_note(title: str = "The other task", file: str = "") -> LateLinks:
+    """What one late check writes for a linked task that has no bead."""
+    world = LinkWorld()
+    peer = world.peer(notes=[{"text": "More.", "depth": 1}])
+    peer.title = title
+    world.link(("links", world.vault.target(peer)))
+    (task,) = world.find().tasks
+    files = {str(task.link.target.locator): file} if file else {}
+    wire = {
+        "name": file,
+        "sha256": "a" * 64,
+        "size_bytes": 5,
+        "mime_type": "text/markdown",
+        "visibility": "private",
+    }
+    note = late_note([task], files)
+    return LateLinks(note=note, attachments=(wire,) if file else ())
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("closed", [False, True])
+def test_late_links_and_a_note_join_a_bead(store: Path, closed: bool) -> None:
+    peer, own = _drafted(store, 2), _drafted(store, 3)
+    if closed:
+        sase_api.close_in_store(store, own, reason="over")
+    links = _bob_links("links", peer, label="tested by")
+    late = replace(_late_note(file="linked-peer.md"), links=links)
+    result = add_late_links_in_store(store, own, late)
+    assert result == LateResult(frozenset({peer}), True, links_added=1, notes_added=1)
+    reason = f"{own} — tested by → {peer}"
+    assert _links_of(store, own) == [("related", f"bead:{peer}", reason, "derived")]
+    assert _notes_of(store, own) == [(late.note, ["linked-peer.md"])]
+
+    # The same again finds both in place.
+    again = add_late_links_in_store(store, own, late)
+    assert again == LateResult(frozenset({peer}), True)
+    assert len(_notes_of(store, own)) == len(_links_of(store, own)) == 1
+
+
+@pytest.mark.contract
+def test_a_late_write_says_that_it_came_from_another_app(store: Path) -> None:
+    """An agent must read a note from ``bridge``, as it must one from Bryan."""
+    peer, own = _drafted(store, 2), _drafted(store, 3)
+    before = _origins(store, own)
+    late = replace(_late_note(), links=_bob_links("links", peer))
+    add_late_links_in_store(store, own, late)
+    added = dict(_origins(store, own)[len(before) :])
+    # sase asks nobody to read a link, so it stores no origin with one.
+    assert added == {"link_added": None, "note_appended": "bridge"}
+
+
+@pytest.mark.contract
+def test_words_in_a_late_title_stay_words(store: Path) -> None:
+    """A title that names an attachment must not break the one the note really has."""
+    own = _drafted(store, 3)
+    late = _late_note("Fix @attachment:gone.md and #plan", file="linked-peer.md")
+    assert add_late_links_in_store(store, own, late).noted
+    ((text, files),) = _notes_of(store, own)
+    assert "Fix @attachment:gone.md and #plan" in text and files == ["linked-peer.md"]
+
+
+@pytest.mark.contract
+def test_a_late_link_never_touches_one_made_by_hand(store: Path) -> None:
+    from sase.bead.cli_common import bead_store_mutation
+
+    peer, own = _drafted(store, 2), _drafted(store, 3)
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        mutation.project.add_link(peer, f"bead:{own}", "related", "Mine, by hand.")
+        mutation.commit("link by hand")
+    before = _links_of(store, own), _links_of(store, peer)
+    for bead, other in ((own, peer), (peer, own)) * 2:
+        links = _bob_links("links", other, label="tested by")
+        result = add_late_links_in_store(store, bead, LateLinks(links))
+        assert result == LateResult(frozenset({other}))
+    assert (_links_of(store, own), _links_of(store, peer)) == before
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("before_run", [False, True])
+def test_a_note_never_lands_on_a_bead_that_is_being_worked_on(
+    store: Path, before_run: bool
+) -> None:
+    own = _drafted(store, 3)
+    sase_api.assign_in_progress_in_store(store, own, assignee="k3")
+    late = replace(_late_note(), before_run=before_run)
+    result = add_late_links_in_store(store, own, late)
+    # Once the run is over, the caller says so, whatever status it left behind.
+    assert (result.noted, result.failed) == (not before_run, 0)
+    assert len(_notes_of(store, own)) == int(not before_run)
+
+
+@pytest.mark.contract
+def test_a_refused_late_write_is_counted(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sase.bead.project import BeadProject
+
+    peer, own = _drafted(store, 2), _drafted(store, 3)
+    gone = f"{peer.rpartition('-')[0]}-zzzz"
+    links = (*_bob_links("links", peer), *_bob_links("links", gone))
+    late = replace(_late_note(), links=links)
+    with monkeypatch.context() as patch:
+        patch.setattr(BeadProject, "add_link", _refuses)
+        patch.setattr(BeadProject, "append_note", _refuses)
+        assert add_late_links_in_store(store, own, late) == LateResult(failed=2)
+    assert _links_of(store, own) == [] and _notes_of(store, own) == []
+    # A bead this store does not have yet is left for a later check.
+    result = add_late_links_in_store(store, own, late)
+    assert result == LateResult(frozenset({peer}), True, links_added=1, notes_added=1)
+
+
+@pytest.mark.contract
+def test_a_late_note_does_not_hide_the_beads_own(store: Path) -> None:
+    """Recovery compares the first note about the task itself."""
+    own = _drafted(store, 3)
+    add_late_links_in_store(store, own, _late_note(file="linked-peer.md"))
+    record = sase_api.bead_in_store(store, own)
+    assert record is not None
+    assert (record.initial_note, record.attachments) == ("", ())
+
+
+@pytest.mark.contract
+def test_a_late_write_hints_the_primary_only_when_it_wrote(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sase.bead.background_store as background_store
+
+    hinted: list[str] = []
+    monkeypatch.setattr(
+        background_store, "schedule_beads_sidecar_convergence", hinted.append
+    )
+    own = _drafted(store, 3)
+    with _opener_for(store) as (opener, _calls):
+        beads = SaseBeads(open_store=opener)
+        for _ in range(2):
+            assert beads.add_late_links("gh_o__p", own, _late_note()).noted
+        with pytest.raises(SaseApiError):
+            beads.add_late_links("gh_o__p", "nobody-1", _late_note())
+    assert hinted == ["gh_o__p"]
 
 
 @pytest.mark.contract

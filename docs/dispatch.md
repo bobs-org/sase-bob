@@ -58,7 +58,7 @@ bob_sase:
 | `modes.plan`                   | `true` / `false`    | allow `#plan` recipes; requires enforcement and delegated-parent-close support |
 | `modes.research`               | `true` / `false`    | allow `#research_swarm` recipes; requires enforcement and research APIs       |
 | `gateway.gate_id`              | `true` / `false`    | publish the pending SASE notification ID on `needs_you` notes               |
-| `linked_tasks.enabled`         | `true` / `false`    | the kill switch for [linked tasks](bob-contracts.md#linked-tasks): off writes no bead links, no Linked Tasks section, and no copies, and shows links as Bob does |
+| `linked_tasks.enabled`         | `true` / `false`    | the kill switch for [linked tasks](bob-contracts.md#linked-tasks): off writes no bead links, no Linked Tasks section, and no copies, never checks for later links, and shows links as Bob does |
 
 A bad value never crashes anything: that one key keeps its default and
 `sase bob doctor` names the problem. An unknown key under `dispatch:` is reported with
@@ -214,7 +214,7 @@ unknown, `public` if any is public, `private` only when all are private. A
 refuses as `private_source` with zero leakage to any public store, ledger row,
 log, or notification.
 
-**The ledger (schema v12)** carries `sase_block_digest` (`sha256:…`), the
+**The ledger** carries (since schema v10) `sase_block_digest` (`sha256:…`), the
 `requires_cmdsub_gate` flag, `bead_size`, and `research_linker`. The request
 fingerprint mixes in the digest and gate flag, so a block change is a new
 request. Drafted `bob` beads persist the exact `sase_block` text plus
@@ -581,6 +581,8 @@ one paragraph:
   keeps its row, which says `not copied`.
 - **A bead keeps the rows and files it was drafted with.** A redo drafts a new bead, so it
   reads and copies the linked tasks again.
+- **Later links are added.** Harvest [looks for them](#late-links) once an hour. A linked
+  bead becomes a bead link, and other tasks go into a note when no agent is at work.
 - **Without linked tasks, nothing is added.** `linked_tasks.enabled: false` turns it all off.
 
 #### Email tasks
@@ -1001,7 +1003,8 @@ The last tick's counts-only summary is stored in ledger `meta` (`last_tick`; no 
 bump). `sase bob dispatch status` prints intake, the trip, today's request count,
 counts by ledger state, and that last tick. `sase bob doctor` adds
 `dispatch.ledger`, `dispatch.trip`, `dispatch.intake`, `dispatch.routine`,
-`dispatch.writer`, `enforcement.sase`, and `gateway.gate_id` checks.
+`dispatch.writer`, [`dispatch.late_links`](#late-links), `enforcement.sase`, and
+`gateway.gate_id` checks.
 `enforcement.sase` is an error when enforcement is on but this sase lacks
 `sase bead return` or `sase.agent.host_completion`. `gateway.gate_id` is `ok` / off
 when the switch is disabled; when it is on, doctor checks that Bob ships `--gate-id`
@@ -1012,6 +1015,29 @@ launch gate write the single unambiguous pending SASE notification ID on `needs_
 notes and clear it on every other state. Missing capabilities, an invalid ID, or more
 than one distinct pending ID fail closed: `--gate-id` is omitted, or an empty string
 clears a previous value. Credentials, gateway URLs, and gate options never go on notes.
+
+### Late links
+
+Harvest ends with a check for links that Bryan added to a task after its bead was drafted.
+[What it adds](bob-contracts.md#links-added-after-dispatch) depends on the linked task and
+on whether the agent is running.
+
+- **When.** A pass starts at most once an hour, whether intake is on, off, or tripped. A tick
+  spends about 30 seconds on it and leaves the rest to the next one, because it holds the
+  ledger lock. Uploading copies has 30 seconds of its own.
+- **Which beads.** Every claimed request in this machine's ledger, until 3 days after its run
+  ended. The agent note's `ended_at` says when that was, and its `task` says where the task
+  is now. Dropped requests are skipped.
+- **When the agent is running.** From the moment the ledger hands the launch to sase until the
+  request is terminal. A task that a worker claimed itself counts as running from the claim.
+- **Cost.** A bead store is opened only when there is something to add.
+- **Trouble** is counted and tried again an hour later. It never fails the tick, and never
+  holds or changes a request.
+
+Ticks count `late_links`, `late_notes`, and `late_failed`. `sase bob doctor` reports the last
+pass as `dispatch.late_links`: when it began, the beads watched, and the links and notes added
+or failed. It warns when any failed. `sase bob dispatch status -f json` has the same numbers as
+`late_links`, or `null` before the first pass.
 
 ### Moved tasks
 
@@ -1246,7 +1272,8 @@ refuses to open rather than be written by code that does not know its shape.
 | --------------- | --------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state     |
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
-| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only` |
+| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only`; since v13 `links_recorded` (the draft recorded its linked tasks) and `links_checked_at` |
+| `linked_targets` | linked task a request's bead has (since v13) | its locator, the bead it is linked to, the name of the file that copies it, when it was recorded; [the late check](#late-links) adds only what is missing here |
 | `budget`        | New York day                                  | requests counted that day                                                             |
 | `notifications` | failure notification posted                   | its dedupe key                                                                        |
 | `trips`         | automatic intake trip                         | reason, tripped and cleared times                                                     |

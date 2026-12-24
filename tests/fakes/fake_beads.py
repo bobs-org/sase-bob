@@ -12,7 +12,7 @@ bead and then fails (a crash between the bead commit and the ledger write),
 renames the bead at publication, and ``fail_next`` fails the next call.
 Every draft call is appended to :attr:`FakeBeads.calls`.
 
-The launch gate's calls (``bead``, ``close``, ``hand_to_triage``) act on the
+The other calls (``bead``, ``close``, ``hand_to_triage``, ``add_late_links``) act on the
 same stores and are appended to :attr:`FakeBeads.ops`; ``fail_ops`` fails
 every one of them while set.
 """
@@ -28,6 +28,8 @@ from bob_sase.sase_api import (
     BeadRecord,
     BeadReturnFacts,
     DraftResult,
+    LateLinks,
+    LateResult,
     SaseApiError,
 )
 
@@ -60,6 +62,9 @@ class StoredBead:
     #: The files on the note of copied linked tasks. A record leaves them out, as a real
     #: one does.
     copies: list[dict[str, Any]] = field(default_factory=list)
+    #: Each note about tasks linked after dispatch, and the files on all of them.
+    late_notes: list[str] = field(default_factory=list)
+    late_files: list[dict[str, Any]] = field(default_factory=list)
 
     close_reason: str = ""
     resolution: str = ""
@@ -278,6 +283,26 @@ class FakeBeads:
         if found.status == "open":
             found.status = "ready"
         return found.record()
+
+    def add_late_links(self, project: str, bead_id: str, late: LateLinks) -> LateResult:
+        found = self._op("late", project, bead_id)
+        if found is None:
+            raise SaseApiError("bead_late_links", KeyError(bead_id))
+        linked = {link.target_id for link in found.bob_links}
+        links = tuple(link for link in late.links if link.target_id not in linked)
+        found.bob_links += links
+        noted, notes = late.note in found.late_notes, 0
+        started = found.status in ("in_progress", "closed")
+        if late.note and not noted and not (late.before_run and started):
+            found.late_notes.append(late.note)
+            found.late_files += [dict(wire) for wire in late.attachments]
+            noted, notes = True, 1
+        return LateResult(
+            linked=frozenset(link.target_id for link in late.links),
+            noted=noted,
+            links_added=len(links),
+            notes_added=notes,
+        )
 
     def _op(self, op: str, project: str, bead_id: str) -> StoredBead | None:
         self.ops.append((op, project, bead_id))

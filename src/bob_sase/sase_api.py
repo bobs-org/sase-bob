@@ -66,8 +66,12 @@ LINK_REASON_CHARS: Final = 240
 #: First line of the note that attaches copies of linked tasks. Recovery knows the note
 #: by it, so rewording it would hold every interrupted draft that already has one.
 LINKED_COPIES_LEAD: Final = "Linked tasks copied from Bob, for context."
-#: What that note says when the store refuses the files. The rows already name them, and
-#: sase never lets a bead's fields change.
+#: How the note about tasks linked after dispatch opens. Recovery skips it too.
+LATE_LINKS_LEAD: Final = "Linked since dispatch, for context."
+#: The notes that only tell of linked tasks, by their first line.
+_LINKED_TASK_LEADS: Final = frozenset({LINKED_COPIES_LEAD, LATE_LINKS_LEAD})
+#: What the note of copies says when the store refuses the files. The rows already name
+#: them, and sase never lets a bead's fields change.
 LOST_COPIES: Final = (
     "The copies could not be attached. Ignore the snapshot names in Linked Tasks."
 )
@@ -221,7 +225,7 @@ class BeadRecord:
     #: The generated initial note text, when the bead was drafted with one.
     initial_note: str = ""
     #: The stored attachment roster, for retry-recovery comparison. Neither this nor
-    #: the initial note counts the note of copied linked tasks.
+    #: the initial note counts a note about linked tasks.
     attachments: tuple[StoredAttachment, ...] = ()
     #: The initial note identifies the mirror files within the current roster.
     initial_attachments: tuple[StoredAttachment, ...] = ()
@@ -301,14 +305,14 @@ def _note_text(note: Any) -> str:
 
 
 def _task_notes(issue: Any) -> list[Any]:
-    """The bead's notes without the one that attaches copies of linked tasks.
+    """The bead's notes without the ones about linked tasks.
 
     Linked tasks change on their own, so recovery reads a bead as if it had no copies.
     """
     return [
         note
         for note in getattr(issue, "notes", ()) or ()
-        if _note_text(note).split("\n", 1)[0] != LINKED_COPIES_LEAD
+        if _note_text(note).split("\n", 1)[0] not in _LINKED_TASK_LEADS
     ]
 
 
@@ -514,6 +518,36 @@ class DraftResult:
     created: BeadRecord | None = None
     published: bool = True
     repaired: bool = False
+    #: Linked beads that the created bead has no link to, because it was not written.
+    unlinked: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class LateLinks:
+    """What one late check would add to a bead: links, and at most one note."""
+
+    links: tuple[BeadDraftLink, ...] = ()
+    #: Names the new linked tasks that have no bead. Empty writes no note.
+    note: str = field(default="", repr=False)
+    #: One wire per file the note attaches.
+    attachments: tuple[Mapping[str, Any], ...] = field(default=(), repr=False)
+    #: The run has not begun, as far as the ledger knows. A bead that says otherwise
+    #: gets no note, because its agent would have to stop and read it.
+    before_run: bool = False
+
+
+@dataclass(frozen=True)
+class LateResult:
+    """What the bead has after one late write."""
+
+    #: Beads it links to now, whoever wrote the link.
+    linked: frozenset[str] = frozenset()
+    #: The note is on it.
+    noted: bool = False
+    #: Links and notes this write added, and those the store refused.
+    links_added: int = 0
+    notes_added: int = 0
+    failed: int = 0
 
 
 class Beads(Protocol):
@@ -540,6 +574,10 @@ class Beads(Protocol):
     ) -> BeadRecord: ...
 
     def hand_to_triage(self, project: str, bead_id: str) -> BeadRecord: ...
+
+    def add_late_links(
+        self, project: str, bead_id: str, late: LateLinks
+    ) -> LateResult: ...
 
 
 #: A launch gate's lifecycle as the bridge reads it.
@@ -702,13 +740,25 @@ def _ensure_derives_from_link(
     return True
 
 
+#: What became of one Bob link: written now, already there in some form, naming a bead
+#: this store should have and does not, or refused by the store.
+LinkOutcome = Literal["added", "kept", "missing", "failed"]
+
+
 def _write_bob_links(
     project: Any, issue_id: str, links: Sequence[BeadDraftLink]
-) -> None:
-    """Record every Bob link that can be recorded; none of them can fail a draft."""
+) -> list[tuple[str, LinkOutcome]]:
+    """Record every Bob link that can be recorded; none of them can fail its caller.
+
+    Returns each linked bead's ID and what became of the link.
+    """
+    outcomes: list[tuple[str, LinkOutcome]] = []
     for link in links:
+        outcome: LinkOutcome = "failed"
         with suppress(SaseApiError):
-            _ensure_bob_link(project, issue_id, link)
+            outcome = _ensure_bob_link(project, issue_id, link)
+        outcomes.append((link.target_id, outcome))
+    return outcomes
 
 
 def _attach_copies(
@@ -735,8 +785,8 @@ def _attach_copies(
             )
 
 
-def _ensure_bob_link(project: Any, issue_id: str, link: BeadDraftLink) -> bool:
-    """Record one Bob link in this store. Returns whether it wrote anything.
+def _ensure_bob_link(project: Any, issue_id: str, link: BeadDraftLink) -> LinkOutcome:
+    """Record one Bob link in this store, unless the two beads are already linked.
 
     An existing link is never touched: ``related`` has one copy per pair in a store, so
     a second write would replace its reason and origin. A target in another project
@@ -750,10 +800,10 @@ def _ensure_bob_link(project: Any, issue_id: str, link: BeadDraftLink) -> bool:
     own_id = str(issue.id)
     other_id = link.target_id if other is None else str(other.id)
     if own_id == other_id:
-        return False
+        return "kept"
     if other is None and _bead_prefix(other_id) == _bead_prefix(own_id):
         # This store owns the ID and has no such bead, so a link would dangle.
-        return False
+        return "missing"
     own_ref, other_ref = f"bead:{own_id}", f"bead:{other_id}"
     source, target, relation = own_id, other_ref, link.inverse_relation
     if relation is not None and not link.incoming:
@@ -766,7 +816,7 @@ def _ensure_bob_link(project: Any, issue_id: str, link: BeadDraftLink) -> bool:
     if _links_to(issue, other_ref, relation) or (
         other is not None and _links_to(other, own_ref, relation)
     ):
-        return False
+        return "kept"
     try:
         project.add_link(
             source,
@@ -777,7 +827,7 @@ def _ensure_bob_link(project: Any, issue_id: str, link: BeadDraftLink) -> bool:
         )
     except Exception as exc:
         raise SaseApiError("bead_link", exc) from exc
-    return True
+    return "added"
 
 
 def _show_or_none(project: Any, bead_id: str) -> Any | None:
@@ -944,6 +994,7 @@ def draft_in_store(
     created_id: str | None = None
     record: BeadRecord | None = None
     repaired: BeadRecord | None = None
+    unlinked: frozenset[str] = frozenset()
     with bead_store_mutation(
         cwd=checkout,
         no_push=True,
@@ -1016,7 +1067,13 @@ def draft_in_store(
                     target_id,
                     generation=draft.fields.get("generation", "?"),
                 )
-            _write_bob_links(project, str(issue.id), draft.links)
+            unlinked = frozenset(
+                target
+                for target, outcome in _write_bob_links(
+                    project, str(issue.id), draft.links
+                )
+                if outcome in ("missing", "failed")
+            )
             _attach_copies(project, str(issue.id), draft.copies)
             created_id = str(issue.id)
             record = BeadRecord.of(issue)
@@ -1027,7 +1084,7 @@ def draft_in_store(
             raise AssertionError("created bead record is missing")
         if final_id != created_id:
             record = replace(record, id=final_id)
-        return DraftResult(created=record, published=published)
+        return DraftResult(created=record, published=published, unlinked=unlinked)
     if repaired is not None:
         published, final_id = _publish(store_dir, repaired.id)
         if final_id != repaired.id:
@@ -1109,6 +1166,66 @@ def close_in_store(checkout: Path, bead_id: str, *, reason: str) -> BeadRecord:
         beads_dir = Path(project.beads_dir)
     _publish(beads_dir, bead_id)
     return record
+
+
+def add_late_links_in_store(
+    checkout: Path, bead_id: str, late: LateLinks
+) -> LateResult:
+    """Add links, and at most one note, to a bead that was drafted earlier.
+
+    Nothing already on the bead is changed. A note with the very same text is one that
+    an interrupted check wrote, so it is not written twice.
+
+    Every event carries the ``bridge`` origin: Bryan made the change, in Bob. An agent
+    never has to read a new link, but it has to read a new note before it can finish.
+    """
+    from sase.bead.changes.origin import bead_event_origin
+    from sase.bead.cli_common import bead_store_mutation
+
+    with (
+        bead_event_origin("bridge"),
+        bead_store_mutation(
+            cwd=checkout, no_push=True, mutation_origin="machine"
+        ) as mutation,
+    ):
+        project = mutation.project
+        issue = project.show(bead_id)
+        links = _write_bob_links(project, bead_id, late.links)
+        noted = any(_note_text(note) == late.note for note in issue.notes)
+        added = failed = 0
+        if late.note and not noted and not (late.before_run and _has_started(issue)):
+            try:
+                project.append_note(
+                    bead_id,
+                    late.note,
+                    author=DRAFT_AUTHOR,
+                    attachments=[dict(wire) for wire in late.attachments] or None,
+                )
+            except Exception:
+                failed = 1
+            else:
+                noted, added = True, 1
+        outcomes = [outcome for _, outcome in links]
+        result = LateResult(
+            linked=frozenset(
+                target for target, outcome in links if outcome in ("added", "kept")
+            ),
+            noted=noted,
+            links_added=outcomes.count("added"),
+            notes_added=added,
+            failed=failed + outcomes.count("failed"),
+        )
+        if not (result.links_added or result.notes_added):
+            return result
+        mutation.commit(f"chore(beads): add late Bob links to {bead_id}")
+        beads_dir = Path(project.beads_dir)
+    _publish(beads_dir, bead_id)
+    return result
+
+
+def _has_started(issue: Any) -> bool:
+    """An agent works on this bead, or did: a launch claims it before the agent runs."""
+    return BeadRecord.of(issue).status in {"in_progress", "closed"}
 
 
 def assign_in_progress_in_store(
@@ -1343,6 +1460,17 @@ class SaseBeads:
         )
         _schedule_convergence(project)
         return ready
+
+    def add_late_links(self, project: str, bead_id: str, late: LateLinks) -> LateResult:
+        result: LateResult = _in_project_store(
+            "bead_late_links",
+            project,
+            lambda checkout: add_late_links_in_store(checkout, bead_id, late),
+            open_store=self._open_store,
+        )
+        if result.links_added or result.notes_added:
+            _schedule_convergence(project)
+        return result
 
 
 # --------------------------------------------------------------------------- #
@@ -3067,6 +3195,7 @@ __all__ = [
     "GATE_KIND",
     "GATE_SOURCE",
     "INVERSE_RELATIONS",
+    "LATE_LINKS_LEAD",
     "LAUNCH_ORIGIN",
     "LINKED_COPIES_LEAD",
     "LINK_REASON_CHARS",
@@ -3093,6 +3222,8 @@ __all__ = [
     "Gates",
     "HostCompletionLookup",
     "HostCompletionRecord",
+    "LateLinks",
+    "LateResult",
     "LaunchAck",
     "Launcher",
     "LookupUnavailable",
@@ -3126,6 +3257,7 @@ __all__ = [
     "StoredAttachment",
     "TaskImageErrors",
     "TurnBeadConflictError",
+    "add_late_links_in_store",
     "agent_task_attachment_import_available",
     "agent_task_image_import_available",
     "assign_in_progress_in_store",

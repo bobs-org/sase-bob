@@ -220,6 +220,25 @@ _V10: Final = (
     "ALTER TABLE requests ADD COLUMN research_linker INTEGER NOT NULL DEFAULT 0",
 )
 
+#: v13 (links that arrive after dispatch): what each bead already has for the tasks its
+#: own task links to. It holds locators and file names, never a title. A draft sets
+#: ``links_recorded``, so a bead drafted before v13 is told apart from one whose task
+#: linked to nothing. ``links_checked_at`` is when the late check last read the task.
+_V13: Final = (
+    """
+    CREATE TABLE linked_targets (
+        request_id TEXT NOT NULL REFERENCES requests (request_id),
+        locator TEXT NOT NULL,
+        bead_id TEXT,
+        file TEXT,
+        recorded_at TEXT NOT NULL,
+        PRIMARY KEY (request_id, locator)
+    )
+    """,
+    "ALTER TABLE requests ADD COLUMN links_recorded INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE requests ADD COLUMN links_checked_at TEXT",
+)
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     (1, _V1),
     (2, _V2),
@@ -233,6 +252,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (10, _V10),
     (11, _V11),
     (12, _V12),
+    (13, _V13),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 
