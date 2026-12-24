@@ -519,7 +519,8 @@ class DraftResult:
     created: BeadRecord | None = None
     published: bool = True
     repaired: bool = False
-    #: Linked beads that the created bead has no link to, because it was not written.
+    #: Linked beads that the created or repaired bead has no link to, because it was
+    #: not written.
     unlinked: frozenset[str] = frozenset()
 
 
@@ -992,10 +993,9 @@ def draft_in_store(
     from sase.bead.cli_common import bead_store_mutation
     from sase.bead.model import IssueType
 
-    created_id: str | None = None
-    record: BeadRecord | None = None
+    created: BeadRecord | None = None
     repaired: BeadRecord | None = None
-    unlinked: frozenset[str] = frozenset()
+    outcomes: list[tuple[str, LinkOutcome]] = []
     with bead_store_mutation(
         cwd=checkout,
         no_push=True,
@@ -1029,7 +1029,7 @@ def draft_in_store(
                     generation=draft.fields.get("generation", "?"),
                 ):
                     repaired = matches[0]
-                    _write_bob_links(project, repaired.id, draft.links)
+                    outcomes = _write_bob_links(project, repaired.id, draft.links)
                     mutation.commit(
                         f"chore(beads): repair bob redo lineage {repaired.id}"
                     )
@@ -1068,30 +1068,105 @@ def draft_in_store(
                     target_id,
                     generation=draft.fields.get("generation", "?"),
                 )
-            unlinked = frozenset(
-                target
-                for target, outcome in _write_bob_links(
-                    project, str(issue.id), draft.links
-                )
-                if outcome in ("missing", "failed")
-            )
+            outcomes = _write_bob_links(project, str(issue.id), draft.links)
             _attach_copies(project, str(issue.id), draft.copies)
-            created_id = str(issue.id)
-            record = BeadRecord.of(issue)
-            mutation.commit(f"chore(beads): draft bob bead {created_id}")
-    if created_id is not None:
-        published, final_id = _publish(store_dir, created_id)
-        if record is None:
-            raise AssertionError("created bead record is missing")
-        if final_id != created_id:
-            record = replace(record, id=final_id)
-        return DraftResult(created=record, published=published, unlinked=unlinked)
+            created = BeadRecord.of(issue)
+            mutation.commit(f"chore(beads): draft bob bead {created.id}")
+    bead = created or repaired
+    if bead is None or draft is None:
+        raise AssertionError("draft mutation produced neither a result nor a repair")
+    unlinked = {
+        target for target, outcome in outcomes if outcome in ("missing", "failed")
+    }
+    published, current_id = _publish(store_dir, bead.id)
+    if current_id(bead.id) != bead.id:
+        written = [
+            link
+            for link, (_, outcome) in zip(draft.links, outcomes, strict=True)
+            if outcome == "added"
+        ]
+        unlinked |= _repair_moved_links(
+            checkout, bead.id, written, current_id, operation_context=operation_context
+        )
+        bead = replace(bead, id=current_id(bead.id))
     if repaired is not None:
-        published, final_id = _publish(store_dir, repaired.id)
-        if final_id != repaired.id:
-            repaired = replace(repaired, id=final_id)
-        return DraftResult(matches=(repaired,), published=published, repaired=True)
-    raise AssertionError("draft mutation produced neither a result nor a repair")
+        return DraftResult(
+            matches=(bead,),
+            published=published,
+            repaired=True,
+            unlinked=frozenset(unlinked),
+        )
+    return DraftResult(created=bead, published=published, unlinked=frozenset(unlinked))
+
+
+def _repair_moved_links(
+    checkout: Path,
+    old_id: str,
+    links: Sequence[BeadDraftLink],
+    current_id: Callable[[str], str],
+    *,
+    operation_context: Any | None,
+) -> set[str]:
+    """Write again the Bob links of a bead that lost ``old_id`` when it was published.
+
+    Another machine published a bead with that ID first, so sase renamed ours, but only
+    in our bead's own events. A link that the other bead holds is left naming the bead
+    that won the ID, and every reason keeps the old ID.
+
+    It cannot fail the draft. Returns the linked beads that were not linked again.
+    """
+    from sase.bead.cli_common import bead_store_mutation
+
+    if not links:
+        return set()
+    every = {link.target_id for link in links}
+    linked: set[str] = set()
+    try:
+        with bead_store_mutation(
+            cwd=checkout,
+            no_push=True,
+            mutation_origin="machine",
+            operation_context=operation_context,
+        ) as mutation:
+            project = mutation.project
+            for link in links:
+                with suppress(Exception):
+                    _drop_stale_link(project, old_id, link, current_id)
+                    moved = replace(link, target=f"bead:{current_id(link.target_id)}")
+                    ((_, outcome),) = _write_bob_links(
+                        project, current_id(old_id), [moved]
+                    )
+                    if outcome in ("added", "kept"):
+                        linked.add(link.target_id)
+            mutation.commit(f"chore(beads): repair Bob links of {current_id(old_id)}")
+            store_dir = Path(project.beads_dir)
+        _publish(store_dir, current_id(old_id))
+    except Exception:
+        return every
+    return every - linked
+
+
+def _drop_stale_link(
+    project: Any, old_id: str, link: BeadDraftLink, current_id: Callable[[str], str]
+) -> None:
+    """Remove what is left of ``link`` as it was written for ``old_id``.
+
+    The bead that won the ID may have links of its own to the same bead, so only the
+    bridge's origin and its exact words mark a stale one.
+    """
+    reason = link.reason(old_id)
+    for holder, target_ref in (
+        (current_id(old_id), link.target),
+        (current_id(link.target_id), f"bead:{old_id}"),
+    ):
+        issue = _show_or_none(project, holder)
+        for item in () if issue is None else issue.links:
+            if (item.target_ref, item.origin, item.description) == (
+                target_ref,
+                "derived",
+                reason,
+            ):
+                project.remove_link(holder, target_ref, relation=item.relation)
 
 
 def bead_in_store(checkout: Path, bead_id: str) -> BeadRecord | None:
@@ -1347,15 +1422,20 @@ def _in_project_store(
         raise SaseApiError(operation, exc) from exc
 
 
-def _publish(beads_dir: Path, bead_id: str) -> tuple[bool, str]:
-    """Push the just-committed draft; the bead's ID after any relocation."""
+def _publish(beads_dir: Path, bead_id: str) -> tuple[bool, Callable[[str], str]]:
+    """Push the just-committed change to ``bead_id``.
+
+    Returns whether it reached the remote, and a function from the ID a bead had before
+    the push to its ID after it. sase renames a new bead whose ID another machine
+    published first.
+    """
     from sase.bead.relocation import resolve_created_bead_id
     from sase.bead.sync import publish_bead_claim
 
     outcome = publish_bead_claim(beads_dir, bead_id, DRAFT_AUTHOR)
     published = bool(outcome.pushed or outcome.skipped_no_remote)
     relocations = getattr(outcome, "bead_relocations", ())
-    return published, resolve_created_bead_id(bead_id, relocations)
+    return published, lambda old_id: resolve_created_bead_id(old_id, relocations)
 
 
 def _schedule_convergence(project: str) -> None:

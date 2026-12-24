@@ -15,7 +15,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -624,6 +624,279 @@ def test_a_draft_names_the_links_it_could_not_write(
     assert unlinked(3) == {gone}
     monkeypatch.setattr(BeadProject, "add_link", _refuses)
     assert unlinked(4) == {gone, peer}
+
+
+# --------------------------------------------------------------------------- #
+# A bead whose ID another machine published first
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class _Machine:
+    """One machine's clone of a shared bead store, and its right to write there."""
+
+    root: Path
+    context: Any
+
+    @property
+    def clone(self) -> Path:
+        return self.root / ".sase" / "sdd"
+
+    def draft(
+        self, n: int, links: tuple[BeadDraftLink, ...] = (), **changes: Any
+    ) -> DraftResult:
+        """Draft the bead of synthetic request ``n``."""
+        digest = request_digest(f"00000000-0000-4000-8000-{n:012d}")
+        fields = bob_task_fields(request_digest=digest, generation=1)
+        values: dict[str, Any] = {"fields": fields, "links": links}
+        draft = _draft(
+            f"Task {n}", external_ref=f"bob:req:{digest}", **(values | changes)
+        )
+        return draft_in_store(
+            self.root, draft.external_ref, draft, operation_context=self.context
+        )
+
+    def drafted(self, n: int, links: tuple[BeadDraftLink, ...] = ()) -> str:
+        created = self.draft(n, links).created
+        assert created is not None
+        return created.id
+
+    def link_by_hand(self, source: str, target: str, relation: str) -> None:
+        from sase.bead.cli_common import bead_store_mutation
+
+        with bead_store_mutation(
+            cwd=self.root,
+            no_push=True,
+            mutation_origin="machine",
+            operation_context=self.context,
+        ) as mutation:
+            mutation.project.add_link(
+                source, f"bead:{target}", relation, "Mine, by hand."
+            )
+            mutation.commit("link by hand")
+        self.push()
+
+    def push(self) -> None:
+        _run(["git", "push", "-q"], self.clone)
+
+    def pull(self) -> None:
+        _run(["git", "pull", "-q", "--ff-only"], self.clone)
+
+    def commits(self) -> int:
+        return int(_run(["git", "rev-list", "--count", "HEAD"], self.clone).stdout)
+
+    def links(self) -> dict[str, list[tuple[str, str, str, str]]]:
+        """:func:`_links_of` for each bead that has a link."""
+        from sase.bead.cli_common import bead_store_mutation
+
+        with bead_store_mutation(cwd=self.root, no_push=True) as mutation:
+            beads = [str(issue.id) for issue in mutation.project.list_issues()]
+        return {bead: links for bead in beads if (links := _links_of(self.root, bead))}
+
+
+@pytest.fixture
+def machines(store: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[_Machine, _Machine]:
+    """Two machines that share one bead store through a bare remote.
+
+    Neither knows what the other has not pushed, so both give a new bead the same ID.
+    """
+    from sase.bead.project import BeadProject
+    from sase.workspace_provider.ownership import (
+        AccessKind,
+        MutationOrigin,
+        OperationContext,
+    )
+
+    # sase signs an agent's commits with an identity that this home does not have.
+    for key in ("SASE_AGENT", "SASE_AGENT_NAME", "SASE_MONITOR_ID"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("SASE_ARTIFACTS_DIR", raising=False)
+    base = store.parent / f"{store.name}-shared"
+    remote, seed = base / "demo.git", base / "demo"
+    seed.mkdir(parents=True)
+    _run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], base)
+    _run(["git", "init", "-q", "-b", "main"], seed)
+    with BeadProject.init(seed, beads_dirname="beads"):
+        pass
+    (seed / ".gitignore").write_text("beads/beads.db*\n")
+    _run(["git", "add", "."], seed)
+    _run(["git", "commit", "-q", "-m", "seed"], seed)
+    _run(["git", "push", "-q", str(remote), "main"], seed)
+
+    def machine(name: str) -> _Machine:
+        root = base / name
+        (root / ".sase").mkdir(parents=True)
+        _run(["git", "init", "-q"], root)
+        _run(["git", "clone", "-q", str(remote), ".sase/sdd"], root)
+        record = {"schema_version": 1, "storage": "local"}
+        (root / ".sase" / "sdd-store.json").write_text(json.dumps(record))
+        context = OperationContext(
+            project="demo",
+            access_kind=AccessKind.LEASED_OPERATIONAL,
+            mutation_origin=MutationOrigin.MACHINE,
+            workspace_num=10,
+            checkout_dir=root,
+            primary_checkout_dir=base / "primary",
+            claim_pid=os.getpid(),
+        )
+        return _Machine(root, context)
+
+    return machine("ours"), machine("theirs")
+
+
+def _expected(
+    kind: str, label: str, new: str, peer: str
+) -> dict[str, list[tuple[str, str, str, str]]]:
+    """The one link that ``kind`` and ``label`` make between two beads of a store."""
+    left, right = (new, peer) if kind == "links" else (peer, new)
+    # B implements A, and any other link is on the bead that was drafted.
+    holder, other = (right, left) if label == "implemented by" else (new, peer)
+    relation = "implements" if label == "implemented by" else "related"
+    reason = f"{left} — {label} → {right}"
+    return {holder: [(relation, f"bead:{other}", reason, "derived")]}
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("kind", ["links", "linked-from"])
+@pytest.mark.parametrize("label", ["implemented by", "tested by"])
+def test_a_renamed_bead_keeps_its_bob_link(
+    machines: tuple[_Machine, _Machine], kind: str, label: str
+) -> None:
+    ours, theirs = machines
+    peer = ours.drafted(2)
+    theirs.pull()
+    winner = theirs.drafted(3)
+
+    result = ours.draft(4, _bob_links(kind, peer, label=label))
+    assert result.created is not None
+    new = result.created.id
+    assert len({peer, winner, new}) == 3
+    assert result.published and result.unlinked == frozenset()
+    # Nothing names the ID that the bead lost, on the remote either.
+    theirs.pull()
+    assert ours.links() == theirs.links() == _expected(kind, label, new, peer)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(
+    ("label", "held_by"), [("implemented by", "peer"), ("tested by", "winner")]
+)
+def test_a_repair_keeps_the_links_of_the_bead_that_won(
+    machines: tuple[_Machine, _Machine], label: str, held_by: str
+) -> None:
+    ours, theirs = machines
+    peer = ours.drafted(2)
+    theirs.pull()
+    winner = theirs.drafted(3)
+    source, target = (peer, winner) if held_by == "peer" else (winner, peer)
+    theirs.link_by_hand(source, target, "related")
+
+    result = ours.draft(4, _bob_links("links", peer, label=label))
+    assert result.created is not None and result.unlinked == frozenset()
+    expected = _expected("links", label, result.created.id, peer)
+    mine = ("related", f"bead:{target}", "Mine, by hand.", "manual")
+    expected[source] = sorted([*expected.get(source, []), mine])
+    assert ours.links() == expected
+
+
+@pytest.mark.contract
+def test_a_repair_follows_a_linked_bead_that_was_renamed_too(
+    machines: tuple[_Machine, _Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The linked bead was not pushed on its own, so one push renames both."""
+    ours, theirs = machines
+    with monkeypatch.context() as offline:
+        offline.setattr(sase_api, "_publish", lambda *_: (False, str))
+        peer = ours.drafted(2)
+    winners = {theirs.drafted(3), theirs.drafted(4)}
+    assert peer in winners
+
+    result = ours.draft(5, _bob_links("links", peer, label="tested by"))
+    assert result.created is not None and result.published
+    assert result.unlinked == frozenset()
+    new = result.created.id
+    (((_, target, *_),),) = ours.links().values()
+    moved = target.removeprefix("bead:")
+    assert len({moved, new} | winners) == 4
+    assert ours.links() == _expected("links", "tested by", new, moved)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("fault", ["remove_link", "add_link", "commit"])
+def test_a_failed_repair_never_fails_the_draft(
+    machines: tuple[_Machine, _Machine], monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    from sase.bead import cli_common
+    from sase.bead.project import BeadProject
+
+    ours, theirs = machines
+    peer = ours.drafted(2)
+    theirs.pull()
+    winner = theirs.drafted(3)
+    real = sase_api._publish
+
+    def publish(*args: Any) -> Any:
+        """Everything after the first push fails."""
+        if fault == "commit":
+            monkeypatch.setattr(cli_common, "bead_store_mutation", _refuses)
+        else:
+            monkeypatch.setattr(BeadProject, fault, _refuses)
+        return real(*args)
+
+    monkeypatch.setattr(sase_api, "_publish", publish)
+    result = ours.draft(4, _bob_links("links", peer, label="implemented by"))
+    assert result.created is not None and result.published
+    assert result.created.id not in {peer, winner}
+    assert result.unlinked == {peer}
+
+
+@pytest.mark.contract
+def test_a_renamed_redo_that_was_repaired_keeps_its_bob_link(
+    machines: tuple[_Machine, _Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sase.bead.project import BeadProject
+
+    ours, theirs = machines
+    peer, prior = ours.drafted(2), ours.drafted(3)
+    theirs.pull()
+    links = _bob_links("links", peer, label="implemented by")
+    with monkeypatch.context() as crash:
+        # A crash left the redo in the store without its lineage, and never committed.
+        crash.setattr(BeadProject, "add_link", _refuses)
+        with pytest.raises(RuntimeError, match="not today"):
+            ours.draft(4, links, derives_from=prior)
+    lost = theirs.drafted(5)
+
+    result = ours.draft(4, links, derives_from=prior)
+    assert result.repaired and result.published and result.unlinked == frozenset()
+    ((new,), found) = [match.id for match in result.matches], ours.links()
+    assert new not in {peer, prior, lost}
+    ((relation, target, *_),) = found.pop(new)
+    assert (relation, target) == ("derives-from", f"bead:{prior}")
+    assert found == _expected("links", "implemented by", new, peer)
+
+
+@pytest.mark.contract
+def test_a_draft_that_keeps_its_id_is_pushed_once(
+    machines: tuple[_Machine, _Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sase.bead.sync as bead_sync
+
+    ours, theirs = machines
+    peer = ours.drafted(2)
+    before = ours.commits()
+    pushed: list[str] = []
+    real = bead_sync.publish_bead_claim
+
+    def publish(directory: Path, bead_id: str, agent: str) -> Any:
+        pushed.append(bead_id)
+        return real(directory, bead_id, agent)
+
+    monkeypatch.setattr(bead_sync, "publish_bead_claim", publish)
+    new = ours.drafted(3, _bob_links("links", peer, label="implemented by"))
+    assert pushed == [new] and ours.commits() == before + 1
+    theirs.pull()
+    assert theirs.links() == _expected("links", "implemented by", new, peer)
 
 
 # --------------------------------------------------------------------------- #
@@ -1777,10 +2050,10 @@ def test_attach_and_complete_verified_research(
     published: list[str] = []
     monkeypatch.setattr(sase_api, "_schedule_convergence", hinted.append)
 
-    def publish(directory: Path, bead_id: str) -> tuple[bool, str]:
+    def publish(directory: Path, bead_id: str) -> tuple[bool, type[str]]:
         assert directory == _beads_dir(store)
         published.append(bead_id)
-        return True, bead_id
+        return True, str
 
     monkeypatch.setattr(sase_api, "_publish", publish)
     project, worker = "gh_o__p", "research.test.final"

@@ -277,6 +277,11 @@ sase-24k — implemented by → sase-24m · The right task builds what the left 
   `manual`, `migrated`, or `derived` link, nothing is written. For a bead in another
   store, only this bead's own links are checked.
 - An ID with this store's own prefix that the store does not have is skipped.
+- When another machine publishes the new bead's ID first, SASE renames the bead on its
+  first push. The bridge then removes the links it wrote with the old ID and writes them
+  again with the new one, in a second commit and push. Links of the bead that won the ID
+  stay as they are. A link that cannot be written again is left to
+  [the late check](dispatch.md#late-links).
 
 **Never in the way.** A linked task never holds or fails its bead. A task that cannot be
 read, or whose label holds a raw link, is only counted. One bead reads at most 20 linked
