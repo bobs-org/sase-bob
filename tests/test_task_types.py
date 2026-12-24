@@ -80,13 +80,14 @@ def test_section_support_adds_exactly_the_prose_fields() -> None:
         ("bob_task", "Bob Task"),
         ("requested_changes", "Feedback"),
         ("agent_instructions", "Instructions"),
+        ("linked_tasks", "Linked Tasks"),
     ]
     for field in added:
         assert field["type"] == "string" and field["required"] is False
         assert field["role"] == ["data", "section"]
         assert "pattern" not in field
     # Agents must follow the instructions, so those are not marked as quoted data.
-    assert [field.get("quoted_data") for field in added] == [True, True, None]
+    assert [field.get("quoted_data") for field in added] == [True, True, None, True]
 
 
 def test_the_spec_follows_the_probe(no_section_fields: None) -> None:
@@ -98,7 +99,7 @@ def test_the_spec_follows_the_probe(no_section_fields: None) -> None:
 def test_each_call_returns_a_fresh_copy() -> None:
     spec = task_type_spec(enforcement=False)
     spec["fields"].clear()
-    assert len(task_type_spec(enforcement=False)["fields"]) == 10
+    assert len(task_type_spec(enforcement=False)["fields"]) == 11
 
 
 def test_the_hook_returns_the_spec() -> None:
@@ -193,10 +194,12 @@ def test_bob_task_fields_store_prose_exactly_and_uncapped() -> None:
         bob_task=task,
         requested_changes="use less water",
         agent_instructions="From dev:\n- Run #plan first",
+        linked_tasks="this task — links to → “Water”\n  ready",
     )
     assert fields["bob_task"] == task
     assert fields["requested_changes"] == "use less water"
     assert fields["agent_instructions"] == "From dev:\n- Run #plan first"
+    assert fields["linked_tasks"] == "this task — links to → “Water”\n  ready"
 
 
 @pytest.mark.parametrize("blank", ["", " \n\t"])
@@ -358,6 +361,7 @@ def test_installed_sase_validates_the_prose_fields_it_declares() -> None:
         bob_task="Water\n\n1. [ ] weekly\n",
         requested_changes="use less water",
         agent_instructions="From dev:\n- Check the tests",
+        linked_tasks="1 linked task is private and is not shown.",
     )
     problems = task_type_field_problems(task_type_spec(enforcement=False), values)
     undeclared = [] if task_type_sections_available() else list(PROSE_FIELDS)

@@ -888,6 +888,8 @@ def test_a_redo_gathers_the_linked_tasks_again(h: Harness) -> None:
         BeadDraftLink("bead:bob-cli-7", "tested by", incoming=True),
     )
     assert "the peer (bead:bob-cli-7)" in redo.fields["bob_task"]
+    assert "“Peer” — tested by → this task\n" in redo.fields["linked_tasks"]
+    assert "linked_tasks" not in h.beads.get(prior.bead_id).fields
     assert h.beads.get(prior.bead_id).bob_links == ()
 
 

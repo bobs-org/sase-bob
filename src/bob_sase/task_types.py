@@ -5,15 +5,15 @@ sase discovers it through the ``sase_task_types`` entry point
 ``bob`` beads, so the type is not agent-creatable, and its fields hold only
 values the bridge sets itself.
 
-Three fields carry sanitized prose, and only when the installed sase can show
+Four fields carry sanitized prose, and only when the installed sase can show
 section fields (:func:`~bob_sase.sase_api.task_type_sections_available`):
 ``bob_task`` is the complete task mirror, ``requested_changes`` is a redo's
-feedback, and ``agent_instructions`` is what the notes above the task tell every
-agent. The first two are sections marked ``quoted_data``, so people see plain text
-and agents see a data fence. The third is not marked, because agents must follow
-it. ``sase_block`` keeps the exact launch recipe. No other vault text enters a
-field. On an older sase the three prose fields do not exist, and the description
-quotes them instead.
+feedback, ``agent_instructions`` is what the notes above the task tell every
+agent, and ``linked_tasks`` names the tasks it links to. All are sections marked
+``quoted_data``, so people see plain text and agents see a data fence, except the
+instructions, which agents must follow. ``sase_block`` keeps the exact launch
+recipe. No other vault text enters a field. On an older sase the prose fields do
+not exist, and the description quotes them instead.
 
 This module is loaded only by sase's task-type discovery, never by
 ``sase bob``, so importing ``pluggy`` here is fine.
@@ -58,11 +58,14 @@ BOB_TASK_FIELD: Final = "bob_task"
 REQUESTED_CHANGES_FIELD: Final = "requested_changes"
 #: The section field holding the instructions inherited from parent notes.
 AGENT_INSTRUCTIONS_FIELD: Final = "agent_instructions"
+#: The section field naming the tasks this one links to.
+LINKED_TASKS_FIELD: Final = "linked_tasks"
 #: The fields that carry sanitized prose rather than bridge facts.
 PROSE_FIELDS: Final = (
     BOB_TASK_FIELD,
     REQUESTED_CHANGES_FIELD,
     AGENT_INSTRUCTIONS_FIELD,
+    LINKED_TASKS_FIELD,
 )
 
 _DISPATCH_TO_TAG_MODE: Final[Mapping[str, str]] = {
@@ -218,6 +221,11 @@ def task_type_spec(
                 help="What the area and project notes above the task tell every agent",
                 quoted=False,
             ),
+            _section_field(
+                LINKED_TASKS_FIELD,
+                label="Linked Tasks",
+                help="The tasks this one links to, for context and never as scope",
+            ),
         ]
     if enforcement is None:
         from bob_sase.config import load_config
@@ -249,6 +257,7 @@ def bob_task_fields(
     bob_task: str | None = None,
     requested_changes: str | None = None,
     agent_instructions: str | None = None,
+    linked_tasks: str | None = None,
     question: bool = False,
 ) -> dict[str, str]:
     """The ``task_type_fields`` the bridge stores on a drafted ``bob`` bead.
@@ -277,6 +286,7 @@ def bob_task_fields(
         BOB_TASK_FIELD: bob_task,
         REQUESTED_CHANGES_FIELD: requested_changes,
         AGENT_INSTRUCTIONS_FIELD: agent_instructions,
+        LINKED_TASKS_FIELD: linked_tasks,
     }
     for name, value in prose.items():
         if value is not None and not value.strip():
@@ -321,6 +331,7 @@ __all__ = [
     "BOB_TASK_FIELD",
     "BOB_TASK_TYPE",
     "BOB_TASK_TYPES",
+    "LINKED_TASKS_FIELD",
     "PROSE_FIELDS",
     "QUESTION_FIELD",
     "QUESTION_VALUES",

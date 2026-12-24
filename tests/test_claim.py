@@ -241,6 +241,7 @@ def test_an_agent_claim_links_the_beads_of_its_linked_tasks(h: ClaimHarness) -> 
     bead = h.beads.get(result.bead_id)
     assert bead.bob_links == (BeadDraftLink("bead:bob-cli-7", "depends on"),)
     assert "the peer (bead:bob-cli-7)" in bead.fields["bob_task"]
+    assert "this task — depends on → “Peer”\n" in bead.fields["linked_tasks"]
 
 
 @pytest.mark.parametrize("marker", ["1", "true", "yes", "ON"])

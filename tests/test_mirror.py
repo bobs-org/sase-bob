@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +11,6 @@ import pytest
 from bob_sase.draft import bead_description, leaks_links
 from bob_sase.mirror import (
     MirrorPolicy,
-    MirrorRender,
     mirror_digest,
     render_instructions,
     render_task_mirror,
@@ -319,66 +319,100 @@ def test_surgical_keeps_wikilink_display() -> None:
     assert not leaks_links(bead_description(mirror))
 
 
-def test_surgical_rewrites_bound_beads_and_renders_relations() -> None:
-    request = _capable(
-        relations=[
-            {
-                "kind": "depends-on",
-                "origin": "authored",
-                "targets": [
-                    {
-                        "display": "Prepare",
-                        **_link_target(
-                            kind="task",
-                            locator="projects/other.md#^prep",
-                            title="Setup",
-                            lane="next",
-                            chain_stems=["other", "area"],
-                            agent_stems=["k3"],
-                        ),
-                    },
-                    {
-                        "display": "Closed",
-                        **_link_target(
-                            kind="task",
-                            locator="work.md#^local",
-                            lane="done",
-                            chain_stems=["work"],
-                        ),
-                    },
-                ],
-            },
-            {
-                "kind": "links",
-                "origin": "authored",
-                "targets": [
-                    {
-                        "display": "follow-up",
-                        **_link_target(kind="ambiguous"),
-                    },
-                    {
-                        "display": "thread",
-                        **_link_target(kind="note", mail=True, chain_stems=["thread"]),
-                    },
-                ],
-            },
-        ]
-    )
+def _peer(display: str, **fields: Any) -> dict[str, Any]:
+    """An inline link to one task inside the note ``bob``."""
+    target = {
+        "kind": "task",
+        "stem": "bob",
+        "fragment_kind": "block",
+        "locator": "bob.md#^synthetic-peer",
+        "title": "Raw peer title",
+        "lane": "next",
+        "chain_stems": ["bob", "dev"],
+    }
+    return {
+        "t": "link",
+        "display": display,
+        "target": _link_target(**(target | fields)),
+    }
+
+
+PEER = "bob.md#^synthetic-peer"
+
+
+@pytest.mark.parametrize(
+    ("link", "beads", "titles", "shown"),
+    [
+        # Bob labels a link without an alias with its note's name.
+        (_peer("bob"), {}, {}, "bob"),
+        (_peer("bob"), {PEER: "k3"}, {}, "bob (bead:k3)"),
+        (_peer("bob"), {}, {PEER: "Ship it"}, "“Ship it”"),
+        (_peer(" bob "), {PEER: "k3"}, {PEER: "Ship it"}, "“Ship it” (bead:k3)"),
+        (_peer(""), {}, {PEER: "Ship it"}, "“Ship it”"),
+        (_peer(""), {}, {}, "bob"),
+        # Words Bryan wrote win over the title.
+        (_peer("the peer"), {PEER: "k3"}, {PEER: "Ship it"}, "the peer (bead:k3)"),
+        # Only a locator the finder cleared names a bead or a title.
+        (_peer("bob", agent_stems=["k3"]), {"k3": "k3"}, {"bob": "No"}, "bob"),
+        (_peer("bob", kind="note"), {PEER: "k3"}, {PEER: "No"}, "bob"),
+        (_peer("bob", kind="missing"), {PEER: "k3"}, {PEER: "No"}, "bob"),
+        (_peer("bob", mail=True), {PEER: "k3"}, {PEER: "No"}, "[private link]"),
+        (
+            _peer("bob", chain_stems=["Journal"]),
+            {PEER: "k3"},
+            {PEER: "No"},
+            "[private link]",
+        ),
+    ],
+)
+def test_a_link_to_a_task_shows_its_title_only_in_place_of_a_note_name(
+    link: dict[str, Any], beads: dict[str, str], titles: dict[str, str], shown: str
+) -> None:
+    request = _capable(title_parts=[_text("After "), link, _text(", rest")])
+    plain = render_task_mirror(request, MirrorPolicy.bead, private_sources={"journal"})
     mirror = render_task_mirror(
         request,
         MirrorPolicy.bead,
-        bound_beads={"projects/other.md#^prep": "k3"},
+        private_sources={"journal"},
+        bound_beads=beads,
+        linked_titles=titles,
     )
-    assert "Related:" in mirror.text
-    assert "Depends on:" in mirror.text
-    assert "- Prepare (bead:k3) [next]" in mirror.text
-    assert "- Closed [done]" in mirror.text
-    assert "Links:" not in mirror.text
-    assert "follow-up" not in mirror.text
-    assert "[private link]" not in mirror.text
-    quoted = bead_description(mirror)
-    assert not leaks_links(quoted)
-    assert "bead:k3" in quoted
+    assert mirror.text.split("\n", 1)[0] == f"After {shown}, rest"
+    assert "Raw peer title" not in mirror.text
+    assert not leaks_links(bead_description(mirror))
+    # Another task never moves this one's digest.
+    assert mirror_digest(mirror) == mirror_digest(plain)
+
+
+def test_a_title_that_would_make_a_raw_link_is_not_used() -> None:
+    """Neither half is a link. Together they would stop all intake."""
+    request = _capable(title_parts=[_peer("bob"), _text("](notes.md)")])
+    titles = {PEER: "Tidy [x"}
+    mirror = render_task_mirror(request, MirrorPolicy.bead, linked_titles=titles)
+    assert mirror.text.startswith("bob](notes.md)\n")
+    assert not leaks_links(mirror.text)
+
+
+def test_managed_lines_stay_out_of_the_mirror() -> None:
+    peer = _peer("Peer")
+    relations = [
+        {
+            "kind": kind,
+            "origin": "authored" if kind in {"depends-on", "links"} else "generated",
+            "targets": [{"display": "Peer", **peer["target"]}],
+        }
+        for kind in ("depends-on", "blocks", "links", "linked-from")
+    ]
+    mirror = render_task_mirror(
+        _capable(relations=relations),
+        MirrorPolicy.bead,
+        bound_beads={PEER: "k3"},
+        linked_titles={PEER: "Ship it"},
+    )
+    assert mirror.holds == ()
+    assert mirror == replace(
+        render_task_mirror(_capable(), MirrorPolicy.bead), plain_text=mirror.text
+    )
 
 
 def test_surgical_private_source_link_and_omitted_locator_header() -> None:
@@ -498,31 +532,6 @@ def test_surgical_target_classes(
     assert f"- {expected}" in mirror.text
 
 
-@pytest.mark.parametrize(
-    ("kind", "heading"),
-    [
-        ("depends-on", "Depends on"),
-        ("blocks", "Blocks"),
-        ("links", "Links"),
-        ("linked-from", "Linked from"),
-    ],
-)
-def test_surgical_relation_headings(kind: str, heading: str) -> None:
-    request = _capable(
-        relations=[
-            {
-                "kind": kind,
-                "origin": "authored"
-                if kind in {"depends-on", "links"}
-                else "generated",
-                "targets": [{"display": "Peer", **_link_target(kind="note")}],
-            }
-        ]
-    )
-    mirror = render_task_mirror(request, MirrorPolicy.bead)
-    assert f"{heading}:\n- Peer" in mirror.text
-
-
 @pytest.mark.parametrize("kind", ["note", "task", "missing", "ambiguous"])
 def test_a_mail_link_is_hidden_from_beads_and_local_prompts(kind: str) -> None:
     def link(display: str, **target: Any) -> dict[str, Any]:
@@ -591,190 +600,6 @@ def test_older_snapshots_without_relations_stay_capable() -> None:
 )
 def test_harvest_leak_trips_on_forbidden_forms_only(text: str, leaks: bool) -> None:
     assert leaks_links(text) is leaks
-
-
-def test_private_link_omits_bound_bead_from_related() -> None:
-    request = _capable(
-        relations=[
-            {
-                "kind": "depends-on",
-                "origin": "authored",
-                "targets": [
-                    {
-                        "display": "Secret",
-                        **_link_target(
-                            kind="task",
-                            locator="projects/secret.md#^prep",
-                            chain_stems=["journal"],
-                            agent_stems=["k9"],
-                        ),
-                    },
-                ],
-            },
-        ]
-    )
-    mirror = render_task_mirror(
-        request,
-        MirrorPolicy.bead,
-        private_sources={"journal"},
-        bound_beads={"projects/secret.md#^prep": "k9"},
-    )
-    assert "Related:" not in mirror.text
-    assert "[private link]" not in mirror.text
-
-
-BARE_TASK = {
-    "kind": "task",
-    "stem": "bob",
-    "fragment_kind": "block",
-    "locator": "bob.md#^synthetic-peer",
-    "title": "Synthetic peer title",
-    "lane": "next",
-    "chain_stems": ["bob", "dev"],
-}
-
-
-def _relation(kind: str, *targets: tuple[str, dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "kind": kind,
-        "origin": "authored" if kind in {"depends-on", "links"} else "generated",
-        "targets": [
-            {"display": display, **_link_target(**fields)}
-            for display, fields in targets
-        ],
-    }
-
-
-def _related_mirror(
-    *relations: dict[str, Any], bound_beads: dict[str, str] | None = None
-) -> MirrorRender:
-    request = _capable(
-        metadata={"type": "FIX", "created": "2026-12-22", "tags": []},
-        rows=[
-            {
-                "id": "r1",
-                "parent": None,
-                "depth": 1,
-                "role": "note",
-                "parts": [{"t": "text", "text": "Look here."}],
-            }
-        ],
-        relations=list(relations),
-    )
-    mirror = render_task_mirror(request, MirrorPolicy.bead, bound_beads=bound_beads)
-    assert mirror.holds == ()
-    return mirror
-
-
-def _related_text(*lines: str) -> str:
-    """The whole mirror around a Related section holding exactly these lines."""
-    related = ["Related:", *lines, ""] if lines else []
-    return "\n".join(
-        [
-            "Create it!",
-            HEADER,
-            "Type: FIX · Created: 2026-12-22",
-            "",
-            *related,
-            "Notes:",
-            "- Look here.",
-        ]
-    )
-
-
-def test_related_omits_a_task_named_only_by_its_note() -> None:
-    mirror = _related_mirror(_relation("links", ("bob", BARE_TASK)))
-    assert mirror.text == _related_text()
-    assert "Synthetic peer title" not in mirror.text
-    assert "synthetic-peer" not in mirror.text
-
-
-def test_related_keeps_a_bare_task_with_a_bound_bead() -> None:
-    mirror = _related_mirror(
-        _relation("links", ("bob", BARE_TASK)),
-        bound_beads={"bob.md#^synthetic-peer": "k3"},
-    )
-    assert mirror.text == _related_text("Links:", "- bob (bead:k3) [next]")
-
-
-def test_an_agent_name_alone_never_binds_a_bead() -> None:
-    """Only a locator the finder cleared may put a bead ID in the text."""
-    peer = {**BARE_TASK, "agent_stems": ["k3"]}
-    mirror = _related_mirror(
-        _relation("links", ("Peer", peer)), bound_beads={"k3": "k3"}
-    )
-    assert mirror.text == _related_text("Links:", "- Peer [next]")
-
-
-@pytest.mark.parametrize(
-    ("kind", "heading"),
-    [
-        ("depends-on", "Depends on"),
-        ("blocks", "Blocks"),
-        ("links", "Links"),
-        ("linked-from", "Linked from"),
-    ],
-)
-def test_related_keeps_only_the_named_task_in_a_mixed_group(
-    kind: str, heading: str
-) -> None:
-    other = "blocks" if kind != "blocks" else "links"
-    mirror = _related_mirror(
-        _relation(
-            kind,
-            ("bob", BARE_TASK),
-            ("Ship the installer", {**BARE_TASK, "lane": "done"}),
-        ),
-        _relation(other, ("bob", BARE_TASK)),
-    )
-    assert mirror.text == _related_text(f"{heading}:", "- Ship the installer [done]")
-
-
-@pytest.mark.parametrize(
-    ("display", "fields"),
-    [
-        ("gone", {"kind": "missing"}),
-        ("Named peer", {**BARE_TASK, "kind": "missing"}),
-        ("Named peer", {**BARE_TASK, "kind": "ambiguous"}),
-        ("", {"kind": "note"}),
-        ("  ", {"kind": "note"}),
-        ("", BARE_TASK),
-        ("  ", BARE_TASK),
-        (" bob ", BARE_TASK),
-        ("bob", {"kind": "note", "stem": "bob", "fragment_kind": "block"}),
-        ("bob", {"kind": "note", "stem": "bob", "fragment_kind": "heading"}),
-        (" ", {"kind": "note", "stem": "bob", "fragment_kind": "heading"}),
-    ],
-)
-def test_related_omits_targets_it_cannot_name(
-    display: str, fields: dict[str, Any]
-) -> None:
-    mirror = _related_mirror(_relation("links", (display, fields)))
-    assert mirror.text == _related_text()
-
-
-@pytest.mark.parametrize(
-    ("display", "fields", "line"),
-    [
-        ("bob", {"kind": "note", "stem": "bob"}, "- bob"),
-        ("", {"kind": "note", "stem": "bob"}, "- bob"),
-        (
-            "Release steps",
-            {"kind": "note", "stem": "bob", "fragment_kind": "block"},
-            "- Release steps",
-        ),
-        (
-            "Release steps",
-            {"kind": "note", "stem": "bob", "fragment_kind": "heading"},
-            "- Release steps",
-        ),
-    ],
-)
-def test_related_keeps_named_notes_and_fragments(
-    display: str, fields: dict[str, Any], line: str
-) -> None:
-    mirror = _related_mirror(_relation("links", (display, fields)))
-    assert mirror.text == _related_text("Links:", line)
 
 
 # --------------------------------------------------------------------------- #

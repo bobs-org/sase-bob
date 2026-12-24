@@ -2,7 +2,7 @@
 
 A link counts wherever it sits: on a managed Depends-On, Blocks, Links, or
 Linked-from line, or inside the title, a requirement, or a note. Links are followed
-one step only.
+one step only. :mod:`bob_sase.linked_section` turns the result into bead text.
 
 **Privacy.** A linked task appears on a bead only if it could have been dispatched to
 that bead's project itself (:meth:`LinkedTaskFinder._may_show`). The rest are counted
@@ -23,7 +23,14 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from bob_sase.config import BobSaseConfig
-from bob_sase.mirror import leaks_links
+from bob_sase.mirror import (
+    MirrorPolicy,
+    is_private_target,
+    leaks_links,
+    render_task_mirror,
+    short_title,
+    unlinked,
+)
 from bob_sase.models import (
     AgentList,
     AgentNote,
@@ -83,7 +90,17 @@ class LinkedTask:
 
     link: TaskLink
     request: AgentRequest
+    #: Its title, safe to show on the bead. Empty when it has none that is.
+    title: str
     bead_id: str | None = None
+
+
+@dataclass(frozen=True, repr=False)
+class LinkedNote:
+    """A whole note that a managed line names. It is no task, so it only gets a row."""
+
+    link: TaskLink
+    name: str
 
 
 @dataclass(frozen=True)
@@ -91,6 +108,7 @@ class LinkedTasks:
     """Every linked task a bead may show, and how many it leaves out."""
 
     tasks: tuple[LinkedTask, ...] = field(default=(), repr=False)
+    notes: tuple[LinkedNote, ...] = field(default=(), repr=False)
     #: Failed the privacy rule.
     private: int = 0
     #: Could not be read, or its label would put raw links on a bead.
@@ -105,6 +123,15 @@ class LinkedTasks:
             task.link.target.locator: task.bead_id
             for task in self.tasks
             if task.link.target.locator and task.bead_id
+        }
+
+    @property
+    def titles(self) -> dict[str, str]:
+        """Each shown task's locator and title, for links in the task's own text."""
+        return {
+            task.link.target.locator: task.title
+            for task in self.tasks
+            if task.link.target.locator and task.title
         }
 
 
@@ -125,11 +152,41 @@ def task_links(request: AgentRequest) -> tuple[TaskLink, ...]:
     return tuple(found.values())
 
 
+def linked_notes(
+    request: AgentRequest, private_sources: frozenset[str]
+) -> tuple[LinkedNote, ...]:
+    """Each whole note a managed line names, once, by its strongest link.
+
+    A private note is left out, as a link to it in the text would be.
+    """
+    found: dict[str, LinkedNote] = {}
+    for kind, item in _managed_targets(request):
+        target = item.target
+        name = " ".join((item.display or target.stem or "").split())
+        if (
+            target.kind != "note"
+            or target.fragment_kind
+            or not name
+            or is_private_target(target, private_sources)
+        ):
+            continue
+        link = _managed_link(kind, item)
+        key = target.path or name
+        if key not in found or link.strength > found[key].link.strength:
+            found[key] = LinkedNote(link, name)
+    return tuple(found.values())
+
+
+def _managed_targets(request: AgentRequest) -> Iterator[tuple[str, RelationTarget]]:
+    for relation in request.snapshot.relations or ():
+        for item in relation.targets:
+            yield relation.kind, item
+
+
 def _every_link(request: AgentRequest) -> Iterator[TaskLink]:
     snapshot = request.snapshot
-    for relation in snapshot.relations or ():
-        for item in relation.targets:
-            yield _managed_link(relation.kind, item)
+    for kind, item in _managed_targets(request):
+        yield _managed_link(kind, item)
     for parts in chain(
         [snapshot.title_parts or ()], (row.parts for row in snapshot.rows or ())
     ):
@@ -193,6 +250,9 @@ class LinkedTaskFinder:
         self._spent = 0.0
         self._notes = None if agents is None else {note.stem: note for note in agents}
         self._public: dict[str, bool] = {}
+        self._private_sources = frozenset(
+            stem.casefold() for stem in config.private_sources or ()
+        )
 
     def find(
         self,
@@ -231,7 +291,11 @@ class LinkedTaskFinder:
             else:
                 tasks.append(found)
         return LinkedTasks(
-            tuple(tasks), private, unreadable, max(0, len(links) - LINKED_TASK_LIMIT)
+            tuple(tasks),
+            linked_notes(request, self._private_sources),
+            private,
+            unreadable,
+            max(0, len(links) - LINKED_TASK_LIMIT),
         )
 
     def _read(
@@ -244,7 +308,21 @@ class LinkedTaskFinder:
         bead = self._bead_of(link.target)
         if not self._may_show(linked, bead, project, visibility):
             return None
-        return LinkedTask(link, linked, None if bead is None else bead.id)
+        return LinkedTask(
+            link, linked, self._title(linked), None if bead is None else bead.id
+        )
+
+    def _title(self, linked: AgentRequest) -> str:
+        """Its title as its own bead would show it, or nothing if that is unsafe.
+
+        Links inside it read as Bob displays them: those tasks are a second step away,
+        so nothing has checked whether this bead may name them.
+        """
+        render = render_task_mirror(
+            linked, MirrorPolicy.bead, private_sources=self._private_sources
+        )
+        title = unlinked(short_title(linked, render, linked.block_id))
+        return "" if leaks_links(title) else title
 
     # ------------------------------------------------------------------ #
     # Privacy
@@ -349,9 +427,11 @@ __all__ = [
     "LINKED_TASK_LIMIT",
     "LinkBob",
     "LinkStrength",
+    "LinkedNote",
     "LinkedTask",
     "LinkedTaskFinder",
     "LinkedTasks",
     "TaskLink",
+    "linked_notes",
     "task_links",
 ]

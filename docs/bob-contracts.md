@@ -195,36 +195,28 @@ minutes and nested notes. Each met, moot, dropped, carried or excluded
 requirement gets a marked line under **Retired requirements**. Task notes
 retain source order. The direct SASE block stays separate from these rows.
 
-Beads keep inline link display text. A linked task whose bead
-[this bead may show](#linked-tasks) becomes `display (bead:<id>)`. Vetted `https://` URLs (no userinfo, not an IP literal,
+Beads keep inline link display text, with one exception. Bob labels a link that has no
+alias with its note's name, which does not say which task inside that note it means. Such
+a link shows the task's title instead, as `“title”`, when
+[this bead may show that task](#linked-tasks). An alias Bryan wrote always wins. A shown
+task that has a bead is followed by `(bead:<id>)` either way.
+
+Vetted `https://` URLs (no userinfo, not an IP literal,
 not `localhost` / `*.local` / `*.ts.net`, no credential-like query keys) are
 kept as `display <url>`. Other URLs keep display plus `[link withheld]`. A
 target whose `chain_stems` meets `private_sources`, or whose `mail` is true,
 becomes `[private link]`. `missing` and `ambiguous` targets keep display. Inline
 links always keep these placeholders, because each one marks a gap in a sentence.
 
-The Related section lists a managed-line target, with its lane, only when the
-line names that target:
-
-| Target | Listed |
-| --- | --- |
-| Private source or mail | No |
-| `missing` or `ambiguous` | No |
-| Task whose bead [may be shown](#linked-tasks) | Yes, as `display (bead:<id>)` |
-| Whole note | Yes, unless its label is blank |
-| Any other task, or a block or heading in a note | Only when its display text is not blank and differs from the note stem |
-
-The first matching row decides. Bob labels a link that has no alias with the
-note stem, so an unaliased link to a task with no bead to show is left out rather
-than shown as a bare note name; the task's title and locator never reach the bead. A
-kind with no listed targets loses its heading, and `Related:` is omitted when
-every kind is empty.
+Managed lines never enter the mirror text. They become rows of the bead's
+[Linked Tasks section](#the-linked-tasks-section).
 
 #### Linked tasks
 
 Each draft, redo, and claim reads the tasks that its task links to, on a managed line or
-inside its text, and records a SASE link to each one's bead. `sase bob mirror` reads them
-too, so its preview shows the same bead IDs. Links are followed one step.
+inside its text. It names them in the bead's Linked Tasks section, and records a SASE
+link to each one's bead. `sase bob mirror` reads them too, so its preview shows the same
+rows, titles, and bead IDs. Links are followed one step.
 
 **How they are linked.** The task that holds the link is on the left. When several links
 join the same two tasks, the first row here that matches speaks for them:
@@ -242,7 +234,7 @@ An older bob sends none of the three label fields, so its managed links read as
 **Whose bead.** `bob agents list` gives it, whichever machine claimed the task: the
 target's `agent_stems` name its agent notes, and `next` leads to the newest generation.
 The local ledger answers for a task drafted moments ago, which has no agent note yet. A
-linked task without a bead gets no link.
+linked task without a bead gets a row but no link.
 
 **What a bead may show.** Only a task that could have been dispatched to the bead's own
 project:
@@ -254,9 +246,9 @@ project:
 3. On a public bead, a linked bead stays hidden unless its agent note says
    `visibility: public`.
 
-A hidden task is never named: its link keeps only the text Bob displays for it. Links in
-[inherited instructions](#inherited-instructions) follow the same rules, and show a bead
-ID only when the task itself links to that task too.
+A hidden task is counted and never named: its link keeps only the text Bob displays for
+it. Links in [inherited instructions](#inherited-instructions) follow the same rules. They
+show a bead ID only when the task itself links to that task too, and never a title.
 
 **The SASE link.** It has origin `derived`. Its reason names both beads, because SASE
 shows one reason on both, and is cut to 240 characters without cutting an ID:
@@ -279,9 +271,44 @@ sase-24k — implemented by → sase-24m · The right task builds what the left 
 - An ID with this store's own prefix that the store does not have is skipped.
 
 **Never in the way.** A linked task never holds or fails its bead. A task that cannot be
-read, or whose label holds a raw link, is skipped. One bead reads at most 20 linked tasks,
-and one pass spends at most 30 seconds on them. `bob_sase.linked_tasks.enabled: false`
-reads none: no links are written, and links in the text keep only what Bob displays.
+read, or whose label holds a raw link, is only counted. One bead reads at most 20 linked
+tasks, and one pass spends at most 30 seconds on them. `bob_sase.linked_tasks.enabled:
+false` reads none: no links are written, there is no section, and links in the text keep
+only what Bob displays.
+
+##### The Linked Tasks section
+
+The bead's `linked_tasks` field holds one row per linked task: how it is linked, the
+label's sentence if it has one, then its lane and its bead. Managed lines come first, then
+links inside the text, then notes, then counts of what was left out:
+
+```text
+Other tasks, for context. They are not part of this one.
+
+this task — mentions → “Start requiring that all task relation labels have a description!”
+  in progress · bead:bob-cli-15m
+
+“Show label sentences on hover” — implemented by → this task
+  The other task does everything it asked for.
+  done
+
+this task — links to → release_plan (note)
+
+1 more linked task is private and is not shown.
+```
+
+- **Titles** come from the bead renderer, never from Bob's raw `title`. They are cut to 160
+  characters. Links inside a title keep what Bob displays, because those tasks are a second
+  step away. Link syntax that links nothing is reworded (`[[` becomes `[ [`), and an email
+  task whose title is only links is named by its block ID.
+- **Whole notes** on a managed line get a plain row with the note's name, or its alias. A
+  private, `missing`, or `ambiguous` target does not, and neither does a heading or a block
+  that is no task.
+- **Counts** say how many tasks failed the rules above, could not be read, or were past the
+  limit. A row that still holds a raw link counts as one that could not be read.
+- **Nothing to show, no section.** Then the bead has no field and no worker line about it.
+- **The mirror digest ignores linked tasks.** It covers the task's text with every link as
+  Bob displays it, so renaming a linked task, or giving it a bead, never changes the digest.
 
 #### Media and holds
 

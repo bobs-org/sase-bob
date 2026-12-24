@@ -258,7 +258,7 @@ render for the task's routed destination, the planned attachments (label, kind,
 size, audience), the holds, a parity table (each row and attachment: rendered,
 placeholdered, or held — managed and generated rows stay out by rule and never
 enter parity), the [inherited instructions](dispatch.md#inherited-instructions),
-and the mirror digest. Read-only: it never anchors, never takes the ledger writer
+the [linked tasks](dispatch.md#linked-tasks), and the mirror digest. Read-only: it never anchors, never takes the ledger writer
 lock, and never writes the vault or the stores.
 
 ```bash
@@ -267,7 +267,8 @@ sase bob mirror sase_bob:fix-sase-bob -f json
 ```
 
 The digest is sha256 over the canonical JSON of the ordered render plus the
-attachment content digests. Draft and redo persist it on the ledger request row
+attachment content digests. It reads every link as Bob displays it, so the titles and
+bead IDs of linked tasks never change it. Draft and redo persist it on the ledger request row
 (schema v11 `mirror_digest`); the command prints both the freshly computed
 digest and the stored one (`stored_digest`, `none` when no generation was
 recorded yet) so a future sync can compare instead of re-reading the task.
@@ -277,6 +278,11 @@ Instructions section, or `none`. A `⚠` line follows it when bob cannot read a
 note's value, and when the text passes 1,000 characters, because every agent on
 the task reads all of it. JSON has the same as `agent_instructions`: `text` (or
 `null`) and `warnings[]`. It never changes the digest.
+
+`Linked Tasks:` prints the exact text of the bead's Linked Tasks section, or `none`. JSON
+has it as `linked_tasks`: `text` (or `null`), and how many linked tasks it leaves out as
+`private`, `unreadable`, and `over_limit`. A task with no route has no bead, so it shows
+none.
 
 JSON follows the claim `--dry-run` privacy rules: the sanitized bead render is
 included, but no vault paths, private note names, or project keys ever appear.

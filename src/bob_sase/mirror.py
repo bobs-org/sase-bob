@@ -8,7 +8,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from itertools import chain
 from pathlib import PurePosixPath
@@ -22,7 +22,6 @@ from bob_sase.models import (
     TaskAttachment,
     TaskMetadata,
     TaskRow,
-    TaskSnapshot,
 )
 
 
@@ -62,17 +61,16 @@ class MirrorRender:
     attachments: tuple[MirrorAttachment, ...] = ()
     holds: tuple[str, ...] = ()
     parity: MirrorParity = field(default_factory=MirrorParity)
+    #: ``text`` with every link as Bob displays it, when linked tasks changed it. The
+    #: digest covers this one, so another task never moves it.
+    plain_text: str | None = field(default=None, repr=False)
 
 
 _CREDENTIAL_QUERY_KEYS: Final = frozenset(
     {"token", "key", "sig", "secret", "auth", "code"}
 )
-RELATION_HEADINGS: Final = (
-    ("depends-on", "Depends on"),
-    ("blocks", "Blocks"),
-    ("links", "Links"),
-    ("linked-from", "Linked from"),
-)
+#: Bounds a title that stands outside its own task's mirror. The mirror never cuts one.
+TITLE_CHARS: Final = 160
 
 
 def _public_https(url: str) -> bool:
@@ -149,13 +147,22 @@ def _local_link(part: InlinePart) -> str:
     return part.display or address or "[link withheld]"
 
 
+def is_private_target(target: LinkTarget, private_sources: frozenset[str]) -> bool:
+    """True for an email, and for a note in or under a (casefolded) private source."""
+    return target.mail or any(
+        stem.casefold() in private_sources for stem in target.chain_stems
+    )
+
+
 @dataclass(frozen=True)
 class SurgicalLinks:
-    """Bead link policy: display, vetted https, bead rewrites, withheld labels."""
+    """Bead link policy: display, vetted https, linked tasks, withheld labels."""
 
     private_sources: frozenset[str] = frozenset()
     #: Task locator to the bead a link to it may name.
     bound_beads: Mapping[str, str] = field(default_factory=dict)
+    #: Task locator to the title a link to it shows instead of a bare note name.
+    titles: Mapping[str, str] = field(default_factory=dict)
 
     def __call__(self, part: InlinePart, policy: MirrorPolicy) -> str:
         if policy == MirrorPolicy.local_prompt:
@@ -165,7 +172,7 @@ class SurgicalLinks:
         if part.t == "link":
             if part.target is None:
                 return part.display or "[link withheld]"
-            return self.render_target(part.display, part.target, with_lane=False)
+            return self.render_target(part.display, part.target)
         return part.display or ""
 
     def render_url(self, display: str, url: str) -> str:
@@ -173,42 +180,26 @@ class SurgicalLinks:
             return f"{display} <{url}>".strip()
         return f"{display} [link withheld]".strip()
 
-    def _is_private(self, target: LinkTarget) -> bool:
-        return target.mail or any(
-            stem.casefold() in self.private_sources for stem in target.chain_stems
-        )
+    def _name(self, display: str, target: LinkTarget) -> str:
+        """The words Bryan gave the link, else the task's title, else its note's name.
 
-    def names_target(self, display: str, target: LinkTarget) -> bool:
-        """True when a Related line would say which target it means.
-
-        Bob labels a managed link without an alias with its note's stem, which
-        does not identify a task or fragment inside that note. The target's own
-        title and locator stay off beads, so such a line has nothing to add.
+        Bob labels a link without an alias with its note's stem, which does not say
+        which task inside that note it means.
         """
-        if self._is_private(target) or target.kind in {"missing", "ambiguous"}:
-            return False
-        if _bound_bead_id(target, self.bound_beads):
-            return True
-        if target.kind == "note" and not target.fragment_kind:
-            return bool((display or target.stem or "").strip())
-        label = display.strip()
-        return bool(label) and label != (target.stem or "").strip()
+        title = self.titles.get(target.locator or "") if target.kind == "task" else None
+        if title and display.strip() in {"", (target.stem or "").strip()}:
+            return f"“{title}”"
+        return display or target.stem or ""
 
-    def render_target(
-        self, display: str, target: LinkTarget, *, with_lane: bool
-    ) -> str:
-        if self._is_private(target):
+    def render_target(self, display: str, target: LinkTarget) -> str:
+        if is_private_target(target, self.private_sources):
             return PRIVATE_LINK
         if target.kind in {"missing", "ambiguous"}:
-            body = display or target.kind
-        else:
-            bead_id = _bound_bead_id(target, self.bound_beads)
-            if bead_id:
-                body = f"{display} (bead:{bead_id})".strip()
-            else:
-                body = display or target.stem or ""
-        if with_lane and target.lane and body != PRIVATE_LINK:
-            return f"{body} [{target.lane}]".strip()
+            return display or target.kind
+        body = self._name(display, target)
+        bead_id = _bound_bead_id(target, self.bound_beads)
+        if bead_id:
+            body = f"{body} (bead:{bead_id})".strip()
         return body or "[link withheld]"
 
 
@@ -323,12 +314,12 @@ class _Renderer:
         policy: MirrorPolicy,
         links: LinkRenderer,
         attachment_labels: Mapping[int, str],
-        surgical: SurgicalLinks,
+        private_sources: frozenset[str],
         extra_parts: Iterable[tuple[InlinePart, ...]] = (),
     ):
         self.policy = policy
         self.links = links
-        self.surgical = surgical
+        self.private_sources = private_sources
         self.holds: list[str] = []
         self.attachments: list[MirrorAttachment] = []
         self.labels: dict[int, str] = {}
@@ -434,32 +425,6 @@ class _Renderer:
                 return "[link withheld]", "placeholdered"
         return body, state
 
-    def _related_section(self, snap: TaskSnapshot) -> list[str]:
-        if self.policy != MirrorPolicy.bead or not snap.relations:
-            return []
-        groups: dict[str, list[str]] = {kind: [] for kind, _ in RELATION_HEADINGS}
-        for relation in snap.relations:
-            bucket = groups.get(relation.kind)
-            if bucket is None:
-                continue
-            for item in relation.targets:
-                if not self.surgical.names_target(item.display, item.target):
-                    continue
-                rendered = self.surgical.render_target(
-                    item.display, item.target, with_lane=True
-                )
-                bucket.append("- " + rendered)
-        lines: list[str] = []
-        for kind, heading in RELATION_HEADINGS:
-            items = groups[kind]
-            if not items:
-                continue
-            if not lines:
-                lines.append("Related:")
-            lines.append(f"{heading}:")
-            lines.extend(items)
-        return lines
-
     def render(self, request: AgentRequest) -> MirrorRender:
         snap = request.snapshot
         assert snap.title_parts is not None and snap.metadata is not None
@@ -468,15 +433,12 @@ class _Renderer:
             self.holds.append("media_capability")
         lines = [title]
         if self.policy == MirrorPolicy.bead:
-            header = _locator_header(request, self.surgical.private_sources)
+            header = _locator_header(request, self.private_sources)
             if header:
                 lines.append(header)
         metadata = _metadata(snap.metadata)
         if metadata:
             lines.append(self.protect(metadata))
-        related = self._related_section(snap)
-        if related:
-            lines.extend(["", *related])
 
         # Bob already reports pre-order. Descendants inherit the owner's
         # section, even when a retired branch sits inside a pending one.
@@ -548,8 +510,14 @@ def render_task_mirror(
     attachment_labels: Mapping[int, str] | None = None,
     private_sources: Iterable[str] = (),
     bound_beads: Mapping[str, str] | None = None,
+    linked_titles: Mapping[str, str] | None = None,
 ) -> MirrorRender:
-    """Render without IO. Holds veto the entire bead before attachment export."""
+    """Render without IO. Holds veto the entire bead before attachment export.
+
+    ``bound_beads`` and ``linked_titles`` map a linked task's locator to the bead and
+    the title a link to it shows. Another task's title can never put a raw link in this
+    one's text: when it would, every link keeps what Bob displays.
+    """
     if policy not in (MirrorPolicy.bead, MirrorPolicy.local_prompt):
         raise ValueError("unknown task mirror policy")
     if not request.mirror_capable or not _valid_structure(request):
@@ -562,12 +530,45 @@ def render_task_mirror(
             ),
         )
     labels = attachment_labels if attachment_labels is not None else image_labels
-    surgical = SurgicalLinks(
-        frozenset(stem.casefold() for stem in private_sources),
-        dict(bound_beads or {}),
+    private = frozenset(stem.casefold() for stem in private_sources)
+
+    def rendered(surgical: SurgicalLinks) -> MirrorRender:
+        hook = links if links is not None else surgical
+        return _Renderer(request, policy, hook, labels or {}, private).render(request)
+
+    plain = rendered(SurgicalLinks(private))
+    if not bound_beads and not linked_titles:
+        return plain
+    named = rendered(
+        SurgicalLinks(private, dict(bound_beads or {}), dict(linked_titles or {}))
     )
-    hook = links if links is not None else surgical
-    return _Renderer(request, policy, hook, labels or {}, surgical).render(request)
+    if leaks_links(named.text) and not leaks_links(plain.text):
+        return plain
+    return replace(named, plain_text=plain.text)
+
+
+def short_title(
+    request: AgentRequest, render: MirrorRender, block_id: str | None
+) -> str:
+    """A task's title as rendered, cut to :data:`TITLE_CHARS`.
+
+    When only an email names the task, its block ID does instead.
+    """
+    if request.flags.gmail and not any(
+        _adds_words(part) for part in request.snapshot.title_parts or ()
+    ):
+        return f"Email task · {block_id}" if block_id else "Email task"
+    title = render.text.split("\n", 1)[0]
+    if len(title) <= TITLE_CHARS:
+        return title
+    return title[: TITLE_CHARS - 1].rstrip() + "…"
+
+
+def _adds_words(part: InlinePart) -> bool:
+    """True when this part of a title says something besides its mail links."""
+    if part.t == "link":
+        return part.target is None or not part.target.mail
+    return part.t == "url" or any(char.isalnum() for char in part.text)
 
 
 def instruction_sources(request: AgentRequest) -> tuple[str, ...]:
@@ -629,13 +630,13 @@ def render_instructions(
         policy,
         surgical,
         {},
-        surgical,
+        private,
         extra_parts=[item for _, items in notes for item in items],
     )
 
     def line(item: tuple[InlinePart, ...]) -> str:
         text = renderer.inline(item)[0]
-        return _unlinked(text) if policy == MirrorPolicy.bead else text
+        return unlinked(text) if policy == MirrorPolicy.bead else text
 
     blocks = [
         (stem, "\n".join(f"- {line(item)}" for item in items)) for stem, items in notes
@@ -670,7 +671,11 @@ def canonical_mirror_payload(
     render: MirrorRender,
     content_digests: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
-    """Canonical JSON payload behind a mirror digest (no paths, no bytes)."""
+    """Canonical JSON payload behind a mirror digest (no paths, no bytes).
+
+    It holds the task's own words only: links read as Bob displays them, so a linked
+    task that is renamed, or gets a bead, never changes this one's digest.
+    """
     known = dict(content_digests or {})
     attachments: list[dict[str, object]] = []
     for item in render.attachments:
@@ -685,7 +690,7 @@ def canonical_mirror_payload(
             entry["sha256"] = sha
         attachments.append(entry)
     return {
-        "text": render.text,
+        "text": render.text if render.plain_text is None else render.plain_text,
         "attachments": attachments,
         "holds": list(render.holds),
     }
@@ -716,12 +721,12 @@ _MARKDOWN_LINK: Final = re.compile(r"!?\[[^\]]*\]\(([^)]*)\)")
 _FORBIDDEN_SCHEME: Final = re.compile(r"(?i)\b(?:mailto:|(?:file|obsidian|http)://)")
 
 
-def _unlinked(text: str) -> str:
+def unlinked(text: str) -> str:
     """Reword link syntax that links nothing, as in "never use http:// or [[".
 
     Real links are withheld before this. :func:`leaks_links` cannot tell the two
-    apart, and one trip stops all intake, so a sentence about links on a broad note
-    must not reach every bead beneath it as written.
+    apart, and one trip stops all intake, so words about links must not reach a bead as
+    written when they come from a broad note or from another task's title.
     """
     text = _FORBIDDEN_SCHEME.sub(lambda match: match[0].rstrip(":/"), text)
     return re.sub(r"\[(?=\[)", "[ ", text)

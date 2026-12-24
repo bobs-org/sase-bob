@@ -207,7 +207,7 @@
           "properties": {
             "enabled": {
               "type": "boolean",
-              "description": "Record linked tasks as bead links; false reads none and writes none.",
+              "description": "Name linked tasks on the bead and link their beads; false reads none and writes none.",
               "default": true
             }
           }

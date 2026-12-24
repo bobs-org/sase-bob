@@ -256,12 +256,12 @@ def test_run_mirror_json_preview_has_no_vault_text(
 
 
 def _mirror(
-    capsys: pytest.CaptureFixture[str], *args: str
+    capsys: pytest.CaptureFixture[str], locator: str = "project.md#^item"
 ) -> tuple[str, dict[str, Any]]:
     """What ``sase bob mirror`` prints as text, and as JSON."""
-    assert main(["mirror", "project.md#^item"], prog="sase bob") == 0
+    assert main(["mirror", locator], prog="sase bob") == 0
     text = capsys.readouterr().out
-    assert main(["mirror", "project.md#^item", "-f", "json"], prog="sase bob") == 0
+    assert main(["mirror", locator, "-f", "json"], prog="sase bob") == 0
     return text, json.loads(capsys.readouterr().out)
 
 
@@ -279,7 +279,7 @@ def test_run_mirror_prints_the_exact_instructions_section(
     text, instructed = _mirror(capsys)
     section = "From dev:\n- Run #plan first.\n\nFrom project:\n- Keep it small."
     assert section == render_instructions(request, MirrorPolicy.bead)
-    assert f"\nInstructions:\n{section}\n\nAttachments:" in text
+    assert f"\nInstructions:\n{section}\n\nLinked Tasks:\n" in text
     assert instructed["agent_instructions"] == {"text": section, "warnings": []}
     # Parent notes never move the digest, the render, or the schema version.
     for key in ("mirror_digest", "render", "schema_version"):
@@ -401,10 +401,27 @@ def test_run_mirror_names_a_linked_bead(
         monkeypatch.setattr(
             commands.VisibilityResolver, read, lambda *_a, **_k: private
         )
-    assert main(["mirror", "work.md#^ship"], prog="sase bob") == 0
-    out = capsys.readouterr().out
-    assert "the peer" in out
-    assert ("the peer (bead:project-7)" in out) is (listing == "one bead")
+    text, data = _mirror(capsys, "work.md#^ship")
+    named = listing == "one bead"
+    assert "the peer" in text
+    assert ("the peer (bead:project-7)" in text) is named
+    section = (
+        "Other tasks, for context. They are not part of this one.\n\n"
+        "this task — mentions → “The peer task”\n  ready"
+        + (" · bead:project-7" if named else "")
+    )
+    assert f"\n\nLinked Tasks:\n{section}\n\nAttachments:" in text
+    assert data["linked_tasks"] == {
+        "text": section,
+        "private": 0,
+        "unreadable": 0,
+        "over_limit": 0,
+    }
+
+    world.link()
+    _install_mirror_clients(monkeypatch, world.request())
+    text, data = _mirror(capsys, "work.md#^ship")
+    assert "\nLinked Tasks: none\n" in text and data["linked_tasks"]["text"] is None
 
 
 def test_mirror_surfaces_carry_no_vault_syntax_paths_or_private_names() -> None:

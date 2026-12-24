@@ -41,6 +41,7 @@ from bob_sase.claim import ClaimResult, ClaimSource, claim_for_running_agent
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobAgentsUnavailableError, BobCommandError, BobSaseError
 from bob_sase.harvest import DispatchStatus, pause_dispatch, resume_dispatch
+from bob_sase.linked_section import render_linked_tasks
 from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
 from bob_sase.mail import mail_json, mail_text, read_mail
 from bob_sase.mirror import (
@@ -1155,6 +1156,7 @@ def run_mirror(
         MirrorPolicy.bead,
         private_sources=private_sources,
         bound_beads=bound,
+        linked_titles=linked.titles,
     )
     if render.attachments and not render.holds and retired is None:
         from bob_sase.draft import load_task_attachments, prepare_bead_projection
@@ -1179,6 +1181,7 @@ def run_mirror(
     instructions = _mirror_instructions(
         request, private_sources=private_sources, bound=bound
     )
+    section = render_linked_tasks(linked if request.mirror_capable else LinkedTasks())
 
     planned = (
         []
@@ -1218,6 +1221,12 @@ def run_mirror(
         "mode": mode,
         "render": render.text,
         "agent_instructions": instructions,
+        "linked_tasks": {
+            "text": section.text,
+            "private": section.private,
+            "unreadable": section.unreadable,
+            "over_limit": section.over_limit,
+        },
         "attachments": planned,
         "holds": holds,
         "parity": parity,
@@ -1243,6 +1252,10 @@ def run_mirror(
         out.write("\nInstructions: none\n")
     for warning in instructions["warnings"]:
         out.write(f"⚠ {warning}\n")
+    if section.text is not None:
+        out.write(f"\nLinked Tasks:\n{section.text}\n")
+    else:
+        out.write("\nLinked Tasks: none\n")
     if planned:
         out.write("\nAttachments:\n")
         for entry in planned:

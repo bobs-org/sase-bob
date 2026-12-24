@@ -43,6 +43,10 @@ tagged again. Another case checks that a project that is public, or turns public
 the launch, never runs an email task. The privacy scan looks for the made-up emails on
 every output. It skips when that bob has no `requests --mail`.
 
+`test_linked_tasks.py` needs only `BOB_E2E_BIN` as well. It dispatches a task that links to
+others by a label, a plain link, and a backlink, and checks the bead's Linked Tasks section,
+the titles in its text, the off switch, and that a public bead only counts a private task.
+
 Each real-SASE case launches a fresh `python -I` process with an explicit
 environment and a pytest-owned sandbox. It registers a local Git fixture with
 source `sase project add`, initializes and reads its bead store through the

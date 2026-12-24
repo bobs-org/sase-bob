@@ -378,6 +378,7 @@ def test_a_redo_is_repaired_whatever_its_stored_prose_says(
 
     new = {**facts, "bob_task": "New text", "requested_changes": "again"}
     new["agent_instructions"] = "From dev:\n- Added since"
+    new["linked_tasks"] = "1 linked task could not be read."
     if stored == "before it became a question":
         new["question"] = "true"
     redo = _draft("Redo", external_ref=ref, fields=new, derives_from=prior.id)
