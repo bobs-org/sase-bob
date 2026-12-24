@@ -70,11 +70,12 @@ bob_sase:
     # Total resolver seconds per harvest pass; notes past it stay plain.
     budget_seconds: 30
   # The tasks a Bob task links to. On: the bead names them in its Linked Tasks
-  # section, and each one that has a bead becomes a bead link. A task that
-  # could not have gone to the bead's own project is only counted.
+  # section. Each one that has a bead becomes a bead link, and one without a
+  # bead is attached as a file when it is more than a title. A task that could
+  # not have gone to the bead's own project is only counted.
   linked_tasks:
-    # Kill switch: false reads no linked task, writes no bead link, and leaves
-    # links in the task text as Bob displays them.
+    # Kill switch: false reads no linked task, writes no bead link, copies
+    # nothing, and leaves links in the task text as Bob displays them.
     enabled: true
 
 # The `#agent` dispatch tick, an axe routine for each machine in bob's

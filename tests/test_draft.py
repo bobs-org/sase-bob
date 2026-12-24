@@ -57,7 +57,7 @@ from bob_sase.sase_api import (
     SaseBlockAnalysisFacts,
 )
 from bob_sase.sase_client import SaseProject
-from bob_sase.store import MemoryUploader
+from bob_sase.store import MemoryUploader, StoreError
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_beads import FakeBeads, StoredBead
 from fakes.fake_bob import FakeBob, attachment_export_envelope, fixture_json
@@ -2496,6 +2496,136 @@ def test_a_draft_goes_on_without_its_linked_tasks(
     assert "the peer" in bead.fields["bob_task"]
     assert "bead:bob-cli-7" not in repr(bead)
     assert h.request().state is S.DRAFTED
+
+
+def _task_with_a_copy(h: Harness, *, image: bool = False) -> Task:
+    """A task to dispatch. It links to one without a bead that has a note."""
+    notes = [{"text": "Start with the roses.", "depth": 1}]
+    peer = tagged("Plan the beds", mode=None, block_id="beds", notes=notes)
+    h.vault.add("peers.md", peer)
+    task = tagged("Ship after", block_id="ship")
+    link_mirror(task, ("links", h.vault.target(peer)))
+    if image:
+        assert task.mirror is not None
+        task.images = ["img/secret.png"]
+        task.mirror["title_parts"].append({"t": "embed", "attachment": 1})
+        task.mirror["attachments"] = [
+            {
+                "n": 1,
+                "kind": "image",
+                "ext": "png",
+                "status": "resolved",
+                "path": "img/secret.png",
+                "size_bytes": 9,
+                "owners": ["title"],
+            }
+        ]
+    return task
+
+
+NAMED_ROW = "“Plan the beds”\n  ready · snapshot: linked-beds.md"
+UNNAMED_ROW = "“Plan the beds”\n  ready · not copied"
+
+
+@pytest.mark.parametrize("audience", ["private", "public"])
+@pytest.mark.parametrize("image", [False, True])
+def test_a_draft_copies_a_linked_task_beside_its_own_files(
+    h: Harness, image: bool, audience: str
+) -> None:
+    if audience == "public":
+        h.block["allow_public"] = True
+        h.directory.stores["bob-cli"] = PUBLIC
+    h.reserve(_task_with_a_copy(h, image=image))
+    assert h.draft()["drafted"] == 1
+    (bead,) = h.beads.all()
+    assert bead.fields["linked_tasks"].endswith(NAMED_ROW)
+    assert [(wire["name"], wire["visibility"]) for wire in bead.copies] == [
+        ("linked-beds.md", audience)
+    ]
+    # The task's own files and their note are what they are without linked tasks.
+    assert [item["name"] for item in bead.attachments] == ["image-1.png"] * image
+    assert "linked-beds.md" not in bead.initial_note
+    assert h.image_uploader.uploads == 1 + image
+
+
+@pytest.mark.parametrize("image", [False, True])
+@pytest.mark.parametrize("change", ["nothing", "its text", "its bead", "it is gone"])
+def test_a_retry_adopts_a_bead_whatever_its_copied_task_says_now(
+    h: Harness, change: str, image: bool
+) -> None:
+    h.reserve(_task_with_a_copy(h, image=image))
+    h.beads.crash_after_create = True
+    assert Counter(h.draft())["deferred"] == 1
+    (orphan,) = h.beads.all()
+    (peer,) = h.vault.notes["peers.md"]
+    if change == "its text":
+        peer.notes = [{"text": "Start with the ferns.", "depth": 1}]
+    elif change == "its bead":
+        peer.links.append("agents/2026/bob-cli-7")
+        h.vault.claimed_elsewhere("bob-cli-7", "private")
+    elif change == "it is gone":
+        h.vault.notes["peers.md"].clear()
+    counts = Counter(h.draft())
+    assert (counts["adopted"], counts["held"]) == (1, 0)
+    assert h.beads.all() == [orphan]
+    assert orphan.fields["linked_tasks"].endswith(NAMED_ROW)
+    assert h.request().state is S.DRAFTED
+    # Adopting a bead sends nothing.
+    assert h.image_uploader.uploads == 1 + image
+
+
+@pytest.mark.parametrize("image", [False, True])
+@pytest.mark.parametrize("why", ["refused", "failed", "unconfirmed"])
+def test_a_copy_that_does_not_arrive_never_holds_a_draft(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, why: str, image: bool
+) -> None:
+    def broken(real: Any) -> Any:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            wire = args[0] if args else {"name": kwargs["candidate_name"]}
+            if wire["name"].startswith("linked-"):
+                raise StoreError("image_refused", "refused")
+            return real(*args, **kwargs)
+
+        return call
+
+    store = h.image_uploader
+    if why == "unconfirmed":
+        store.fail_verify_names = {"linked-beds.md"}
+    else:
+        step = "prepare" if why == "refused" else "upload"
+        monkeypatch.setattr(store, step, broken(getattr(store, step)))
+    h.reserve(_task_with_a_copy(h, image=image))
+    counts = Counter(h.draft())
+    assert (counts["drafted"], counts["held"], counts["deferred"]) == (1, 0, 0)
+    (bead,) = h.beads.all()
+    assert bead.fields["linked_tasks"].endswith(UNNAMED_ROW)
+    assert bead.copies == []
+    assert [item["name"] for item in bead.attachments] == ["image-1.png"] * image
+    assert h.request().state is S.DRAFTED
+
+
+def test_without_an_uploader_a_draft_goes_on_without_copies(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The memory store that a text-only draft carries must never take a copy."""
+
+    def unavailable(*_args: Any) -> Any:
+        raise StoreError("image_refused", "configure the SASE writer")
+
+    monkeypatch.setattr("bob_sase.store.host_uploader_for", unavailable)
+    h.reserve(_task_with_a_copy(h))
+    assert run_draft(**(h._kw() | {"image_uploader": None}))["drafted"] == 1
+    (bead,) = h.beads.all()
+    assert bead.copies == [] and bead.fields["linked_tasks"].endswith(UNNAMED_ROW)
+
+
+def test_the_switch_makes_no_copies(h: Harness) -> None:
+    h.block["linked_tasks"] = {"enabled": False}
+    h.reserve(_task_with_a_copy(h))
+    assert h.draft()["drafted"] == 1
+    (bead,) = h.beads.all()
+    assert bead.copies == [] and "linked_tasks" not in bead.fields
+    assert h.image_uploader.uploads == 0
 
 
 def test_a_private_chain_keeps_the_instructions_but_names_no_note(h: Harness) -> None:

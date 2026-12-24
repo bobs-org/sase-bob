@@ -19,6 +19,13 @@ CLAIM_MARKER = "mirror-claim-proof"
 SECRET_ENV_VAR = "E2E_MIRROR_SECRET"
 SECRET_FALLBACK = "e2e-mirror-secret-7f3a9c"
 
+#: A linked task to copy, and one whose copy the secret scan refuses.
+LINKED_TEXT = "Start with the roses"
+LINKED_ROWS = (
+    "“Plan the beds”\n  ready · snapshot: linked-plan-beds.md",
+    "“Label the shed”\n  ready · not copied",
+)
+
 _VIDEO_PAYLOAD = bytes(range(256)) * 4
 
 
@@ -53,6 +60,7 @@ def _seed_vault(mixed: Any) -> dict[str, Any]:
     from e2e.real_sase_sandbox import SASE_DISPLAY
 
     vault = mixed.vault
+    secret = _mirror_secret()
     vid = vault / "vid"
     vid.mkdir(parents=True, exist_ok=True)
     img = vault / "img"
@@ -70,6 +78,11 @@ def _seed_vault(mixed: Any) -> dict[str, Any]:
             "# Mirror flicker\n\n"
             f"- [ ] #task mirror the flicker video {FLICKER_MARKER} #agent\n"
             "  - ![[vid/mirror-flicker.mp4|400]]\n"
+            "  - 🪢 **LINKS:** [[#^plan-beds]] • [[#^label-shed]]\n"
+            "- [ ] #task Plan the beds ^plan-beds\n"
+            f"  - {LINKED_TEXT}\n"
+            "- [ ] #task Label the shed ^label-shed\n"
+            f"  - The code is {secret}\n"
         ),
     )
 
@@ -105,7 +118,6 @@ def _seed_vault(mixed: Any) -> dict[str, Any]:
         ),
     )
 
-    secret = _mirror_secret()
     (clips / "clip-mirror-secret.md").write_text(
         f"clip carries {secret}\n", encoding="utf-8"
     )
@@ -227,6 +239,31 @@ def _mirror_cli(mixed: Any, locator: str) -> dict[str, Any]:
     return payload
 
 
+def _check_linked_copy(issue: dict[str, Any], sidecar: Path) -> None:
+    """The bead's last note holds one public copy, and only that file is named."""
+    from bob_sase.linked_copies import COPY_INTRO
+    from bob_sase.sase_api import LINKED_COPIES_LEAD
+    from e2e.real_sase_privacy import _read_remote_attachment
+
+    section = str(issue["task_type_fields"]["linked_tasks"])
+    for row in LINKED_ROWS:
+        if row not in section:
+            raise AssertionError(f"linked row is missing: {row!r} in {section!r}")
+    own, linked = issue["notes"]
+    if [item["name"] for item in own["attachments"]] != ["video-1.mp4"]:
+        raise AssertionError("the task's own note changed")
+    if not str(linked["text"]).startswith(f"{LINKED_COPIES_LEAD}\n"):
+        raise AssertionError("the copies have no note of their own")
+    (item,) = linked["attachments"]
+    if (item["name"], item["visibility"]) != ("linked-plan-beds.md", "public"):
+        raise AssertionError("the linked copy is not one public file")
+    copied = _read_remote_attachment(sidecar, str(item["sha256"]))
+    if copied is None or not copied.decode().startswith(f"{COPY_INTRO}\n"):
+        raise AssertionError("the linked copy missed the public remote")
+    if LINKED_TEXT not in copied.decode() or _mirror_secret() in copied.decode():
+        raise AssertionError("the linked copy has the wrong text")
+
+
 def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
     """Prove the sase-21q reproduction, every policy edge, digest, and CLI."""
     from sase.bead.sync import refresh_bead_store
@@ -281,6 +318,7 @@ def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
     flicker_task = str(flicker_issue["task_type_fields"]["bob_task"])
     if "video-1.mp4" not in flicker_task:
         raise AssertionError("flicker task missed the video label")
+    _check_linked_copy(flicker_issue, sidecars[SASE_KEY]["attachments-hidden"])
     if "\n- ·" in flicker_task or "\n·\n" in flicker_task:
         raise AssertionError("flicker task kept the fail-open placeholder")
 
@@ -327,7 +365,9 @@ def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
         "---\n\n"
         "# Mirror claim\n\n"
         f"- [ ] #task mirror the claim video {CLAIM_MARKER} #agent\n"
-        "  - ![[vid/mirror-claim.mp4]]\n",
+        "  - ![[vid/mirror-claim.mp4]]\n"
+        "  - 🪢 **LINKS:** [[mirror-flicker#^plan-beds]]"
+        " • [[mirror-flicker#^label-shed]]\n",
         encoding="utf-8",
     )
     (mixed.vault / "vid" / "mirror-claim.mp4").write_bytes(claim_mp4)
@@ -354,12 +394,15 @@ remote_visibility.set_remote_visibility_prober(probe)
         encoding="utf-8",
     )
     mixed.env["PYTHONPATH"] = str(hooks)
+    # The claim's own scan has to know the secret that a linked task holds.
+    mixed.env[SECRET_ENV_VAR] = secret
     try:
         claim_proc = mixed.cli(
             "bob", "claim", claim_tasks[0].locator, "-f", "json", cwd=mixed.sase_root
         )
     finally:
         mixed.env.pop("PYTHONPATH")
+        mixed.env.pop(SECRET_ENV_VAR)
     if claim_proc.returncode != 0:
         raise AssertionError(
             f"sase bob claim failed: {claim_proc.stderr or claim_proc.stdout}"
@@ -389,6 +432,7 @@ remote_visibility.set_remote_visibility_prober(probe)
         raise AssertionError("claim bytes missed the public destination remote")
     claim_issue = _bead_text(mixed, SASE_KEY, claim_bead_id)
     claim_task = str(claim_issue["task_type_fields"]["bob_task"])
+    _check_linked_copy(claim_issue, sidecars[SASE_KEY]["attachments-hidden"])
 
     # 3. A clip carrying a credential refuses before upload.
     secret_req = _row_for(mixed, seeds["secret"])
@@ -536,6 +580,7 @@ remote_visibility.set_remote_visibility_prober(probe)
         "cli_digest_matches_ledger": True,
         "claim_public_video": True,
         "claim_bytes_identical": True,
+        "linked_task_copied": True,
         "secret_clip_refused_before_upload": True,
         "overcap_holds": True,
         "heic_svg_audio_pdf_labels": True,

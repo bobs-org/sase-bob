@@ -2,7 +2,8 @@
 
 A link counts wherever it sits: on a managed Depends-On, Blocks, Links, or
 Linked-from line, or inside the title, a requirement, or a note. Links are followed
-one step only. :mod:`bob_sase.linked_section` turns the result into bead text.
+one step only. :mod:`bob_sase.linked_section` turns the result into bead text, and
+:mod:`bob_sase.linked_copies` into files.
 
 **Privacy.** A linked task appears on a bead only if it could have been dispatched to
 that bead's project itself (:meth:`LinkedTaskFinder._may_show`). The rest are counted
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import IntEnum
 from itertools import chain
@@ -48,8 +50,10 @@ if TYPE_CHECKING:
 
 #: Linked tasks read for one bead. The rest are only counted.
 LINKED_TASK_LIMIT: Final = 20
-#: Seconds one pass spends gathering. The dispatch tick holds the ledger lock.
+#: Seconds one pass spends gathering, and then uploading copies. The dispatch tick
+#: holds the ledger lock.
 GATHER_SECONDS: Final = 30.0
+COPY_SECONDS: Final = 30.0
 
 
 class LinkBob(Protocol):
@@ -58,6 +62,29 @@ class LinkBob(Protocol):
     def request_for_task(self, locator: str) -> AgentRequest: ...
 
     def list_agents(self) -> AgentList: ...
+
+
+class TimeBudget:
+    """The seconds one pass may spend on one kind of work.
+
+    A step that has begun is never cut off. Once the time is spent, no other begins.
+    """
+
+    def __init__(self, seconds: float, clock: Callable[[], float]) -> None:
+        self._left = seconds
+        self._clock = clock
+
+    @property
+    def spent(self) -> bool:
+        return self._left <= 0
+
+    @contextmanager
+    def step(self) -> Iterator[None]:
+        started = self._clock()
+        try:
+            yield
+        finally:
+            self._left -= self._clock() - started
 
 
 class LinkStrength(IntEnum):
@@ -93,6 +120,16 @@ class LinkedTask:
     #: Its title, safe to show on the bead. Empty when it has none that is.
     title: str
     bead_id: str | None = None
+
+    @property
+    def needs_copy(self) -> bool:
+        """It has a row that cannot say everything, and no bead that does."""
+        snapshot = self.request.snapshot
+        return bool(
+            self.bead_id is None
+            and self.title
+            and (snapshot.rows or snapshot.attachments)
+        )
 
 
 @dataclass(frozen=True, repr=False)
@@ -246,8 +283,10 @@ class LinkedTaskFinder:
         self._config = config
         self._ledger = ledger
         self._analyzer = analyzer
-        self._clock = clock
-        self._spent = 0.0
+        self._gathering = TimeBudget(GATHER_SECONDS, clock)
+        #: What the beads of this pass may spend uploading copies of linked tasks.
+        self.copying = TimeBudget(COPY_SECONDS, clock)
+        self._beads_unknown = False
         self._notes = None if agents is None else {note.stem: note for note in agents}
         self._public: dict[str, bool] = {}
         self._private_sources = frozenset(
@@ -272,18 +311,16 @@ class LinkedTaskFinder:
         tasks: list[LinkedTask] = []
         private = unreadable = 0
         for link in links[:LINKED_TASK_LIMIT]:
-            if self._spent >= GATHER_SECONDS:
+            if self._gathering.spent:
                 unreadable += 1
                 continue
-            started = self._clock()
             try:
-                found = self._read(link, project, visibility)
+                with self._gathering.step():
+                    found = self._read(link, project, visibility)
             except Exception:
                 # A linked task never holds or fails its bead, whatever went wrong.
                 unreadable += 1
                 continue
-            finally:
-                self._spent += self._clock() - started
             if found is None:
                 private += 1
             elif leaks_links(f"{link.label}\n{link.sentence}"):
@@ -306,6 +343,13 @@ class LinkedTaskFinder:
             raise ValueError("a linked task has no locator")
         linked = self._bob.request_for_task(link.target.locator)
         bead = self._bead_of(link.target)
+        if (
+            bead is None
+            and self._beads_unknown
+            and link.target.agent_stems
+            and visibility == "public"
+        ):
+            raise ValueError("nothing says whether its bead is private")
         if not self._may_show(linked, bead, project, visibility):
             return None
         return LinkedTask(
@@ -404,6 +448,7 @@ class LinkedTaskFinder:
             try:
                 agents = self._bob.list_agents().agents
             except Exception:
+                self._beads_unknown = True
                 return self._notes
             self._notes = {note.stem: note for note in agents}
         return self._notes
@@ -423,6 +468,7 @@ def _newest(notes: Mapping[str, AgentNote], stem: str) -> AgentNote | None:
 
 
 __all__ = [
+    "COPY_SECONDS",
     "GATHER_SECONDS",
     "LINKED_TASK_LIMIT",
     "LinkBob",
@@ -432,6 +478,7 @@ __all__ = [
     "LinkedTaskFinder",
     "LinkedTasks",
     "TaskLink",
+    "TimeBudget",
     "linked_notes",
     "task_links",
 ]

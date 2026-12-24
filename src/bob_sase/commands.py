@@ -41,6 +41,7 @@ from bob_sase.claim import ClaimResult, ClaimSource, claim_for_running_agent
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobAgentsUnavailableError, BobCommandError, BobSaseError
 from bob_sase.harvest import DispatchStatus, pause_dispatch, resume_dispatch
+from bob_sase.linked_copies import plan_copies
 from bob_sase.linked_section import render_linked_tasks
 from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
 from bob_sase.mail import mail_json, mail_text, read_mail
@@ -1181,7 +1182,9 @@ def run_mirror(
     instructions = _mirror_instructions(
         request, private_sources=private_sources, bound=bound
     )
-    section = render_linked_tasks(linked if request.mirror_capable else LinkedTasks())
+    shown = linked if request.mirror_capable else LinkedTasks()
+    copies = plan_copies(shown, private_sources=private_sources)
+    section = render_linked_tasks(shown, {copy.locator: copy.name for copy in copies})
 
     planned = (
         []
@@ -1226,6 +1229,10 @@ def run_mirror(
             "private": section.private,
             "unreadable": section.unreadable,
             "over_limit": section.over_limit,
+            "files": [
+                {"name": copy.name, "size_bytes": copy.size, "audience": audience}
+                for copy in copies
+            ],
         },
         "attachments": planned,
         "holds": holds,
@@ -1256,6 +1263,10 @@ def run_mirror(
         out.write(f"\nLinked Tasks:\n{section.text}\n")
     else:
         out.write("\nLinked Tasks: none\n")
+    if copies:
+        out.write("\nLinked Task Files:\n")
+        for copy in copies:
+            out.write(f"  {copy.name} · {copy.size} bytes · {audience}\n")
     if planned:
         out.write("\nAttachments:\n")
         for entry in planned:

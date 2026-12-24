@@ -207,7 +207,7 @@
           "properties": {
             "enabled": {
               "type": "boolean",
-              "description": "Name linked tasks on the bead and link their beads; false reads none and writes none.",
+              "description": "Name linked tasks on the bead, link their beads, and copy those without one; false reads none and writes none.",
               "default": true
             }
           }

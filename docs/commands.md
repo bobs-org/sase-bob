@@ -282,7 +282,10 @@ the task reads all of it. JSON has the same as `agent_instructions`: `text` (or
 `Linked Tasks:` prints the exact text of the bead's Linked Tasks section, or `none`. JSON
 has it as `linked_tasks`: `text` (or `null`), and how many linked tasks it leaves out as
 `private`, `unreadable`, and `over_limit`. A task with no route has no bead, so it shows
-none.
+none. `Linked Task Files:` lists the
+[copies](bob-contracts.md#copies-of-linked-tasks) a bead drafted now would carry, with their
+size and audience (`linked_tasks.files[]` in JSON: `name`, `size_bytes`, `audience`).
+Nothing is uploaded, so a file that the store would refuse is still listed.
 
 JSON follows the claim `--dry-run` privacy rules: the sanitized bead render is
 included, but no vault paths, private note names, or project keys ever appear.

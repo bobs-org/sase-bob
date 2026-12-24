@@ -234,7 +234,10 @@ An older bob sends none of the three label fields, so its managed links read as
 **Whose bead.** `bob agents list` gives it, whichever machine claimed the task: the
 target's `agent_stems` name its agent notes, and `next` leads to the newest generation.
 The local ledger answers for a task drafted moments ago, which has no agent note yet. A
-linked task without a bead gets a row but no link.
+linked task without a bead gets a row but no link, and
+[a copy](#copies-of-linked-tasks) when it is more than a title. When the list fails, a
+public bead shows no task that has agent notes, because nothing says whether its bead is
+private.
 
 **What a bead may show.** Only a task that could have been dispatched to the bead's own
 project:
@@ -273,14 +276,15 @@ sase-24k — implemented by → sase-24m · The right task builds what the left 
 **Never in the way.** A linked task never holds or fails its bead. A task that cannot be
 read, or whose label holds a raw link, is only counted. One bead reads at most 20 linked
 tasks, and one pass spends at most 30 seconds on them. `bob_sase.linked_tasks.enabled:
-false` reads none: no links are written, there is no section, and links in the text keep
-only what Bob displays.
+false` reads none: no links are written, there is no section, nothing is copied, and links in
+the text keep only what Bob displays.
 
 ##### The Linked Tasks section
 
 The bead's `linked_tasks` field holds one row per linked task: how it is linked, the
-label's sentence if it has one, then its lane and its bead. Managed lines come first, then
-links inside the text, then notes, then counts of what was left out:
+label's sentence if it has one, then its lane, and its bead or the file that copies it.
+Managed lines come first, then links inside the text, then notes, then counts of what was
+left out:
 
 ```text
 Other tasks, for context. They are not part of this one.
@@ -291,6 +295,10 @@ this task — mentions → “Start requiring that all task relation labels have
 “Show label sentences on hover” — implemented by → this task
   The other task does everything it asked for.
   done
+
+“Group links by label” — extended by → this task
+  Its own work is done; the other task takes it further.
+  ready · snapshot: linked-group-links.md
 
 this task — links to → release_plan (note)
 
@@ -309,6 +317,44 @@ this task — links to → release_plan (note)
 - **Nothing to show, no section.** Then the bead has no field and no worker line about it.
 - **The mirror digest ignores linked tasks.** It covers the task's text with every link as
   Bob displays it, so renaming a linked task, or giving it a bead, never changes the digest.
+
+##### Copies of linked tasks
+
+A linked task that has no bead and is more than a title, because it has rows or media, is
+copied onto the bead as `linked-<block-id>.md`. A number is added when two tasks share an
+ID (`linked-beds-2.md`). Its row names the file as `snapshot:`.
+
+```text
+Context only. This is a copy of another task and may be out of date.
+
+Group links by label
+Task: sase_bob.md#^group-links · in sase_bob ‹ dev
+
+Requirements:
+1. [ ] Sort the groups by name
+
+Notes:
+- The mock-up is image-1.png (not copied)
+```
+
+- **It reads as the task's own bead would.** Media are named but not copied, links keep what
+  Bob displays, link syntax that links nothing is reworded, and the task's managed lines are
+  left out. What would hold that task's own dispatch, such as a missing image, does not
+  matter here.
+- **Privacy.** Only a task the bead may show is copied. The file has the bead store's
+  audience, goes to the same attachment store as the task's own files, and passes the same
+  secret scan.
+- **Limits.** 8 files per bead and 32 KB per file. One pass spends at most 30 seconds
+  uploading them.
+- **`not copied`** replaces `snapshot:` when a file is past a limit, still holds a raw link,
+  is refused, or does not arrive. That never holds the bead.
+- **Order.** The files go up just before the bead is created, after the task's own, and a
+  row names only a file that was confirmed. They are attached by a note of their own in the
+  commit that creates the bead. Its first line is always `Linked tasks copied from Bob, for
+  context.` If the store refuses that note, a plain one says to ignore the names.
+- **A retry ignores that note.** It compares only the task's own files, so a linked task that
+  changed since a crash never holds the request. The bead keeps the copies it has.
+- An older sase without section fields gets no files.
 
 #### Media and holds
 

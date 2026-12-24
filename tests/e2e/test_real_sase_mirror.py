@@ -55,6 +55,7 @@ def test_real_mirror_tooling_proofs_cover_flicker_claim_edges_and_digest(
     assert report["cli_digest_matches_ledger"] is True
     assert report["claim_public_video"] is True
     assert report["claim_bytes_identical"] is True
+    assert report["linked_task_copied"] is True
     assert report["secret_clip_refused_before_upload"] is True
     assert report["overcap_holds"] is True
     assert report["heic_svg_audio_pdf_labels"] is True

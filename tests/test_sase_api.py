@@ -15,6 +15,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -2325,3 +2326,124 @@ def test_installed_sase_plan_and_command_substitution_flags() -> None:
     assert plain.has_command_substitution is False
     assert plain.output_stores == ("beads", "agents", "primary")
     assert plain.plan_requested is False and plain.linker_requested is False
+
+
+# --------------------------------------------------------------------------- #
+# Copies of linked tasks
+# --------------------------------------------------------------------------- #
+
+
+def _file(name: str, kind: str) -> dict[str, Any]:
+    import hashlib
+
+    data = name.encode()
+    return {
+        "name": name,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": len(data),
+        "mime_type": kind,
+        "visibility": "private",
+    }
+
+
+PICTURE = {**_file("image-1.png", "image/png"), "image": {"width": 8, "height": 6}}
+COPY = _file("linked-beds.md", "text/markdown")
+COPIED = "this task — links to → “Plan the beds”\n  ready · snapshot: linked-beds.md"
+
+
+def _copying(*, picture: bool) -> BeadDraft:
+    """A draft whose linked task was just uploaded, with or without its own file."""
+    fields = bob_task_fields(
+        request_digest=DIGEST, generation=1, bob_task="Ship", linked_tasks=COPIED
+    )
+    own: dict[str, Any] = {}
+    if picture:
+        note = "Attachments mirrored from the Bob task.\n\n@attachment:image-1.png"
+        own = {"initial_note": note, "attachments": (PICTURE,)}
+    return _draft(fields=fields, copies=(COPY,), **own)
+
+
+def _stored(store: Path, bead_id: str) -> Any:
+    from sase.bead.cli_common import bead_store_mutation
+
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        return mutation.project.show(bead_id)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("picture", [False, True])
+def test_copies_go_on_a_note_of_their_own_in_the_same_mutation(
+    store: Path, monkeypatch: pytest.MonkeyPatch, picture: bool
+) -> None:
+    from sase.bead import cli_common
+
+    opened: list[Any] = []
+    real = cli_common.bead_store_mutation
+
+    @contextmanager
+    def spy(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        with real(*args, **kwargs) as mutation:
+            opened.append(mutation)
+            yield mutation
+
+    draft = _copying(picture=picture)
+    with monkeypatch.context() as patch:
+        patch.setattr(cli_common, "bead_store_mutation", spy)
+        created = draft_in_store(store, REF, draft).created
+    # sase commits a mutation once, when it ends.
+    (mutation,) = opened
+    assert created is not None
+    assert mutation.commit_message == f"chore(beads): draft bob bead {created.id}"
+    issue = _stored(store, created.id)
+    assert issue.task_type_fields == draft.fields
+    files = [[item.name for item in note.attachments] for note in issue.notes]
+    assert files == [["image-1.png"]] * picture + [["linked-beds.md"]]
+    assert issue.notes[-1].text == (
+        "Linked tasks copied from Bob, for context.\n\n@attachment:linked-beds.md"
+    )
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("picture", [False, True])
+@pytest.mark.parametrize("retry", ["same copy", "other copy", "no copy"])
+def test_recovery_compares_only_the_tasks_own_files(
+    store: Path, picture: bool, retry: str
+) -> None:
+    from bob_sase.store import MemoryUploader, recovered_draft_matches, verify_recovered
+
+    first = _copying(picture=picture)
+    created = draft_in_store(store, REF, first).created
+    assert created is not None
+    other = (_file("linked-other.md", "text/markdown"),)
+    copies = {"same copy": first.copies, "other copy": other, "no copy": ()}[retry]
+    draft = replace(first, copies=copies)
+    (found,) = draft_in_store(store, REF, draft).matches
+    own = [PICTURE] if picture else []
+    assert [item.name for item in found.attachments] == [item["name"] for item in own]
+    assert found.initial_note == (first.initial_note or "")
+    # Only the task's own bytes are looked for in the destination.
+    uploader = MemoryUploader(stored={item["sha256"]: b"" for item in own})
+    assert recovered_draft_matches(draft, found)
+    assert verify_recovered(found, uploader=uploader)
+    # Its own files still count: a draft without them, or with others, is not this bead.
+    plain = _copying(picture=not picture)
+    assert not recovered_draft_matches(plain, found)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("picture", [False, True])
+def test_a_refused_file_is_reported_on_the_bead_and_never_fails_it(
+    store: Path, picture: bool
+) -> None:
+    draft = _copying(picture=picture)
+    broken = replace(draft, copies=({**COPY, "sha256": "not a digest"},))
+    created = draft_in_store(store, REF, broken).created
+    assert created is not None
+    issue = _stored(store, created.id)
+    assert len(issue.notes) == 1 + picture and not issue.notes[-1].attachments
+    assert issue.notes[-1].text == (
+        "Linked tasks copied from Bob, for context.\n\n"
+        "The copies could not be attached. Ignore the snapshot names in Linked Tasks."
+    )
+    (found,) = draft_in_store(store, REF, draft).matches
+    assert sase_api.draft_manifest_matches(draft, found)

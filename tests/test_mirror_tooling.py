@@ -370,37 +370,77 @@ def test_run_mirror_stale_bob_holds_media_capability(
 # --------------------------------------------------------------------------- #
 
 
+def _preview_world(monkeypatch: pytest.MonkeyPatch, world: LinkWorld) -> None:
+    """Preview the world's own task, whose bead store is private."""
+    from bob_sase import commands
+    from bob_sase.bob_client import BobClient
+    from bob_sase.visibility import StoreVisibility
+
+    _install_mirror_clients(monkeypatch, world.request())
+    monkeypatch.setattr(
+        BobClient, "request_for_task", lambda self, at: world.vault.request_for_task(at)
+    )
+    monkeypatch.setattr(
+        BobClient, "list_agents", lambda self: world.vault.list_agents()
+    )
+    private = StoreVisibility("o/r", "private", "gh")
+    for read in ("for_project_mode", "for_stores"):
+        monkeypatch.setattr(
+            commands.VisibilityResolver, read, lambda *_a, **_k: private
+        )
+
+
+@pytest.mark.usefixtures("use_config")
+def test_run_mirror_lists_the_files_it_would_upload(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from bob_sase import store
+    from bob_sase.linked_copies import COPY_INTRO
+
+    def upload(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("a preview uploads nothing")
+
+    for name in ("host_uploader_for", "agent_uploader_for", "with_linked_copies"):
+        monkeypatch.setattr(store, name, upload)
+    world = LinkWorld(project="project")
+    notes = [{"text": "Start with the roses.", "depth": 1}]
+    peers = [world.peer("beds", notes=notes), world.peer("bare")]
+    world.link(*(("links", world.vault.target(peer)) for peer in peers))
+    _preview_world(monkeypatch, world)
+    text, data = _mirror(capsys, "work.md#^ship")
+    (file,) = data["linked_tasks"]["files"]
+    size = file.pop("size_bytes")
+    assert size > len(COPY_INTRO)
+    assert file == {"name": "linked-beds.md", "audience": "private"}
+    assert (
+        "  ready · snapshot: linked-beds.md\n\n"
+        "this task — links to → “The bare task”\n  ready\n\n"
+        "Linked Task Files:\n"
+        f"  linked-beds.md · {size} bytes · private\n\n"
+        "Attachments: none\n"
+    ) in text
+
+
 @pytest.mark.usefixtures("use_config")
 @pytest.mark.parametrize("listing", ["one bead", "failing"])
 def test_run_mirror_names_a_linked_bead(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], listing: str
 ) -> None:
     """The preview needs no ledger row to name the bead another machine claimed."""
-    from bob_sase import commands
     from bob_sase.bob_client import BobClient
     from bob_sase.errors import BobCommandError
     from bob_sase.models import AgentList
-    from bob_sase.visibility import StoreVisibility
 
     world = LinkWorld(project="project")
     peer = world.peer(bead="project-7")
     world.link(text=[world.vault.target(peer, "the peer")])
-    _install_mirror_clients(monkeypatch, world.request())
-    monkeypatch.setattr(
-        BobClient, "request_for_task", lambda self, at: world.vault.request_for_task(at)
-    )
+    _preview_world(monkeypatch, world)
 
     def agents(_client: Any) -> AgentList:
-        if listing == "failing":
-            raise BobCommandError(["agents", "list"], 1, "", "boom")
-        return world.vault.list_agents()
+        raise BobCommandError(["agents", "list"], 1, "", "boom")
 
-    monkeypatch.setattr(BobClient, "list_agents", agents)
-    private = StoreVisibility("o/r", "private", "gh")
-    for read in ("for_project_mode", "for_stores"):
-        monkeypatch.setattr(
-            commands.VisibilityResolver, read, lambda *_a, **_k: private
-        )
+    if listing == "failing":
+        monkeypatch.setattr(BobClient, "list_agents", agents)
     text, data = _mirror(capsys, "work.md#^ship")
     named = listing == "one bead"
     assert "the peer" in text
@@ -416,6 +456,7 @@ def test_run_mirror_names_a_linked_bead(
         "private": 0,
         "unreadable": 0,
         "over_limit": 0,
+        "files": [],
     }
 
     world.link()

@@ -6,6 +6,7 @@ decided which ones the bead may show. The rest are counted here and never named.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -32,13 +33,18 @@ class LinkedSection:
     over_limit: int = 0
 
 
-def render_linked_tasks(linked: LinkedTasks) -> LinkedSection:
+def render_linked_tasks(
+    linked: LinkedTasks, files: Mapping[str, str] | None = None
+) -> LinkedSection:
     """Every row a bead may show, then how many linked tasks it leaves out.
+
+    ``files`` maps a task's locator to the file on the bead that copies it. A task that
+    needs a copy and has none there says so in its row.
 
     A task without a usable title, and a row that would put a raw link on the bead, are
     left out and counted as unreadable.
     """
-    rows = [_task_row(task) for task in linked.tasks]
+    rows = [_task_row(task, files or {}) for task in linked.tasks]
     rows += [_note_row(note) for note in linked.notes]
     shown = [row for row in rows if row is not None and not leaks_links(row)]
     unreadable = linked.unreadable + len(rows) - len(shown)
@@ -67,7 +73,7 @@ def render_linked_tasks(linked: LinkedTasks) -> LinkedSection:
     )
 
 
-def _task_row(task: LinkedTask) -> str | None:
+def _task_row(task: LinkedTask, files: Mapping[str, str]) -> str | None:
     if not task.title:
         return None
     lines = [_reads(task.link, f"“{task.title}”")]
@@ -76,6 +82,9 @@ def _task_row(task: LinkedTask) -> str | None:
     facts = [task.request.lane.replace("_", " ")]
     if task.bead_id is not None:
         facts.append(f"bead:{task.bead_id}")
+    elif task.needs_copy:
+        file = files.get(task.link.target.locator or "")
+        facts.append("not copied" if file is None else f"snapshot: {file}")
     lines.append(" · ".join(facts))
     return "\n  ".join(lines)
 

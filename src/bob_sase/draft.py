@@ -51,7 +51,7 @@ import contextlib
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 from bob_sase.block_reservation import (
     bead_recipe_matches,
@@ -72,6 +72,7 @@ from bob_sase.intake import (
 )
 from bob_sase.ledger import Ledger, LedgerState, Request
 from bob_sase.ledger.states import HOLDABLE
+from bob_sase.linked_copies import plan_copies
 from bob_sase.linked_section import render_linked_tasks
 from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
 from bob_sase.mirror import (
@@ -553,7 +554,8 @@ def prepare_task_mirror(
     """Export and validate the current snapshot without uploading bytes.
 
     ``finder`` gathers the tasks this one links to, for its bead links, its Linked
-    Tasks section, and the links in its text.
+    Tasks section, and the links in its text. The files that copy some of them are only
+    planned here; :func:`~bob_sase.store.with_linked_copies` uploads them.
 
     ``authorized_visibility`` is the visibility that authorized this write:
     the reservation's saved scope for dispatch, or the live
@@ -564,6 +566,7 @@ def prepare_task_mirror(
     private reservation never advances onto fresh public beads; unknown holds.
     """
     from bob_sase.store import (
+        CopyPlan,
         MemoryUploader,
         StoreError,
         agent_uploader_for,
@@ -637,38 +640,34 @@ def prepare_task_mirror(
         raise StoreError(
             "image_refused", "public attachment publication is not owner-authorized"
         )
-    if not attachments:
-        # Text-only drafts still publish the mirror text to the bead store,
-        # so they take the same boundary. The placeholder carries no wires;
-        # its visibility is the fresh store, never a private probe.
-        uploader = image_uploader or MemoryUploader()
-        prepared = manifest_from_projection(
-            projection,
-            visibility=store_visibility,
-            uploader=uploader,
-            store_visibility=store_visibility,
-        )
-        return projection, prepared, uploader
 
-    if caller == "agent":
-        uploader = image_uploader or agent_uploader_for(
-            project, store_visibility, config
-        )
-        prepared = manifest_from_projection(
-            projection,
-            visibility=store_visibility,
-            uploader=uploader,
-            store_visibility=store_visibility,
-        )
-        return projection, prepared, uploader
+    def store_uploader() -> Uploader:
+        if image_uploader is not None:
+            return cast("Uploader", image_uploader)
+        if caller == "agent":
+            return agent_uploader_for(project, store_visibility, config)
+        return host_uploader_for(project, config, store_visibility)
 
-    uploader = image_uploader or host_uploader_for(project, config, store_visibility)
+    # Text-only drafts still publish the mirror text to the bead store, so they
+    # take the same boundary. The placeholder carries no wires; its visibility
+    # is the fresh store, never a private probe.
+    uploader = store_uploader() if attachments else image_uploader or MemoryUploader()
     prepared = manifest_from_projection(
         projection,
         visibility=store_visibility,
         uploader=uploader,
         store_visibility=store_visibility,
     )
+    copies = plan_copies(linked, private_sources=private_sources)
+    if copies:
+        plan = CopyPlan(
+            linked=linked,
+            copies=copies,
+            budget=finder.copying,
+            uploader=store_uploader,
+            audience=lambda: str(beads_store_fresh(directory, project).visibility),
+        )
+        prepared = replace(prepared, copy_plan=plan)
     return projection, prepared, uploader
 
 
@@ -1303,9 +1302,10 @@ class Drafter:
                     )
                 if changed or current is None or current.digest != line.digest:
                     return self._hold(request, CHANGED)
-                from bob_sase.store import upload_all
+                from bob_sase.store import upload_all, with_linked_copies
 
                 upload_all(prepared, uploader=uploader)
+                draft = with_linked_copies(draft, prepared)
                 found = self.beads.draft(
                     request.destination.key, request.external_ref, draft
                 )

@@ -644,6 +644,7 @@ class Reactor:
             recovered_draft_matches,
             upload_all,
             verify_recovered,
+            with_linked_copies,
         )
 
         try:
@@ -721,6 +722,8 @@ class Reactor:
                     )
                 if not matches:
                     upload_all(prepared, uploader=uploader)
+            if not matches:
+                draft = with_linked_copies(draft, prepared)
             found = self.beads.draft(made.destination.key, made.external_ref, draft)
         except BobImageUnavailableError:
             self._hold_redo(made, "attachment_capability")

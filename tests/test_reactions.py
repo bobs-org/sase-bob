@@ -893,6 +893,33 @@ def test_a_redo_gathers_the_linked_tasks_again(h: Harness) -> None:
     assert h.beads.get(prior.bead_id).bob_links == ()
 
 
+def test_a_redo_of_a_bead_with_copies_makes_its_own(h: Harness) -> None:
+    def says(text: str) -> list[dict[str, Any]]:
+        return [{"text": text, "depth": 1}]
+
+    peer = tagged("Peer", mode=None, block_id="peer", notes=says("The roses."))
+    h.vault.add("peers.md", peer)
+    linking = tagged("Pictures copy into img/")
+    link_mirror(linking, ("links", h.vault.target(peer)))
+    prior = _prepare_redo(h, mirror=linking.mirror)
+    first = h.beads.get(prior.bead_id)
+    peer.notes = says("The ferns.")
+
+    # The first try stops between the new bead and the ledger.
+    h.beads.crash_after_create = True
+    assert h.react()["deferred"] == 1
+    peer.notes = says("The moss.")
+    assert h.react()["redo_claimed"] == 1
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.generation == 2
+    redo = h.beads.get(made.bead_id)
+    assert len(h.beads.all()) == 2 and h.image_uploader.uploads == 2
+    for bead in (first, redo):
+        assert [wire["name"] for wire in bead.copies] == ["linked-peer.md"]
+        assert bead.fields["linked_tasks"].endswith("ready · snapshot: linked-peer.md")
+    assert first.copies[0]["sha256"] != redo.copies[0]["sha256"]
+
+
 def test_a_redo_waits_for_unreadable_instructions(h: Harness) -> None:
     """The bead under review is untouched, and the next one waits for the fix."""
     prior = _prepare_redo(h)
@@ -966,8 +993,10 @@ def test_a_redo_uses_the_current_default_model(h: Harness) -> None:
     assert h.beads.get(prior.bead_id).model == "@large"
 
 
-def _prepare_redo(h: Harness, change_id: str = "change-safety") -> Request:
-    request = h.claim_one("Pictures copy into img/")
+def _prepare_redo(
+    h: Harness, change_id: str = "change-safety", **changes: Any
+) -> Request:
+    request = h.claim_one("Pictures copy into img/", **changes)
     request = h.to_review(request)
     assert request.bead_id is not None
     h.vault.set_note_state(request.bead_id, "review")

@@ -244,6 +244,31 @@ def test_an_agent_claim_links_the_beads_of_its_linked_tasks(h: ClaimHarness) -> 
     assert "this task — depends on → “Peer”\n" in bead.fields["linked_tasks"]
 
 
+@pytest.mark.parametrize("arrives", [True, False])
+def test_an_agent_claim_copies_a_linked_task(h: ClaimHarness, arrives: bool) -> None:
+    from bob_sase.store import MemoryUploader
+
+    notes = [{"text": "Start with the roses.", "depth": 1}]
+    peer = tagged("Peer", mode=None, block_id="peer", notes=notes)
+    h.vault.add("peers.md", peer)
+    task = tagged("Task", block_id="t1")
+    link_mirror(task, ("links", h.vault.target(peer)))
+    h.vault.add("bob.md", task)
+    uploader = MemoryUploader(fail_verify=not arrives)
+
+    # A crash between the bead and the ledger, and a peer that moves on meanwhile.
+    h.beads.crash_after_create = True
+    with pytest.raises(SaseApiError):
+        h.claim("bob.md#^t1", image_uploader=uploader)
+    peer.notes = [{"text": "Start with the ferns.", "depth": 1}]
+    result = h.claim("bob.md#^t1", image_uploader=uploader)
+    assert result.status == "attached" and result.bead_id is not None
+    (bead,) = h.beads.all()
+    assert [wire["name"] for wire in bead.copies] == ["linked-peer.md"] * arrives
+    says = "snapshot: linked-peer.md" if arrives else "not copied"
+    assert bead.fields["linked_tasks"].endswith(f"“Peer”\n  ready · {says}")
+
+
 @pytest.mark.parametrize("marker", ["1", "true", "yes", "ON"])
 def test_refuses_native_helper_without_mutation(h: ClaimHarness, marker: str) -> None:
     h.vault.add("bob.md", tagged("Task", block_id="t1"))

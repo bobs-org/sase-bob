@@ -57,6 +57,9 @@ class StoredBead:
     #: The generated note's own descriptors at creation; later additions,
     #: replacements, or published entries only change ``attachments``.
     initial_attachments: list[dict[str, Any]] | None = None
+    #: The files on the note of copied linked tasks. A record leaves them out, as a real
+    #: one does.
+    copies: list[dict[str, Any]] = field(default_factory=list)
 
     close_reason: str = ""
     resolution: str = ""
@@ -183,6 +186,7 @@ class FakeBeads:
             initial_note=draft.initial_note or "",
             attachments=[dict(item) for item in draft.attachments],
             initial_attachments=[dict(item) for item in draft.attachments],
+            copies=[dict(item) for item in draft.copies],
         )
         store.append(bead)
         if self.crash_after_create:

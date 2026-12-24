@@ -30,16 +30,24 @@ rewriting another generation. Transient errors retry on the same
 reservation; permanent failures surface a safe reason with documented
 recovery. An incomplete mirror is never claimed or launched.
 
+Copies of linked tasks (:func:`with_linked_copies`) are the exception to all of that.
+They go up after the task's own files, a failed one is only left out, and recovery never
+looks at them.
+
 Error messages never carry vault text, file names, or attachment bytes.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal, Protocol, cast
 
 from bob_sase.draft import ProjectedAttachment, TaskProjection
+from bob_sase.linked_copies import LinkedCopy
+from bob_sase.linked_section import render_linked_tasks
+from bob_sase.linked_tasks import LinkedTasks, TimeBudget
 from bob_sase.mirror import HOLD_MESSAGES
 from bob_sase.sase_api import (
     BeadDraft,
@@ -48,6 +56,7 @@ from bob_sase.sase_api import (
     StoredAttachment,
     draft_manifest_matches,
 )
+from bob_sase.task_types import LINKED_TASKS_FIELD
 
 #: Safe reasons the store adapter surfaces; each names documented recovery.
 #: Transient reasons retry on the same reservation; permanent reasons hold.
@@ -109,6 +118,20 @@ class Uploader(Protocol):
 
 
 @dataclass(frozen=True)
+class CopyPlan:
+    """The files that will copy a bead's linked tasks. Making one touches no store."""
+
+    linked: LinkedTasks
+    copies: tuple[LinkedCopy, ...]
+    #: What this pass may still spend uploading them.
+    budget: TimeBudget
+    #: The bead's own attachment store, built only when a file is about to go there.
+    uploader: Callable[[], Uploader] = field(repr=False)
+    #: Who can read the bead store now.
+    audience: Callable[[], str] = field(repr=False)
+
+
+@dataclass(frozen=True)
 class PreparedMirror:
     """A validated bead draft plus the wires its creation will attach.
 
@@ -121,6 +144,8 @@ class PreparedMirror:
     wires: tuple[Mapping[str, Any], ...] = ()
     visibility: str = "private"
     store_visibility: str = "private"
+    #: Linked tasks to copy onto the bead, when there are any.
+    copy_plan: CopyPlan | None = None
 
 
 @dataclass
@@ -293,7 +318,7 @@ def _draft_with(
 
 
 def _check_wire(
-    item: ProjectedAttachment, wire: Mapping[str, Any], visibility: str
+    item: ProjectedAttachment | LinkedCopy, wire: Mapping[str, Any], visibility: str
 ) -> None:
     """Fail closed when a prepared wire does not describe its attachment."""
     if str(wire.get("name", "")) != item.name:
@@ -329,37 +354,84 @@ def upload_all(prepared: PreparedMirror, *, uploader: Uploader) -> None:
     incomplete mirror.
     """
     for wire in prepared.wires:
-        try:
-            if uploader.verify(wire):
-                continue
-        except StoreError:
-            raise
-        except Exception as exc:
-            raise StoreError(
-                "store_unavailable", "attachment store unavailable", transient=True
-            ) from exc
-        try:
-            uploader.upload(wire)
-        except StoreError:
-            raise
-        except Exception as exc:
-            raise StoreError(
-                "upload_incomplete", "attachment upload incomplete", transient=True
-            ) from exc
-        try:
-            verified = uploader.verify(wire)
-        except StoreError:
-            raise
-        except Exception as exc:
-            raise StoreError(
-                "store_unavailable", "attachment store unavailable", transient=True
-            ) from exc
-        if not verified:
-            raise StoreError(
-                "unpublished_bytes",
-                "attachment bytes missing after upload",
-                transient=False,
+        _upload_confirmed(wire, uploader)
+
+
+def _upload_confirmed(wire: Mapping[str, Any], uploader: Uploader) -> None:
+    """Upload one wire unless its bytes are there, and confirm that they arrived."""
+    try:
+        if uploader.verify(wire):
+            return
+    except StoreError:
+        raise
+    except Exception as exc:
+        raise StoreError(
+            "store_unavailable", "attachment store unavailable", transient=True
+        ) from exc
+    try:
+        uploader.upload(wire)
+    except StoreError:
+        raise
+    except Exception as exc:
+        raise StoreError(
+            "upload_incomplete", "attachment upload incomplete", transient=True
+        ) from exc
+    try:
+        verified = uploader.verify(wire)
+    except StoreError:
+        raise
+    except Exception as exc:
+        raise StoreError(
+            "store_unavailable", "attachment store unavailable", transient=True
+        ) from exc
+    if not verified:
+        raise StoreError(
+            "unpublished_bytes",
+            "attachment bytes missing after upload",
+            transient=False,
+        )
+
+
+def with_linked_copies(draft: BeadDraft, prepared: PreparedMirror) -> BeadDraft:
+    """``draft`` with a file for each linked task that can be copied. Never raises.
+
+    Call it when nothing is left but to create the bead. Only a file that arrived is
+    named in its row. One that is refused, fails, or comes after the time is spent is
+    left out, and its row keeps saying so. An older sase without the Linked Tasks
+    section gets no files: no row could name them.
+    """
+    plan = prepared.copy_plan
+    if plan is None or LINKED_TASKS_FIELD not in draft.fields:
+        return draft
+    wires: dict[str, Mapping[str, Any]] = {}
+    try:
+        if plan.audience() != prepared.visibility:
+            return draft
+        uploader = plan.uploader()
+    except Exception:
+        return draft
+    for copy in plan.copies:
+        if plan.budget.spent:
+            break
+        with suppress(Exception), plan.budget.step():
+            wire = uploader.prepare(
+                data=copy.data,
+                candidate_name=copy.name,
+                visibility=prepared.visibility,
+                expected_kind="text",
             )
+            _check_wire(copy, wire, prepared.visibility)
+            _upload_confirmed(wire, uploader)
+            wires[copy.locator] = wire
+    files = {locator: str(wire["name"]) for locator, wire in wires.items()}
+    section = render_linked_tasks(plan.linked, files).text
+    if not wires or section is None:
+        return draft
+    return replace(
+        draft,
+        fields={**draft.fields, LINKED_TASKS_FIELD: section},
+        copies=tuple(wires.values()),
+    )
 
 
 def recovered_draft_matches(draft: BeadDraft, record: BeadRecord) -> bool:
@@ -714,6 +786,7 @@ __all__ = [
     "PERMANENT_REASONS",
     "TRANSIENT_REASONS",
     "AgentUploader",
+    "CopyPlan",
     "HostUploader",
     "MemoryUploader",
     "PreparedMirror",
@@ -728,4 +801,5 @@ __all__ = [
     "recovered_draft_matches",
     "upload_all",
     "verify_recovered",
+    "with_linked_copies",
 ]

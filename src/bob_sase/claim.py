@@ -1541,6 +1541,7 @@ def _draft_or_recover_claim_bead(
         recovered_draft_matches,
         upload_all,
         verify_recovered,
+        with_linked_copies,
     )
 
     def _refuse(reason: str, message: str) -> ClaimResult:
@@ -1634,6 +1635,7 @@ def _draft_or_recover_claim_bead(
 
         if prepared.wires:
             upload_all(prepared, uploader=uploader)
+        draft = with_linked_copies(draft, prepared)
 
         found = beads.draft(req.destination.key, req.external_ref, draft)
         bead_id = _drafted_bead_id(req, found)

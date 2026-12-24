@@ -9,6 +9,8 @@ import pytest
 
 from bob_sase.config import LinkedTasksConfig
 from bob_sase.draft import bead_rules_description
+from bob_sase.linked_copies import COPY_INTRO, plan_copies
+from bob_sase.linked_tasks import LinkedTaskFinder
 from bob_sase.mirror import leaks_links
 from bob_sase.visibility import StoreVisibility
 from e2e.harness import NOTE, SETTLE, Suite
@@ -83,6 +85,36 @@ def test_a_dispatched_bead_names_its_linked_tasks(world: Suite) -> None:
     assert "tested by" not in text and "LINK" not in text
     for value in (bead.title, bead.description, *bead.fields.values()):
         assert not leaks_links(value)
+
+
+def test_a_linked_task_that_says_more_is_copied(world: Suite) -> None:
+    ship, *_ = TASKS
+    peers = (
+        "- [/] #task Mix the soil ^mix\n  - [ ] Sieve it\n  - Ask [[#^plan|Ann]]",
+        "- [x] #task Prove it grows ^prove\n  - 🪢 **LINKS:** [[#^plan]]",
+        "- [ ] #task Plan the beds ^plan",
+    )
+    bead = _dispatch(world, ship, *peers)
+    section = bead.fields["linked_tasks"]
+    assert "“Mix the soil”\n  in progress · snapshot: linked-mix.md\n" in section
+    # A title, or a title and managed lines, is all in the row.
+    assert section.count("snapshot:") == 1 and "not copied" not in section
+    (wire,) = bead.copies
+    assert (wire["name"], wire["visibility"]) == ("linked-mix.md", "private")
+    assert world.image_uploader.verify(wire)
+
+    finder = LinkedTaskFinder(
+        bob=world.bob(), directory=world.directory, config=world.config()
+    )
+    line = world.bob().request_for_task(world.request().anchor)
+    (copy,) = plan_copies(
+        finder.find(line, project=world.directory.project, visibility="private")
+    )
+    assert copy.sha256 == wire["sha256"]
+    text = copy.data.decode()
+    assert text.startswith(f"{COPY_INTRO}\n\nMix the soil\nTask: {NOTE}#^mix")
+    assert "1. [ ] Sieve it" in text and "- Ask Ann" in text
+    assert not leaks_links(text)
 
 
 def test_the_switch_leaves_the_text_as_bob_displays_it(

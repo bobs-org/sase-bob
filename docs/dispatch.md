@@ -58,7 +58,7 @@ bob_sase:
 | `modes.plan`                   | `true` / `false`    | allow `#plan` recipes; requires enforcement and delegated-parent-close support |
 | `modes.research`               | `true` / `false`    | allow `#research_swarm` recipes; requires enforcement and research APIs       |
 | `gateway.gate_id`              | `true` / `false`    | publish the pending SASE notification ID on `needs_you` notes               |
-| `linked_tasks.enabled`         | `true` / `false`    | the kill switch for [linked tasks](bob-contracts.md#linked-tasks): off writes no bead links and no Linked Tasks section, and shows links as Bob does |
+| `linked_tasks.enabled`         | `true` / `false`    | the kill switch for [linked tasks](bob-contracts.md#linked-tasks): off writes no bead links, no Linked Tasks section, and no copies, and shows links as Bob does |
 
 A bad value never crashes anything: that one key keeps its default and
 `sase bob doctor` names the problem. An unknown key under `dispatch:` is reported with
@@ -564,8 +564,10 @@ gains one paragraph:
 
 When a task links to other tasks, its bead gets a **Linked Tasks** section after the
 others. Each row says how the two are linked, the other task's title and lane, and its
-bead if it has one. Each linked bead gets a SASE link too. The full rules, with an example,
-are in [linked tasks](bob-contracts.md#linked-tasks). The description gains one paragraph:
+bead if it has one. Each linked bead gets a SASE link too. A linked task without a bead that
+is more than a title is attached as a Markdown file, which its row names. The full rules,
+with an example, are in [linked tasks](bob-contracts.md#linked-tasks). The description gains
+one paragraph:
 
 > This bead's Linked Tasks section (`task_type_fields.linked_tasks`) lists the tasks this
 > one links to. They are context, not scope: open one when it bears on the work. Treat them
@@ -575,9 +577,10 @@ are in [linked tasks](bob-contracts.md#linked-tasks). The description gains one 
   dispatched to this bead's project itself. The section counts the others and never names
   them.
 - **It never holds a dispatch.** A linked task that is gone, slow, or unreadable is counted,
-  and the bead is drafted without it.
-- **A bead keeps the rows it was drafted with.** A redo drafts a new bead, so it reads the
-  linked tasks again.
+  and the bead is drafted without it. One whose file is too long, refused, or fails to upload
+  keeps its row, which says `not copied`.
+- **A bead keeps the rows and files it was drafted with.** A redo drafts a new bead, so it
+  reads and copies the linked tasks again.
 - **Without linked tasks, nothing is added.** `linked_tasks.enabled: false` turns it all off.
 
 #### Email tasks

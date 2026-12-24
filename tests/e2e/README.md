@@ -45,7 +45,10 @@ every output. It skips when that bob has no `requests --mail`.
 
 `test_linked_tasks.py` needs only `BOB_E2E_BIN` as well. It dispatches a task that links to
 others by a label, a plain link, and a backlink, and checks the bead's Linked Tasks section,
-the titles in its text, the off switch, and that a public bead only counts a private task.
+the titles in its text, the file that copies a linked task without a bead, the off switch,
+and that a public bead only counts a private task. `test_real_sase_mirror.py` uploads such a
+copy through real SASE, for a dispatch and for a claim, and checks that a copy holding a
+secret is left out.
 
 Each real-SASE case launches a fresh `python -I` process with an explicit
 environment and a pytest-owned sandbox. It registers a local Git fixture with

@@ -63,6 +63,14 @@ INVERSE_RELATIONS: Final = {
 CURATED_LINK_ORIGINS: Final = frozenset({"manual", "migrated", "derived"})
 #: sase's limit on a link's reason.
 LINK_REASON_CHARS: Final = 240
+#: First line of the note that attaches copies of linked tasks. Recovery knows the note
+#: by it, so rewording it would hold every interrupted draft that already has one.
+LINKED_COPIES_LEAD: Final = "Linked tasks copied from Bob, for context."
+#: What that note says when the store refuses the files. The rows already name them, and
+#: sase never lets a bead's fields change.
+LOST_COPIES: Final = (
+    "The copies could not be attached. Ignore the snapshot names in Linked Tasks."
+)
 #: The resolution a dropped or cancelled ``bob`` bead closes with. sase's
 #: resolutions are ``done``, ``canceled``, and ``superseded``.
 CANCELED_RESOLUTION: Final = "canceled"
@@ -212,7 +220,8 @@ class BeadRecord:
     assignee: str | None = None
     #: The generated initial note text, when the bead was drafted with one.
     initial_note: str = ""
-    #: The stored attachment roster, for retry-recovery comparison.
+    #: The stored attachment roster, for retry-recovery comparison. Neither this nor
+    #: the initial note counts the note of copied linked tasks.
     attachments: tuple[StoredAttachment, ...] = ()
     #: The initial note identifies the mirror files within the current roster.
     initial_attachments: tuple[StoredAttachment, ...] = ()
@@ -284,16 +293,29 @@ class BeadRecord:
         )
 
 
-def _initial_note_text(issue: Any) -> str:
-    """The first note's text, when the bead was drafted with an initial note."""
-    notes = getattr(issue, "notes", ()) or ()
-    if not notes:
-        return ""
-    first = notes[0]
-    text = getattr(first, "text", first)
+def _note_text(note: Any) -> str:
+    text = getattr(note, "text", note)
     if isinstance(text, str):
         return text
-    return str(getattr(first, "body", "") or "")
+    return str(getattr(note, "body", "") or "")
+
+
+def _task_notes(issue: Any) -> list[Any]:
+    """The bead's notes without the one that attaches copies of linked tasks.
+
+    Linked tasks change on their own, so recovery reads a bead as if it had no copies.
+    """
+    return [
+        note
+        for note in getattr(issue, "notes", ()) or ()
+        if _note_text(note).split("\n", 1)[0] != LINKED_COPIES_LEAD
+    ]
+
+
+def _initial_note_text(issue: Any) -> str:
+    """The first note's text, when the bead was drafted with an initial note."""
+    notes = _task_notes(issue)
+    return _note_text(notes[0]) if notes else ""
 
 
 def _attachment_record(attachment: Any) -> StoredAttachment | None:
@@ -319,7 +341,7 @@ def _attachment_record(attachment: Any) -> StoredAttachment | None:
 
 def _initial_attachments(issue: Any) -> tuple[StoredAttachment, ...]:
     """The first note's own attachment descriptors, for mirror recovery."""
-    notes = getattr(issue, "notes", ()) or ()
+    notes = _task_notes(issue)
     if not notes:
         return ()
     found: list[StoredAttachment] = []
@@ -336,7 +358,7 @@ def _initial_attachments(issue: Any) -> tuple[StoredAttachment, ...]:
 def _stored_attachments(issue: Any) -> tuple[StoredAttachment, ...]:
     """The bead's current attachment roster as comparable records."""
     found: list[StoredAttachment] = []
-    for note in getattr(issue, "notes", ()) or ():
+    for note in _task_notes(issue):
         for attachment in getattr(note, "attachments", ()) or ():
             record = _attachment_record(attachment)
             if record is not None:
@@ -473,6 +495,9 @@ class BeadDraft:
     attachments: tuple[Mapping[str, Any], ...] = ()
     #: Bound Bob-relation targets rewritten to beads in this store.
     links: tuple[BeadDraftLink, ...] = ()
+    #: One wire per uploaded copy of a linked task. The rows in ``fields`` name them.
+    #: They get a note of their own, which recovery ignores.
+    copies: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -684,6 +709,30 @@ def _write_bob_links(
     for link in links:
         with suppress(SaseApiError):
             _ensure_bob_link(project, issue_id, link)
+
+
+def _attach_copies(
+    project: Any, issue_id: str, copies: Sequence[Mapping[str, Any]]
+) -> None:
+    """Attach the copied linked tasks with a note of their own.
+
+    It cannot fail the draft. When the store refuses the files, the note says so.
+    """
+    if not copies:
+        return
+    names = "\n".join(f"@attachment:{wire['name']}" for wire in copies)
+    try:
+        project.append_note(
+            issue_id,
+            f"{LINKED_COPIES_LEAD}\n\n{names}",
+            author=DRAFT_AUTHOR,
+            attachments=[dict(wire) for wire in copies],
+        )
+    except Exception:
+        with suppress(Exception):
+            project.append_note(
+                issue_id, f"{LINKED_COPIES_LEAD}\n\n{LOST_COPIES}", author=DRAFT_AUTHOR
+            )
 
 
 def _ensure_bob_link(project: Any, issue_id: str, link: BeadDraftLink) -> bool:
@@ -968,6 +1017,7 @@ def draft_in_store(
                     generation=draft.fields.get("generation", "?"),
                 )
             _write_bob_links(project, str(issue.id), draft.links)
+            _attach_copies(project, str(issue.id), draft.copies)
             created_id = str(issue.id)
             record = BeadRecord.of(issue)
             mutation.commit(f"chore(beads): draft bob bead {created_id}")
@@ -3018,6 +3068,7 @@ __all__ = [
     "GATE_SOURCE",
     "INVERSE_RELATIONS",
     "LAUNCH_ORIGIN",
+    "LINKED_COPIES_LEAD",
     "LINK_REASON_CHARS",
     "NOTIFY_SENDER",
     "PENDING_QUESTION_FILE",
