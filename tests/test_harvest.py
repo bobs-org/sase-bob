@@ -2248,9 +2248,33 @@ def test_dispatch_status_json_is_counts_only() -> None:
     assert data["last_tick"] is None
 
 
-def test_rfc3339_normalizes_artifact_timestamps() -> None:
-    assert _rfc3339("20261215170002") == "2026-12-15T17:00:02+00:00"
+@pytest.mark.parametrize(
+    ("artifact", "instant"),
+    [
+        pytest.param("20261215170002", "2026-12-15T22:00:02+00:00", id="standard"),
+        pytest.param("20260715170002", "2026-07-15T21:00:02+00:00", id="daylight"),
+        pytest.param("20261215200000", "2026-12-16T01:00:00+00:00", id="next-utc-day"),
+        # Daylight time starts 2026-03-08: 01:59:59 is followed by 03:00:00.
+        pytest.param("20260308015959", "2026-03-08T06:59:59+00:00", id="before-spring"),
+        pytest.param("20260308030000", "2026-03-08T07:00:00+00:00", id="after-spring"),
+        # Daylight time ends 2026-11-01: 01:00-01:59 happens twice.
+        pytest.param("20261101005959", "2026-11-01T04:59:59+00:00", id="before-fall"),
+        pytest.param("20261101013000", "2026-11-01T05:30:00+00:00", id="repeated-hour"),
+        pytest.param("20261101020000", "2026-11-01T07:00:00+00:00", id="after-fall"),
+    ],
+)
+def test_rfc3339_reads_artifact_timestamps_as_new_york_time(
+    artifact: str, instant: str
+) -> None:
+    assert _rfc3339(artifact) == instant
+
+
+def test_rfc3339_leaves_other_forms_alone() -> None:
     assert _rfc3339("2026-12-14T18:33:00+00:00") == "2026-12-14T18:33:00+00:00"
+    assert _rfc3339("2026-12-14T13:33:00-05:00") == "2026-12-14T13:33:00-05:00"
+    assert _rfc3339("2026-12-14T18:33:00Z") == "2026-12-14T18:33:00+00:00"
+    assert _rfc3339("2026-12-14 18:33 UTC") == "2026-12-14T18:33:00+00:00"
+    assert _rfc3339("20261315170002") is None
     assert _rfc3339("not a date") is None
     assert _rfc3339(None) is None
     assert _rfc3339("") is None
@@ -2338,6 +2362,7 @@ def test_research_harvest_default_path_running_needs_you_and_verified_review(
     facts = h.vault.facts(req.bead_id)
     assert facts["host"] == "athena"
     assert facts["model"] == "claude/opus"
+    assert facts["launched_at"] == "2026-12-15T22:00:00+00:00"
     assert "ended_at" not in facts
 
     # Pending gate on one researcher -> Needs you.
@@ -4351,12 +4376,35 @@ def test_old_launch_failure_does_not_reappear_after_takeover(
     assert h.request(request.bead_id).state is S.LAUNCHED
 
 
+@pytest.mark.parametrize(
+    ("artifact", "launched_at", "reason"),
+    [
+        pytest.param("20261215170000", "20261215170000", "waiting", id="same-text"),
+        pytest.param(
+            "20261215170000", "2026-12-15T22:00:00+00:00", "waiting", id="standard"
+        ),
+        pytest.param(
+            "20260715170000", "2026-07-15T21:00:00+00:00", "waiting", id="daylight"
+        ),
+        # The directory's digits labeled UTC are a different run's start.
+        pytest.param(
+            "20261215170000",
+            "2026-12-15T17:00:00+00:00",
+            "plan approval",
+            id="mislabeled",
+        ),
+    ],
+)
 def test_kindless_needs_you_with_pending_question_uses_waiting(
-    h: Harness, tmp_path: Path
+    h: Harness,
+    tmp_path: Path,
+    artifact: str,
+    launched_at: str,
+    reason: str,
 ) -> None:
     request = h.to_launching(h.claim_plan(), acked=True)
     assert request.bead_id is not None
-    arts = tmp_path / "20261215170000"
+    arts = tmp_path / artifact
     arts.mkdir()
     (arts / "agent_meta.json").write_text(
         json.dumps({"hostname": "athena"}), encoding="utf-8"
@@ -4368,10 +4416,10 @@ def test_kindless_needs_you_with_pending_question_uses_waiting(
         "needs_you",
         pending_notification_id="n-kindless",
         latest_turn=request.bead_id,
-        launched_at="20261215170000",
+        launched_at=launched_at,
     )
     h.harvest()
-    assert h.vault.note(request.bead_id) == ("needs_you", "waiting")
+    assert h.vault.note(request.bead_id) == ("needs_you", reason)
 
 
 def test_replacement_child_does_not_inherit_old_pending_id(

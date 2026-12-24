@@ -103,7 +103,7 @@ from bob_sase.ledger import (
     new_york_day,
     open_ledger,
 )
-from bob_sase.ledger.rows import iso
+from bob_sase.ledger.rows import NEW_YORK, iso
 from bob_sase.models import (
     AgentList,
     AgentNote,
@@ -3416,16 +3416,21 @@ def _normalized_host_outcome(completion: HostCompletionRecord) -> str | None:
 
 
 def _rfc3339(value: object) -> str | None:
-    """Return *value* as RFC3339, converting a 14-digit artifact timestamp."""
+    """Return *value* as RFC3339, converting a 14-digit artifact timestamp.
+
+    sase names artifact directories in New York time, so that form is read as
+    ``America/New_York`` and returned in UTC. It has no offset, so a time in the
+    hour that repeats when daylight time ends is read as the first of the two.
+    """
     if not isinstance(value, str) or not value.strip():
         return None
     text = value.strip()
     if len(text) == 14 and text.isdigit():
         try:
-            stamp = datetime.strptime(text, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+            stamp = datetime.strptime(text, "%Y%m%d%H%M%S").replace(tzinfo=NEW_YORK)
         except ValueError:
             return None
-        return stamp.isoformat()
+        return stamp.astimezone(UTC).isoformat()
     # Already RFC3339 (or bob's `YYYY-MM-DD HH:MM TZ`) → normalize when possible.
     for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%d %H:%M %Z"):
         try:

@@ -839,6 +839,11 @@ Host-attested facts come from `agent_meta.json` (`host`, `launched_at`, `model`)
 `--observed-at --host --launched-at --ended-at --model --host-outcome --host-commits
 --host-artifacts` on `bob agents update --origin dispatch`.
 
+sase can report `launched_at` as a run's 14-digit artifact timestamp. Those digits are
+New York time with no offset, so harvest reads them as `America/New_York` and sends UTC.
+A launch in the hour that repeats when daylight time ends is read as the first of the
+two. Notes stamped before this rule keep the time they have.
+
 **Enforced generations** (`requests.enforced`, stamped at draft from
 `bob_sase.enforcement.enabled`) map from `sase.agent.host_completion.lookup` plus the
 bead's return instead of `done.json`. In-flight rows stay 0 after the switch flips, so
