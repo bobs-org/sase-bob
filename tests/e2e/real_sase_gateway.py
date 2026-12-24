@@ -287,8 +287,13 @@ class Gateway:
         assert view["gateId"] == action["gate_id"]
         assert view["gateVersion"] == action["gate_version"]
         assert [o["id"] for o in result["renderedOptions"]] == expected
+        # The card also downloads the plan it asks about. The driver hides the
+        # token at the end of that URL.
+        plan = f"{self.url}/api/v1/attachments/…"
+        downloads = [("GET", plan, 200)] if kind == "plan_approval" else []
         assert [(r["method"], r["url"], r["status"]) for r in result["requests"]] == [
             ("GET", f"{self.url}/api/v1/notifications/{notification}", 200),
+            *downloads,
             ("POST", f"{self.url}/api/v1/actions/{route}", 200),
         ]
         if double:
