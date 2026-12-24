@@ -41,6 +41,7 @@ from pathlib import PurePosixPath
 from typing import Any, Final, Literal, cast
 
 from bob_sase.config import BobSaseConfig
+from bob_sase.mirror import unreadable_instructions
 from bob_sase.models import AgentRequest, ParentChainEntry, machine_suffix, owner_of
 from bob_sase.sase_client import SaseProject
 from bob_sase.task_types import mode_size
@@ -419,12 +420,10 @@ def unreadable_instruction_refusals(request: AgentRequest) -> tuple[Refusal, ...
     return tuple(
         Refusal(
             INVALID_INSTRUCTIONS,
-            f"agent_instructions on {entry.stem} cannot be read: "
-            f"{entry.instructions.problems[0].message} · "
-            f"put quotes around each item in {entry.stem}.md",
+            f"agent_instructions on {stem} cannot be read: {why} · "
+            f"put quotes around each item in {stem}.md",
         )
-        for entry in request.parent_chain
-        if entry.instructions is not None and entry.instructions.problems
+        for stem, why in unreadable_instructions(request)
     )
 
 

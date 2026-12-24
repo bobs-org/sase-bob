@@ -238,7 +238,11 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
    its instructions (`delivery_instructions` in the JSON): the
    [email rules](dispatch.md#email-tasks) for an email task, how to deliver in this mode,
    one line with the number of [unfinished TODOs](dispatch.md#draft) when the task has
-   any, and the return contract. Any other agent gets `null`.
+   any, and the return contract. When the bead has
+   [inherited instructions](dispatch.md#inherited-instructions), one sentence points at
+   its Instructions section. When bob cannot read a note's instructions, one more gives
+   the number of such notes. Neither names a note or repeats its text. Any other agent
+   gets `null`.
 5. **`--dry-run`:** read-only preview that never calls `bob agents anchor`, acquires no
    ledger writer lock, and writes nothing.
 
@@ -253,8 +257,9 @@ Preview the bead mirror for one Bob task without changing anything: the bead
 render for the task's routed destination, the planned attachments (label, kind,
 size, audience), the holds, a parity table (each row and attachment: rendered,
 placeholdered, or held — managed and generated rows stay out by rule and never
-enter parity), and the mirror digest. Read-only: it never anchors, never takes
-the ledger writer lock, and never writes the vault or the stores.
+enter parity), the [inherited instructions](dispatch.md#inherited-instructions),
+and the mirror digest. Read-only: it never anchors, never takes the ledger writer
+lock, and never writes the vault or the stores.
 
 ```bash
 sase bob mirror sase:fix-main-deck-2
@@ -266,6 +271,13 @@ attachment content digests. Draft and redo persist it on the ledger request row
 (schema v11 `mirror_digest`); the command prints both the freshly computed
 digest and the stored one (`stored_digest`, `none` when no generation was
 recorded yet) so a future sync can compare instead of re-reading the task.
+
+`Instructions:` prints the exact text a bead drafted now would get in its
+Instructions section, or `none`. A `⚠` line follows it when bob cannot read a
+note's value, and when the text passes 1,000 characters, because every agent on
+the task reads all of it. JSON has the same as `agent_instructions`: `text` (or
+`null`) and `warnings[]`. It never changes the digest.
+
 JSON follows the claim `--dry-run` privacy rules: the sanitized bead render is
 included, but no vault paths, private note names, or project keys ever appear.
 
@@ -507,6 +519,12 @@ before a mode was derived.
 | `recipe`  | the block sets a model             | `null`           | `recipe controls model`   |
 | `default` | `dispatch.default_model` is set    | that value       | `default model @xlarge`   |
 | `size`    | `dispatch.default_model` is empty  | `@<size>`        | `model @medium (by size)` |
+
+`instructions_from[]` names the notes whose
+[inherited instructions](dispatch.md#inherited-instructions) the bead would carry,
+broadest first, and is empty when there are none. In text it is one line,
+`instructions from dev, sase_bob`. Preview never shows the instructions themselves;
+`sase bob mirror` does.
 
 Preview is static, so it cannot see a model set inside a macro's body. A block with
 `#m_opus` launches on Opus even though preview shows `default` or `size`.

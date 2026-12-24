@@ -18,7 +18,8 @@ from bob_sase.enforcement import (
 )
 from bob_sase.sase_api import SaseNotifier
 from bob_sase.scan import Refusal
-from fakes.fake_bob import FakeBob, FakeCli, fixture_json, v2_envelope
+from fakes.fake_bob import FakeBob, FakeCli, fixture_json, v2_envelope, v3_envelope
+from fakes.fake_vault import told
 from fakes.sase_data import project_row, repo_row
 
 pytestmark = pytest.mark.usefixtures("use_config")
@@ -127,6 +128,40 @@ def test_preview_shows_all_modes_without_task_text_or_project_keys(
     assert fake_bob.argvs() == [
         ["agents", "requests", "--task", "bob.md#^gkeep-images", "-f", "json"]
     ]
+
+
+def test_preview_names_the_notes_that_give_instructions_and_quotes_none(
+    fake_bob: FakeBob, fake_sase: FakeCli, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern()
+    _sase_world(fake_sase, projects=[], repos=[])
+
+    def preview(*notes: tuple[str, dict[str, Any] | None]) -> tuple[str, Any]:
+        reply = v3_envelope(fixture_json("agents_requests_task_migrated.json"))
+        reply["request"]["parent_chain"] = [
+            {"stem": stem, "path": f"{stem}.md", "kind": "area"}
+            | ({} if value is None else {"agent_instructions": value})
+            for stem, value in notes
+        ]
+        fake_bob.respond(["agents", "requests", "--task"], json_data=reply)
+        argv = ["preview", "--task", "bob.md#^gkeep-images"]
+        assert main(argv, prog="sase bob") == 0
+        text = capsys.readouterr().out
+        assert main([*argv, "-f", "json"], prog="sase bob") == 0
+        return text, json.loads(capsys.readouterr().out)
+
+    plain_text, plain = preview(("sase_bob", None), ("dev", None))
+    assert plain["instructions_from"] == [] and "instructions" not in plain_text
+    text, data = preview(
+        ("sase_bob", told("SECRET near")), ("walked", None), ("dev", told("SECRET far"))
+    )
+    assert data["instructions_from"] == ["dev", "sase_bob"]
+    assert "\n  instructions from dev, sase_bob\n" in text
+    assert "SECRET" not in text + json.dumps(data)
+    # One additive key and one line; the Obsidian card reads the rest as before.
+    assert data["schema_version"] == 1
+    assert {**data, "instructions_from": []} == plain
+    assert text.replace("  instructions from dev, sase_bob\n", "") == plain_text
 
 
 def test_preview_text_reports_a_missing_route_without_leaking_task_text(

@@ -42,6 +42,15 @@ from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobAgentsUnavailableError, BobCommandError, BobSaseError
 from bob_sase.harvest import DispatchStatus, pause_dispatch, resume_dispatch
 from bob_sase.mail import mail_json, mail_text, read_mail
+from bob_sase.mirror import (
+    HOLD_MESSAGES,
+    MirrorPolicy,
+    instruction_sources,
+    mirror_digest,
+    render_instructions,
+    render_task_mirror,
+    unreadable_instructions,
+)
 from bob_sase.models import AgentRequest
 from bob_sase.relink import RelinkReport, relink_notes
 from bob_sase.sase_api import Admission
@@ -68,6 +77,8 @@ if TYPE_CHECKING:
     from bob_sase.sase_block import ResolvedSaseBlock
 
 COMMANDS_SCHEMA_VERSION: Final = 1
+#: `sase bob mirror` warns past this many characters of inherited instructions.
+INSTRUCTIONS_WARN_CHARS: Final = 1000
 TITLE_WIDTH: Final = 44
 _AREA_SENTINEL: Final = "SASE_PRIVATE_SENTINEL_SYNTHETIC"
 
@@ -873,6 +884,7 @@ def _preview_request(
         "sase_block": sase_block,
         "machine": request.machine.to_json(),
         "modes": mode_rows,
+        "instructions_from": list(instruction_sources(request)),
     }
     if resolved is not None:
         report["model"] = _preview_model(resolved, config)
@@ -941,6 +953,8 @@ def _print_preview(report: Mapping[str, Any], out: TextIO) -> None:
     model = report.get("model")
     if isinstance(model, Mapping):
         out.write(f"  {_preview_model_line(model)}\n")
+    if report["instructions_from"]:
+        out.write(f"  instructions from {', '.join(report['instructions_from'])}\n")
     for mode in _PREVIEW_MODES:
         item = report["modes"][mode]
         status = "✓ allowed" if item["allowed"] else "✗ refused"
@@ -1072,6 +1086,34 @@ def _bound_beads_read_only(env: Mapping[str, str] | None) -> dict[str, str]:
         conn.close()
 
 
+def _mirror_instructions(
+    request: AgentRequest, *, private_sources: frozenset[str], bound: dict[str, str]
+) -> dict[str, Any]:
+    """The bead's Instructions section exactly as drafted now, and its warnings."""
+    text = (
+        render_instructions(
+            request,
+            MirrorPolicy.bead,
+            private_sources=private_sources,
+            bound_beads=bound,
+        )
+        if request.mirror_capable
+        else None
+    )
+    warnings = [
+        f"agent_instructions on {stem} cannot be read: {why}"
+        for stem, why in unreadable_instructions(
+            request, private_sources=private_sources
+        )
+    ]
+    if text is not None and len(text) > INSTRUCTIONS_WARN_CHARS:
+        warnings.append(
+            f"{len(text):,} characters of instructions go to every agent on this task "
+            f"· aim for {INSTRUCTIONS_WARN_CHARS:,} or fewer"
+        )
+    return {"text": text, "warnings": warnings}
+
+
 def run_mirror(
     locator: str,
     *,
@@ -1087,13 +1129,6 @@ def run_mirror(
     vault or the stores. Task text beyond the sanitized render never enters
     the result or errors, following the claim ``--dry-run`` privacy rules.
     """
-    from bob_sase.mirror import (
-        HOLD_MESSAGES,
-        MirrorPolicy,
-        mirror_digest,
-        render_task_mirror,
-    )
-
     try:
         bob = BobClient(config.bob_bin, env=env)
         request = bob.request_for_task(locator)
@@ -1151,6 +1186,9 @@ def run_mirror(
     else:
         digest = mirror_digest(render)
     stored = _read_only_stored_digest(request, env)
+    instructions = _mirror_instructions(
+        request, private_sources=private_sources, bound=bound
+    )
 
     planned = (
         []
@@ -1189,6 +1227,7 @@ def run_mirror(
         "visibility": visibility,
         "mode": mode,
         "render": render.text,
+        "agent_instructions": instructions,
         "attachments": planned,
         "holds": holds,
         "parity": parity,
@@ -1208,6 +1247,12 @@ def run_mirror(
         out.write(render.text + "\n")
     else:
         out.write("\nBead render: (withheld)\n")
+    if instructions["text"] is not None:
+        out.write(f"\nInstructions:\n{instructions['text']}\n")
+    else:
+        out.write("\nInstructions: none\n")
+    for warning in instructions["warnings"]:
+        out.write(f"⚠ {warning}\n")
     if planned:
         out.write("\nAttachments:\n")
         for entry in planned:

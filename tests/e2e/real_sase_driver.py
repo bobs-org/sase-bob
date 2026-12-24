@@ -28,6 +28,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "sandbox-reopen",
         "research",
         "claim",
+        "instructions",
         "capture",
         "plans",
         "routes",
@@ -310,6 +311,12 @@ def main() -> int:
             from e2e.real_sase_claim import run_claim_driver
 
             report, owned = run_claim_driver(world, bob_bin)
+            suite.close()
+            suite = owned
+        elif mode == "instructions":
+            from e2e.real_sase_instructions import run_instructions_driver
+
+            report, owned = run_instructions_driver(world, bob_bin)
             suite.close()
             suite = owned
         elif mode == "capture":

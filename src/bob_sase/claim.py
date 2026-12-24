@@ -46,6 +46,7 @@ from bob_sase.block_reservation import bead_recipe_matches, live_block_matches
 from bob_sase.bob_client import BobClient
 from bob_sase.config import BobSaseConfig, load_config
 from bob_sase.draft import (
+    FENCED_INSTRUCTIONS_LEAD_IN,
     GONE_CODES,
     _no_plan_delivery_instructions,
     _plan_delivery_instructions,
@@ -72,6 +73,7 @@ from bob_sase.ledger import (
     schema_version,
 )
 from bob_sase.ledger.rows import iso
+from bob_sase.mirror import instruction_sources, unreadable_instructions
 from bob_sase.models import (
     AgentRequest,
     AnchorResult,
@@ -105,7 +107,12 @@ from bob_sase.scan import (
     unreadable_mail_refusal,
 )
 from bob_sase.swarm_owner import swarm_has_planner
-from bob_sase.task_types import BOB_MODES, BOB_TASK_TYPE, mode_size
+from bob_sase.task_types import (
+    AGENT_INSTRUCTIONS_FIELD,
+    BOB_MODES,
+    BOB_TASK_TYPE,
+    mode_size,
+)
 from bob_sase.tick import default_directory
 from bob_sase.visibility import (
     MODE_STORES,
@@ -1854,6 +1861,9 @@ def _drive_attach_pipeline(
             question=claim_line.question is not None,
             email=claim_line.flags.gmail,
             todo_count=claim_line.todo_count,
+            instructions=target.caller_owns_bead
+            and _bead_has_instructions(beads, req, claim_line),
+            unreadable=len(unreadable_instructions(claim_line)),
         ),
         locator=req.anchor,
     )
@@ -1935,6 +1945,9 @@ def _replay_launched(
             question=claim_line.question is not None,
             email=claim_line.flags.gmail,
             todo_count=claim_line.todo_count,
+            instructions=target.caller_owns_bead
+            and _bead_has_instructions(beads, req, claim_line),
+            unreadable=len(unreadable_instructions(claim_line)),
         ),
         locator=req.anchor,
     )
@@ -2034,6 +2047,46 @@ def _prior_bead_for_generation(ledger: Ledger, req: Request) -> str | None:
     return None
 
 
+def _bead_has_instructions(beads: Beads, req: Request, line: AgentRequest) -> bool:
+    """Whether the bead carries standing instructions for its owner to follow.
+
+    A bead keeps the copy it was drafted with, so this asks the bead, not the notes,
+    which may have changed since. The notes answer only when the store cannot: a claim
+    that has already attached must not fail over this.
+    """
+    assert req.bead_id is not None
+    try:
+        bead = beads.bead(req.destination.key, req.bead_id)
+    except SaseApiError:
+        bead = None
+    if bead is None:
+        return bool(instruction_sources(line))
+    return (
+        AGENT_INSTRUCTIONS_FIELD in bead.fields
+        or FENCED_INSTRUCTIONS_LEAD_IN in bead.description
+    )
+
+
+def _instruction_pointers(
+    bead_id: str, *, instructions: bool, unreadable: int
+) -> list[str]:
+    """Where the owner finds the bead's instructions. It never holds note text."""
+    lines = []
+    if instructions:
+        lines.append(
+            f"Follow the Instructions section of {bead_id} too: run "
+            f'`sase bead read {bead_id} -r "<why>"`.'
+        )
+    if unreadable:
+        notes = "1 note" if unreadable == 1 else f"{unreadable} notes"
+        lines.append(
+            f"bob cannot read the instructions on {notes} above this task, so "
+            f"{bead_id} may lack them. `sase bob mirror <locator>` says why. Mention "
+            "it in your return."
+        )
+    return lines
+
+
 def _delivery_instructions(
     bead_id: str,
     *,
@@ -2046,14 +2099,20 @@ def _delivery_instructions(
     question: bool,
     email: bool,
     todo_count: int,
+    instructions: bool,
+    unreadable: int,
 ) -> str | None:
     """What the bead's owner does to deliver it; nothing for any other agent.
 
-    A Gmail Task's rules come first, because the email is the task. The number of
-    TODOs left in the task comes right before the return contract.
+    A pointer to the bead's inherited instructions comes first, then a Gmail Task's
+    rules, because the email is the task. The number of TODOs left in the task comes
+    right before the return contract.
     """
     if not is_owner:
         return None
+    pointers = _instruction_pointers(
+        bead_id, instructions=instructions, unreadable=unreadable
+    )
     # A paragraph of its own, below the line that names the bead.
     email_rules = ["", *email_instructions(bead_id)] if email else []
     planning_swarm = mode == "research" and planner_owns
@@ -2071,6 +2130,7 @@ def _delivery_instructions(
     if mode == "plan" or planning_swarm:
         lines = [
             f"Attached bead: {bead_id} (mode: {mode}).",
+            *pointers,
             *email_rules,
             (
                 'Keep this bead open (`bead_action: "keep"` in /sase_final) '
@@ -2086,7 +2146,11 @@ def _delivery_instructions(
         ]
         return "\n".join(lines)
     if mode == "research":
-        lines = [f"Attached bead: {bead_id} (mode: research).", *email_rules]
+        lines = [
+            f"Attached bead: {bead_id} (mode: research).",
+            *pointers,
+            *email_rules,
+        ]
         who = "You run it, after registering the report."
         if research_linker and not is_linker:
             lines.append(
@@ -2113,6 +2177,7 @@ def _delivery_instructions(
         return "\n".join(lines)
     lines = [
         f"Attached bead: {bead_id} (mode: direct).",
+        *pointers,
         *email_rules,
         *contract(answer_runner(mode)),
         "",

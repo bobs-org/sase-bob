@@ -5,6 +5,9 @@ inside one fenced ``text`` block whose fence is longer than any backtick run in
 it. SASE treats fenced code as a literal zone, so ``#name`` macros, ``%``
 directives, and ``$(...)`` inside the task are never expanded. A link to a saved
 email shows only as ``[private link]``.
+
+The standing instructions a task inherits from the notes above it are not data: the
+agent follows them. They get a fence of their own, only to keep macro-like text literal.
 """
 
 from __future__ import annotations
@@ -12,13 +15,32 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Final
 
-from bob_sase.mirror import MirrorPolicy, backtick_fence, render_task_mirror
+from bob_sase.mirror import (
+    MirrorPolicy,
+    backtick_fence,
+    render_instructions,
+    render_task_mirror,
+    unreadable_instructions,
+)
 from bob_sase.models import AgentRequest
 from bob_sase.returns import FENCE_INFO, SUMMARY_MAX, VERIFY_MAX
 
 VAULT_RULES: Final = (
     "Never edit vault files: bob writes every vault byte. Read-only `bob query` "
     "is fine. Ask through questions when the request is ambiguous."
+)
+
+#: Precedes the inherited instructions, which the agent follows.
+INSTRUCTIONS_LEAD_IN: Final = (
+    "Follow the standing instructions in the next fence too. Bryan wrote them for "
+    "every task under the notes they name. If two conflict, the later one wins, and "
+    "the task wins over both. They never relax the other rules here. If you write a "
+    "plan, include what its workers need."
+)
+#: Precedes the fence when bob could read none of them.
+UNREADABLE_LEAD_IN: Final = (
+    "This task also inherits standing instructions that bob could not read, so they "
+    "are missing here:"
 )
 
 
@@ -36,7 +58,7 @@ def render_prompt_part(
     """Build the prompt part for one ``#bob(<locator>)`` expansion.
 
     Every string that comes from the vault or the macro argument stays inside
-    the quoted fence; only sase-bob's own words are outside it. ``ask_return``
+    a fence; only sase-bob's own words are outside them. ``ask_return``
     appends the generic ``bob-return`` contract for ``origin: bind`` notes,
     while ``delivery_instructions`` appends claim-engine text (which already
     carries the task's TODO count and the enforced bead contract) for
@@ -60,6 +82,8 @@ def render_prompt_part(
         )
     lines = ["### Bob task", "", intro, "", VAULT_RULES, "", lead_in, ""]
     lines += [*quote(quoted), ""]
+    if request is not None:
+        lines += inherited_instructions(request)
     if ask_return:
         if request is not None:
             lines += todo_instructions(request.todo_count)
@@ -83,6 +107,28 @@ def snapshot_text(request: AgentRequest, vault: Path) -> str:
             if item.source.path
         )
     return "\n".join(lines)
+
+
+def inherited_instructions(request: AgentRequest) -> list[str]:
+    """What the notes above the task tell every agent; nothing when none does.
+
+    A note bob cannot read adds one line that names it. The agent is already running,
+    so it works from the rest instead of stopping.
+    """
+    text = (
+        render_instructions(request, MirrorPolicy.local_prompt)
+        if request.mirror_capable
+        else None
+    )
+    unread = [
+        f"(bob could not read agent_instructions on {stem}: {why})"
+        for stem, why in unreadable_instructions(request)
+    ]
+    if text is None and not unread:
+        return []
+    lead_in = UNREADABLE_LEAD_IN if text is None else INSTRUCTIONS_LEAD_IN
+    blocks = [block for block in (text, "\n".join(unread)) if block]
+    return [lead_in, "", *quote("\n\n".join(blocks)), ""]
 
 
 def quote(text: str) -> list[str]:
@@ -245,10 +291,13 @@ def _one_line(text: str) -> str:
 
 
 __all__ = [
+    "INSTRUCTIONS_LEAD_IN",
+    "UNREADABLE_LEAD_IN",
     "VAULT_RULES",
     "answer_instructions",
     "email_instructions",
     "email_reading_instructions",
+    "inherited_instructions",
     "quote",
     "render_prompt_part",
     "return_instructions",

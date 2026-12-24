@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from bob_sase.cli import main
+from bob_sase.commands import INSTRUCTIONS_WARN_CHARS
 from bob_sase.draft import bead_description, leaks_links
 from bob_sase.ledger import MIGRATIONS, SCHEMA_VERSION, Ledger, migrate, schema_version
 from bob_sase.ledger.states import LedgerState
@@ -19,11 +20,13 @@ from bob_sase.mirror import (
     MirrorPolicy,
     canonical_mirror_payload,
     mirror_digest,
+    render_instructions,
     render_task_mirror,
 )
 from bob_sase.models import AgentRequest, RequestAttachment
 from bob_sase.scan import Destination
 from fakes.fake_bob import fixture_json
+from fakes.fake_vault import CUT_SHORT, told, untellable
 
 S = LedgerState
 _NEW_KEYS = ("title_parts", "rows", "attachments", "metadata", "relations")
@@ -32,6 +35,21 @@ _NEW_KEYS = ("title_parts", "rows", "attachments", "metadata", "relations")
 def _request(name: str = "task", **updates: Any) -> AgentRequest:
     data = fixture_json(f"mirror_{name}.json")
     data["snapshot"].update(updates)
+    return AgentRequest.from_json(data, schema_version=2)
+
+
+def _instructed(**notes: Any) -> AgentRequest:
+    """The task beneath ``notes``, nearest first, each with an instructions value."""
+    data = fixture_json("mirror_task.json")
+    data["parent_chain"] = [
+        {
+            "stem": stem,
+            "path": f"{stem}.md",
+            "kind": "area",
+            "agent_instructions": value,
+        }
+        for stem, value in notes.items()
+    ]
     return AgentRequest.from_json(data, schema_version=2)
 
 
@@ -234,6 +252,73 @@ def test_run_mirror_json_preview_has_no_vault_text(
     assert "/vault" not in blob
     assert "private.md" not in blob
     assert "secret.md" not in blob
+
+
+def _mirror(
+    capsys: pytest.CaptureFixture[str], *args: str
+) -> tuple[str, dict[str, Any]]:
+    """What ``sase bob mirror`` prints as text, and as JSON."""
+    assert main(["mirror", "project.md#^item"], prog="sase bob") == 0
+    text = capsys.readouterr().out
+    assert main(["mirror", "project.md#^item", "-f", "json"], prog="sase bob") == 0
+    return text, json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.usefixtures("use_config")
+def test_run_mirror_prints_the_exact_instructions_section(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _install_mirror_clients(monkeypatch, _instructed(project=None, dev=None))
+    text, data = _mirror(capsys)
+    assert "\nInstructions: none\n" in text and "⚠" not in text
+    assert data["agent_instructions"] == {"text": None, "warnings": []}
+
+    request = _instructed(project=told("Keep it small."), dev=told("Run #plan first."))
+    _install_mirror_clients(monkeypatch, request)
+    text, instructed = _mirror(capsys)
+    section = "From dev:\n- Run #plan first.\n\nFrom project:\n- Keep it small."
+    assert section == render_instructions(request, MirrorPolicy.bead)
+    assert f"\nInstructions:\n{section}\n\nAttachments:" in text
+    assert instructed["agent_instructions"] == {"text": section, "warnings": []}
+    # Parent notes never move the digest, the render, or the schema version.
+    for key in ("mirror_digest", "render", "schema_version"):
+        assert instructed[key] == data[key]
+
+
+@pytest.mark.usefixtures("use_config")
+@pytest.mark.parametrize("extra", [0, 1])
+def test_run_mirror_warns_only_past_the_length_limit(
+    extra: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    size = INSTRUCTIONS_WARN_CHARS - len("From dev:\n- ") + extra
+    _install_mirror_clients(monkeypatch, _instructed(dev=told("x" * size)))
+    text, data = _mirror(capsys)
+    assert len(data["agent_instructions"]["text"]) == INSTRUCTIONS_WARN_CHARS + extra
+    warning = (
+        "1,001 characters of instructions go to every agent on this task "
+        "· aim for 1,000 or fewer"
+    )
+    assert data["agent_instructions"]["warnings"] == [warning] * extra
+    assert text.count(f"⚠ {warning}\n") == extra
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_run_mirror_reports_an_unreadable_note_and_keeps_the_others(
+    private: bool,
+    use_config: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    use_config({"private_sources": ["Dev"] if private else []})
+    request = _instructed(project=told("Keep it small."), dev=untellable())
+    _install_mirror_clients(monkeypatch, request)
+    text, data = _mirror(capsys)
+    # A private chain names no note, in the headings or in the warning.
+    named = "a note above this task" if private else "dev"
+    warning = f"agent_instructions on {named} cannot be read: {CUT_SHORT}"
+    kept = "- Keep it small." if private else "From project:\n- Keep it small."
+    assert data["agent_instructions"] == {"text": kept, "warnings": [warning]}
+    assert f"\nInstructions:\n{kept}\n⚠ {warning}\n" in text
 
 
 @pytest.mark.usefixtures("use_config")

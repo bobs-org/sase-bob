@@ -34,6 +34,8 @@ from fakes.fake_vault import (
     invalid_block,
     present_block,
     tagged,
+    told,
+    untellable,
 )
 from fakes.mail import MAIL_WORDS, RECIPES, gmail_task, leaked, recipe_analyzer
 from fakes.sase_data import PROJECTS
@@ -750,6 +752,99 @@ def test_a_claim_counts_the_todos_before_its_return_contract(
         assert "sase bob answer bob-cli-1" in after
     else:
         assert ("sase bead return bob-cli-1" if enforced else "bob-return") in after
+
+
+POINTER = (
+    "Follow the Instructions section of bob-cli-1 too: run "
+    '`sase bead read bob-cli-1 -r "<why>"`.'
+)
+
+
+@pytest.mark.parametrize("mode", ["direct", "plan"])
+def test_a_claim_points_its_owner_at_the_beads_instructions(
+    tmp_path: Path, mode: str
+) -> None:
+    def claimed(name: str, value: dict[str, Any] | None) -> tuple[ClaimHarness, str]:
+        h = ClaimHarness(tmp_path / name, Clock())
+        h.vault.add("bob.md", tagged("Pick a host", block_id="t1"))
+        h.vault.instruct("bob.md", "dev", value)
+        res = h.claim("bob.md#^t1", mode=mode)
+        assert res.status == "attached" and res.delivery_instructions is not None
+        assert "SECRET" not in json.dumps(res.to_json())
+        return h, res.delivery_instructions
+
+    _, plain = claimed("plain", None)
+    assert "Instructions section" not in plain
+    h, text = claimed("told", told("SECRET rule"))
+    # One sentence, right below the line that names the bead.
+    first, rest = plain.split("\n", 1)
+    assert text == f"{first}\n{POINTER}\n{rest}"
+    assert "SECRET rule" in h.beads.get("bob-cli-1").fields["agent_instructions"]
+
+    # The bead keeps its copy, so a replay still points at it after the note changes.
+    h.vault.instruct("bob.md", "dev", None)
+    replay = h.claim("bob.md#^t1", mode=mode)
+    assert replay.status == "already_attached"
+    assert replay.delivery_instructions == text
+
+
+def test_a_replayed_claim_never_points_at_a_section_the_bead_lacks(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add("bob.md", tagged("Pick a host", block_id="t1"))
+    first = h.claim("bob.md#^t1").delivery_instructions
+    h.vault.instruct("bob.md", "dev", told("Added after the claim."))
+    replay = h.claim("bob.md#^t1")
+    assert replay.status == "already_attached"
+    assert replay.delivery_instructions == first
+    assert "Instructions section" not in (first or "")
+
+
+def test_an_attached_claim_survives_a_bead_store_it_cannot_read(
+    h: ClaimHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h.vault.add("bob.md", tagged("Pick a host", block_id="t1"))
+    h.vault.instruct("bob.md", "dev", told("Check the tests."))
+    assert h.claim("bob.md#^t1").status == "attached"
+
+    def fail(*_args: Any) -> None:
+        raise SaseApiError("bead", RuntimeError("store is busy"))
+
+    monkeypatch.setattr(h.beads, "bead", fail)
+    replay = h.claim("bob.md#^t1")
+    assert replay.status == "already_attached"
+    assert POINTER in (replay.delivery_instructions or "")
+
+
+@pytest.mark.parametrize(("stems", "count"), [("a", "1 note"), ("ab", "2 notes")])
+def test_a_claim_counts_the_notes_bob_cannot_read(
+    h: ClaimHarness, stems: str, count: str
+) -> None:
+    h.vault.add("bob.md", tagged("Pick a host", block_id="t1"))
+    for stem in stems:
+        h.vault.instruct("bob.md", f"hidden-{stem}", untellable())
+    res = h.claim("bob.md#^t1")
+    assert res.status == "attached"
+    text = res.delivery_instructions or ""
+    assert (
+        f"\nbob cannot read the instructions on {count} above this task, so bob-cli-1 "
+        "may lack them. `sase bob mirror <locator>` says why. Mention it in your "
+        "return.\n"
+    ) in text
+    # The claim names no note, and points at no section the bead lacks.
+    assert "hidden-" not in json.dumps(res.to_json())
+    assert "Instructions section" not in text
+
+
+def test_a_claim_points_only_a_swarms_delivering_members_at_the_instructions(
+    h: ClaimHarness,
+) -> None:
+    h.vault.add("bob.md", tagged("Compare editors", block_id="r1"))
+    h.vault.instruct("bob.md", "dev", told("Cite every source."))
+    for member, delivers in (("cdx", False), ("final", True), ("linker", True)):
+        h.setup_swarm(clan="research.s1", agent=f"research.s1.{member}")
+        text = h.claim("bob.md#^r1", source="macro").delivery_instructions or ""
+        assert (POINTER in text) is delivers
 
 
 def test_a_claim_tells_only_the_owner_about_the_todos(h: ClaimHarness) -> None:

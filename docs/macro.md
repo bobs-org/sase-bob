@@ -61,9 +61,10 @@ checks these forms against the installed sase's own parser.
      unbound quoted-task prompt without blocking launch or overwriting foreign links.
 2. **`task` (prompt part).** The macro reference becomes a `### Bob task` section: the
    vault rules, then the task snapshot (title, numbered requirements, stamped notes,
-   absolute image paths) quoted inside one fenced `text` block, followed by either the
-   enforced `<bead_id>` delivery instructions (`origin: dispatch`) or the `bob-return`
-   instructions (`origin: bind`).
+   absolute image paths) quoted inside one fenced `text` block, then any
+   [inherited instructions](#the-prompt-part) in a fence of their own, followed by either
+   the enforced `<bead_id>` delivery instructions (`origin: dispatch`) or the
+   `bob-return` instructions (`origin: bind`).
 3. **The agent runs.** sase-bob never reruns the model to get a result.
 4. **`record` (post-step, hidden; only when `bound` and `origin != 'dispatch'`).**
    For `origin: bind` runs, sase-bob reads the last `bob-return` block from the response
@@ -112,7 +113,7 @@ The macro treats the task text as data, because it comes from the vault. All of 
 inside one fenced block whose fence is longer than any backtick run in the task. SASE
 treats fenced code as a literal zone, so a `#name` macro, a `%` directive, or `$(...)`
 inside the task is never expanded. Only sase-bob's own sentences sit outside the
-fence:
+fences:
 
 > This task lives in Bryan's Bob vault. Its task line now links this agent as 🤖
 > `<name>`.
@@ -120,7 +121,14 @@ fence:
 > Never edit vault files: bob writes every vault byte. Read-only `bob query` is fine.
 > Ask through questions when the request is ambiguous.
 
-When the task still has [TODOs](dispatch.md#draft), a line between the fence and the
+When an area or project note above the task sets
+[`agent_instructions`](dispatch.md#inherited-instructions), a second fence follows the
+task's. Its lead-in tells the agent to follow what is inside, each note under its own
+name, so the fence is there only to keep macro-like text literal. The prompt reads the
+notes as they are now, while a bead keeps the copy it was drafted with. A note bob cannot
+read adds one line with its name and the reason, and the agent works from the rest.
+
+When the task still has [TODOs](dispatch.md#draft), a line between the fences and the
 return instructions gives their number and asks the agent to resolve each one. It never
 repeats their text.
 

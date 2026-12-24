@@ -74,6 +74,13 @@ finalizer with the worker's run timestamp, and harvests Review. The claim drafts
 through a machine operational workspace lease, so the world provisions the same
 disposable beads sidecars as the other real suites.
 
+The instructions proof (`E2E_DRIVER_MODE=instructions`) sets `agent_instructions` on an
+area and on a project beneath it, and follows the text through `sase bob mirror`,
+`sase bob preview`, the drafted bead, `sase bead read`, a compiled research swarm,
+`sase bob claim`, and the expanded `#bob(...)` prompt. One item holds `#plan`, `%m:opus`,
+and `$(...)`, and must reach both prompts unexpanded. Then it breaks the area's value: the
+mirror and the running agent's prompt say so, and the drafted bead keeps its copy.
+
 The sase-block proof (`E2E_DRIVER_MODE=sase_blocks`) is described in
 [docs/dispatch.md](../../docs/dispatch.md#sase_block-dispatch).
 

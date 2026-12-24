@@ -583,6 +583,35 @@ def render_task_mirror(
     return _Renderer(request, policy, hook, labels or {}, surgical).render(request)
 
 
+def instruction_sources(request: AgentRequest) -> tuple[str, ...]:
+    """The notes whose standing instructions a task inherits, broadest first."""
+    return tuple(
+        entry.stem
+        for entry in reversed(request.parent_chain)
+        if entry.instructions is not None and entry.instructions.items
+    )
+
+
+def unreadable_instructions(
+    request: AgentRequest, *, private_sources: Iterable[str] = ()
+) -> tuple[tuple[str, str], ...]:
+    """Each note whose instructions bob cannot read, nearest first, and why.
+
+    The reason never quotes the note. When a private source is in the chain, the note
+    is not named either, as in the instructions' own headings.
+    """
+    private = frozenset(stem.casefold() for stem in private_sources)
+    hidden = _in_private_chain(request, private)
+    return tuple(
+        (
+            "a note above this task" if hidden else entry.stem,
+            entry.instructions.problems[0].message,
+        )
+        for entry in request.parent_chain
+        if entry.instructions is not None and entry.instructions.problems
+    )
+
+
 def render_instructions(
     request: AgentRequest,
     policy: MirrorPolicy,
@@ -596,7 +625,8 @@ def render_instructions(
     and text get the same protection as the task's own lines. This stays out of
     :class:`MirrorRender`, because editing a parent note must not change the mirror
     digest of every task beneath it. A note bob cannot read adds nothing here:
-    dispatch has already refused it (:func:`bob_sase.scan.task_refusals`).
+    dispatch has already refused it (:func:`bob_sase.scan.task_refusals`), and every
+    other caller reports it (:func:`unreadable_instructions`).
     """
     notes = [
         (entry.stem, entry.instructions.items)

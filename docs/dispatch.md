@@ -549,7 +549,9 @@ gains one paragraph:
   `agent instructions unreadable` and continues after the fix. A bead that is already
   drafted still launches, because it has its own copy.
 - **An agent that is already running is never stopped.** `sase bob claim` and `#bob(...)`
-  leave out a note whose value cannot be read and keep the others.
+  leave out a note whose value cannot be read, keep the others, and say so.
+- **See it first.** [`sase bob mirror`](commands.md) prints the exact section and warns
+  when it is long. `sase bob preview` names the notes it comes from.
 - **The text is as public as the bead.** Without a note that sets the property, a bead is
   byte for byte what it was before.
 
