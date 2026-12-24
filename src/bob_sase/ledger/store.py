@@ -81,6 +81,7 @@ ANNOTATIONS: Final = frozenset(
         "plan_question",
         "mirror_digest",
         "gate_only",
+        "cancel_seen_at",
     }
 )
 #: Which path may launch a request. ``gate`` until the handoff phase commits

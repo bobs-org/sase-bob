@@ -46,6 +46,22 @@ def _section_fields(
     monkeypatch.setattr(sase_api, "task_type_sections_available", lambda: True)
 
 
+@pytest.fixture(autouse=True)
+def _no_bead_cancels(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Play a sase that cannot stop a canceled bead's agents.
+
+    A test of canceled tasks passes a ``FakeBeadCancels`` instead. ``contract``
+    and ``e2e`` tests keep the real probe, because they run the installed sase.
+    """
+    from bob_sase import sase_api
+
+    if any(request.node.get_closest_marker(name) for name in ("contract", "e2e")):
+        return
+    monkeypatch.setattr(sase_api, "bead_cancel_available", lambda: False)
+
+
 @pytest.fixture
 def no_section_fields(_section_fields: None, monkeypatch: pytest.MonkeyPatch) -> None:
     """Draft as if the installed sase predates section fields."""

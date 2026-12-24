@@ -305,11 +305,13 @@ Each tick:
 
 1. Takes the ledger's writer lock. A tick that finds it held exits at once with outcome
    `busy`, so two ticks never overlap.
-2. Runs the **intake-gated stages** only while `dispatch.enabled` is true and no trip
+2. Sees to [canceled tasks](#canceled-tasks), whatever the intake switch says and before
+   anything can launch.
+3. Runs the **intake-gated stages** only while `dispatch.enabled` is true and no trip
    is set: [intake](#intake), then [draft, then claim](#draft-and-claim). This is the
    kill switch: with intake off, no stage up to and including claim runs, so the tick
    drafts no bead and makes no intake write.
-3. Runs the stages that do not depend on intake on every tick: the
+4. Runs the stages that do not depend on intake on every tick: the
    [launch gates](#the-launch-gate), then [card reactions](#card-reactions), then
    [harvest](#harvest). Reactions runs before harvest so a dropped note never gets
    overwritten; harvest still reads `bob agents list` so bind notes stay truthful
@@ -332,6 +334,63 @@ dispatch_tick: outcome=ok intake=on tagged=3 foreign=0 baselined=0 settled=1 anc
 | `failed`  | `check_error` | a stage (or the ledger) failed                                      |
 
 A dry run (`dry_run` in the job context) touches nothing: no ledger, no vault, no bob.
+
+## Canceled tasks
+
+Canceling a Bob task (`[-]`) cancels its bead, and SASE stops the agents that work for
+it. The `cancels` stage reads the task of every unfinished request on each tick, through
+the `task:` link of its agent note, because bob updates that link when the task moves.
+Requests that a running agent made with
+[`sase bob claim`](commands.md#sase-bob-claim-locator---mode-autodirectplanresearch---source-cliskill---dry-run---if-writer--f-json)
+count too.
+
+| The task | What happens |
+| -------- | ------------ |
+| `[-]` | the request waits, then its bead and agents are canceled, as described below |
+| `[x]` before launch | the request is dropped at once with `task closed` |
+| `[x]` while the agent runs | the agent may finish |
+| missing, unreadable, or another machine's | not a cancel; [other rules](#moved-tasks) may apply |
+| `#agent` removed while the agent runs | nothing |
+
+**The wait.** Bob's status keys pass through `[-]` on their way to other states, and a
+sync can catch a task there. So the bridge records the first sighting (`cancel_seen_at`)
+and acts only if the task still reads `[-]` after a vault sync that began at least 60
+seconds later. The time comes from `last_success_at` in `bob vault-sync status --json`.
+If bob cannot say, the request keeps waiting. A task that reads open again clears the
+sighting, and the next `[-]` starts a new wait.
+
+While a request waits, no stage drafts, claims, gates, launches, holds, or fails it. An
+approved launch that nothing has used yet is taken back, because SASE starts those by
+itself. If the task reopens, that request returns through an individual `Launch <bead>?`
+gate, like any other [revoked grant](#revoke).
+
+**The cancel.** The bridge then marks the request `canceling` in `bead_settled` and does
+these steps. Each tick repeats them until they are done, so a crash at any point resumes
+there. Opening the task again changes nothing from here on.
+
+1. It closes the bead `canceled`, with its child epic and everything else open below it.
+   SASE treats this as the person's own cancel. The reason is always
+   `task canceled in Bob`: a bead store can be public, so the Cancel Log is never copied.
+2. SASE stops the agents and keeps their uncommitted work. One request gets 25 seconds
+   per tick for this, and a tick begins no new request after 60.
+3. Once SASE says that nothing is left, the note reads `Dropped · task canceled`, or
+   `Dropped · 1 commit landed` when work landed first. Then the request ends. Until then
+   the note keeps its last state, and no killed agent, swarm, or child epic makes it
+   read Failed.
+
+If the agent closed the bead before the cancel counted, the bead keeps its result.
+[Harvest](#harvest) says how the run ended, as it does for a done task.
+
+**A bead canceled in SASE** never edits the Bob task. Harvest asks SASE whether a person
+canceled it. If so, the note reads `Dropped · bead canceled` (or the landed commits) once
+no agent is left. A cancel by an agent is no person's cancel, so harvest maps it by its
+own [rules](#harvest).
+
+**An older SASE** that cannot stop a canceled bead's agents turns all of this off, and so
+does `bead.cancel.stops_agents: false`. A canceled task is then handled like a done one.
+
+Ticks count `cancel_seen` (first sightings), `canceling` (agents are left), and
+`canceled` (requests dropped).
 
 ## Intake
 
@@ -776,7 +835,7 @@ a no-op. Then, for each, it **re-checks at execution**, cheap checks first:
 | -------------------------------------------------------------------------------------- | ----------------- |
 | `dispatch.enabled` is on and no trip is set                                            | `dispatch paused` |
 | the request ID still maps to its `digest12`                                            | `task changed`    |
-| `bob agents requests --task` still finds the task, and its lane is not done or cancelled | `task changed` / `task closed` |
+| `bob agents requests --task` still finds the task, and it is not done (a canceled one [waits](#canceled-tasks)) | `task changed` / `task closed` |
 | the line still carries this request's own agent link and reserved `sase` block          | `task changed`    |
 | it still routes to the persisted destination                                           | `destination changed` |
 | destination exposure still passes                                                     | `public output off`, `store visibility unknown`, `private source`, or `not dispatchable: <code>` |
@@ -792,10 +851,11 @@ held, as described under [Moved tasks](#moved-tasks).
 
 Any failed check holds the request (`launching -> held`) and nothing launches. A check
 that bob or the bead store could not answer decides nothing: the request stays approved
-and the next tick re-checks it. Otherwise the command records that a launch is being
-handed off, calls `submit_task_launch_for_project(project, bead, origin="api")` (which
-runs `sase bead work <bead>`), and records the returned proc as the acknowledgement. The
-note moves to `queued`.
+and the next tick re-checks it. The same goes for a task that reads canceled. Otherwise
+the command records that a launch is being handed off, calls
+`submit_task_launch_for_project(project, bead, origin="api")` (which runs
+`sase bead work <bead>`), and records the returned proc as the acknowledgement. The note
+moves to `queued`.
 
 At most `dispatch.tick_launch_cap` launches start at once. The rest stay `launching`
 (approved, note `queued`), and each later tick starts up to that many after the same
@@ -862,7 +922,8 @@ so a dropped note never gets overwritten. Counts only, never vault text.
   launch the bridge closes a still-open bead `canceled` ("dropped from the card"),
   cancels the pending gate or revokes the grant, then moves the ledger; after
   Review it moves the ledger only. A live worker runs to completion and is never
-  killed; the note stays dropped and harvest skips terminal rows.
+  killed; the note stays dropped and harvest skips terminal rows. To stop the worker,
+  [cancel the task](#canceled-tasks) or its bead instead.
 - **Redo.** A `change_request` on a terminal `review`, `review_thin`, `failed`,
   or `declined` note mints generation N+1: reserve with `supersedes`, draft a
   bead carrying the snapshot plus the feedback fenced as data under "Requested
@@ -877,7 +938,7 @@ so a dropped note never gets overwritten. Counts only, never vault text.
 
 ## Harvest
 
-Harvest is the sixth tick stage. It runs on every tick, whatever the intake switch
+Harvest is the last tick stage. It runs on every tick, whatever the intake switch
 says, and is the only stage that maps a named agent onto its agent note after launch.
 It skips terminal rows (including `accepted` and `dropped`), so it never overwrites
 a dropped note.
@@ -892,8 +953,9 @@ runs). An unavailable lookup writes nothing, so a stale `observed_at` shows Chec
 | `done.json` with a return | `review` / `review_thin` / `declined` | same terminal state |
 | a finished run with no `done.json` | `failed` | `failed` |
 | `launching` with a submit and no ack, and neither a live process nor an `in_progress` bead | `held` / `launch unproven` | `launching` → `held`; nothing relaunches |
-| the Bob task closed before launch | `dropped` / `task closed` | `dropped`; a pending launch gate is cancelled |
-| the Bob task closed mid-run | left to finish | unchanged |
+| the Bob task done before launch | `dropped` / `task closed` | `dropped`; a pending launch gate is cancelled |
+| the Bob task done mid-run | left to finish | unchanged |
+| the Bob task or the bead canceled by a person | see [canceled tasks](#canceled-tasks) | `dropped` once no agent is left |
 
 Host-attested facts come from `agent_meta.json` (`host`, `launched_at`, `model`) and
 `done.json` (`ended_at`, `host_outcome` `completed`/`failed`/`unknown`, `host_commits`,
@@ -959,13 +1021,14 @@ whether it has one, never what it says:
   longer reports it as a question, the table above applies unchanged. If bob cannot be
   read, harvest writes nothing and asks again on the next tick.
 
-**Canceled sponsors.** For a launched plan or enforced direct request, harvest checks
-that the closed `bob` bead matches both the bead ID and the request's external
+**Canceled sponsors.** This is the rule for a bead that no person canceled, and for a
+SASE that cannot say who did. For a launched plan or enforced direct request, harvest
+checks that the closed `bob` bead matches both the bead ID and the request's external
 reference. Its resolution must be `canceled`. The named lookup must confirm no live
 worker (a definite miss counts), and the issue tree must rule out a child plan. A
-pending question, gate, wait, handoff, or definitive host verdict takes precedence.
-If the lookup or tree is unavailable, or the tree is malformed, harvest waits for
-better evidence. Neither the age of the observation nor closing the Bob task proves
+pending question, gate, wait, handoff, or definitive host verdict takes precedence. If
+the lookup or tree is unavailable, or the tree is malformed, harvest waits for better
+evidence. Neither the age of the observation nor finishing the Bob task proves
 cancellation.
 
 The next successful tick marks the Agent Note and ledger Dropped with reason
@@ -1027,7 +1090,8 @@ on whether the agent is running.
   ledger lock. Uploading copies has 30 seconds of its own.
 - **Which beads.** Every claimed request in this machine's ledger, until 3 days after its run
   ended. The agent note's `ended_at` says when that was, and its `task` says where the task
-  is now. Dropped requests are skipped.
+  is now. Dropped requests are skipped, and so are tasks that may be
+  [canceled](#canceled-tasks).
 - **When the agent is running.** From the moment the ledger hands the launch to sase until the
   request is terminal. A task that a worker claimed itself counts as running from the claim.
 - **Cost.** A bead store is opened only when there is something to add.
@@ -1077,14 +1141,15 @@ after parent closure; ordinary direct delivery, disabled plan support, invalid t
 and older hosts keep their existing mapping.
 
 A canceled or superseded epic, failed phase or land agent, or a failed parent launch
-before any child execution takes over maps to Failed. A prior parent failure does not
-override a live or completed child. A completed child still needs its land agent to
-settle, and Review requires the sponsoring `bob` bead closed `done` with its return
-recorded. Missing host observations do not dismiss a current phase question. If the
-approval commits the plan without starting a coder, the selected behavior is
-`Declined · plan committed without coder`, with no failure alert and no change to the
-bead. A closed-done bead with a return instead waits in Queued until settled proof is
-available.
+before any child execution takes over maps to Failed. An epic that was canceled along
+with its sponsoring bead or [task](#canceled-tasks) maps to Dropped instead. A prior
+parent failure does not override a live or completed child. A completed child still
+needs its land agent to settle, and Review requires the sponsoring `bob` bead closed
+`done` with its return recorded. Missing host observations do not dismiss a current
+phase question. If the approval commits the plan without starting a coder, the selected
+behavior is `Declined · plan committed without coder`, with no failure alert and no
+change to the bead. A closed-done bead with a return instead waits in Queued until
+settled proof is available.
 
 **Planning swarms.** `#research_swarm(plan=true)` keeps research mode for its output
 stores and per-role models, but its planner, `research.<slug>.plan`, owns the bead: it is
@@ -1272,7 +1337,7 @@ refuses to open rather than be written by code that does not know its shape.
 | --------------- | --------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state     |
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
-| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only`; since v13 `links_recorded` (the draft recorded its linked tasks) and `links_checked_at` |
+| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only`; since v13 `links_recorded` (the draft recorded its linked tasks) and `links_checked_at`; since v14 `cancel_seen_at` |
 | `linked_targets` | linked task a request's bead has (since v13) | its locator, the bead it is linked to, the name of the file that copies it, when it was recorded; [the late check](#late-links) adds only what is missing here |
 | `budget`        | New York day                                  | requests counted that day                                                             |
 | `notifications` | failure notification posted                   | its dedupe key                                                                        |
@@ -1360,7 +1425,8 @@ changes a state, a reason, or an identity:
 | `launch_submitted_at`                 | the launch was handed to sase; with no acknowledgement it is unproven |
 | `launch_proc_id`, `launch_acked_at`   | the acknowledgement                                                  |
 | `note_state`, `note_reason`           | the agent note's last-written state (a claim writes `claimed`)       |
-| `bead_settled`                        | `closed` after Drop, `ready` after a revoke                          |
+| `bead_settled`                        | `closed` after Drop, `ready` after a revoke, `left_open` after a card Drop that left a worker running; for a [canceled task](#canceled-tasks) also `canceling` until no agent is left, or `finished` when the bead had been closed first |
+| `cancel_seen_at`                      | when the task was first seen canceled; empty while it reads open (v14) |
 | `gate_only`                           | recovered revoked grant must return through an individual gate       |
 
 ### Identity and generations

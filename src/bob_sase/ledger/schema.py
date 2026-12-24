@@ -239,6 +239,10 @@ _V13: Final = (
     "ALTER TABLE requests ADD COLUMN links_checked_at TEXT",
 )
 
+#: v14 (canceled tasks): when the request's task was first seen canceled, until
+#: it reads open again.
+_V14: Final = ("ALTER TABLE requests ADD COLUMN cancel_seen_at TEXT",)
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     (1, _V1),
     (2, _V2),
@@ -253,6 +257,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (11, _V11),
     (12, _V12),
     (13, _V13),
+    (14, _V14),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 

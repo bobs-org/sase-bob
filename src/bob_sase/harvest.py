@@ -1,6 +1,6 @@
 """Harvest: truthful agent-note status every tick, intake on or off.
 
-This is the dispatch tick's fifth stage (:mod:`bob_sase.tick`). It runs on
+This is the dispatch tick's last stage (:mod:`bob_sase.tick`). It runs on
 every tick, whatever the intake switch says:
 
 1. **Dispatch requests.** Each non-terminal request is looked up by bead
@@ -14,8 +14,10 @@ every tick, whatever the intake switch says:
    is proven from a live agent or an ``in_progress`` bead, else held
    ``launch unproven``. Nothing relaunches. An approved launch that was
    interrupted before its submit stays Queued while core will resume it.
-3. **Closed tasks.** Closed before launch cancels the draft (``dropped``,
-   reason ``task closed``). Closed mid-run is left to finish.
+3. **Closed tasks.** Done before launch cancels the draft (``dropped``,
+   reason ``task closed``). Done mid-run is left to finish. A canceled task is
+   for :mod:`bob_sase.cancel` to settle, and work that a cancel ended never reads
+   ``failed``.
 4. **Manual binds.** ``origin: bind`` notes on this host are refreshed by
    the same per-name lookup as ``sase bob refresh``.
 5. **Notifications and the trip.** One notification per failure, deduped in
@@ -38,6 +40,7 @@ from pathlib import Path
 from typing import Any, Final, Protocol
 
 from bob_sase.bridge import refresh
+from bob_sase.cancel import BEAD_CANCELED, CancelDesk
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import leaks_links
 from bob_sase.enforcement import (
@@ -91,6 +94,7 @@ from bob_sase.launch_gate import (
     QUEUED,
     TASK_CLOSED,
     TRANSIENT_HOLDS,
+    UNDECIDED,
     GateBob,
     LaunchDesk,
     journal_rows,
@@ -151,8 +155,6 @@ S = LedgerState
 UNPROVEN: Final = "launch unproven"
 #: Note-only reason while a worker gate or ``waiting.json`` is pending.
 WAITING_REASON: Final = "waiting"
-#: The sponsor was explicitly canceled after launch.
-BEAD_CANCELED: Final = "bead canceled"
 #: How long a refusal row may sit before harvest posts one notification.
 REFUSAL_HOLD: Final = timedelta(days=1)
 #: Agent-note states that need a ``done.json`` (a write without one is a trip).
@@ -273,6 +275,7 @@ class Harvest:
     gateway_support: GatewaySupport | None = None
     sase: SaseClient | None = None
     image_uploader: object | None = None
+    cancels: CancelDesk | None = None
     counts: Counter[str] = field(default_factory=Counter)
     _tripped: bool = False
     _grant_decisions: dict[tuple[str, str], dict[str, object]] | None = None
@@ -313,6 +316,8 @@ class Harvest:
         # or revocation and settles the ledger; harvest must leave the card's
         # state untouched while that cleanup is pending.
         if request.note_state == "dropped":
+            return
+        if self._awaits_cancel(request):
             return
         bead_id = request.bead_id
         if bead_id is None:
@@ -355,21 +360,25 @@ class Harvest:
 
         if request.mode != "research":
             bead = bead or self.beads.bead(request.destination.key, bead_id)
-            if not _agent_matches_generation(request, lookup.agent):
-                if self._privacy_leak(request, bead):
-                    self._trip(TRIP_PRIVACY)
-                    return
-                if request.mode != "plan":
-                    # A recycled name with a different run/bead is not this
-                    # generation: leave the old observation untouched instead of
-                    # renewing observed_at via Checking.
-                    return
-                # An upgraded plan generation may already own a child epic
-                # whose phases and land agent are independent of the original
-                # short worker name. Drop the mismatched worker lookup so
-                # _map_plan only tracks the child epic and never trusts the
-                # unrelated worker.
-                lookup = AgentLookup()
+        if not correcting_failed and self._canceled_in_sase(request, bead):
+            return
+        if request.mode != "research" and not _agent_matches_generation(
+            request, lookup.agent
+        ):
+            if self._privacy_leak(request, bead):
+                self._trip(TRIP_PRIVACY)
+                return
+            if request.mode != "plan":
+                # A recycled name with a different run/bead is not this
+                # generation: leave the old observation untouched instead of
+                # renewing observed_at via Checking.
+                return
+            # An upgraded plan generation may already own a child epic
+            # whose phases and land agent are independent of the original
+            # short worker name. Drop the mismatched worker lookup so
+            # _map_plan only tracks the child epic and never trusts the
+            # unrelated worker.
+            lookup = AgentLookup()
 
         if lookup.live_count > 1 or self._duplicate_beads(request):
             self._trip(TRIP_DUPLICATE)
@@ -817,8 +826,9 @@ class Harvest:
                 gates=self.gates,
                 launcher=self.launcher,
                 admission=self.admission,
+                cancels=self.cancels,
             ).recheck(request)
-        except (BobCommandError, SaseApiError):
+        except UNDECIDED:
             self.counts["deferred"] += 1
             return None
         if reason is None:
@@ -1742,6 +1752,8 @@ class Harvest:
             "declined",
         }:
             return
+        if state == "failed" and self._cancel_explains(request):
+            return
         if state in REVIEW_NOTES and (
             completion is None
             or completion.verdict != "settled"
@@ -2243,6 +2255,8 @@ class Harvest:
             if self._write_note(request, QUEUED, None, facts=facts):
                 self.counts["harvested"] += 1
             return
+        if mapped.state == "failed" and self._cancel_explains(request):
+            return
         target = _ledger_state(mapped.state)
         if (
             request.state in (S.LAUNCHED, S.REVOKED, S.LAUNCHING)
@@ -2436,6 +2450,8 @@ class Harvest:
             self._trip(TRIP_FALSE_REVIEW)
             return
         target = _ledger_state(update.state)
+        if target is S.FAILED and self._cancel_explains(request):
+            return
         reason = update.event if target is S.FAILED else None
         request = self._ensure_launched(request)
         if request.state in (S.LAUNCHED, S.REVOKED, S.FAILED) and target is not None:
@@ -2451,6 +2467,8 @@ class Harvest:
         self.counts["harvested"] += 1
 
     def _fail(self, request: Request, reason: str) -> None:
+        if self._cancel_explains(request):
+            return
         request = self._ensure_launched(request)
         if request.state in (S.LAUNCHED, S.REVOKED, S.LAUNCHING):
             self.ledger.transition(
@@ -2502,7 +2520,45 @@ class Harvest:
             line = self.bob.request_for_task(request.anchor)
         except BobCommandError as exc:
             return exc.error_code == "task_closed"
+        if self.cancels is not None and self.cancels.undecided(request, line):
+            return False
         return line.lane in CLOSED_LANES
+
+    # ------------------------------------------------------------------ #
+    # Canceled tasks and beads (see :mod:`bob_sase.cancel`)
+    # ------------------------------------------------------------------ #
+
+    def _awaits_cancel(self, request: Request) -> bool:
+        """Whether the task's cancel is still being settled or carried out.
+
+        An agent that runs while the cancel waits is shown as it is.
+        """
+        if self.cancels is None or request.is_terminal:
+            return False
+        if request.state is S.LAUNCHED or request.acknowledged:
+            return self.cancels.finishing(request)
+        return self.cancels.waits(request)
+
+    def _canceled_in_sase(self, request: Request, bead: BeadRecord | None) -> bool:
+        """Whether a person canceled the bead, which leaves nothing to map."""
+        return (
+            self.cancels is not None
+            and bead is not None
+            and bead.is_closed
+            and bead.resolution == CANCELED_RESOLUTION
+            and self.cancels.follow(request)
+        )
+
+    def _cancel_explains(self, request: Request) -> bool:
+        """Whether the work ended because of a cancel, so it did not fail.
+
+        The bead can still read open here: the cancel may be waiting to settle,
+        or it may be newer than the bead that this pass read. When sase cannot
+        say, :class:`SaseApiError` leaves the request to the next tick.
+        """
+        if self.cancels is None or request.is_terminal:
+            return False
+        return self.cancels.waits(request) or self.cancels.follow(request)
 
     def _moved_before_launch(
         self, request: Request, *, live: bool
@@ -3551,6 +3607,7 @@ def run_harvest(
     launcher: Launcher | None = None,
     sase: SaseClient | None = None,
     image_uploader: object | None = None,
+    cancels: CancelDesk | None = None,
 ) -> Mapping[str, int]:
     """One harvest pass; raises :class:`NotWriterError` on bob's writer pin.
 
@@ -3577,6 +3634,7 @@ def run_harvest(
         launcher=launcher,
         sase=sase,
         image_uploader=image_uploader,
+        cancels=cancels,
     ).run()
 
 

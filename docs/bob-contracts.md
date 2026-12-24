@@ -42,6 +42,10 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 | `bob agents refuse`    | 1       | yes    | top level                              | `RefuseResult`   |
 | `bob questions answer` | 1       | yes    | top level + `question`                 | `AnswerResult`   |
 
+`bob vault-sync status --json` has no `schema_version`. sase-bob reads only its
+`last_success_at`, to tell when a [canceled task](dispatch.md#canceled-tasks) has settled.
+A missing verb, field, or offset means that bob cannot say.
+
 ### Requests `schema_version` 3, `sase_block`, and `machine`
 
 `bob agents requests` answers `schema_version: 3`: every request still carries a

@@ -238,7 +238,9 @@ class Request:
     #: The agent-note state and reason last written; ``None``: no note yet.
     note_state: str | None = None
     note_reason: str | None = None
-    #: What the bridge last did to the bead: ``closed`` or ``ready``.
+    #: What the bridge last did to the bead: ``closed``, ``ready`` or ``left_open``.
+    #: For a canceled task also ``canceling`` until its agents are gone, or
+    #: ``finished`` when the bead had been closed before the cancel.
     bead_settled: str | None = None
     #: Whether this generation was drafted under ``enforcement.enabled``.
     enforced: bool = False
@@ -284,6 +286,8 @@ class Request:
     links_recorded: bool = False
     #: When the late check last read this task's links (v13).
     links_checked_at: datetime | None = None
+    #: When the task was first seen canceled; ``None`` while it reads open (v14).
+    cancel_seen_at: datetime | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -407,6 +411,7 @@ class Request:
             gate_only=bool(_maybe_column_int(row, "gate_only", 0)),
             links_recorded=bool(_maybe_column_int(row, "links_recorded", 0)),
             links_checked_at=maybe_when(_maybe_column(row, "links_checked_at")),
+            cancel_seen_at=maybe_when(_maybe_column(row, "cancel_seen_at")),
         )
 
 

@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
 
@@ -751,6 +752,28 @@ class BobClient:
         args += ["--origin", DISPATCH_ORIGIN]
         data, version = self._run_json("agents refuse", args)
         return RefuseResult.from_json(data, version)
+
+    # ------------------------------------------------------------------ #
+    # Vault sync
+    # ------------------------------------------------------------------ #
+
+    def vault_synced_at(self) -> datetime | None:
+        """When the last successful vault sync on this machine began.
+
+        ``None`` when bob cannot say: an older bob, a machine that never synced,
+        or an answer without a usable time.
+        """
+        try:
+            proc = self._run(("vault-sync", "status", "--json"))
+        except BobSaseError:
+            return None
+        record = _try_json(proc.stdout)
+        text = record.get("last_success_at") if isinstance(record, Mapping) else None
+        try:
+            at = datetime.fromisoformat(text) if isinstance(text, str) else None
+        except ValueError:
+            return None
+        return None if at is None or at.utcoffset() is None else at
 
     # ------------------------------------------------------------------ #
     # Plumbing

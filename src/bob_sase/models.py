@@ -48,6 +48,8 @@ AGENT_STATES: Final[frozenset[str]] = frozenset(
         "dropped",
     }
 )
+#: The ``lane`` of a ``[-]`` task.
+CANCELED_LANE: Final = "cancelled"
 #: States in which the bound agent has not yet returned.
 ACTIVE_AGENT_STATES: Final[frozenset[str]] = frozenset(
     {"claimed", "queued", "held", "running", "needs_you"}
@@ -1833,6 +1835,7 @@ __all__ = [
     "ACTIVE_AGENT_STATES",
     "AGENT_STATES",
     "ANSWER_ACTIONS",
+    "CANCELED_LANE",
     "IMAGE_OWNER_KINDS",
     "MACHINE_SOURCES",
     "REFUSE_ACTIONS",

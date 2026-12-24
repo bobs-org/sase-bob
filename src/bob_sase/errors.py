@@ -80,6 +80,13 @@ class BobMailUnavailableError(BobSaseError):
     """This bob cannot report the emails a task links."""
 
 
+class TaskCancelPendingError(BobSaseError):
+    """The task reads canceled, but that has not settled, so nothing is decided."""
+
+    def __init__(self) -> None:
+        super().__init__("the task reads canceled, which may still change")
+
+
 class BobSchemaVersionError(BobContractError):
     """``bob`` reported a ``schema_version`` this sase-bob does not understand."""
 
@@ -108,4 +115,5 @@ __all__ = [
     "BobQuestionsUnavailableError",
     "BobSaseError",
     "BobSchemaVersionError",
+    "TaskCancelPendingError",
 ]

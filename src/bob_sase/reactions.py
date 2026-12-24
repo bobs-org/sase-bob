@@ -28,7 +28,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from typing import Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from bob_sase.block_reservation import (
     DESTINATION_CHANGED,
@@ -70,6 +70,9 @@ from bob_sase.scan import ScanItem, classify
 from bob_sase.swarm_owner import research_owner_name
 from bob_sase.task_types import BOB_TASK_TYPE
 from bob_sase.visibility import StoreVisibility
+
+if TYPE_CHECKING:
+    from bob_sase.cancel import CancelDesk
 
 S = LedgerState
 
@@ -156,6 +159,7 @@ class Reactor:
     image_uploader: object | None = None
     #: ``sase`` block analyzer for live re-checks (``None``: the real one).
     analyzer: Any | None = None
+    cancels: CancelDesk | None = None
     counts: Counter[str] = None  # type: ignore[assignment]
     _agents: Sequence[AgentNote] | None = field(default=None, init=False, repr=False)
     _finder: LinkedTaskFinder | None = field(default=None, init=False, repr=False)
@@ -288,7 +292,11 @@ class Reactor:
             )
         try:
             self.ledger.transition(
-                request.request_id, expect=request.state, to=S.DROPPED
+                request.request_id,
+                expect=request.state,
+                to=S.DROPPED,
+                # Only a cancel that was interrupted here already wrote a reason.
+                reason=request.note_reason if request.note_state == "dropped" else None,
             )
         except Exception:
             # The ledger moved under us (harvest raced the same row); the
@@ -586,6 +594,8 @@ class Reactor:
     def _advance_redo(self, made: Request, prior: Request, note: AgentNote) -> None:
         change = note.change_request
         if change is None or not change.feedback:
+            return
+        if self.cancels is not None and self.cancels.waits(made):
             return
         feedback = change.feedback
         if made.state is S.HELD and made.held_from in (S.RESERVED, S.DRAFTED):
@@ -925,6 +935,7 @@ def run_reactions(
     admission: Admission | None = None,
     image_uploader: object | None = None,
     analyzer: Any | None = None,
+    cancels: CancelDesk | None = None,
 ) -> dict[str, int]:
     """One reactions pass; counts only, never vault text."""
     return dict(
@@ -939,6 +950,7 @@ def run_reactions(
             admission=admission,
             image_uploader=image_uploader,
             analyzer=analyzer,
+            cancels=cancels,
         ).run()
     )
 

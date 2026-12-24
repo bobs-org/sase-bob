@@ -23,8 +23,10 @@ the two paths never launch the same request:
    bead, its route and destination, store visibility and exposure,
    that the task is still open, and that this host is bob's writer (a
    no-op ``anchor`` replay). Drift holds it with the specific reason and nothing
-   launches; otherwise it calls ``submit_task_launch_for_project`` and
-   records the proc as the acknowledgement. At most
+   launches. A task that reads canceled stays approved until
+   :mod:`bob_sase.cancel` has settled whether it is. Otherwise it calls
+   ``submit_task_launch_for_project`` and records the proc as the
+   acknowledgement. At most
    ``dispatch.tick_launch_cap`` start at once; the rest stay approved
    (``launching``) and the next ticks start them after the same re-check. An
    exception after the launch was handed to sase leaves it unacknowledged;
@@ -58,7 +60,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 from bob_sase.block_reservation import (
     BEAD_CHANGED,
@@ -69,7 +71,7 @@ from bob_sase.block_reservation import (
 )
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import GONE_CODES, DispatchBob
-from bob_sase.errors import BobCommandError
+from bob_sase.errors import BobCommandError, TaskCancelPendingError
 from bob_sase.gateway import (
     GatewaySupport,
     detect_gateway_support,
@@ -92,6 +94,7 @@ from bob_sase.ledger import (
     open_ledger,
 )
 from bob_sase.models import (
+    CANCELED_LANE,
     AgentList,
     AgentRequest,
     UpdateResult,
@@ -103,6 +106,7 @@ from bob_sase.sase_api import (
     ADMISSION_VIA,
     BRIDGE_BY,
     Admission,
+    BeadCancels,
     BeadRecord,
     Beads,
     Gates,
@@ -110,6 +114,9 @@ from bob_sase.sase_api import (
     SaseApiError,
 )
 from bob_sase.task_types import BOB_TASK_TYPE
+
+if TYPE_CHECKING:
+    from bob_sase.cancel import CancelDesk
 
 S = LedgerState
 
@@ -160,7 +167,9 @@ APPROVED_REFUSED_DETAIL: Final = (
 )
 
 #: bob lanes that mean the task is no longer open.
-CLOSED_LANES: Final = frozenset({"done", "cancelled"})
+CLOSED_LANES: Final = frozenset({"done", CANCELED_LANE})
+#: What :meth:`LaunchDesk.recheck` raises when nothing can be decided yet.
+UNDECIDED: Final = (BobCommandError, SaseApiError, TaskCancelPendingError)
 #: A request gets at most this many gates; a last one that closes with no
 #: effect holds it instead.
 MAX_GATES: Final = 3
@@ -428,6 +437,7 @@ class LaunchDesk:
         skip_grants: bool = False,
         gateway_support: GatewaySupport | None = None,
         analyzer: Any | None = None,
+        cancels: CancelDesk | None = None,
     ) -> None:
         self.ledger = ledger
         self.bob = bob
@@ -440,6 +450,7 @@ class LaunchDesk:
         self.skip_grants = skip_grants
         self.gateway_support = gateway_support
         self.analyzer = analyzer
+        self.cancels = cancels
         self.counts: Counter[str] = Counter()
         self._note_states: dict[str, str] | None = None
 
@@ -448,11 +459,15 @@ class LaunchDesk:
     # ------------------------------------------------------------------ #
 
     def _intake_requests(self, *states: LedgerState) -> Iterable[Request]:
-        """Attached workers own their notes and beads, even across a crash."""
+        """Attached workers own their notes and beads, even across a crash.
+
+        A request whose task may be canceled stays as it is until that is settled.
+        """
         return (
             request
             for request in self.ledger.requests(*states)
             if request.claim_source == "intake"
+            and not (self.cancels is not None and self.cancels.waits(request))
         )
 
     def run_stage(self) -> Counter[str]:
@@ -629,7 +644,7 @@ class LaunchDesk:
                 continue
             try:
                 reason = self.recheck(request)
-            except (BobCommandError, SaseApiError):
+            except UNDECIDED:
                 self.counts["deferred"] += 1
                 continue
             if reason is None:
@@ -681,7 +696,7 @@ class LaunchDesk:
                     continue
             try:
                 reason = self.recheck(request)
-            except (BobCommandError, SaseApiError):
+            except UNDECIDED:
                 self.counts["deferred"] += 1
                 continue
             if reason is not None:
@@ -752,7 +767,7 @@ class LaunchDesk:
             return
         try:
             reason = self.recheck(request)
-        except (BobCommandError, SaseApiError):
+        except UNDECIDED:
             self.counts["deferred"] += 1
             return
         if reason is not None:
@@ -882,7 +897,7 @@ class LaunchDesk:
             line = None
             if reason is None:
                 line = self.bob.request_for_task(request.anchor)
-        except (BobCommandError, SaseApiError):
+        except UNDECIDED:
             self.counts["deferred"] += 1
             return None
         if reason is not None:
@@ -1155,7 +1170,7 @@ class LaunchDesk:
         assert request.bead_id is not None
         try:
             reason = self.recheck(request)
-        except (BobCommandError, SaseApiError):
+        except UNDECIDED:
             # A busy vault or bead store: the next tick re-checks it.
             self.counts["deferred"] += 1
             return "deferred"
@@ -1185,8 +1200,8 @@ class LaunchDesk:
     def recheck(self, request: Request) -> str | None:
         """Why ``request`` must not launch now, or ``None`` (cheap checks first).
 
-        Raises :class:`BobCommandError` or :class:`SaseApiError` when bob or
-        the bead store could not answer: nothing is decided then.
+        Raises one of :data:`UNDECIDED` when bob or the bead store could not
+        answer, or when the task reads canceled and that has not settled.
         """
         if not self.ledger.launch_decisions_enabled():
             return AUTHORITY
@@ -1200,6 +1215,8 @@ class LaunchDesk:
             if exc.error_code in GONE_CODES:
                 return CHANGED
             raise
+        if self.cancels is not None:
+            self.cancels.check(request, line)
         if line.lane in CLOSED_LANES:
             return TASK_CLOSED
         if not owner_of(line).owned:
@@ -1249,6 +1266,8 @@ class LaunchDesk:
             if code == "wrong_machine":
                 return moved_reason(owner_of(line))
             if code == "task_closed":
+                if self.cancels is not None and self.cancels.decides(request):
+                    raise TaskCancelPendingError from exc  # done, or canceled?
                 return TASK_CLOSED
             if code == "digest_mismatch" or code in GONE_CODES:
                 return CHANGED
@@ -1499,6 +1518,7 @@ def run_gates(
     skip_grants: bool = False,
     gateway_support: GatewaySupport | None = None,
     analyzer: Any | None = None,
+    cancels: CancelDesk | None = None,
 ) -> dict[str, int]:
     """One tick's launch-gate pass; counts only."""
     desk = LaunchDesk(
@@ -1513,6 +1533,7 @@ def run_gates(
         skip_grants=skip_grants,
         gateway_support=gateway_support,
         analyzer=analyzer,
+        cancels=cancels,
     )
     return dict(desk.run_stage())
 
@@ -1528,6 +1549,7 @@ def answer_gate(
     beads: Beads | None = None,
     gates: Gates | None = None,
     launcher: Launcher | None = None,
+    cancels: BeadCancels | None = None,
     clock: Clock | None = None,
     wait_seconds: float = LOCK_WAIT_SECONDS,
 ) -> GateOutcome:
@@ -1540,21 +1562,28 @@ def answer_gate(
             "nothing changed: this host has no dispatch ledger; answer on the writer",
         )
     from bob_sase.bob_client import BobClient
+    from bob_sase.cancel import CancelBob, CancelDesk
     from bob_sase.config import load_config
-    from bob_sase.sase_api import SaseBeads, SaseGates, SaseLauncher
+    from bob_sase.sase_api import SaseBeadCancels, SaseBeads, SaseGates, SaseLauncher
     from bob_sase.tick import default_directory
 
     config = config or load_config()
+    bob = bob or BobClient(config.bob_bin, env=env)
     try:
         with open_ledger(env, clock=clock, wait_seconds=wait_seconds) as ledger:
             desk = LaunchDesk(
                 ledger=ledger,
-                bob=bob or BobClient(config.bob_bin, env=env),
+                bob=bob,
                 directory=directory or default_directory(env),
                 config=config,
                 beads=beads or SaseBeads(),
                 gates=gates or SaseGates(),
                 launcher=launcher or SaseLauncher(),
+                cancels=CancelDesk(
+                    ledger=ledger,
+                    bob=cast(CancelBob, bob),
+                    sase=cancels or SaseBeadCancels(),
+                ),
             )
             return desk.answer(option, gate_id)
     except LedgerBusyError:
@@ -1610,6 +1639,7 @@ __all__ = [
     "TASK_CLOSED",
     "TRANSIENT_HOLDS",
     "TRIAGE_REASON",
+    "UNDECIDED",
     "GateBob",
     "GateMember",
     "GateOutcome",

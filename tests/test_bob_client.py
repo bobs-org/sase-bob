@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -1346,3 +1347,46 @@ def test_request_mail_on_an_older_bob_teaches_the_update(fake_bob: FakeBob) -> N
     with pytest.raises(BobCommandError) as excinfo:
         _client().request_mail("bob:nope")
     assert excinfo.value.error_code == "task_not_found"
+
+
+# --------------------------------------------------------------------------- #
+# Vault sync
+# --------------------------------------------------------------------------- #
+
+
+def test_the_vault_sync_time_is_when_the_last_good_sync_began(
+    fake_bob: FakeBob,
+) -> None:
+    fake_bob.respond(
+        ["vault-sync", "status"],
+        json_data={
+            "last_attempt_at": "2026-12-24T12:05:00-05:00",
+            "last_success_at": "2026-12-24T12:00:00-05:00",
+        },
+    )
+    assert _client().vault_synced_at() == datetime(2026, 12, 24, 17, 0, tzinfo=UTC)
+    assert fake_bob.argvs()[-1] == ["vault-sync", "status", "--json"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"json_data": {"last_success_at": None}},
+        {"json_data": {}},
+        {"json_data": []},
+        {"json_data": {"last_success_at": "yesterday"}},
+        {"json_data": {"last_success_at": "2026-12-24T12:00:00"}},
+        {"json_data": {"last_success_at": 1766595600}},
+        {"stdout": "never synced\n"},
+        {"stderr": "error: unrecognized subcommand\n", "exit": 2},
+    ],
+)
+def test_a_bob_that_cannot_tell_the_sync_time_gives_none(
+    fake_bob: FakeBob, answer: dict[str, Any]
+) -> None:
+    fake_bob.respond(["vault-sync", "status"], **answer)
+    assert _client().vault_synced_at() is None
+
+
+def test_a_missing_bob_gives_no_sync_time() -> None:
+    assert BobClient("/nonexistent/bob").vault_synced_at() is None

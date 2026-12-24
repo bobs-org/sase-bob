@@ -3,11 +3,11 @@
 The dispatch bridge talks to SASE two ways. Read-only facts come from SASE's
 machine-readable CLI (:mod:`bob_sase.sase_client`). Everything that needs
 sase's Python surface lives **here and only here**: drafting, looking up,
-closing, and handing ``bob`` beads to triage; creating, polling, and
-cancelling launch gates; submitting a launch; looking up a named agent;
-and posting a failure notification. Each function has a ``contract`` test
-that runs against the installed sase, so a sase change breaks exactly this
-file.
+closing, and handing ``bob`` beads to triage; canceling a bead along with its
+agents; creating, polling, and cancelling launch gates; submitting a launch;
+looking up a named agent; and posting a failure notification. Each function
+has a ``contract`` test that runs against the installed sase, so a sase change
+breaks exactly this file.
 
 sase is imported lazily inside each function, so importing this module stays
 cheap and never needs sase. Every sase failure is re-raised as
@@ -26,6 +26,7 @@ sidecar-convergence hint.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -1471,6 +1472,172 @@ class SaseBeads:
         if result.links_added or result.notes_added:
             _schedule_convergence(project)
         return result
+
+
+# --------------------------------------------------------------------------- #
+# Canceled beads
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class CanceledWork:
+    """What SASE says about the agents behind a bead that a person canceled."""
+
+    #: False only after a complete look that found nothing left to stop or finish.
+    remaining: bool
+    #: How many commits those agents landed.
+    commits: int = 0
+
+
+class BeadCancels(Protocol):
+    """How the bridge cancels a bead for a person (:class:`SaseBeadCancels`).
+
+    ``cancel`` and ``inspect`` answer ``None`` when no person's cancel is in force
+    on the bead, for instance because its agent closed it first.
+    """
+
+    def ready(self) -> bool: ...
+
+    def cancel(
+        self, project: str, bead_id: str, *, reason: str, seconds: float
+    ) -> CanceledWork | None: ...
+
+    def inspect(self, project: str, bead_id: str) -> CanceledWork | None: ...
+
+
+def bead_cancel_available() -> bool:
+    """Whether this sase stops the agents of a bead that a person cancels.
+
+    False for an older sase, and when ``bead.cancel.stops_agents`` is off.
+    """
+    try:
+        from sase.agent.bead_cancel import (
+            bead_cancel_verdicts,
+            cancel_stops_agents,
+            covering_close_events,
+        )
+        from sase.agent.bead_stop import inspect_bead_agents, stop_bead_agents
+        from sase.bead.changes.origin import bead_event_origin
+
+        for needed in (
+            covering_close_events,
+            inspect_bead_agents,
+            stop_bead_agents,
+            bead_event_origin,
+        ):
+            if not callable(needed):
+                return False
+        bead_cancel_verdicts([], [])  # an older core lacks the rule
+        return bool(cancel_stops_agents())
+    except Exception:
+        return False
+
+
+def cancel_in_store(checkout: Path, bead_id: str, *, reason: str) -> bool | None:
+    """Cancel one bead and everything open below it, for the person who asked.
+
+    A bead that is closed already stays as it is. Returns whether the cancel
+    reached the remote, or ``None`` when the bead was closed any other way.
+    """
+    from sase.bead.changes.origin import bead_event_origin
+    from sase.bead.cli_common import bead_store_mutation
+
+    # The scheduler's jobs hand down ``host``, whose cancels stop nobody.
+    with (
+        bead_event_origin("bridge"),
+        bead_store_mutation(
+            cwd=checkout, no_push=True, mutation_origin="machine"
+        ) as mutation,
+    ):
+        project = mutation.project
+        record = BeadRecord.of(project.show(bead_id))
+        if record.is_closed and record.resolution != CANCELED_RESOLUTION:
+            return None
+        if not record.is_closed:
+            project.close(
+                [bead_id],
+                reason=reason,
+                resolution=CANCELED_RESOLUTION,
+                author=DRAFT_AUTHOR,
+                force=True,
+            )
+            mutation.commit(f"chore(beads): cancel bob bead {bead_id}")
+        beads_dir = Path(project.beads_dir)
+    # Again after a crash or a failed push: the cancel may be only here.
+    published, _ = _publish(beads_dir, bead_id)
+    return published
+
+
+def canceled_work(
+    project: str, bead_id: str, beads_dir: Path, *, seconds: float | None = None
+) -> CanceledWork | None:
+    """What is left of a canceled bead's agents, as ``beads_dir`` has the bead.
+
+    With ``seconds`` it stops them first and waits about that long. ``None``
+    when no person's cancel is in force on the bead.
+    """
+    from sase.agent.bead_cancel import covering_close_events
+    from sase.agent.bead_stop import inspect_bead_agents, stop_bead_agents
+
+    if bead_id not in covering_close_events(beads_dir, [bead_id]):
+        return None
+    if seconds is None:
+        report = inspect_bead_agents(project, [bead_id], beads_dir=beads_dir)
+    else:
+        report = stop_bead_agents(
+            project,
+            [bead_id],
+            deadline=time.monotonic() + seconds,
+            beads_dir=beads_dir,
+        )
+    return CanceledWork(remaining=report.remaining, commits=len(report.commits))
+
+
+class SaseBeadCancels:
+    """:class:`BeadCancels` over the installed sase."""
+
+    def __init__(self, *, open_store: StoreOpener = machine_store) -> None:
+        self._open_store = open_store
+        self._ready: bool | None = None
+
+    def ready(self) -> bool:
+        if self._ready is None:
+            self._ready = bead_cancel_available()
+        return self._ready
+
+    def cancel(
+        self, project: str, bead_id: str, *, reason: str, seconds: float
+    ) -> CanceledWork | None:
+        """Cancel the bead, then stop its agents; repeat it until nothing remains."""
+        try:
+            with self._open_store(project) as (checkout, beads_dir, _context):
+                published = cancel_in_store(checkout, bead_id, reason=reason)
+                if published is None:
+                    return None
+                # sase's own job stops the agents too, once it can see the cancel.
+                _schedule_convergence(project)
+                work = canceled_work(project, bead_id, beads_dir, seconds=seconds)
+        except Exception as exc:
+            raise SaseApiError("bead_cancel", exc) from exc
+        if work is None or published:
+            return work
+        return replace(work, remaining=True)
+
+    def inspect(self, project: str, bead_id: str) -> CanceledWork | None:
+        """Look only. The store people write to can be ahead of the machine's own."""
+        from sase.bead.store_locator import canonical_beads_dir_for_project
+
+        with suppress(Exception):
+            beads_dir = canonical_beads_dir_for_project(project)
+            if beads_dir is not None:
+                found = canceled_work(project, bead_id, beads_dir)
+                if found is not None:
+                    return found
+        try:
+            with self._open_store(project) as (_checkout, beads_dir, _context):
+                return canceled_work(project, bead_id, beads_dir)
+        except Exception as exc:
+            raise SaseApiError("bead_inspect_agents", exc) from exc
 
 
 # --------------------------------------------------------------------------- #
@@ -3207,11 +3374,13 @@ __all__ = [
     "Admission",
     "AgentLookup",
     "Agents",
+    "BeadCancels",
     "BeadDraft",
     "BeadDraftLink",
     "BeadRecord",
     "BeadReturnFacts",
     "Beads",
+    "CanceledWork",
     "DraftResult",
     "FakeAdmission",
     "FakeResearchClan",
@@ -3236,6 +3405,7 @@ __all__ = [
     "SaseAdmission",
     "SaseAgents",
     "SaseApiError",
+    "SaseBeadCancels",
     "SaseBeads",
     "SaseBlockAnalysisDiagnostic",
     "SaseBlockAnalysisFacts",
@@ -3261,9 +3431,12 @@ __all__ = [
     "agent_task_attachment_import_available",
     "agent_task_image_import_available",
     "assign_in_progress_in_store",
+    "bead_cancel_available",
     "bead_in_store",
     "bind_turn_bead",
     "bob_field_problems",
+    "cancel_in_store",
+    "canceled_work",
     "check_model",
     "close_in_store",
     "complete_verified_research_in_store",

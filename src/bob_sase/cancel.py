@@ -1,0 +1,360 @@
+"""Canceled tasks: cancel the bead, and let SASE stop whoever works for it.
+
+This is the dispatch tick's first stage (:mod:`bob_sase.tick`). It runs on every
+tick, whatever the intake switch says, and reads the task of every unfinished
+request:
+
+1. **Wait.** The status keys pass through ``[-]`` on their way to other states,
+   and a sync can catch a task there. So a cancel counts only once the task still
+   reads ``[-]`` after a vault sync that began at least :data:`SETTLE` after the
+   first sighting. Until then the request launches nothing and no other stage
+   decides anything about it. A task that reads open again, or that is missing,
+   moved, or another machine's, was not canceled.
+2. **Cancel.** The bead closes ``canceled``, with everything open below it, as the
+   person's own cancel. SASE then stops the agents behind it.
+3. **Drop.** Only when SASE says that nothing is left does the agent note read
+   ``dropped`` and the request end. Until then each tick asks again, so a tick
+   that died anywhere is finished by the next one.
+
+``[x]`` cancels nothing: before launch it drops the request as ever, and an agent
+that runs may finish.
+
+A person can also cancel the bead in SASE. Harvest asks :meth:`CancelDesk.follow`
+about those, so that the stopped agents do not read as a failure.
+
+With a sase that cannot stop a canceled bead's agents, all of this is off, and a
+canceled task is handled like a done one. Calling the work canceled while its
+agents carry on would be worse.
+"""
+
+from __future__ import annotations
+
+import time
+from collections import Counter
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Final, Protocol
+
+from bob_sase.draft import GONE_CODES
+from bob_sase.errors import BobCommandError, BobSaseError, TaskCancelPendingError
+from bob_sase.intake import NotWriterError
+from bob_sase.launch_gate import (
+    DROPPED_NOTE,
+    journal_rows,
+    lookup_owned_grant,
+    read_admission_status,
+)
+from bob_sase.ledger import Ledger, LedgerError, LedgerState, Request
+from bob_sase.models import (
+    CANCELED_LANE,
+    AgentList,
+    AgentNote,
+    AgentRequest,
+    UpdateResult,
+    owner_of,
+)
+from bob_sase.sase_api import Admission, BeadCancels, CanceledWork, SaseApiError
+
+S = LedgerState
+
+#: How long after the first sighting the vault sync that confirms it must begin.
+SETTLE: Final = timedelta(seconds=60)
+#: Why the bead closes. Bead stores are public, so this never quotes the vault.
+BEAD_REASON: Final = "task canceled in Bob"
+#: What the agent note says, unless some work landed first.
+TASK_CANCELED: Final = "task canceled"
+BEAD_CANCELED: Final = "bead canceled"
+#: ``bead_settled`` from the moment a cancel counts until nothing is left of it.
+CANCELING: Final = "canceling"
+#: ``bead_settled`` when the bead had been closed some other way by then. The
+#: request then ends the way it would for a done task.
+FINISHED: Final = "finished"
+#: How long one request's agents get to stop, and when a tick begins no other.
+#: Closing a child epic that was created too late takes SASE 20 seconds.
+STOP_SECONDS: Final = 25.0
+STAGE_SECONDS: Final = 60.0
+
+CANCEL_COUNT_KEYS: Final = ("cancel_seen", "canceling", "canceled")
+
+
+class CancelBob(Protocol):
+    """The ``bob`` verbs this stage calls."""
+
+    def list_agents(self) -> AgentList: ...
+
+    def request_for_task(self, locator: str) -> AgentRequest: ...
+
+    def vault_synced_at(self) -> datetime | None: ...
+
+    def dispatch_update(
+        self,
+        *,
+        agent: str,
+        request: str,
+        state: str,
+        reason: str | None = None,
+        progress: str | None = None,
+        gate_id: str | None = None,
+    ) -> UpdateResult: ...
+
+
+@dataclass
+class CancelDesk:
+    """Canceled tasks and beads over one ledger (the caller holds the lock)."""
+
+    ledger: Ledger
+    bob: CancelBob
+    sase: BeadCancels
+    admission: Admission | None = None
+    monotonic: Callable[[], float] = time.monotonic
+    counts: Counter[str] = field(default_factory=Counter)
+
+    # ------------------------------------------------------------------ #
+    # What the other stages ask
+    # ------------------------------------------------------------------ #
+
+    def waits(self, request: Request) -> bool:
+        """Whether a cancel of this request's task is waiting or under way.
+
+        Nothing may launch for it then, and no other stage may settle it.
+        """
+        return request.cancel_seen_at is not None and self.decides(request)
+
+    def finishing(self, request: Request) -> bool:
+        """Whether the cancel counts already, so only this stage may act on it."""
+        return request.bead_settled == CANCELING and self.waits(request)
+
+    def undecided(self, request: Request, line: AgentRequest) -> bool:
+        """Whether ``line`` reads canceled and this stage has yet to decide on it."""
+        return line.lane == CANCELED_LANE and self.decides(request)
+
+    def check(self, request: Request, line: AgentRequest) -> None:
+        """Raise :class:`TaskCancelPendingError` while ``line`` is undecided."""
+        if self.undecided(request, line):
+            raise TaskCancelPendingError
+
+    def decides(self, request: Request) -> bool:
+        """Whether a cancel of this request's task is for this stage to settle."""
+        return (
+            not request.is_terminal
+            and request.bead_settled != FINISHED
+            and self.sase.ready()
+        )
+
+    def follow(self, request: Request) -> bool:
+        """Retire ``request`` if a person canceled its bead in SASE.
+
+        False when nobody did. While some of its agents are left, the note stays
+        as it is.
+        """
+        if request.bead_id is None or not self.sase.ready():
+            return False
+        work = self.sase.inspect(request.destination.key, request.bead_id)
+        if work is None:
+            return False
+        if not work.remaining:
+            self._drop(request, _reason(work, BEAD_CANCELED))
+        return True
+
+    # ------------------------------------------------------------------ #
+    # The tick stage
+    # ------------------------------------------------------------------ #
+
+    def run(self) -> Mapping[str, int]:
+        """One tick's pass; raises :class:`NotWriterError` on bob's pin."""
+        requests = [
+            request
+            for request in self.ledger.requests()
+            if not request.is_terminal
+            # An interrupted attach belongs to the claiming worker until LAUNCHED.
+            and (request.claim_source == "intake" or request.state is S.LAUNCHED)
+        ]
+        if not requests or not self.sase.ready():
+            return dict(self.counts)
+        # Before any task is read, so that every read is newer than this sync.
+        synced_at = (
+            self.bob.vault_synced_at()
+            if any(request.cancel_seen_at for request in requests)
+            else None
+        )
+        try:
+            notes = {note.stem: note for note in self.bob.list_agents().agents}
+        except BobSaseError:
+            self.counts["deferred"] += 1
+            return dict(self.counts)
+        ends_at = self.monotonic() + STAGE_SECONDS
+        # Cancels under way come last: a slow one never keeps a new one waiting.
+        for request in sorted(requests, key=self.finishing):
+            if self.monotonic() >= ends_at:
+                break
+            try:
+                self._one(request, notes.get(request.bead_id or ""), synced_at)
+            except NotWriterError:
+                raise
+            except (BobSaseError, LedgerError):
+                self.counts["deferred"] += 1
+        return dict(self.counts)
+
+    def _one(
+        self, request: Request, note: AgentNote | None, synced_at: datetime | None
+    ) -> None:
+        if self.finishing(request):
+            self._finish(request)
+            return
+        canceled = self._reads_canceled(request, note)
+        if canceled is None:
+            return
+        finished = request.bead_settled == FINISHED
+        if not canceled:
+            if finished:
+                request = self._annotate(request, bead_settled=None)
+            if request.cancel_seen_at is not None:
+                self._annotate(request, cancel_seen_at=None)
+            return
+        if finished:
+            return
+        if request.cancel_seen_at is None:
+            request = self._annotate(request, cancel_seen_at=self.ledger.now())
+            self.counts["cancel_seen"] += 1
+        elif synced_at is not None and synced_at >= request.cancel_seen_at + SETTLE:
+            self._finish(self._annotate(request, bead_settled=CANCELING))
+            return
+        self._withdraw_grant(request)
+
+    def _reads_canceled(self, request: Request, note: AgentNote | None) -> bool | None:
+        """Whether the task reads canceled now; ``None`` when bob cannot say.
+
+        Asks through the agent note, whose link bob updates when the task moves.
+        """
+        locator = (None if note is None else note.task) or request.anchor
+        try:
+            line = self.bob.request_for_task(locator)
+        except BobCommandError as exc:
+            if exc.error_code in GONE_CODES:
+                return False
+            self.counts["deferred"] += 1
+            return None
+        return owner_of(line).owned and line.lane == CANCELED_LANE
+
+    # ------------------------------------------------------------------ #
+    # The cancel
+    # ------------------------------------------------------------------ #
+
+    def _finish(self, request: Request) -> None:
+        """Cancel the bead, stop its agents, and drop the request once all is done."""
+        work: CanceledWork | None = None
+        if request.bead_id is not None:
+            work = self.sase.cancel(
+                request.destination.key,
+                request.bead_id,
+                reason=BEAD_REASON,
+                seconds=STOP_SECONDS,
+            )
+            if work is None:
+                # Its agent closed the bead first. Harvest says how that ended.
+                self._annotate(request, bead_settled=FINISHED)
+                return
+            if work.remaining:
+                self.counts["canceling"] += 1
+                return
+        self._drop(self._withdraw_grant(request), _reason(work, TASK_CANCELED))
+
+    def _drop(self, request: Request, reason: str) -> None:
+        """Write the note first: until it is written, the request stays open."""
+        if request.has_note and not self._write_dropped(request, reason):
+            return
+        dropped = self.ledger.transition(
+            request.request_id, expect=request.state, to=S.DROPPED, reason=reason
+        )
+        if dropped.bead_id is not None:
+            self._annotate(dropped, bead_settled="closed")
+        self.counts["canceled"] += 1
+
+    def _write_dropped(self, request: Request, reason: str) -> bool:
+        assert request.bead_id is not None
+        stale: dict[str, str] = {}
+        if request.note_progress:
+            stale["progress"] = ""
+        if request.note_gate_id:
+            stale["gate_id"] = ""
+        try:
+            result = self.bob.dispatch_update(
+                agent=request.bead_id,
+                request=request.request_id,
+                state=DROPPED_NOTE,
+                reason=reason,
+                **stale,
+            )
+        except BobCommandError as exc:
+            if exc.error_code == "not_writer":
+                raise NotWriterError(exc.message, hint=exc.hint) from exc
+            if exc.error_code == "agent_note_missing":
+                return True
+            raise
+        if result.raw.get("stale_run") is True:
+            self.counts["deferred"] += 1
+            return False
+        self._annotate(
+            request,
+            note_state=DROPPED_NOTE,
+            note_reason=reason,
+            note_progress=None,
+            note_gate_id=None,
+        )
+        self.counts["notes"] += 1
+        return True
+
+    def _withdraw_grant(self, request: Request) -> Request:
+        """Take back a launch approval that nothing has used yet.
+
+        SASE launches approved beads by itself, also while a cancel is waiting. A
+        launch that is on its way cannot be taken back; the cancel stops it.
+        """
+        if (
+            self.admission is None
+            or request.grant_state in (None, "revoked", "retired")
+            or request.state is S.LAUNCHED
+            or request.acknowledged
+        ):
+            return request
+        grants, _reservations, issue = journal_rows(
+            read_admission_status(self.admission)
+        )
+        grant = None if issue else lookup_owned_grant(request, grants).row
+        if grant is None or grant.get("state") not in ("granted", "admitted"):
+            return request
+        try:
+            revoked = self.admission.revoke(request.destination.key, request.request_id)
+        except SaseApiError:
+            return request
+        if revoked.get("state") != "revoked":
+            return request
+        self.counts["revoked"] += 1
+        return self._annotate(request, grant_state="revoked")
+
+    def _annotate(self, request: Request, **values: object) -> Request:
+        return self.ledger.annotate(request.request_id, expect=request.state, **values)
+
+
+def _reason(work: CanceledWork | None, canceled: str) -> str:
+    """What the note says: that it was canceled, or what landed in spite of that."""
+    commits = 0 if work is None else work.commits
+    if not commits:
+        return canceled
+    return f"{commits} commit{'' if commits == 1 else 's'} landed"
+
+
+__all__ = [
+    "BEAD_CANCELED",
+    "BEAD_REASON",
+    "CANCELING",
+    "CANCEL_COUNT_KEYS",
+    "FINISHED",
+    "SETTLE",
+    "STAGE_SECONDS",
+    "STOP_SECONDS",
+    "TASK_CANCELED",
+    "CancelBob",
+    "CancelDesk",
+]

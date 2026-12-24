@@ -242,8 +242,9 @@ class _Pass:
     def _due(self) -> list[tuple[Request, AgentNote]]:
         """Each claimed bead this pass has not read yet, with its agent note.
 
-        Dropped requests are left out, and so are runs that ended long ago. A run ends
-        before its note says so, so the note alone settles most of those.
+        Dropped requests are left out, and so are canceled tasks and runs that ended
+        long ago. A run ends before its note says so, so the note alone settles most of
+        those.
         """
         due = []
         for request in self.ledger.requests():
@@ -253,6 +254,7 @@ class _Pass:
                 or note.bead != request.bead_id
                 or note.state == "dropped"
                 or request.state is S.DROPPED
+                or request.cancel_seen_at is not None
                 or (request.is_terminal and self._too_old(_settled_at(request, note)))
                 or (
                     request.links_checked_at is not None

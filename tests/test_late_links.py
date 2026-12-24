@@ -385,6 +385,16 @@ def test_a_dropped_request_is_left_alone(world: LateWorld, where: str) -> None:
     assert world.check() == {} and world.writes == 0
 
 
+def test_a_task_that_may_be_canceled_waits_until_it_reopens(world: LateWorld) -> None:
+    world.dispatch("running")
+    _links(world, world.peer(bead="sase-9"))
+    row = world.request_row
+    world.ledger.annotate(row.request_id, expect=row.state, cancel_seen_at=world.now)
+    assert world.check() == {} and world.writes == 0
+    world.ledger.annotate(row.request_id, expect=row.state, cancel_seen_at=None)
+    assert world.check() == LINK
+
+
 def test_a_card_of_another_bead_is_not_followed(world: LateWorld) -> None:
     world.dispatch()
     world.vault.claims[world.bead.id]["bead"] = "sase-77"

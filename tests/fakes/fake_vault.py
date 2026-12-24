@@ -34,6 +34,7 @@ import hashlib
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any
 
 from bob_sase.errors import BobCommandError
@@ -238,6 +239,8 @@ class FakeVault:
         self.agent_notes: dict[str, dict[str, Any]] = {}
         #: When True, a dispatch update reports a closed task lane (trip).
         self.closed_lane = False
+        #: When the last successful vault sync began; None: bob cannot say.
+        self.synced_at: datetime | None = None
         #: Extra ``bob agents list`` rows (bind-refresh tests set origin).
         self.listed: list[dict[str, Any]] = []
 
@@ -429,12 +432,15 @@ class FakeVault:
     # ------------------------------------------------------------------ #
 
     def requests(self) -> RequestsReport:
+        """The open tagged tasks, as bob lists them: no done or canceled ones."""
         self.calls.append(("requests",))
         records = [
             self.record(path, task)
             for path, tasks in self.notes.items()
             for task in tasks
-            if task.mode is not None and not task.closed
+            if task.mode is not None
+            and not task.closed
+            and task.lane not in ("done", "cancelled")
         ]
         machines = self.machines_record()
         report = RequestsReport.from_json(
@@ -636,6 +642,10 @@ class FakeVault:
             },
             1,
         )
+
+    def vault_synced_at(self) -> datetime | None:
+        self.calls.append(("vault-sync", "status"))
+        return self.synced_at
 
     def list_agents(self) -> AgentList:
         self.calls.append(("list",))

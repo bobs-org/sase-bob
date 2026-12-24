@@ -190,7 +190,9 @@ Attach an already-running root SASE worker to a Bob task through the same guarde
 dispatch engine used by `#bob(<locator>)` on a dispatch machine — drafting one `bob` bead
 assigned `in_progress` to the live worker, binding an `origin: dispatch` Agent Note,
 stamping `agent_meta.json["bead_id"]`, and flipping the note to `running` without
-scheduling a second worker or adding to the day's request count.
+scheduling a second worker or adding to the day's request count. The bead also becomes the
+one the agent counts as launched for, so [canceling the task](dispatch.md#canceled-tasks)
+stops the agent.
 
 ```bash
 sase bob claim bob:gkeep-images --mode auto --if-writer -f json

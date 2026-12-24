@@ -150,7 +150,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 13
+    assert ledger.schema_version == SCHEMA_VERSION == 14
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -265,7 +265,7 @@ def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> Non
     assert "grant_state" not in names and "granted_at" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 13
+    assert ledger.schema_version == SCHEMA_VERSION == 14
     assert ledger.launch_authority() == "gate"
     assert ledger.launch_decisions_enabled()
     conn = _raw(ledger)
@@ -285,7 +285,7 @@ def test_v5_adds_redo_change_id_defaulting_to_null(tmp_path: Path) -> None:
     assert "redo_change_id" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 13
+    assert ledger.schema_version == SCHEMA_VERSION == 14
     conn = _raw(ledger)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
     assert "redo_change_id" in columns
@@ -332,7 +332,7 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 13
+    assert ledger.schema_version == SCHEMA_VERSION == 14
     migrated = ledger.request("req-v5")
     assert migrated is not None
     assert migrated.mode == "direct"
@@ -437,7 +437,7 @@ def test_migrates_intake_rows_preserving_gateway_ids(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 13
+    assert ledger.schema_version == SCHEMA_VERSION == 14
     migrated = ledger.request("req-v6")
     assert migrated is not None
     assert migrated.gate_notification_id == ("pending" if version == 7 else None)
@@ -467,7 +467,7 @@ def test_v9_adds_nullable_plan_question_defaulting_to_null(tmp_path: Path) -> No
     assert "plan_question" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 13
+    assert ledger.schema_version == SCHEMA_VERSION == 14
     names = {row[1] for row in ledger._conn.execute("PRAGMA table_info(requests)")}
     assert "plan_question" in names
     req = _reserved(ledger)
@@ -501,7 +501,7 @@ def test_v10_adds_sase_block_dispatch_facts(tmp_path: Path) -> None:
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 13
+    assert ledger.schema_version == SCHEMA_VERSION == 14
     legacy = _reserved(ledger)
     assert legacy.sase_block_digest is None
     assert legacy.requires_cmdsub_gate is False
@@ -558,6 +558,25 @@ def test_v13_leaves_older_beads_without_a_record_of_their_links(
     old = _reserved(ledger)
     assert (old.links_recorded, old.links_checked_at) == (False, None)
     assert ledger.linked_targets(old.request_id) == ()
+    ledger.close()
+
+
+def test_v14_starts_with_no_task_seen_canceled(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:13])
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+    assert "cancel_seen_at" not in columns
+    conn.close()
+
+    ledger = Ledger.connect(path)
+    old = _reserved(ledger)
+    assert old.cancel_seen_at is None
+    seen = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    kept = ledger.annotate(old.request_id, expect=old.state, cancel_seen_at=seen)
+    assert kept.cancel_seen_at == seen
+    again = ledger.annotate(old.request_id, expect=old.state, cancel_seen_at=None)
+    assert again.cancel_seen_at is None
     ledger.close()
 
 

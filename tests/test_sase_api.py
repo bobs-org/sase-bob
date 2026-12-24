@@ -1744,7 +1744,11 @@ def test_bind_turn_bead_uses_sase_and_redacts_conflicts(tmp_path: Path) -> None:
 
     meta.write_text('{"name": "worker"}')
     assert sase_api.bind_turn_bead(tmp_path, "bob-1", env={})
-    assert json.loads(meta.read_text()) == {"name": "worker", "bead_id": "bob-1"}
+    bound = json.loads(meta.read_text())
+    assert (bound["name"], bound["bead_id"]) == ("worker", "bob-1")
+    if sase_api.bead_cancel_available():
+        # What a cancel of the bead goes by to find this agent.
+        assert bound["launch_bead_id"] == "bob-1"
     assert not sase_api.bind_turn_bead(tmp_path, "bob-1", env={})
     with pytest.raises(sase_api.TurnBeadConflictError) as conflict:
         sase_api.bind_turn_bead(tmp_path, "bob-2", env={})
@@ -2642,3 +2646,222 @@ def test_a_refused_file_is_reported_on_the_bead_and_never_fails_it(
     )
     (found,) = draft_in_store(store, REF, draft).matches
     assert sase_api.draft_manifest_matches(draft, found)
+
+
+# --------------------------------------------------------------------------- #
+# Canceling a bead along with its agents
+# --------------------------------------------------------------------------- #
+
+PROJECT = "gh_o__p"
+
+
+@pytest.fixture
+def cancels(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[sase_api.SaseBeadCancels]:
+    """The real adapter on a throwaway store, in the environment of a sase job."""
+    from sase.bead import store_locator
+    from sase.bead.changes.origin import bead_event_origin_env
+
+    for name, value in bead_event_origin_env("host").items():
+        monkeypatch.setenv(name, value)
+    for name in [name for name in os.environ if name.startswith("SASE_AGENT")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(sase_api, "_schedule_convergence", lambda _project: None)
+    monkeypatch.setattr("sase.agent.bead_cancel.cancel_stops_agents", lambda: True)
+    monkeypatch.setattr(
+        store_locator, "canonical_beads_dir_for_project", lambda _name: None
+    )
+    with _opener_for(store) as (opener, _calls):
+        yield sase_api.SaseBeadCancels(open_store=opener)
+
+
+def _agent_at_work(bead_id: str) -> tuple[Path, subprocess.Popen[bytes]]:
+    """A running turn of ``bead_id``, as ``sase bob claim`` leaves its metadata."""
+    from sase.core.paths import sase_projects_dir
+    from sase.core.process_identity import process_identity_token
+
+    child = subprocess.Popen(["sleep", "300"])
+    turn = sase_projects_dir() / PROJECT / "artifacts/ace-run/202612/24/20261224120000"
+    turn.mkdir(parents=True)
+    meta = {
+        "name": bead_id,
+        "pid": child.pid,
+        "process_identity": process_identity_token(child.pid),
+        "run_started_at": "2026-12-24T12:00:00Z",
+        "lifecycle_phase": "provider_running",
+    }
+    (turn / "agent_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    assert sase_api.bind_turn_bead(turn, bead_id, env={})
+    return turn, child
+
+
+@pytest.mark.contract
+def test_canceling_a_bead_stops_the_agent_that_claimed_it(
+    store: Path, cancels: sase_api.SaseBeadCancels
+) -> None:
+    bead = _drafted(store, 2)
+    assert cancels.ready()
+    assert cancels.inspect(PROJECT, bead) is None  # Open: nobody canceled it.
+    _turn, child = _agent_at_work(bead)
+    try:
+        work = cancels.cancel(
+            PROJECT, bead, reason="task canceled in Bob", seconds=60.0
+        )
+        assert work == sase_api.CanceledWork(remaining=False, commits=0)
+        assert child.wait(timeout=10) != 0
+    finally:
+        child.kill()
+        child.wait()
+    found = bead_in_store(store, bead)
+    assert found is not None and found.is_closed and found.resolution == "canceled"
+    assert cancels.inspect(PROJECT, bead) == work
+
+
+@pytest.mark.contract
+def test_a_repeated_cancel_adds_nothing_to_the_bead(
+    store: Path, cancels: sase_api.SaseBeadCancels
+) -> None:
+    from sase.bead.store_locator import open_bead_project_for_beads_dir
+
+    bead = _drafted(store, 2)
+
+    def close_event() -> str:
+        with open_bead_project_for_beads_dir(_beads_dir(store)) as project:
+            issue = project.show(bead)
+        assert issue.close_reason == "task canceled in Bob"
+        return str(issue.close_event_id)
+
+    events = []
+    for _ in range(2):
+        work = cancels.cancel(
+            PROJECT, bead, reason="task canceled in Bob", seconds=30.0
+        )
+        assert work == sase_api.CanceledWork(remaining=False)
+        events.append(close_event())
+    assert events[0] == events[1]
+
+
+@pytest.mark.contract
+def test_a_cancel_closes_everything_open_below_the_bead(
+    store: Path, cancels: sase_api.SaseBeadCancels
+) -> None:
+    from sase.bead.cli_common import bead_store_mutation
+    from sase.bead.model import BeadTier, IssueType
+
+    bead = _drafted(store, 2)
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        epic = mutation.project.create(
+            title="Child epic",
+            issue_type=IssueType.PLAN,
+            tier=BeadTier.EPIC,
+            parent_id=bead,
+            creation_reason="Contract test",
+        ).id
+        mutation.commit("chore(beads): add a child epic")
+    assert cancels.cancel(PROJECT, bead, reason="x", seconds=30.0) is not None
+    below = {row["id"]: row for row in issue_tree_in_store(store)}[epic]
+    assert (below["status"], below["resolution"]) == ("closed", "canceled")
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("resolution", ["done", "canceled"])
+def test_a_bead_its_agent_closed_was_not_canceled_by_a_person(
+    store: Path, cancels: sase_api.SaseBeadCancels, resolution: str
+) -> None:
+    from sase.bead.changes.origin import bead_event_origin
+    from sase.bead.cli_common import bead_store_mutation
+
+    bead = _drafted(store, 2)
+    with (
+        bead_event_origin("agent"),
+        bead_store_mutation(cwd=store, no_push=True) as mutation,
+    ):
+        if resolution == "done":
+            mutation.project.record_return(
+                bead, outcome="done", summary="x", verify="x", no_evidence="x"
+            )
+        mutation.project.close(
+            [bead],
+            reason="mine",
+            resolution=resolution,
+            force=resolution == "canceled",
+        )
+        mutation.commit("chore(beads): close")
+    before = bead_in_store(store, bead)
+    assert cancels.cancel(PROJECT, bead, reason="x", seconds=30.0) is None
+    assert cancels.inspect(PROJECT, bead) is None
+    assert bead_in_store(store, bead) == before
+
+
+@pytest.mark.contract
+def test_a_cancel_that_did_not_reach_the_remote_is_not_over(
+    store: Path, cancels: sase_api.SaseBeadCancels, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bead = _drafted(store, 2)
+    with monkeypatch.context() as offline:
+        offline.setattr(sase_api, "_publish", lambda _dir, bead_id: (False, bead_id))
+        work = cancels.cancel(PROJECT, bead, reason="x", seconds=30.0)
+        assert work == sase_api.CanceledWork(remaining=True)
+    work = cancels.cancel(PROJECT, bead, reason="x", seconds=30.0)
+    assert work == sase_api.CanceledWork(remaining=False)
+
+
+@pytest.mark.contract
+def test_a_look_prefers_the_store_that_people_write_to(
+    store: Path, cancels: sase_api.SaseBeadCancels, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sase.bead import store_locator
+
+    bead = _drafted(store, 2)
+    assert cancels.cancel(PROJECT, bead, reason="x", seconds=30.0) is not None
+
+    def closed(_project: str) -> Any:
+        raise AssertionError("no lease is needed")
+
+    monkeypatch.setattr(
+        store_locator,
+        "canonical_beads_dir_for_project",
+        lambda _name: _beads_dir(store),
+    )
+    cancels._open_store = closed
+    assert cancels.inspect(PROJECT, bead) == sase_api.CanceledWork(remaining=False)
+
+
+def test_a_store_that_cannot_be_opened_is_a_sase_error() -> None:
+    def closed(_project: str) -> Any:
+        raise RuntimeError("busy")
+
+    broken = sase_api.SaseBeadCancels(open_store=closed)
+    with pytest.raises(SaseApiError, match="bead_cancel"):
+        broken.cancel("p", "p-1", reason="x", seconds=1.0)
+    with pytest.raises(SaseApiError, match="bead_inspect_agents"):
+        broken.inspect("p", "p-1")
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("missing", ["module", "function", "core rule", "setting"])
+def test_an_older_sase_cannot_stop_anyone(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    from sase.agent import bead_cancel, bead_stop
+
+    monkeypatch.setattr(bead_cancel, "cancel_stops_agents", lambda: True)
+    assert sase_api.bead_cancel_available()
+    if missing == "module":
+        monkeypatch.setitem(sys.modules, "sase.agent.bead_stop", None)
+    elif missing == "function":
+        monkeypatch.setattr(bead_stop, "stop_bead_agents", None)
+    elif missing == "core rule":
+
+        def refuse(*_args: Any) -> Any:
+            raise AttributeError("sase_core_rs has no bead_cancel_verdicts")
+
+        monkeypatch.setattr(bead_cancel, "bead_cancel_verdicts", refuse)
+    else:
+        monkeypatch.setattr(bead_cancel, "cancel_stops_agents", lambda: False)
+    assert not sase_api.bead_cancel_available()
+    cancels = sase_api.SaseBeadCancels()
+    assert not cancels.ready()
+    monkeypatch.undo()
+    assert not cancels.ready()  # One tick asks once.

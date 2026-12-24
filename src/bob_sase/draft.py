@@ -62,7 +62,11 @@ from bob_sase.block_reservation import (
     reservation_drift,
 )
 from bob_sase.config import BobSaseConfig
-from bob_sase.errors import BobCommandError, BobImageUnavailableError
+from bob_sase.errors import (
+    BobCommandError,
+    BobImageUnavailableError,
+    TaskCancelPendingError,
+)
 from bob_sase.intake import (
     CHANGED,
     DIRECT_MODE,
@@ -118,6 +122,7 @@ from bob_sase.task_types import (
 )
 
 if TYPE_CHECKING:
+    from bob_sase.cancel import CancelDesk
     from bob_sase.store import PreparedMirror, Uploader
 
 S = LedgerState
@@ -1200,6 +1205,7 @@ class Drafter:
         beads: Beads,
         image_uploader: object | None = None,
         analyzer: Any | None = None,
+        cancels: CancelDesk | None = None,
     ) -> None:
         self.ledger = ledger
         self.bob = bob
@@ -1208,6 +1214,7 @@ class Drafter:
         self.beads = beads
         self.image_uploader = image_uploader
         self.analyzer = analyzer
+        self.cancels = cancels
         self.finder = LinkedTaskFinder(
             bob=bob,
             directory=directory,
@@ -1499,6 +1506,8 @@ class Drafter:
             if code == "request_conflict":
                 return self._hold(request, REQUEST_CONFLICT)
             if code in GONE_CODES:
+                if self.cancels is not None and code == "task_closed":
+                    self.cancels.check(request, self.bob.request_for_task(line.locator))
                 return self._hold(request, CHANGED)
             raise
         self.ledger.transition(request.request_id, expect=S.DRAFTED, to=S.CLAIMED)
@@ -1587,6 +1596,8 @@ class Drafter:
             if exc.error_code in GONE_CODES:
                 return None, True
             raise
+        if self.cancels is not None:
+            self.cancels.check(request, line)
         return line, self._drifted(request, line)
 
     def _drifted(self, request: Request, line: AgentRequest) -> bool:
@@ -1665,7 +1676,12 @@ class Drafter:
                 )
 
     def _guarded(self, step: Callable[[Request], bool], request: Request) -> bool:
-        """Run one request's step; a bob or sase refusal defers it."""
+        """Run one request's step; a bob or sase refusal defers it.
+
+        So does a task that may be canceled, until that is settled.
+        """
+        if self.cancels is not None and self.cancels.waits(request):
+            return False
         try:
             return step(request)
         except BobCommandError as exc:
@@ -1683,7 +1699,7 @@ class Drafter:
                 return False
             # stale_note, lock_busy, a timeout: try again next tick.
             self.counts["deferred"] += 1
-        except SaseApiError:
+        except (SaseApiError, TaskCancelPendingError):
             self.counts["deferred"] += 1
         return False
 
@@ -1737,6 +1753,7 @@ def run_draft(
     beads: Beads,
     image_uploader: object | None = None,
     analyzer: Any | None = None,
+    cancels: CancelDesk | None = None,
 ) -> dict[str, int]:
     """One draft pass; counts only."""
     drafter = Drafter(
@@ -1747,6 +1764,7 @@ def run_draft(
         beads=beads,
         image_uploader=image_uploader,
         analyzer=analyzer,
+        cancels=cancels,
     )
     return dict(drafter.draft_all())
 
@@ -1760,6 +1778,7 @@ def run_claim(
     beads: Beads,
     image_uploader: object | None = None,
     analyzer: Any | None = None,
+    cancels: CancelDesk | None = None,
 ) -> dict[str, int]:
     """One claim pass; raises :class:`NotWriterError` on bob's writer pin."""
     drafter = Drafter(
@@ -1770,6 +1789,7 @@ def run_claim(
         beads=beads,
         image_uploader=image_uploader,
         analyzer=analyzer,
+        cancels=cancels,
     )
     return dict(drafter.claim_all())
 

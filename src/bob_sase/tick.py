@@ -6,10 +6,12 @@ every machine bob's ``agents.machines`` lists, each for the tasks it owns
 
 1. takes the dispatch ledger's writer lock; a tick that finds it held exits
    at once with outcome ``busy``, so two ticks never overlap;
-2. runs the **intake** stages only while ``bob_sase.dispatch.enabled`` is true
+2. sees to **canceled tasks** (:mod:`bob_sase.cancel`), whatever the intake switch
+   says and before anything else can launch;
+3. runs the **intake** stages only while ``bob_sase.dispatch.enabled`` is true
    and no trip is set (the kill switch): intake, then draft, then claim
    (:mod:`bob_sase.draft`);
-3. then runs the stages that do not depend on intake, whatever the switch
+4. then runs the stages that do not depend on intake, whatever the switch
    says: the launch gates (:mod:`bob_sase.launch_gate`), the card reactions
    (:mod:`bob_sase.reactions`), then harvest (:mod:`bob_sase.harvest`).
 
@@ -29,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import Final, Literal, cast
 
 from bob_sase.bob_client import BobClient
+from bob_sase.cancel import CANCEL_COUNT_KEYS, CancelBob, CancelDesk
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import DRAFT_COUNT_KEYS, run_claim, run_draft
 from bob_sase.enforcement import PlanSupport, ResearchSupport
@@ -53,6 +56,7 @@ from bob_sase.reactions import REACTION_COUNT_KEYS, run_reactions
 from bob_sase.sase_api import (
     Admission,
     Agents,
+    BeadCancels,
     Beads,
     Gates,
     HostCompletionLookup,
@@ -61,6 +65,7 @@ from bob_sase.sase_api import (
     ResearchClanLookup,
     SaseAdmission,
     SaseAgents,
+    SaseBeadCancels,
     SaseBeads,
     SaseGates,
     SaseLauncher,
@@ -117,6 +122,7 @@ ACTION_KEYS: Final = frozenset(
         "granted",
         "late_links",
         "late_notes",
+        *CANCEL_COUNT_KEYS,
     }
 )
 #: Every count the admission report adds to the tick's.
@@ -128,6 +134,7 @@ TICK_COUNT_KEYS: Final = (
     *(key for key in GATE_COUNT_KEYS if key not in COUNT_KEYS),
     *(key for key in REACTION_COUNT_KEYS if key not in COUNT_KEYS),
     *(key for key in HARVEST_COUNT_KEYS if key not in COUNT_KEYS),
+    *CANCEL_COUNT_KEYS,
     *REPORT_COUNT_KEYS,
 )
 
@@ -151,6 +158,7 @@ class TickContext:
     plan_support: PlanSupport | None = None
     admission: Admission | None = None
     image_uploader: object | None = None
+    cancels: CancelDesk | None = None
     report_failed: bool = False
 
 
@@ -170,6 +178,10 @@ class Stage:
     intake: bool
 
 
+def _cancels_stage(ctx: TickContext) -> Mapping[str, int]:
+    return {} if ctx.cancels is None else ctx.cancels.run()
+
+
 def _intake_stage(ctx: TickContext) -> Mapping[str, int]:
     report = run_intake(
         ledger=ctx.ledger, bob=ctx.bob, directory=ctx.directory, config=ctx.config
@@ -185,6 +197,7 @@ def _draft_stage(ctx: TickContext) -> Mapping[str, int]:
         config=ctx.config,
         beads=ctx.beads,
         image_uploader=ctx.image_uploader,
+        cancels=ctx.cancels,
     )
 
 
@@ -195,6 +208,7 @@ def _claim_stage(ctx: TickContext) -> Mapping[str, int]:
         directory=ctx.directory,
         config=ctx.config,
         beads=ctx.beads,
+        cancels=ctx.cancels,
     )
 
 
@@ -209,6 +223,7 @@ def _gates_stage(ctx: TickContext) -> Mapping[str, int]:
         launcher=ctx.launcher,
         admission=ctx.admission,
         skip_grants=ctx.report_failed,
+        cancels=ctx.cancels,
     )
 
 
@@ -223,6 +238,7 @@ def _reactions_stage(ctx: TickContext) -> Mapping[str, int]:
         agents=ctx.agents,
         admission=ctx.admission,
         image_uploader=ctx.image_uploader,
+        cancels=ctx.cancels,
     )
 
 
@@ -244,11 +260,14 @@ def _harvest_stage(ctx: TickContext) -> Mapping[str, int]:
         launcher=ctx.launcher,
         sase=SaseClient(),
         image_uploader=ctx.image_uploader,
+        cancels=ctx.cancels,
     )
 
 
-#: The tick's stages, in order: intake, draft, and claim (intake-gated), then
-#: the launch gates, reactions, and harvest (every tick).
+#: The tick's stages, in order: canceled tasks (every tick), then intake, draft,
+#: and claim (intake-gated), then the launch gates, reactions, and harvest (every
+#: tick).
+CANCELS: Final = Stage("cancels", _cancels_stage, intake=False)
 INTAKE: Final = Stage("intake", _intake_stage, intake=True)
 DRAFT: Final = Stage("draft", _draft_stage, intake=True)
 CLAIM: Final = Stage("claim", _claim_stage, intake=True)
@@ -258,7 +277,7 @@ HARVEST: Final = Stage("harvest", _harvest_stage, intake=False)
 
 
 def default_stages() -> tuple[Stage, ...]:
-    return (INTAKE, DRAFT, CLAIM, GATES, REACTIONS, HARVEST)
+    return (CANCELS, INTAKE, DRAFT, CLAIM, GATES, REACTIONS, HARVEST)
 
 
 @dataclass(frozen=True)
@@ -319,14 +338,17 @@ def run_tick(
     plan_support: PlanSupport | None = None,
     admission: Admission | None = None,
     image_uploader: object | None = None,
+    cancels: BeadCancels | None = None,
     stages: Sequence[Stage] | None = None,
 ) -> TickResult:
     """Run one tick under the ledger's writer lock (or report ``busy``)."""
+    bob = bob or BobClient(config.bob_bin, env=env)
+    admission = admission or SaseAdmission()
     try:
         with open_ledger(env, clock=clock) as ledger:
             ctx = TickContext(
                 ledger=ledger,
-                bob=bob or BobClient(config.bob_bin, env=env),
+                bob=bob,
                 directory=directory or default_directory(env),
                 config=config,
                 beads=beads or SaseBeads(),
@@ -338,8 +360,14 @@ def run_tick(
                 research_clan=research_clan,
                 research_support=research_support,
                 plan_support=plan_support,
-                admission=admission or SaseAdmission(),
+                admission=admission,
                 image_uploader=image_uploader,
+                cancels=CancelDesk(
+                    ledger=ledger,
+                    bob=cast(CancelBob, bob),
+                    sase=cancels or SaseBeadCancels(),
+                    admission=admission,
+                ),
             )
             return _run_stages(ctx, default_stages() if stages is None else stages)
     except LedgerBusyError:
@@ -494,6 +522,7 @@ def _kind(exc: BaseException) -> str:
 
 __all__ = [
     "ACTION_KEYS",
+    "CANCELS",
     "CLAIM",
     "DRAFT",
     "GATES",
