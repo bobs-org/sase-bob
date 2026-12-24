@@ -28,6 +28,8 @@ sase-bob's client path reads schema 3. The ``question_*`` files come from a thir
 vault that has question tasks switched on, and need a bob with ``bob questions``.
 The ``mail_*`` files come from a fourth, whose tasks link made-up saved emails, and
 need a bob whose ``agents requests`` has ``--mail``.
+The ``instructions_*`` files come from a fifth, whose area and project notes set
+``agent_instructions``, and need a bob that reports it.
 The v1 request files pin the pre-v2
 wire and stay byte-identical as explicit rejection coverage; this sase-bob
 reads only schema 3 for successes.
@@ -236,6 +238,32 @@ MAIL_FIXTURES = frozenset(
     }
 )
 
+#: The instructions vault: a project under an area, each telling agents something.
+#: The project's items hold a link, a URL, and macro-like text.
+INSTRUCTIONS_NOTE = """---
+type: "[[project]]"
+parent: "[[dev]]"
+project_name_aliases: [bob-cli]
+sase_project: bob-cli
+agent_instructions:
+  - "Read [[release_notes|the notes]] and [the docs](https://example.com/x) first."
+  - "Never run #plan or `$(date)`."
+---
+
+## Tasks
+
+- [ ] #task Water the plants #agent ^water
+"""
+
+
+def _area(item: str) -> str:
+    return f'---\ntype: "[[area]]"\nagent_instructions:\n  - {item}\n---\n# dev\n'
+
+
+INSTRUCTIONS_FIXTURES = frozenset(
+    {"instructions_request", "instructions_request_unreadable"}
+)
+
 #: Fixtures recorded from the ``schema_version: 2`` vault (see ``record_v2``).
 V2_FIXTURES = frozenset({"agents_requests_v2"})
 
@@ -396,6 +424,21 @@ class Recorder:
         claim += ["-e", str(before["request"]["digest"])]  # type: ignore[index]
         self.run(None, t0, claim)
         self.run("mail_agents_show", t0, ["show", "-a", CLAIM_BEAD])
+
+    def record_instructions(self) -> None:
+        """One task's inherited instructions, then the same with a cut-short item."""
+        t0 = "2026-12-24 09:00"
+        read = ["requests", "-t", "bob:water"]
+        (self.vault / "release_notes.md").write_text("# Release notes\n")
+        for name, item, state in (
+            ("instructions_request", '"Check the relevant tests first."', "present"),
+            ("instructions_request_unreadable", "Run #plan first", "invalid"),
+        ):
+            (self.vault / "dev.md").write_text(_area(item))
+            answer = self.run(name, t0, read)
+            dev = answer["request"]["parent_chain"][1]  # type: ignore[index]
+            if dev.get("agent_instructions", {}).get("state") != state:
+                sys.exit(f"{name}: bob did not report {state} agent_instructions")
 
     def record(self) -> None:
         t0 = "2026-12-14 18:33"
@@ -579,7 +622,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     only = frozenset(args.only) if args.only else None
     args.out.mkdir(parents=True, exist_ok=True)
     exits: dict[str, int] = {}
-    if only is None or only - V2_FIXTURES - QUESTION_FIXTURES - MAIL_FIXTURES:
+    apart = V2_FIXTURES | QUESTION_FIXTURES | MAIL_FIXTURES | INSTRUCTIONS_FIXTURES
+    if only is None or only - apart:
         with tempfile.TemporaryDirectory(prefix="sase-bob-fixture-vault-") as tmp:
             recorder = Recorder(bob, Path(tmp), args.out, only=only)
             recorder.setup()
@@ -602,6 +646,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             recorder = Recorder(bob, Path(tmp), args.out, only=only)
             recorder.setup(MAIL_NOTE)
             recorder.record_mail()
+            exits.update(recorder.exits)
+    if only is None or only & INSTRUCTIONS_FIXTURES:
+        with tempfile.TemporaryDirectory(prefix="sase-bob-fixture-vault-i-") as tmp:
+            recorder = Recorder(bob, Path(tmp), args.out, only=only)
+            recorder.setup(INSTRUCTIONS_NOTE)
+            recorder.record_instructions()
             exits.update(recorder.exits)
     if only is not None and only - set(exits):
         sys.exit(f"unknown fixture names: {sorted(only - set(exits))}")

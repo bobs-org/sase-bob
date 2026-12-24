@@ -8,10 +8,18 @@ from typing import Any
 import pytest
 
 from bob_sase.draft import bead_description, leaks_links
-from bob_sase.mirror import MirrorPolicy, MirrorRender, render_task_mirror
+from bob_sase.mirror import (
+    MirrorPolicy,
+    MirrorRender,
+    mirror_digest,
+    render_instructions,
+    render_task_mirror,
+)
 from bob_sase.models import AgentRequest
 from bob_sase.prompt import snapshot_text
+from bob_sase.scan import unreadable_instruction_refusals
 from fakes.fake_bob import fixture_json
+from fakes.fake_vault import told, untellable
 
 HEADER = "Task: project.md#^item · in project"
 
@@ -772,3 +780,195 @@ def test_related_keeps_named_notes_and_fragments(
 ) -> None:
     mirror = _related_mirror(_relation("links", (display, fields)))
     assert mirror.text == _related_text("Links:", line)
+
+
+# --------------------------------------------------------------------------- #
+# Inherited instructions
+# --------------------------------------------------------------------------- #
+
+
+def _under(*notes: tuple[str, Any], **snapshot: Any) -> AgentRequest:
+    """A task whose chain is ``notes``, residence first, as bob sends it."""
+    chain = [
+        {"stem": stem, "path": f"areas/{stem}.md", "kind": "area"}
+        | ({} if value is None else {"agent_instructions": value})
+        for stem, value in notes
+    ]
+    return _capable(parent_chain=chain, **snapshot)
+
+
+def _text(text: str) -> dict[str, Any]:
+    return {"t": "text", "text": text}
+
+
+def _to(display: str, **target: Any) -> dict[str, Any]:
+    return {"t": "link", "display": display, "target": _link_target(**target)}
+
+
+@pytest.mark.parametrize("policy", list(MirrorPolicy))
+def test_instructions_name_each_note_broadest_first(policy: MirrorPolicy) -> None:
+    request = _under(
+        ("notebook", None),
+        ("sase_bob", told("Explore the repos first.", "Keep it small.")),
+        ("sase", untellable()),
+        ("dev", told("Check the relevant tests first.")),
+        ("root", None),
+    )
+    assert render_instructions(request, policy) == (
+        "From dev:\n"
+        "- Check the relevant tests first.\n"
+        "\n"
+        "From sase_bob:\n"
+        "- Explore the repos first.\n"
+        "- Keep it small."
+    )
+
+
+@pytest.mark.parametrize("notes", [(), (("dev", None),), (("dev", untellable()),)])
+def test_nothing_to_follow_renders_nothing(notes: Any) -> None:
+    assert render_instructions(_under(*notes), MirrorPolicy.bead) is None
+
+
+@pytest.mark.parametrize("private", ["sase_bob", "DEV", "root"])
+def test_a_private_note_anywhere_in_the_chain_drops_every_heading(
+    private: str,
+) -> None:
+    request = _under(
+        ("sase_bob", told("Nearest.")), ("dev", told("Broadest.")), ("root", None)
+    )
+    text = render_instructions(request, MirrorPolicy.bead, private_sources=[private])
+    assert text == "- Broadest.\n- Nearest."
+
+
+def test_instruction_links_follow_the_rules_of_the_tasks_own_links() -> None:
+    parts = [
+        _text("Read "),
+        _to("notes", path="ref/release_notes.md", stem="release_notes"),
+        _text(", "),
+        _to("the lease", mail=True),
+        _text(", "),
+        _to("diary", chain_stems=["Journal"]),
+        _text(", "),
+        _to("the epic", kind="task", locator="sase.md#^epic"),
+        _text(", "),
+        {"t": "url", "display": "docs", "url": "https://example.com/x"},
+        _text(" and "),
+        {"t": "url", "display": "wiki", "url": "http://box.local/x"},
+    ]
+    request = _under(("dev", told(parts)), title_parts=parts)
+    text = render_instructions(
+        request,
+        MirrorPolicy.bead,
+        private_sources=["journal"],
+        bound_beads={"sase.md#^epic": "sase-1"},
+    )
+    line = (
+        "Read notes, [private link], [private link], the epic (bead:sase-1), "
+        "docs <https://example.com/x> and wiki [link withheld]"
+    )
+    assert text == f"From dev:\n- {line}"
+    assert not leaks_links(text)
+    mirror = render_task_mirror(
+        request,
+        MirrorPolicy.bead,
+        private_sources=["journal"],
+        bound_beads={"sase.md#^epic": "sase-1"},
+    )
+    assert mirror.text.split("\n", 1)[0] == line
+    # The local prompt keeps what the agent needs to open a note, except email.
+    local = render_instructions(request, MirrorPolicy.local_prompt)
+    assert local is not None
+    assert "notes (ref/release_notes.md), [private link], diary" in local
+
+
+def test_instruction_text_withholds_what_task_text_would() -> None:
+    linked = _to("notes", path="ref/release_notes.md", stem="release_notes")
+    request = _under(
+        ("dev", told([linked, _text(" at ref/release_notes.md or `[[a|b]]`")]))
+    )
+    text = render_instructions(request, MirrorPolicy.bead)
+    assert text == "From dev:\n- notes at [path withheld] or `[link withheld]`"
+
+
+@pytest.mark.parametrize(
+    ("item", "shown"),
+    [
+        ("Never add http:// or file:// links", "Never add http or file links"),
+        ("Do not send mailto: links", "Do not send mailto links"),
+        ("Never open with [[ or [[[", "Never open with [ [ or [ [ ["),
+        ("Read http://box.local/x", "Read [link withheld]"),
+        ("Read https://example.com/x", "Read [link withheld]"),
+    ],
+)
+def test_an_instruction_about_links_never_trips_the_leak_check(
+    item: str, shown: str
+) -> None:
+    """A trip stops all intake, and one note's words reach every bead beneath it."""
+    request = _under(("dev", told(item)))
+    text = render_instructions(request, MirrorPolicy.bead)
+    assert text == f"From dev:\n- {shown}"
+    assert not leaks_links(text)
+    local = render_instructions(request, MirrorPolicy.local_prompt)
+    assert local == f"From dev:\n- {item}"
+
+
+def test_macro_like_instruction_text_is_left_alone() -> None:
+    item = "Run #plan, %m:opus, `$(date)`, {{ x }} and ```#bob(a:b)``` #tag [due:: 1]"
+    for policy in MirrorPolicy:
+        assert render_instructions(_under(("dev", told(item))), policy) == (
+            f"From dev:\n- {item}"
+        )
+
+
+def test_instructions_never_change_the_mirror_or_its_digest() -> None:
+    """Even when an instruction links the very path the task spells out."""
+    linked = _to("notes", path="ref/release_notes.md", stem="release_notes")
+    title = [_text("Read ref/release_notes.md")]
+    plain, told_once, unreadable = (
+        render_task_mirror(_under(("dev", value), title_parts=title), MirrorPolicy.bead)
+        for value in (None, told([linked]), untellable())
+    )
+    assert plain.text.startswith("Read ref/release_notes.md\n")
+    assert told_once == plain == unreadable
+    assert mirror_digest(told_once) == mirror_digest(plain)
+
+
+def test_an_instruction_part_from_a_newer_bob_holds_the_mirror() -> None:
+    mirror = render_task_mirror(
+        _under(("dev", told([{"t": "hologram"}]))), MirrorPolicy.bead
+    )
+    assert mirror.holds == ("media_capability",)
+
+
+def test_a_real_bobs_answer_renders_as_the_beads_section() -> None:
+    """Recorded from bob: a project under an area, each with instructions."""
+    data = fixture_json("instructions_request.json")["request"]
+    request = AgentRequest.from_json(data, schema_version=3)
+    assert render_instructions(request, MirrorPolicy.bead) == (
+        "From dev:\n"
+        "- Check the relevant tests first.\n"
+        "\n"
+        "From bob:\n"
+        "- Read the notes and the docs <https://example.com/x> first.\n"
+        "- Never run #plan or `$(date)`."
+    )
+
+
+def test_a_real_bobs_unreadable_value_refuses_the_task() -> None:
+    whole, cut_short = (
+        AgentRequest.from_json(
+            fixture_json(f"{name}.json")["request"], schema_version=3
+        )
+        for name in ("instructions_request", "instructions_request_unreadable")
+    )
+    assert unreadable_instruction_refusals(whole) == ()
+    assert [item.message for item in unreadable_instruction_refusals(cut_short)] == [
+        "agent_instructions on dev cannot be read: item 1 is cut short at an unquoted "
+        "# · put quotes around each item in dev.md"
+    ]
+    # A parent note's edit is not a change to the task.
+    assert cut_short.intent_digest == whole.intent_digest
+    assert cut_short.digest == whole.digest
+    # What an agent that is already running still gets: the notes bob can read.
+    text = render_instructions(cut_short, MirrorPolicy.bead)
+    assert text is not None and text.startswith("From bob:\n")

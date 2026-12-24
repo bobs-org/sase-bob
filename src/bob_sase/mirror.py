@@ -123,9 +123,14 @@ def _chain_stems(request: AgentRequest) -> tuple[str, ...]:
     return (stem,)
 
 
+def _in_private_chain(request: AgentRequest, private: frozenset[str]) -> bool:
+    """True when the task sits in or under a private source: name no note then."""
+    return any(stem.casefold() in private for stem in _chain_stems(request))
+
+
 def _locator_header(request: AgentRequest, private: frozenset[str]) -> str | None:
     stems = _chain_stems(request)
-    if any(stem.casefold() in private for stem in stems):
+    if _in_private_chain(request, private):
         return None
     tail = "".join(f" ‹ {stem}" for stem in stems[1:])  # noqa: RUF001
     return f"Task: {request.locator} · in {stems[0]}{tail}"
@@ -325,6 +330,7 @@ class _Renderer:
         links: LinkRenderer,
         attachment_labels: Mapping[int, str],
         surgical: SurgicalLinks,
+        extra_parts: Iterable[tuple[InlinePart, ...]] = (),
     ):
         self.policy = policy
         self.links = links
@@ -340,7 +346,9 @@ class _Renderer:
         paths.update(item.path for item in snap.attachments or () if item.path)
         paths.update(entry.path for entry in request.parent_chain if entry.path)
         for parts in chain(
-            [snap.title_parts or ()], (row.parts for row in snap.rows or ())
+            [snap.title_parts or ()],
+            (row.parts for row in snap.rows or ()),
+            extra_parts,
         ):
             paths.update(
                 part.target.path for part in parts if part.target and part.target.path
@@ -575,6 +583,51 @@ def render_task_mirror(
     return _Renderer(request, policy, hook, labels or {}, surgical).render(request)
 
 
+def render_instructions(
+    request: AgentRequest,
+    policy: MirrorPolicy,
+    *,
+    private_sources: Iterable[str] = (),
+    bound_beads: Mapping[str, str] | None = None,
+) -> str | None:
+    """The standing instructions a task inherits, or ``None`` without any.
+
+    Broadest note first, so the nearest one comes last and wins a conflict. Links
+    and text get the same protection as the task's own lines. This stays out of
+    :class:`MirrorRender`, because editing a parent note must not change the mirror
+    digest of every task beneath it. A note bob cannot read adds nothing here:
+    dispatch has already refused it (:func:`bob_sase.scan.task_refusals`).
+    """
+    notes = [
+        (entry.stem, entry.instructions.items)
+        for entry in reversed(request.parent_chain)
+        if entry.instructions is not None and entry.instructions.items
+    ]
+    if not notes:
+        return None
+    private = frozenset(stem.casefold() for stem in private_sources)
+    surgical = SurgicalLinks(private, dict(bound_beads or {}))
+    renderer = _Renderer(
+        request,
+        policy,
+        surgical,
+        {},
+        surgical,
+        extra_parts=[item for _, items in notes for item in items],
+    )
+
+    def line(item: tuple[InlinePart, ...]) -> str:
+        text = renderer.inline(item)[0]
+        return _unlinked(text) if policy == MirrorPolicy.bead else text
+
+    blocks = [
+        (stem, "\n".join(f"- {line(item)}" for item in items)) for stem, items in notes
+    ]
+    if _in_private_chain(request, private):
+        return "\n".join(body for _, body in blocks)
+    return "\n\n".join(f"From {stem}:\n{body}" for stem, body in blocks)
+
+
 #: Link and image syntax, stripped whole (target, alias, label, and URL), so
 #: no note name, image path, or mail link crosses into the bead.
 _STRIPPED: Final = tuple(
@@ -644,6 +697,17 @@ def mirror_digest(
 
 _MARKDOWN_LINK: Final = re.compile(r"!?\[[^\]]*\]\(([^)]*)\)")
 _FORBIDDEN_SCHEME: Final = re.compile(r"(?i)\b(?:mailto:|(?:file|obsidian|http)://)")
+
+
+def _unlinked(text: str) -> str:
+    """Reword link syntax that links nothing, as in "never use http:// or [[".
+
+    Real links are withheld before this. :func:`leaks_links` cannot tell the two
+    apart, and one trip stops all intake, so a sentence about links on a broad note
+    must not reach every bead beneath it as written.
+    """
+    text = _FORBIDDEN_SCHEME.sub(lambda match: match[0].rstrip(":/"), text)
+    return re.sub(r"\[(?=\[)", "[ ", text)
 
 
 def leaks_links(text: str) -> bool:

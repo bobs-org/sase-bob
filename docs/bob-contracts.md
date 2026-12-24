@@ -129,7 +129,7 @@ dispatch mode.
   - `eligible` (defaults to "no `blocked_reason`");
   - `mode` (`agent | agent_plan | agent_research | null`);
   - `parent_chain[]`: `stem`, `path`, `kind`, `project_name_aliases[]`,
-    `sase_project`;
+    `sase_project`, and [`agent_instructions`](#inherited-instructions);
   - `snapshot.reqs[]`: `{n, path, depth, state, text}` (bare strings also accepted);
   - `snapshot.notes[]`: `{stamp, signer, depth, text}` (bare strings also accepted);
   - `snapshot.images[]` (legacy vault-relative paths). These paths never cross into a
@@ -233,6 +233,45 @@ held. A hold stops the entire draft before export or upload.
 | `attachment_not_found` | A target is missing or ambiguous. |
 | `attachment_too_large` | A target exceeds Bob's export limit. |
 | `attachment_unsupported` | A file, transclusion, remote target, or unsupported attachment kind cannot be imported. |
+
+### Inherited instructions
+
+An area or project note can set
+[`agent_instructions`](https://github.com/bobs-org/bob-cli/blob/main/docs/agents.md#agent-instructions)
+to tell every agent what to do on a task in that note or beneath it. bob reports it on
+that note's `parent_chain[]` entry:
+
+| Key | What sase-bob reads |
+| --- | --- |
+| `state` | `present` (then `items[]` is not empty) or `invalid` (then `diagnostics[]` is not empty). Any other mix is refused. |
+| `items[].parts[]` | One line of text, in the same part shapes as `title_parts[]`. An embed or an unknown part holds the mirror as `media_capability`. |
+| `diagnostics[]` | `{code, line, message}`: why bob cannot read the value. A message never quotes the note. |
+
+A missing or null key means the note says nothing. An older bob never sends it, so every
+bead is then exactly what it was before the property existed.
+
+`mirror.render_instructions` turns the chain into one text for the bead:
+
+```text
+From dev:
+- Check the relevant tests first.
+
+From sase_bob:
+- Explore the sase, bob-cli, and sase-bob repos before deciding on your plan.
+```
+
+- **Order.** The broadest note comes first. The nearest comes last and wins a conflict.
+- **Links and text** get the same protection as the task's own lines, described above.
+- **Words about links.** Harvest trips on `http://`, `file://`, `obsidian://`, `mailto:`,
+  and `[[`, even in a sentence that links nothing. In an instruction they become `http`,
+  `file`, `obsidian`, `mailto`, and `[ [`, so one note cannot stop all intake.
+- **Private notes.** When any note in the chain is in `private_sources`, the `From …:`
+  headings are left out, as the mirror's `Task:` line is.
+- **Digests.** The text is not part of the mirror, its digest, or `intent_digest`, so
+  editing a parent note never holds or flags the tasks beneath it.
+
+[Dispatch](dispatch.md#inherited-instructions) says how a worker sees it, and what happens
+when bob cannot read a value.
 
 ### Guarded attachment reads
 

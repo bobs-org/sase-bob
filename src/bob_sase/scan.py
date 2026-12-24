@@ -28,8 +28,9 @@ name). The dispatch loop persists it, then re-checks it with
 :func:`recheck_destination` before every write and launch.
 
 **Refusals**, in the order they are reported: retired tag, derived Blocked, a
-Gmail Task on a bob that cannot read its email, recurring, a ``^prj`` line, the
-route's own refusals, then the exposure checks of :func:`qualify_exposure`.
+Gmail Task on a bob that cannot read its email, recurring, a ``^prj`` line, parent
+notes whose ``agent_instructions`` bob cannot read, the route's own refusals, then
+the exposure checks of :func:`qualify_exposure`.
 """
 
 from __future__ import annotations
@@ -60,6 +61,9 @@ RETIRED_TAGS: Final = {
     "agent_plan": ("#agent_plan", "#plan"),
     "agent_research": ("#agent_research", "#research_swarm"),
 }
+
+#: A note above the task has ``agent_instructions`` that bob cannot read.
+INVALID_INSTRUCTIONS: Final = "invalid_agent_instructions"
 
 RouteVia = Literal["override", "sase_project", "stem", "alias", "sase_block"]
 
@@ -402,7 +406,26 @@ def task_refusals(
         refusals.append(Refusal("recurring", "recurring task"))
     if request.flags.prj_line:
         refusals.append(Refusal("prj_line", "a ^prj project line"))
+    refusals.extend(unreadable_instruction_refusals(request))
     return refusals
+
+
+def unreadable_instruction_refusals(request: AgentRequest) -> tuple[Refusal, ...]:
+    """One refusal per note whose instructions would reach the worker incomplete.
+
+    Bob's messages never quote the note and never hold a `` · ``, which splits the
+    reason from the fix in the task's warning row.
+    """
+    return tuple(
+        Refusal(
+            INVALID_INSTRUCTIONS,
+            f"agent_instructions on {entry.stem} cannot be read: "
+            f"{entry.instructions.problems[0].message} · "
+            f"put quotes around each item in {entry.stem}.md",
+        )
+        for entry in request.parent_chain
+        if entry.instructions is not None and entry.instructions.problems
+    )
 
 
 def unreadable_mail_refusal(request: AgentRequest) -> Refusal | None:
@@ -695,6 +718,7 @@ def scan(
 
 __all__ = [
     "DEFAULT_SIZE",
+    "INVALID_INSTRUCTIONS",
     "SCAN_SCHEMA_VERSION",
     "Destination",
     "Refusal",
@@ -712,5 +736,6 @@ __all__ = [
     "route_request",
     "scan",
     "task_refusals",
+    "unreadable_instruction_refusals",
     "unreadable_mail_refusal",
 ]

@@ -5,13 +5,15 @@ sase discovers it through the ``sase_task_types`` entry point
 ``bob`` beads, so the type is not agent-creatable, and its fields hold only
 values the bridge sets itself.
 
-Two fields carry sanitized prose, and only when the installed sase can show
+Three fields carry sanitized prose, and only when the installed sase can show
 section fields (:func:`~bob_sase.sase_api.task_type_sections_available`):
-``bob_task`` is the complete task mirror and ``requested_changes`` is a redo's
-feedback. Both are sections marked ``quoted_data``, so people see plain text
-and agents see a data fence. ``sase_block`` keeps the exact launch recipe. No
-other vault text enters a field. On an older sase the two prose fields do not
-exist, and the description quotes the task instead.
+``bob_task`` is the complete task mirror, ``requested_changes`` is a redo's
+feedback, and ``agent_instructions`` is what the notes above the task tell every
+agent. The first two are sections marked ``quoted_data``, so people see plain text
+and agents see a data fence. The third is not marked, because agents must follow
+it. ``sase_block`` keeps the exact launch recipe. No other vault text enters a
+field. On an older sase the three prose fields do not exist, and the description
+quotes them instead.
 
 This module is loaded only by sase's task-type discovery, never by
 ``sase bob``, so importing ``pluggy`` here is fine.
@@ -54,8 +56,14 @@ SASE_BLOCK_DIGEST_PATTERN: Final = "^sha256:[0-9a-f]{64}$"
 BOB_TASK_FIELD: Final = "bob_task"
 #: The section field holding a redo generation's feedback.
 REQUESTED_CHANGES_FIELD: Final = "requested_changes"
+#: The section field holding the instructions inherited from parent notes.
+AGENT_INSTRUCTIONS_FIELD: Final = "agent_instructions"
 #: The fields that carry sanitized prose rather than bridge facts.
-PROSE_FIELDS: Final = (BOB_TASK_FIELD, REQUESTED_CHANGES_FIELD)
+PROSE_FIELDS: Final = (
+    BOB_TASK_FIELD,
+    REQUESTED_CHANGES_FIELD,
+    AGENT_INSTRUCTIONS_FIELD,
+)
 
 _DISPATCH_TO_TAG_MODE: Final[Mapping[str, str]] = {
     "direct": "agent",
@@ -78,13 +86,18 @@ def _field(name: str, *, required: bool = True, **spec: Any) -> dict[str, Any]:
     return {"name": name, "required": required, "role": ["data"], **spec}
 
 
-def _section_field(name: str, *, label: str, help: str) -> dict[str, Any]:
-    """An optional prose field every bead surface shows as its own section."""
-    return {
+def _section_field(
+    name: str, *, label: str, help: str, quoted: bool = True
+) -> dict[str, Any]:
+    """An optional prose field every bead surface shows as its own section.
+
+    ``quoted`` text is data to agents; anything else is theirs to follow.
+    """
+    field = {
         **_field(name, required=False, type="string", label=label, help=help),
         "role": ["data", "section"],
-        "quoted_data": True,
     }
+    return {**field, "quoted_data": True} if quoted else field
 
 
 def task_type_spec(
@@ -199,6 +212,12 @@ def task_type_spec(
                 label="Feedback",
                 help="The changes Bryan asked for when this request is a redo",
             ),
+            _section_field(
+                AGENT_INSTRUCTIONS_FIELD,
+                label="Instructions",
+                help="What the area and project notes above the task tell every agent",
+                quoted=False,
+            ),
         ]
     if enforcement is None:
         from bob_sase.config import load_config
@@ -229,6 +248,7 @@ def bob_task_fields(
     sase_block_digest: str | None = None,
     bob_task: str | None = None,
     requested_changes: str | None = None,
+    agent_instructions: str | None = None,
     question: bool = False,
 ) -> dict[str, str]:
     """The ``task_type_fields`` the bridge stores on a drafted ``bob`` bead.
@@ -237,9 +257,9 @@ def bob_task_fields(
     be the exact :func:`~bob_sase.models.sase_block_digest` of the block, so a
     bead can never carry a block its digest does not vouch for.
 
-    ``bob_task`` and ``requested_changes`` are stored exactly as given, with
-    no length cap; pass them only when the spec declares them. A blank value
-    is refused. Errors never quote the block, the task, or the feedback.
+    The :data:`PROSE_FIELDS` are stored exactly as given, with no length cap;
+    pass them only when the spec declares them. A blank value is refused. Errors
+    never quote the block or any prose.
 
     ``question`` marks a question task's bead. An ordinary bead's fields are the
     same as before the marker existed.
@@ -253,7 +273,11 @@ def bob_task_fields(
             raise ValueError("sase_block must not be empty")
         if _sase_block_digest(sase_block) != sase_block_digest:
             raise ValueError("sase_block_digest does not match sase_block")
-    prose = {BOB_TASK_FIELD: bob_task, REQUESTED_CHANGES_FIELD: requested_changes}
+    prose = {
+        BOB_TASK_FIELD: bob_task,
+        REQUESTED_CHANGES_FIELD: requested_changes,
+        AGENT_INSTRUCTIONS_FIELD: agent_instructions,
+    }
     for name, value in prose.items():
         if value is not None and not value.strip():
             raise ValueError(f"{name} must not be blank")
@@ -290,6 +314,7 @@ class BobTaskTypes:
 BOB_TASK_TYPES: Final = BobTaskTypes()
 
 __all__ = [
+    "AGENT_INSTRUCTIONS_FIELD",
     "BOB_DEFAULT_SIZE",
     "BOB_MODES",
     "BOB_PLAN_SIZE",

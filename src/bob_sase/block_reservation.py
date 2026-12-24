@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
 
 from bob_sase.intake import CHANGED
 from bob_sase.models import AgentRequest, sase_block_digest
+from bob_sase.scan import INVALID_INSTRUCTIONS
 
 if TYPE_CHECKING:
     from bob_sase.ledger import Request
@@ -34,6 +36,7 @@ STORE_VISIBILITY_UNKNOWN: Final = "store visibility unknown"
 PRIVATE_SOURCE: Final = "private source"
 EMAIL_UNREADABLE: Final = "bob cannot read the email"
 EMAIL_NEEDS_PRIVATE: Final = "email needs a private project"
+INSTRUCTIONS_UNREADABLE: Final = "agent instructions unreadable"
 BEAD_CHANGED: Final = "bead changed"
 
 _REFUSAL_REASONS: Final = {
@@ -44,6 +47,7 @@ _REFUSAL_REASONS: Final = {
     "gmail_private_required": EMAIL_NEEDS_PRIVATE,
     "destination_changed": DESTINATION_CHANGED,
     "visibility_changed": VISIBILITY_CHANGED,
+    INVALID_INSTRUCTIONS: INSTRUCTIONS_UNREADABLE,
 }
 
 
@@ -139,6 +143,9 @@ def reservation_drift(request: Request, item: ScanItem) -> str | None:
     recipe, destination, and exposure. A changed recipe (edited, removed, or
     added block, or any derived fact) is ``task changed``; a route or exposure
     change keeps its specific reason.
+
+    A bead keeps the instructions it was drafted with, so once ``request`` has one,
+    a parent note whose instructions became unreadable no longer stops it.
     """
     if recipe_required(request):
         return recipe_recovery_reason(request)
@@ -146,6 +153,9 @@ def reservation_drift(request: Request, item: ScanItem) -> str | None:
         return CHANGED
     if item.route is not None and item.route.project.key != request.destination.key:
         return DESTINATION_CHANGED
+    if request.bead_id is not None:
+        others = (r for r in item.refusals if r.code != INVALID_INSTRUCTIONS)
+        item = replace(item, refusals=tuple(others))
     if item.refusals:
         return refusal_hold_reason(item)
     if item.route is None or item.store is None:
@@ -168,6 +178,7 @@ __all__ = [
     "DESTINATION_CHANGED",
     "EMAIL_NEEDS_PRIVATE",
     "EMAIL_UNREADABLE",
+    "INSTRUCTIONS_UNREADABLE",
     "NOT_DISPATCHABLE",
     "PRIVATE_SOURCE",
     "PUBLIC_OUTPUT_OFF",

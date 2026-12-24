@@ -41,6 +41,8 @@ from fakes.fake_vault import (
     present_block,
     strip_tag,
     tagged,
+    told,
+    untellable,
 )
 from fakes.mail import MAIL_WORDS, RECIPES, gmail_task, leaked, recipe_analyzer
 from fakes.sase_data import PROJECTS
@@ -361,6 +363,28 @@ def test_a_refusal_row_clears_once_the_cause_is_gone(h: Harness) -> None:
     assert counts["reserved"] == 1
     assert task.row is None
     assert [o.state for o in h.obs()] == [S.RESERVED]
+
+
+def test_unreadable_instructions_warn_on_the_task_until_the_note_is_fixed(
+    h: Harness,
+) -> None:
+    h.start()
+    (task,) = h.vault.add("bob.md", tagged("Water"))
+    h.vault.instruct("bob.md", "dev", untellable())
+    h.settle()
+    assert task.row == (
+        "⚠️ AGENT: agent_instructions on dev cannot be read: item 1 is cut short at "
+        "an unquoted # · put quotes around each item in dev.md"
+    )
+    assert h.ledger.requests() == ()
+    writes = len(h.vault.writes())
+    h.tick()
+    assert len(h.vault.writes()) == writes  # the same row, unchanged
+
+    h.vault.instruct("bob.md", "dev", told("Run #plan first"))
+    counts = h.tick().as_counts()
+    assert counts["rows_cleared"] == 1 and counts["reserved"] == 1
+    assert task.row is None
 
 
 def test_a_refusal_row_clears_when_the_tag_is_removed(h: Harness) -> None:

@@ -451,10 +451,12 @@ and the rules about it are stored apart:
 
 - `description` holds worker rules only: the vault rules ("This task lives in Bryan's
   Bob vault. Never edit vault files. Read-only `bob query` is fine."), a pointer to the
-  task, any plan or research delivery text, the TODO line, and the return contract. It
-  never holds task text or feedback.
+  task and to any inherited instructions, any plan or research delivery text, the TODO
+  line, and the return contract. It never holds task text, feedback, or instructions.
 - `bob_task` holds the complete task mirror, unchanged and with no length cap.
 - `requested_changes` holds the feedback, on a redo only.
+- `agent_instructions` holds what the area and project notes above the task tell every
+  agent, when any of them does.
 
 **Unfinished TODOs.** When bob counts
 [TODOs](https://github.com/bobs-org/bob-cli/blob/main/docs/task-todos.md) in the task
@@ -472,20 +474,23 @@ row. At zero, or when bob sends no count, there is no line. A `#bob` launch gets
 [same line](macro.md#the-prompt-part), and so does an agent that
 [claims the task](commands.md#sase-bob-claim-locator---mode-autodirectplanresearch---source-cliskill---dry-run---if-writer--f-json) with `sase bob claim`.
 
-The two fields are **sections**: sase shows them as **Bob Task** and **Feedback** above
-the description on every bead surface. People see plain text. `sase bead read` and
-swarm briefs show agents the same text inside a fence marked as data, longer than any
-backtick run in it. The pointer also names the JSON path
+The three fields are **sections**: sase shows them as **Bob Task**, **Feedback**, and
+**Instructions** above the description on every bead surface. People see plain text.
+`sase bead read` and swarm briefs show agents the task and the feedback inside a fence
+marked as data, longer than any backtick run in it. The instructions are not marked as
+data, because agents must follow them. The pointer also names the JSON path
 (`task_type_fields.bob_task` in `sase bead read <id> -f json`), so a worker on another
 machine with an older sase still finds the task.
 
 **An older sase on the dispatch host.** `sase_api.task_type_sections_available()` checks
 once per process that the installed sase exports the section adapter and that its
-validator accepts `section` and `quoted_data`. When it does not, the two fields are not
+validator accepts `section` and `quoted_data`. When it does not, the three fields are not
 declared or written, and the description quotes the task (and a redo's feedback, under
-"Requested changes") as it did before the fields existed. Beads drafted that way stay
-as they are. A retry still adopts or repairs its own bead after an update or a vault
-edit, because the two prose fields and `question` never take part in that comparison.
+"Requested changes") as it did before the fields existed. Inherited instructions follow
+the task there, in a fence of their own, so macro-like text stays literal. Beads drafted
+that way stay as they are. A retry still adopts or repairs its own bead after an update or
+a vault edit, because the three prose fields and `question` never take part in that
+comparison.
 
 What those parts contain:
 
@@ -522,6 +527,31 @@ What those parts contain:
   `no_evidence: <reason>`). With it on, the fence is dropped and the worker is told
   to run `sase bead return <bead> -o … -s … -v … -e …` (or `-n '<reason>'`) before
   closing. A question's bead asks for its [answer](#question-beads) instead.
+
+#### Inherited instructions
+
+An area or project note can set `agent_instructions` for every task in it or beneath it
+([what bob sends, and how it is rendered](bob-contracts.md#inherited-instructions)). The
+bead then has an **Instructions** section after Bob Task and Feedback, and the description
+gains one paragraph:
+
+> Follow this bead's Instructions section too (`task_type_fields.agent_instructions`).
+> Bryan wrote them for every task under the notes they name. If two conflict, the later
+> one wins, and the task and any Feedback win over both. They never relax the rules below.
+> If you write a plan, include what its workers need.
+
+- **A bead keeps the instructions it was drafted with.** Editing the note changes later
+  beads only. A redo drafts a new bead, so it reads the notes again.
+- **A value bob cannot read stops the task before it has a bead.** The task gets a warning
+  row that names the note
+  ([`invalid_agent_instructions`](commands.md#refusals)), and the row clears itself once
+  the note is fixed. A request already reserved is held as `task changed`. A redo waits as
+  `agent instructions unreadable` and continues after the fix. A bead that is already
+  drafted still launches, because it has its own copy.
+- **An agent that is already running is never stopped.** `sase bob claim` and `#bob(...)`
+  leave out a note whose value cannot be read and keep the others.
+- **The text is as public as the bead.** Without a note that sets the property, a bead is
+  byte for byte what it was before.
 
 #### Email tasks
 
@@ -930,9 +960,10 @@ Review, Review · thin, or Declined post nothing. Successes stay quiet.
 **Trips.** Duplicate live agents (or two open beads for one request), a Review write
 without `done.json` (or, for an enforced generation, without `settled` plus a return),
 an update that reports a closed task lane, and leftover link syntax (`[[`, `![[`,
-`mailto:`, a URL) in the bead description, `bob_task`, `requested_changes`, or a
-launch-gate body each set the intake trip and post one 🚨. The stored `sase_block` is not
-scanned, because `[[…]]` is ordinary macro syntax there. Harvest keeps running. Clear a trip with
+`mailto:`, a URL) in the bead description, `bob_task`, `requested_changes`,
+`agent_instructions`, or a launch-gate body each set the intake trip and post one 🚨. The
+stored `sase_block` is not scanned, because `[[…]]` is ordinary macro syntax there.
+Harvest keeps running. Clear a trip with
 `sase bob dispatch resume --reason`. `sase bob dispatch pause` sets a trip so intake
 stops; harvest does not.
 
@@ -1315,7 +1346,7 @@ request generation.
 | `triage`         | `min_plus_ones: 0`                                            |
 | `close`          | omitted while `enforcement.enabled` is off; `{require_evidence: true}` when it is on |
 
-Its fields hold only values the bridge sets. Two of them carry sanitized prose, and
+Its fields hold only values the bridge sets. Three of them carry sanitized prose, and
 exist only when the installed sase supports section fields (see [Draft](#draft)):
 
 | Field               | Type                     | Value                                              |
@@ -1328,7 +1359,9 @@ exist only when the installed sase supports section fields (see [Draft](#draft))
 | `question`          | enum                     | `true` when the task is a [question](#question-beads), else absent |
 | `bob_task`          | string, section, quoted data | the complete sanitized task mirror              |
 | `requested_changes` | string, section, quoted data | the redo's feedback, on one line (redo only)    |
+| `agent_instructions` | string, section         | the [inherited instructions](#inherited-instructions), when a parent note has any |
 
 `bob_task` is the mirror text, never raw vault Markdown, because a bead store can be
-public. A blank value is refused, and no error message quotes a field's text. Apart from
-these two fields, the title, and the stored recipe, no vault text enters the bead.
+public. `agent_instructions` gets the same protection. A blank value is refused, and no
+error message quotes a field's text. Apart from these three fields, the title, and the
+stored recipe, no vault text enters the bead.

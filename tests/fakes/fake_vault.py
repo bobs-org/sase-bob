@@ -259,6 +259,21 @@ class FakeVault:
         ]
         return list(tasks)
 
+    def instruct(self, path: str, stem: str, value: dict[str, Any] | None) -> None:
+        """Set ``agent_instructions`` on ``stem``, a note above ``path``'s tasks.
+
+        A note the chain does not have yet is added at the root end. ``None`` takes
+        the property away. Build ``value`` with ``told`` or ``untellable``.
+        """
+        chain = self.chains[path]
+        entry = next((note for note in chain if note["stem"] == stem), None)
+        if entry is None:
+            entry = {"stem": stem, "path": f"{stem}.md", "kind": "area"}
+            chain.append(entry)
+        entry.pop("agent_instructions", None)
+        if value is not None:
+            entry["agent_instructions"] = value
+
     def task(self, path: str, index: int = 0) -> Task:
         return self.notes[path][index]
 
@@ -1076,6 +1091,30 @@ def invalid_block(code: str, *, line: int = 1) -> dict[str, Any]:
         "revision": None,
         "diagnostics": [{"code": code, "line": line, "message": f"{code} here"}],
     }
+
+
+def told(*items: str | list[dict[str, Any]]) -> dict[str, Any]:
+    """A readable ``agent_instructions`` wire value: plain items, or part lists."""
+    return {
+        "state": "present",
+        "items": [
+            {"text": item, "parts": [{"t": "text", "text": item}]}
+            if isinstance(item, str)
+            else {"text": "as written", "parts": item}
+            for item in items
+        ],
+        "diagnostics": [],
+    }
+
+
+#: What bob says about ``- Run #plan first``.
+CUT_SHORT = "item 1 is cut short at an unquoted #"
+
+
+def untellable(message: str = CUT_SHORT) -> dict[str, Any]:
+    """An ``agent_instructions`` wire value that bob cannot read."""
+    problem = {"code": "comment_dropped", "line": 3, "message": message}
+    return {"state": "invalid", "items": [], "diagnostics": [problem]}
 
 
 def strip_tag(task: Task, *, link: str | None = None) -> None:

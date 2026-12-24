@@ -47,7 +47,7 @@ from bob_sase.visibility import (
     resolve_store_visibility,
 )
 from fakes.fake_bob import FakeBob, FakeCli, fixture_json, v2_envelope, v3_envelope
-from fakes.fake_vault import invalid_block, present_block
+from fakes.fake_vault import invalid_block, present_block, told, untellable
 from fakes.mail import RECIPES, recipe_analyzer
 from fakes.sase_data import PROJECTS, REPOS, project_row, repo_row
 
@@ -1847,3 +1847,49 @@ def test_refused_planning_swarm_still_reports_its_derived_decision() -> None:
     assert item.output_stores == PLANNING_STORES
     assert item.sase_block_digest is not None
     assert item.store is not None and item.store.visibility == "public"
+
+
+# --------------------------------------------------------------------------- #
+# agent_instructions
+# --------------------------------------------------------------------------- #
+
+
+def _instructed(*values: dict[str, Any] | None, **changes: Any) -> AgentRequest:
+    """The gkeep-images request with instructions on ``bob``, then on ``dev``."""
+    chain = copy.deepcopy(fixture_json("agents_requests.json"))["requests"][0][
+        "parent_chain"
+    ]
+    for entry, value in zip(chain, values, strict=True):
+        entry["agent_instructions"] = value
+    return _request(parent_chain=chain, **changes)
+
+
+def test_unreadable_instructions_refuse_and_name_each_note() -> None:
+    assert _classify(_instructed(told("Check."), None)) == []
+    request = _instructed(untellable("item 2 is a number, not text"), untellable())
+    item = classify(
+        request,
+        projects=_projects(),
+        config=_config(),
+        visibility=lambda project: PRIVATE,
+    )
+    assert [refusal.to_json() for refusal in item.refusals] == [
+        {
+            "code": "invalid_agent_instructions",
+            "message": f"agent_instructions on {note} cannot be read: {problem} · "
+            f"put quotes around each item in {note}.md",
+        }
+        for note, problem in (
+            ("bob", "item 2 is a number, not text"),
+            ("dev", "item 1 is cut short at an unquoted #"),
+        )
+    ]
+
+
+def test_unreadable_instructions_come_after_the_tasks_own_refusals() -> None:
+    request = _instructed(None, untellable(), flags={"prj_line": True})
+    assert _classify(request, store=PUBLIC) == [
+        "prj_line",
+        "invalid_agent_instructions",
+        "public_store",
+    ]

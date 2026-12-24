@@ -434,6 +434,7 @@ JSON lists them all.
 | `gmail`                 | `this bob cannot read the task's email · update bob-cli`       |
 | `recurring`             | `recurring task`                                               |
 | `prj_line`              | `a ^prj project line`                                          |
+| `invalid_agent_instructions` | `agent_instructions on <note> cannot be read: <why> · put quotes around each item in <note>.md`, once per note. A [drafted bead](dispatch.md#inherited-instructions) still launches |
 | `route_unknown_project` | an override names no enabled project                           |
 | `sase_project_unknown`  | a `sase_project:` names no enabled project                     |
 | `ambiguous_route`       | `<name> on <note> matches N projects (<names>) · pick one with sase_project: or bob_sase.routes` |

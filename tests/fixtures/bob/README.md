@@ -66,6 +66,12 @@ whenever bob-cli changes a `bob agents` contract, then reconcile
 | `mail_request_bare.json`     | the same for one linked by bare name, outside the mail folder | 0 |
 | `mail_request_missing.json`  | the same for a saved email and one that is missing | 0 |
 | `mail_agents_show.json`      | `show -a sase-q1` once `bob:k7m2` is claimed | 0    |
+| `instructions_request.json`  | `requests -t bob:water`, under a project and an area that each set `agent_instructions` | 0 |
+| `instructions_request_unreadable.json` | the same once the area's item is `- Run #plan first` | 0 |
+
+The `instructions_*` files were recorded from a debug build of bob-cli `7209b3c0`, the
+first that reports `agent_instructions`, against a fifth throwaway vault. An older bob
+sends no such key, as every other file here shows.
 
 The `mail_*` files were recorded from a debug build of bob-cli `f4227af1`, the first with
 `--mail`, against a fourth throwaway vault. Every sender, subject, and body is made up.

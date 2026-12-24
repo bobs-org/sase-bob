@@ -61,7 +61,7 @@ from bob_sase.sase_client import SaseProject
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_beads import FakeBeads
 from fakes.fake_gates import FakeGates, FakeLauncher
-from fakes.fake_vault import FakeVault, Task, present_block, tagged
+from fakes.fake_vault import FakeVault, Task, present_block, tagged, untellable
 from fakes.mail import MAIL_WORDS, gmail_task, leaked
 from fakes.sase_data import PROJECTS
 
@@ -585,6 +585,23 @@ def test_block_drift_prevents_an_approved_grant(h: Harness, drift: str) -> None:
     assert h.admission.grants == {}
     reason = "bead changed" if drift.startswith("bead") else CHANGED
     assert request.state is S.HELD and request.reason == reason
+
+
+def test_a_drafted_bead_launches_though_its_note_went_bad(h: Harness) -> None:
+    """It carries its own copy of the instructions, so the note no longer matters."""
+    h.gated("Water the plants")
+    h.vault.instruct("bob.md", "dev", untellable())
+    assert h.answer("launch") == GateOutcome("ok", "launched 1")
+    assert h.launcher.submits == [(BOB_CLI, "bob-cli-1")]
+
+
+def test_bad_instructions_never_hide_another_reason_to_hold(h: Harness) -> None:
+    h.gated("Water the plants")
+    h.vault.instruct("bob.md", "dev", untellable())
+    h.directory.stores["bob-cli"] = UNKNOWN
+    assert h.answer("launch").status == "refused"
+    assert h.launcher.submits == []
+    assert h.request().reason == "store visibility unknown"
 
 
 def test_launch_rechecks_then_submits_and_queues_the_note(h: Harness) -> None:

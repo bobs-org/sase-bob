@@ -16,7 +16,9 @@ from bob_sase.bob_client import BobClient
 from bob_sase.config import BobSaseConfig, parse_config
 from bob_sase.draft import (
     EMAIL_QUOTE_LEAD_IN,
+    FENCED_INSTRUCTIONS_LEAD_IN,
     ID_COLLISION,
+    INSTRUCTIONS_LEAD_IN,
     REQUEST_CONFLICT,
     SECTION_LEAD_IN,
     TITLE_CHARS,
@@ -59,6 +61,8 @@ from fakes.fake_vault import (
     calls_of,
     present_block,
     tagged,
+    told,
+    untellable,
 )
 from fakes.mail import MAIL_WORDS, gmail_task, leaked, mail_envelope
 from fakes.sase_data import PROJECTS
@@ -2195,3 +2199,135 @@ def test_export_refusal_after_discovery_has_a_safe_reason(
     assert h.draft()["held"] == 1
     assert h.request().reason == reason
     assert not h.beads.all() and not h.image_uploader.uploads
+
+
+# --------------------------------------------------------------------------- #
+# Inherited instructions
+# --------------------------------------------------------------------------- #
+
+INHERITED = (
+    "From dev:\n- Check the relevant tests first.\n\nFrom bob:\n- Explore the repos."
+)
+
+
+def _instruct(h: Harness) -> None:
+    """``dev`` above ``bob``, each telling agents one thing."""
+    h.vault.instruct("bob.md", "bob", told("Explore the repos."))
+    h.vault.instruct("bob.md", "dev", told("Check the relevant tests first."))
+
+
+def _both_drafts(h: Harness, request: Request) -> list[BeadDraft]:
+    line = h.vault.request_for_task(request.anchor)
+    return [
+        bead_draft(request, line, enforced=True),
+        bead_redo_draft(request, line, "bob-cli-1", "again", enforced=True),
+    ]
+
+
+def test_inherited_instructions_add_one_field_and_one_paragraph(h: Harness) -> None:
+    request = h.reserve(tagged("Water", reqs=[_req("weekly")], todo_count=1))
+    h.vault.instruct("bob.md", "dev", None)
+    plain = _both_drafts(h, request)
+    _instruct(h)
+    for old, new in zip(plain, _both_drafts(h, request), strict=True):
+        assert "agent_instructions" not in old.fields
+        assert "Instructions section" not in old.description
+        before, after = old.description.split(f"{SECTION_LEAD_IN}\n\n")
+        assert new == replace(
+            old,
+            fields={**old.fields, "agent_instructions": INHERITED},
+            description=(
+                f"{before}{SECTION_LEAD_IN}\n\n{INSTRUCTIONS_LEAD_IN}\n\n{after}"
+            ),
+        )
+        assert not leaks_links(new.description)
+    assert INSTRUCTIONS_LEAD_IN == (
+        "Follow this bead's Instructions section too "
+        "(`task_type_fields.agent_instructions`). Bryan wrote them for every task "
+        "under the notes they name. If two conflict, the later one wins, and the task "
+        "and any Feedback win over both. They never relax the rules below. If you "
+        "write a plan, include what its workers need."
+    )
+
+
+def test_without_section_fields_instructions_are_fenced_in_the_description(
+    h: Harness, no_section_fields: None
+) -> None:
+    request = h.reserve(tagged("Water"))
+    h.vault.instruct("bob.md", "dev", None)
+    plain = _both_drafts(h, request)
+    h.vault.instruct("bob.md", "dev", told("Run ```#plan``` or $(date)"))
+    contract = "\n".join(return_instructions(enforced=True))
+    for old, new in zip(plain, _both_drafts(h, request), strict=True):
+        before, after = old.description.split(contract)
+        assert new == replace(
+            old,
+            description=(
+                f"{before}{FENCED_INSTRUCTIONS_LEAD_IN}\n\n"
+                "````text\nFrom dev:\n- Run ```#plan``` or $(date)\n````\n\n"
+                f"{contract}{after}"
+            ),
+        )
+
+
+def test_a_dispatched_bead_keeps_the_instructions_it_was_drafted_with(
+    h: Harness,
+) -> None:
+    h.reserve(tagged("Water"))
+    _instruct(h)
+    assert Counter(h.draft())["drafted"] == 1
+    (bead,) = h.beads.all()
+    assert bead.fields["agent_instructions"] == INHERITED
+    digest = h.request().mirror_digest
+    # Neither an edit nor a mistake in the note touches a bead that exists.
+    for value in (told("Something new."), untellable(), None):
+        h.vault.instruct("bob.md", "dev", value)
+        assert h.request().state is S.DRAFTED
+    h.vault.instruct("bob.md", "dev", untellable())
+    assert Counter(h.claim())["claimed"] == 1
+    assert bead.fields["agent_instructions"] == INHERITED
+    assert h.request().mirror_digest == digest is not None
+
+
+def test_the_mirror_digest_ignores_instructions(h: Harness) -> None:
+    request = h.reserve(tagged("Water"))
+    h.vault.instruct("bob.md", "dev", None)
+    plain = prepare_bead_projection(h.vault.request_for_task(request.anchor))
+    _instruct(h)
+    told_now = prepare_bead_projection(h.vault.request_for_task(request.anchor))
+    assert plain.instructions is None and told_now.instructions == INHERITED
+    assert told_now.digest() == plain.digest()
+    assert "Explore" not in repr(told_now)
+
+
+def test_a_retry_after_a_note_edit_adopts_its_own_bead(h: Harness) -> None:
+    h.reserve(tagged("Water"))
+    _instruct(h)
+    h.beads.crash_after_create = True
+    h.draft()
+    (orphan,) = h.beads.all()
+    assert h.request().bead_id is None
+    h.vault.instruct("bob.md", "dev", told("Something new."))
+    counts = Counter(h.draft())
+    assert counts["adopted"] == 1 and counts["held"] == 0
+    assert [bead.id for bead in h.beads.all()] == [orphan.id]
+    assert h.request().bead_id == orphan.id
+    assert orphan.fields["agent_instructions"] == INHERITED
+
+
+def test_a_note_that_goes_bad_before_the_draft_gets_no_bead(h: Harness) -> None:
+    h.reserve(tagged("Water"))
+    h.vault.instruct("bob.md", "dev", untellable())
+    assert Counter(h.draft())["held"] == 1
+    assert h.request().state is S.HELD and h.beads.all() == []
+
+
+def test_a_private_chain_keeps_the_instructions_but_names_no_note(h: Harness) -> None:
+    h.block["private_sources"] = ["dev"]
+    h.reserve(tagged("Water"))
+    _instruct(h)
+    h.draft()
+    (bead,) = h.beads.all()
+    assert bead.fields["agent_instructions"] == (
+        "- Check the relevant tests first.\n- Explore the repos."
+    )

@@ -35,6 +35,8 @@ from fakes.fake_vault import (
     answered,
     present_block,
     tagged,
+    told,
+    untellable,
 )
 from fakes.sase_data import PROJECTS
 
@@ -850,6 +852,43 @@ def test_a_redo_of_an_answered_question_says_how_to_replace_it(
     assert "sase bob answer <this-bead-id>" in redo.description
     assert "add `-r <digest>` if yours should replace it" in redo.description
     assert ("question" in prior.fields) is was_question
+
+
+def test_a_redo_reads_the_instructions_again(h: Harness) -> None:
+    h.intake(advance=0)
+    prior = _prepare_redo(h)
+    assert "agent_instructions" not in h.beads.get(prior.bead_id).fields
+    h.vault.instruct("bob.md", "dev", told("Added since."))
+    assert h.react()["redo_claimed"] == 1
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.bead_id is not None
+    redo = h.beads.get(made.bead_id)
+    assert redo.fields["agent_instructions"] == "From dev:\n- Added since."
+    assert "Follow this bead's Instructions section too" in redo.description
+
+
+def test_a_redo_waits_for_unreadable_instructions(h: Harness) -> None:
+    """The bead under review is untouched, and the next one waits for the fix."""
+    prior = _prepare_redo(h)
+    h.vault.instruct("bob.md", "dev", untellable())
+    assert h.react()["held"] == 1
+    assert [bead.id for bead in h.beads.all()] == [prior.bead_id]
+
+    # The same mistake, made after generation 2 was reserved.
+    h.vault.instruct("bob.md", "dev", None)
+    h.beads.fail_next = True
+    h.react()
+    h.vault.instruct("bob.md", "dev", untellable())
+    h.react()
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.generation == 2
+    assert (made.state, made.reason) == (S.HELD, "agent instructions unreadable")
+    assert made.bead_id is None
+
+    h.vault.instruct("bob.md", "dev", told("Fixed."))
+    assert h.react()["redo_claimed"] == 1
+    (bead,) = _beads_for(h, made)
+    assert bead.fields["agent_instructions"] == "From dev:\n- Fixed."
 
 
 def test_redo_mints_n_plus_one_with_feedback_and_link(h: Harness) -> None:

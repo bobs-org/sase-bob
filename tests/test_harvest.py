@@ -69,6 +69,7 @@ from bob_sase.sase_api import (
     SaseApiError,
 )
 from bob_sase.sase_client import SaseProject
+from bob_sase.task_types import PROSE_FIELDS
 from bob_sase.tick import run_tick
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_agents import FakeAgents, FakeNotifier
@@ -1387,7 +1388,7 @@ def test_a_privacy_leak_on_the_bead_trips(h: Harness) -> None:
     assert h.ledger.active_trip().reason == TRIP_PRIVACY
 
 
-@pytest.mark.parametrize("field", ["bob_task", "requested_changes"])
+@pytest.mark.parametrize("field", PROSE_FIELDS)
 def test_a_privacy_leak_in_a_prose_field_trips(h: Harness, field: str) -> None:
     req = h.to_launching(h.claim("Water")[0], acked=True)
     h.beads.get(req.bead_id).fields[field] = "Water\n\nsee [[secret-note]]"

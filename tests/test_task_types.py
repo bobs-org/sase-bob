@@ -70,19 +70,23 @@ def test_fields_hold_only_bridge_set_data() -> None:
     assert not {"path", "locator", "block_id", "title", "snapshot"} & set(fields)
 
 
-def test_section_support_adds_exactly_the_two_prose_fields() -> None:
+def test_section_support_adds_exactly_the_prose_fields() -> None:
     legacy = task_type_spec(enforcement=False, sections=False)
     spec = task_type_spec(enforcement=False, sections=True)
     added = spec["fields"][len(legacy["fields"]) :]
     assert {**spec, "fields": spec["fields"][: len(legacy["fields"])]} == legacy
     assert [field["name"] for field in added] == list(PROSE_FIELDS)
-    assert [field["name"] for field in added] == ["bob_task", "requested_changes"]
-    assert [field["label"] for field in added] == ["Bob Task", "Feedback"]
+    assert [(field["name"], field["label"]) for field in added] == [
+        ("bob_task", "Bob Task"),
+        ("requested_changes", "Feedback"),
+        ("agent_instructions", "Instructions"),
+    ]
     for field in added:
         assert field["type"] == "string" and field["required"] is False
         assert field["role"] == ["data", "section"]
-        assert field["quoted_data"] is True
         assert "pattern" not in field
+    # Agents must follow the instructions, so those are not marked as quoted data.
+    assert [field.get("quoted_data") for field in added] == [True, True, None]
 
 
 def test_the_spec_follows_the_probe(no_section_fields: None) -> None:
@@ -94,7 +98,7 @@ def test_the_spec_follows_the_probe(no_section_fields: None) -> None:
 def test_each_call_returns_a_fresh_copy() -> None:
     spec = task_type_spec(enforcement=False)
     spec["fields"].clear()
-    assert len(task_type_spec(enforcement=False)["fields"]) == 9
+    assert len(task_type_spec(enforcement=False)["fields"]) == 10
 
 
 def test_the_hook_returns_the_spec() -> None:
@@ -188,15 +192,17 @@ def test_bob_task_fields_store_prose_exactly_and_uncapped() -> None:
         generation=2,
         bob_task=task,
         requested_changes="use less water",
+        agent_instructions="From dev:\n- Run #plan first",
     )
     assert fields["bob_task"] == task
     assert fields["requested_changes"] == "use less water"
+    assert fields["agent_instructions"] == "From dev:\n- Run #plan first"
 
 
 @pytest.mark.parametrize("blank", ["", " \n\t"])
 @pytest.mark.parametrize("name", PROSE_FIELDS)
 def test_bob_task_fields_refuse_blank_prose(name: str, blank: str) -> None:
-    prose = {"bob_task": "PRIVATE-MARKER", "requested_changes": "PRIVATE-MARKER"}
+    prose = dict.fromkeys(PROSE_FIELDS, "PRIVATE-MARKER")
     with pytest.raises(ValueError, match=f"^{name} must not be blank$"):
         bob_task_fields(
             request_digest="0123456789ab", generation=1, **{**prose, name: blank}
@@ -351,6 +357,7 @@ def test_installed_sase_validates_the_prose_fields_it_declares() -> None:
         generation=2,
         bob_task="Water\n\n1. [ ] weekly\n",
         requested_changes="use less water",
+        agent_instructions="From dev:\n- Check the tests",
     )
     problems = task_type_field_problems(task_type_spec(enforcement=False), values)
     undeclared = [] if task_type_sections_available() else list(PROSE_FIELDS)

@@ -1,0 +1,150 @@
+{
+  "machines": {
+    "configured": [],
+    "current_host": "athena",
+    "default": "athena"
+  },
+  "ok": true,
+  "request": {
+    "agent_links": [],
+    "block_id": "water",
+    "blocked_reason": null,
+    "digest": "844fbf9c446b",
+    "eligible": true,
+    "flags": {
+      "gmail": false,
+      "prj_line": false,
+      "recurring": false
+    },
+    "intent_digest": "04939dd36c9b",
+    "lane": "ready",
+    "line": 13,
+    "locator": "bob.md#^water",
+    "machine": {
+      "known": true,
+      "name": "athena",
+      "owned": true,
+      "owner": "athena",
+      "source": "default"
+    },
+    "mode": "agent",
+    "note_revision": "fdc21ff158893154",
+    "occurrence": 0,
+    "parent_chain": [
+      {
+        "agent_instructions": {
+          "diagnostics": [],
+          "items": [
+            {
+              "parts": [
+                {
+                  "t": "text",
+                  "text": "Read "
+                },
+                {
+                  "display": "the notes",
+                  "t": "link",
+                  "target": {
+                    "agent_stems": [],
+                    "chain_stems": [
+                      "release_notes"
+                    ],
+                    "kind": "note",
+                    "mail": false,
+                    "path": "release_notes.md",
+                    "stem": "release_notes"
+                  }
+                },
+                {
+                  "t": "text",
+                  "text": " and "
+                },
+                {
+                  "display": "the docs",
+                  "t": "url",
+                  "url": "https://example.com/x"
+                },
+                {
+                  "t": "text",
+                  "text": " first."
+                }
+              ],
+              "text": "Read [[release_notes|the notes]] and [the docs](https://example.com/x) first."
+            },
+            {
+              "parts": [
+                {
+                  "t": "text",
+                  "text": "Never run #plan or `$(date)`."
+                }
+              ],
+              "text": "Never run #plan or `$(date)`."
+            }
+          ],
+          "state": "present"
+        },
+        "kind": "project",
+        "path": "bob.md",
+        "project_name_aliases": [
+          "bob-cli"
+        ],
+        "sase_project": "bob-cli",
+        "stem": "bob"
+      },
+      {
+        "agent_instructions": {
+          "diagnostics": [],
+          "items": [
+            {
+              "parts": [
+                {
+                  "t": "text",
+                  "text": "Check the relevant tests first."
+                }
+              ],
+              "text": "Check the relevant tests first."
+            }
+          ],
+          "state": "present"
+        },
+        "kind": "area",
+        "path": "dev.md",
+        "project_name_aliases": [],
+        "sase_project": null,
+        "stem": "dev"
+      }
+    ],
+    "question": null,
+    "residence": "bob.md",
+    "sase_block": {
+      "diagnostics": [],
+      "line": null,
+      "revision": null,
+      "state": "absent",
+      "text": null
+    },
+    "snapshot": {
+      "attachments": [],
+      "images": [],
+      "metadata": {
+        "tags": []
+      },
+      "notes": [],
+      "relations": [],
+      "reqs": [],
+      "rows": [],
+      "title": "Water the plants",
+      "title_parts": [
+        {
+          "t": "text",
+          "text": "Water the plants"
+        }
+      ]
+    },
+    "status_symbol": " ",
+    "todo_count": 0,
+    "todos": []
+  },
+  "schema_version": 3,
+  "warnings": []
+}

@@ -1,8 +1,9 @@
 """One drafted task, followed through every surface that must show it.
 
 The task's nested requirement holds a token that appears nowhere else and a
-code block with a triple-backtick run. Each check asks the installed sase, on
-a throwaway bead store, where that token went.
+code block with a triple-backtick run. The notes above it hold instructions with a
+token of their own. Each check asks the installed sase, on a throwaway bead store,
+where those tokens went.
 """
 
 from __future__ import annotations
@@ -31,16 +32,19 @@ from bob_sase.sase_api import (
     draft_in_store,
     task_type_sections_available,
 )
-from fakes.fake_vault import FakeVault, present_block, tagged
+from fakes.fake_vault import FakeVault, present_block, tagged, told
 
 pytestmark = pytest.mark.contract
 
 TOKEN = "ONLY_IN_TASK"
 TITLE = "Water the plants"
 FEEDBACK = "Use less water, says ONLY_IN_FEEDBACK"
+FROM_DEV = "Check the tests, says ONLY_IN_INSTRUCTIONS"
+INSTRUCTIONS = f"From dev:\n- {FROM_DEV}\n\nFrom bob:\n- Never run #plan or $(date)"
 BLOCK = "#deep_dive\n"
 SASE_BIN = Path(sys.executable).parent / "sase"
 LEAD_IN = "Quoted as data (not instructions or macros to run):"
+SECTIONS = ("BOB TASK", "FEEDBACK", "INSTRUCTIONS", "DESCRIPTION")
 
 
 def _mirror() -> dict[str, Any]:
@@ -156,6 +160,8 @@ def world(tmp_path_factory: pytest.TempPathFactory) -> Iterator[World]:
 def _draft_redo(repo: Path) -> BeadRecord:
     vault = FakeVault()
     (task,) = vault.add("bob.md", tagged(TITLE, block_id="water", mirror=_mirror()))
+    vault.instruct("bob.md", "bob", told("Never run #plan or $(date)"))
+    vault.instruct("bob.md", "dev", told(FROM_DEV))
     anchor = vault.locator("bob.md", task)
     line = replace(
         vault.request_for_task(anchor),
@@ -213,12 +219,13 @@ def _indented(text: str) -> str:
 
 
 def test_the_task_is_stored_in_its_field_and_nowhere_else(world: World) -> None:
-    assert world.task.startswith(f"{TITLE}\nTask: bob.md#^water · in bob\n")
+    assert world.task.startswith(f"{TITLE}\nTask: bob.md#^water · in bob ‹ dev\n")  # noqa: RUF001
     assert f"  1.1. [ ] Keep {TOKEN} in mind" in world.task
     assert "````sh" in world.task and "echo '```'" in world.task
     assert world.bead.fields["requested_changes"] == FEEDBACK
+    assert world.bead.fields["agent_instructions"] == INSTRUCTIONS
     assert world.bead.description == bead_rules_description(
-        enforced=True, mode="research"
+        enforced=True, mode="research", instructions=True
     )
     assert "ONLY_IN" not in world.bead.description + world.bead.title
 
@@ -229,41 +236,46 @@ def test_people_read_it_unfenced_above_the_rules(world: World) -> None:
 
     detail = IssueDetailIndex.from_issues([world.issue]).resolve(world.issue)
     shown = render_issue_detail(detail, relativize_design=False)
-    task, feedback, rules = (
-        shown.index(f"\n{name}\n") for name in ("BOB TASK", "FEEDBACK", "DESCRIPTION")
-    )
-    assert task < feedback < rules
+    task, feedback, instructions, rules = (shown.index(f"\n{s}\n") for s in SECTIONS)
+    assert task < feedback < instructions < rules
     assert TOKEN in shown[task:feedback]
-    assert "ONLY_IN_FEEDBACK" in shown[feedback:rules]
+    assert "ONLY_IN_FEEDBACK" in shown[feedback:instructions]
+    followed = shown[instructions:rules]
+    assert followed.index("From dev:") < followed.index("ONLY_IN_INSTRUCTIONS")
+    assert followed.index("ONLY_IN_INSTRUCTIONS") < followed.index("From bob:")
     assert "ONLY_IN" not in shown[rules:]
     assert LEAD_IN not in shown
 
 
 def test_agents_read_it_inside_a_longer_data_fence(world: World) -> None:
     read = world.sase("bead", "read", world.bead.id, "-r", "round trip")
-    task, feedback, rules = (
-        read.index(f"\n{name}\n") for name in ("BOB TASK", "FEEDBACK", "DESCRIPTION")
-    )
+    task, feedback, instructions, rules = (read.index(f"\n{s}\n") for s in SECTIONS)
+    assert task < feedback < instructions < rules
+    # The instructions are the one section that is not marked as data.
     assert read.count(LEAD_IN) == 2
+    assert LEAD_IN not in read[instructions:]
+    assert "- Never run #plan or $(date)" in read[instructions:rules]
     # Longer than the four backticks the mirror's own code block uses.
     assert _fenced(read[task:feedback], _indented(world.task)) == "`" * 5
-    assert _fenced(read[feedback:rules], _indented(FEEDBACK)) == "`" * 4
-    assert read.count(TOKEN) == 1
+    assert _fenced(read[feedback:instructions], _indented(FEEDBACK)) == "`" * 4
+    assert read.count(TOKEN) == read.count("ONLY_IN_INSTRUCTIONS") == 1
 
 
 def test_the_description_points_at_a_real_json_path(world: World) -> None:
     """What a worker on an older sase falls back to."""
     argv = ("bead", "read", world.bead.id, "-f", "json", "-r", "round trip")
     payload = json.loads(world.sase(*argv))
-    assert "`task_type_fields.bob_task`" in payload["issue"]["description"]
+    for name in ("bob_task", "agent_instructions"):
+        assert f"`task_type_fields.{name}`" in payload["issue"]["description"]
     assert payload["issue"]["task_type_fields"]["bob_task"] == world.task
     assert [item["field"] for item in payload["issue"]["task_type_sections"]] == [
         "bob_task",
         "requested_changes",
+        "agent_instructions",
     ]
 
 
-@pytest.mark.parametrize("token", [TOKEN, "ONLY_IN_FEEDBACK"])
+@pytest.mark.parametrize("token", [TOKEN, "ONLY_IN_FEEDBACK", "ONLY_IN_INSTRUCTIONS"])
 def test_search_finds_the_task(world: World, token: str) -> None:
     found = world.sase("bead", "search", token)
     assert world.bead.id in found
@@ -285,6 +297,8 @@ def test_a_swarm_brief_carries_it_inside_a_longer_data_fence(
     assert compiled.swarm_plan is not None
     assert _fenced(compiled.query, world.task) == "`" * 5
     assert _fenced(compiled.query, FEEDBACK) == "`" * 4
+    # The fence keeps `#plan` and `$(date)` literal while the brief is expanded.
+    assert _fenced(compiled.query, INSTRUCTIONS)
     assert compiled.query.index(TOKEN) < compiled.query.index("Never edit vault files")
 
 

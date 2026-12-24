@@ -17,6 +17,7 @@ import hashlib
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import PurePosixPath
 from typing import Any, Final, Literal, cast
 
@@ -207,6 +208,62 @@ def _text_of(item: object, context: str, keys: Sequence[str]) -> str:
 
 
 @dataclass(frozen=True)
+class InstructionProblem:
+    """Why bob cannot read a note's ``agent_instructions``. It quotes no note."""
+
+    code: str
+    line: int | None
+    message: str
+
+    @classmethod
+    def from_json(cls, value: object, context: str) -> InstructionProblem:
+        data = require_mapping(value, context)
+        return cls(
+            code=_req_str(data, "code", context),
+            line=_opt_int(data, "line", context),
+            message=_req_str(data, "message", context),
+        )
+
+
+@dataclass(frozen=True, repr=False)
+class NoteInstructions:
+    """What one area or project note tells every agent working beneath it.
+
+    ``items`` holds each one-line item as inline parts. A value bob cannot read
+    has no items and at least one problem.
+    """
+
+    items: tuple[tuple[InlinePart, ...], ...] = ()
+    problems: tuple[InstructionProblem, ...] = ()
+
+    @classmethod
+    def from_json(cls, value: object, context: str) -> NoteInstructions | None:
+        if value is None:
+            return None
+        data = require_mapping(value, context)
+        state = _req_str(data, "state", context)
+        items = tuple(
+            _parts(require_mapping(item, f"{context}.items[{i}]").get("parts"))
+            for i, item in enumerate(_list(data, "items", context))
+        )
+        problems = tuple(
+            InstructionProblem.from_json(item, f"{context}.diagnostics[{i}]")
+            for i, item in enumerate(_list(data, "diagnostics", context))
+        )
+        shapes = {"present": (True, False), "invalid": (False, True)}
+        if shapes.get(state) != (bool(items), bool(problems)):
+            raise BobContractError(
+                f"{context}: expected items when present, or diagnostics when invalid"
+            )
+        return cls(items, problems)
+
+    @property
+    def known(self) -> bool:
+        """Whether this bridge can render every part. An embed is never sent."""
+        return all(part.known and part.t != "embed" for part in chain(*self.items))
+
+
+@dataclass(frozen=True)
 class ParentChainEntry:
     """One note on the way from a task's residence note up to the root."""
 
@@ -215,6 +272,8 @@ class ParentChainEntry:
     project_name_aliases: tuple[str, ...]
     sase_project: str | None
     path: str | None = None
+    #: ``None`` when the note says nothing, and from a bob older than the property.
+    instructions: NoteInstructions | None = field(default=None, repr=False)
 
     @classmethod
     def from_json(cls, value: object, context: str) -> ParentChainEntry:
@@ -225,6 +284,9 @@ class ParentChainEntry:
             project_name_aliases=_str_list(data, "project_name_aliases", context),
             sase_project=_opt_str(data, "sase_project", context),
             path=_opt_str(data, "path", context),
+            instructions=NoteInstructions.from_json(
+                data.get("agent_instructions"), f"{context}.agent_instructions"
+            ),
         )
 
 
@@ -1140,6 +1202,10 @@ class AgentRequest:
             )
             and all(item.known for item in snap.attachments)
             and (snap.relations is None or all(item.known for item in snap.relations))
+            and all(
+                entry.instructions is None or entry.instructions.known
+                for entry in self.parent_chain
+            )
         )
 
     @property

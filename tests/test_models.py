@@ -16,6 +16,8 @@ from bob_sase.models import (
     AgentRequest,
     AnswerResult,
     BindResult,
+    InstructionProblem,
+    NoteInstructions,
     QuestionFacts,
     RequestImage,
     RequestsReport,
@@ -27,6 +29,7 @@ from bob_sase.models import (
     sase_block_digest,
 )
 from fakes.fake_bob import fixture_json, v2_envelope
+from fakes.fake_vault import CUT_SHORT, told, untellable
 
 
 def _request(index: int = 0) -> dict[str, Any]:
@@ -680,3 +683,70 @@ def test_the_v2_fixture_matches_bobs_wire_format() -> None:
 def test_a_v2_report_without_blocks_fails_closed() -> None:
     with pytest.raises(BobContractError, match=r"requests\[0\]\.sase_block"):
         RequestsReport.from_json(fixture_json("agents_requests.json"), 2)
+
+
+# --------------------------------------------------------------------------- #
+# agent_instructions
+# --------------------------------------------------------------------------- #
+
+
+def _instructed(value: Any) -> AgentRequest:
+    data = _request()
+    data["parent_chain"][1]["agent_instructions"] = value
+    return AgentRequest.from_json(data)
+
+
+def test_a_note_without_instructions_reads_as_none() -> None:
+    """Also what every bob older than the property sends."""
+    older = AgentRequest.from_json(_request())
+    assert [entry.instructions for entry in older.parent_chain] == [None, None]
+    assert _instructed(None).parent_chain == older.parent_chain
+
+
+def test_instructions_parse_and_stay_out_of_every_repr() -> None:
+    request = _instructed(told("SENTINEL one", "SENTINEL two"))
+    found = request.parent_chain[1].instructions
+    assert found is not None and found.known and found.problems == ()
+    assert [[part.text for part in item] for item in found.items] == [
+        ["SENTINEL one"],
+        ["SENTINEL two"],
+    ]
+    for value in (request, request.parent_chain, found):
+        assert "SENTINEL" not in repr(value)
+
+    unreadable = _instructed(untellable()).parent_chain[1].instructions
+    assert unreadable == NoteInstructions(
+        problems=(InstructionProblem("comment_dropped", 3, CUT_SHORT),)
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("Check the tests", "agent_instructions: expected a JSON object"),
+        ({**told("x"), "state": "odd"}, "expected items when present"),
+        ({**told("x"), "state": None}, "state: expected a non-empty string"),
+        (told(), "expected items when present"),
+        ({**untellable(), "diagnostics": []}, "diagnostics when invalid"),
+        ({**untellable(), "items": told("x")["items"]}, "diagnostics when invalid"),
+        ({**told("x"), "items": ["x"]}, r"items\[0\]: expected a JSON object"),
+        ({**told("x"), "items": [{"text": "x"}]}, "expected an inline part list"),
+        (
+            {**untellable(), "diagnostics": [{"code": "not_text", "line": 2}]},
+            r"diagnostics\[0\]\.message",
+        ),
+    ],
+)
+def test_an_unexpected_instructions_shape_is_a_contract_violation(
+    value: Any, message: str
+) -> None:
+    with pytest.raises(BobContractError, match=message):
+        _instructed(value)
+
+
+@pytest.mark.parametrize("part", [{"t": "embed", "attachment": 1}, {"t": "hologram"}])
+def test_an_instruction_part_this_bridge_cannot_render_is_not_known(
+    part: dict[str, Any],
+) -> None:
+    found = _instructed(told([part])).parent_chain[1].instructions
+    assert found is not None and not found.known
