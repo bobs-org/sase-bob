@@ -29,7 +29,7 @@ from bob_sase.errors import (
     BobNotFoundError,
     BobSchemaVersionError,
 )
-from bob_sase.models import SaseBlock, sase_block_digest
+from bob_sase.models import SaseBlock, TaskChanges, sase_block_digest
 from fakes.fake_bob import (
     FakeBob,
     agents_help,
@@ -1203,6 +1203,33 @@ def test_dispatch_update_passes_progress_and_report_artifact(
     (argv,) = fake_bob.argvs()
     assert argv[argv.index("--progress") + 1] == "2/3"
     assert argv[argv.index("--report-artifact") + 1] == "file:explicit:abc123"
+
+
+def test_task_changes_are_written_without_touching_the_state(
+    fake_bob: FakeBob,
+) -> None:
+    fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
+    at = "2026-12-25T12:00:00+00:00"
+    changes = TaskChanges(sent=2, at=at, state="blocked", reason="private_link")
+    _client().record_task_changes(
+        agent="sase-q1", request=CLAIM_REQUEST, changes=changes
+    )
+    _client().record_task_changes(
+        agent="sase-q1", request=CLAIM_REQUEST, changes=TaskChanges(block_changed=True)
+    )
+    first, second = fake_bob.argvs()
+    assert first == [
+        *("agents", "update", "--agent", "sase-q1", "--run", CLAIM_REQUEST),
+        *("--request", CLAIM_REQUEST, "--origin", "dispatch"),
+        *("--task-changes-sent", "2", "--task-changes-at", at),
+        *("--task-changes-read-at", "", "--task-changes-state", "blocked"),
+        *("--task-changes-missed", "0", "--task-changes-reason", "private_link"),
+        *("--task-block-changed", "false", "-f", "json"),
+    ]
+    # Every fact is named each time, so what no longer holds is cleared.
+    assert len(second) == len(first)
+    assert second[second.index("--task-changes-state") + 1] == ""
+    assert second[second.index("--task-block-changed") + 1] == "true"
 
 
 def test_dispatch_update_can_clear_progress_and_report_artifact(

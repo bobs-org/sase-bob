@@ -13,16 +13,20 @@ renames the bead at publication, and ``fail_next`` fails the next call.
 Every draft call is appended to :attr:`FakeBeads.calls`.
 
 The other calls (``bead``, ``close``, ``hand_to_triage``, ``add_late_links``,
-``update_task``) act on the same stores and are appended to :attr:`FakeBeads.ops`;
-``fail_ops`` fails every one of them while set, and ``crash_after_update`` lets one
-update reach the store and then fails.
+``update_task``, ``remind_done``, ``copy_notes``, ``note_reads``) act on the same stores
+and are appended to :attr:`FakeBeads.ops`; ``fail_ops`` fails every one of them while
+set, ``fail_op`` fails one of them, and ``crash_after_update`` lets one of the three
+that write a note reach the store and then fails.
 """
 
 from __future__ import annotations
 
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any
 
+from bob_sase.asks import note_for_epic
 from bob_sase.sase_api import (
     BeadDraft,
     BeadDraftLink,
@@ -31,6 +35,9 @@ from bob_sase.sase_api import (
     DraftResult,
     LateLinks,
     LateResult,
+    NoteRead,
+    NotesByBead,
+    NotesCopied,
     SaseApiError,
     TaskUpdate,
     TaskUpdated,
@@ -73,7 +80,12 @@ class StoredBead:
     #: that later edits brought, on such a note or without one.
     update_notes: list[str] = field(default_factory=list)
     update_files: list[dict[str, Any]] = field(default_factory=list)
+    #: Each note that says the task was marked done.
+    done_notes: list[str] = field(default_factory=list)
+    #: On an epic, the notes that were copied from the bead of its plan.
+    copied_notes: list[str] = field(default_factory=list)
 
+    created_at: str = ""
     close_reason: str = ""
     resolution: str = ""
     return_record: BeadReturnFacts | None = None
@@ -151,6 +163,16 @@ class StoredBead:
             "parent_id": self.parent_id,
             "status": self.status,
             "resolution": self.resolution or None,
+            "created_at": self.created_at or None,
+        }
+
+    def note_ids(self) -> dict[str, str]:
+        """The text of each note that an agent is reminded of, by its ID."""
+        kinds = {"n": self.update_notes, "d": self.done_notes, "c": self.copied_notes}
+        return {
+            f"{self.id}-{kind}{number}": text
+            for kind, texts in kinds.items()
+            for number, text in enumerate(texts, start=1)
         }
 
 
@@ -169,7 +191,10 @@ class FakeBeads:
     fail_next: bool = False
     ops: list[tuple[str, str, str]] = field(default_factory=list)
     fail_ops: bool = False
+    fail_op: str | None = None
     crash_after_update: bool = False
+    #: Who has read what, by the ID of the note. An absent one is unread.
+    reads: dict[str, NoteRead] = field(default_factory=dict)
     #: Every update that changed a bead.
     updates: list[TaskUpdate] = field(default_factory=list)
     #: Projects whose ``issues`` listing raises the next time they are read.
@@ -341,9 +366,7 @@ class FakeBeads:
             found.update_files += [dict(wire) for wire in update.attachments]
             if update.note and (update.launched or found.status == "in_progress"):
                 found.update_notes.append(update.note)
-        if self.crash_after_update:
-            self.crash_after_update = False
-            raise SaseApiError("bead_update_task", RuntimeError("crashed after update"))
+        self._crash("bead_update_task")
         ids = (f"{bead_id}-n{n}" for n, _ in enumerate(found.update_notes, start=1))
         return TaskUpdated(
             current=True,
@@ -351,9 +374,68 @@ class FakeBeads:
             note_ids=tuple(name for name in ids if name not in update.known_notes),
         )
 
+    def remind_done(self, project: str, bead_id: str, note: str) -> TaskUpdated:
+        found = self._op("done", project, bead_id)
+        if found is None:
+            raise SaseApiError("bead_remind_done", KeyError(bead_id))
+        if found.status == "closed" or found.return_record is not None:
+            return TaskUpdated()
+        if not found.done_notes:
+            found.done_notes.append(note)
+        self._crash("bead_remind_done")
+        return TaskUpdated(True, self.published, (f"{bead_id}-d1",))
+
+    def copy_notes(
+        self,
+        project: str,
+        bead_id: str,
+        epic_id: str,
+        note_ids: Sequence[str],
+        *,
+        known: Collection[str] = (),
+    ) -> NotesCopied:
+        found = self._op("copy", project, bead_id)
+        if found is None:
+            raise SaseApiError("bead_copy_notes", KeyError(bead_id))
+        epic = self.get(epic_id)
+        if epic.status == "closed":
+            return NotesCopied()
+        loose = {
+            text: copy_id
+            for copy_id, text in epic.note_ids().items()
+            if copy_id not in known
+        }
+        copies = {}
+        for note_id in note_ids:
+            text = note_for_epic(found.note_ids()[note_id], bead_id)
+            if text not in loose:
+                epic.copied_notes.append(text)
+                loose[text] = f"{epic_id}-c{len(epic.copied_notes)}"
+            copies[note_id] = loose.pop(text)
+        self._crash("bead_copy_notes")
+        return NotesCopied(self.published, copies)
+
+    def note_reads(self, project: str, notes: NotesByBead) -> dict[str, NoteRead]:
+        for bead_id in notes:
+            self._op("reads", project, bead_id)
+        return {
+            note_id: self.reads.get(note_id, NoteRead())
+            for note_ids in notes.values()
+            for note_id in note_ids
+        }
+
+    def read(self, *note_ids: str, at: datetime | None = None) -> None:
+        """Every agent that has to read these notes does."""
+        self.reads |= dict.fromkeys(note_ids, NoteRead(True, at))
+
+    def _crash(self, operation: str) -> None:
+        if self.crash_after_update:
+            self.crash_after_update = False
+            raise SaseApiError(operation, RuntimeError("crashed after the write"))
+
     def _op(self, op: str, project: str, bead_id: str) -> StoredBead | None:
         self.ops.append((op, project, bead_id))
-        if self.fail_ops:
+        if self.fail_ops or self.fail_op == op:
             raise SaseApiError(f"bead_{op}", RuntimeError("injected"))
         store = self.stores.get(project, [])
         return next((bead for bead in store if bead.id == bead_id), None)

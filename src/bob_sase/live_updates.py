@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
-from typing import Any, Final, Literal, Protocol
+from typing import Any, Final, Literal, Protocol, TypeGuard
 
 from bob_sase.asks import AskChanges, compare_asks, parse_task, update_note
 from bob_sase.block_reservation import recheck_mode
@@ -145,6 +145,10 @@ class LiveStatus:
     #: Texts written and notes sent so far, for every bead there ever was.
     updates: int = 0
     notes: int = 0
+    #: Notes on followed beads that an agent has yet to read.
+    unread: int = 0
+    #: Changes that runs returned without.
+    missed: int = 0
     #: Followed beads whose text could not go out, by :data:`Reason`.
     blocked: Mapping[str, int] = field(default_factory=dict)
 
@@ -154,6 +158,8 @@ class LiveStatus:
             "behind": self.behind,
             "updates": self.updates,
             "notes": self.notes,
+            "unread": self.unread,
+            "missed": self.missed,
             "blocked": dict(self.blocked),
         }
 
@@ -163,11 +169,14 @@ def load_live_status(ledger: Ledger) -> LiveStatus:
     followed = _texts(ledger)
     every = ledger.live_texts()
     blocked = Counter(text.reason for _, text in followed if text.reason)
+    waiting = [ledger.live_notes(request.request_id) for request, _ in followed]
     return LiveStatus(
         followed=len(followed),
         behind=sum(text.watch_digest is not None for _, text in followed),
         updates=sum(text.updates for text in every),
         notes=sum(len(ledger.live_notes(text.request_id)) for text in every),
+        unread=sum(note.read_at is None for notes in waiting for note in notes),
+        missed=sum(text.missed or 0 for text in every),
         blocked=dict(sorted(blocked.items())),
     )
 
@@ -178,7 +187,7 @@ def _texts(ledger: Ledger) -> list[tuple[Request, LiveText]]:
     return [
         (request, known.get(request.request_id) or LiveText(request.request_id))
         for request in ledger.requests()
-        if _followed(request)
+        if is_followed(request)
     ]
 
 
@@ -209,6 +218,18 @@ class UpdateDesk:
     analyzer: Any | None = None
     monotonic: Callable[[], float] = time.monotonic
     counts: Counter[str] = field(default_factory=Counter)
+    _finder: LinkedTaskFinder = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._finder = LinkedTaskFinder(
+            bob=self.bob,
+            directory=self.directory,
+            config=self.config,
+            ledger=self.ledger,
+            analyzer=self.analyzer,
+            clock=self.monotonic,
+            gathering=TimeBudget(STAGE_SECONDS, self.monotonic),
+        )
 
     def waiting(self) -> bool:
         """Whether a text waits for the next vault sync before it can go out."""
@@ -227,15 +248,6 @@ class UpdateDesk:
         deadline = self.monotonic() + STAGE_SECONDS
         # The one looked at longest ago comes first, so no slow bead starves the others.
         due.sort(key=lambda item: item[1].checked_at or item[0].created_at)
-        self._finder = LinkedTaskFinder(
-            bob=self.bob,
-            directory=self.directory,
-            config=self.config,
-            ledger=self.ledger,
-            analyzer=self.analyzer,
-            clock=self.monotonic,
-            gathering=TimeBudget(STAGE_SECONDS, self.monotonic),
-        )
         for request, text in due:
             if self.monotonic() >= deadline:
                 break
@@ -281,12 +293,7 @@ class UpdateDesk:
         bead = self._bead(request, text)
         if bead is None:
             return
-        was = parse_task(bead.fields[BOB_TASK_FIELD])
-        hidden = private_source(line, self.config) is not None
-        if hidden and (was is None or was.header):
-            # A bead names the note of its task unless that note is private, so this
-            # task has moved under a private one. Not even a private store hears of it.
-            raise _Refused("private_note")
+        self._refuse_hidden(line, bead)
         try:
             news = self._news(request, text, line, project, bead)
         except _Refused:
@@ -302,6 +309,74 @@ class UpdateDesk:
         elif self._settled(text, news.projection.digest()):
             update = self._cleared(request, line, project, bead, news, news.changes)
             self._rest(self._write(request, text, line, news, update), line)
+
+    # ------------------------------------------------------------------ #
+    # What the follow-up asks (:mod:`bob_sase.live_reach`)
+    # ------------------------------------------------------------------ #
+
+    def line(self, request: Request) -> AgentRequest | None:
+        """The request's task, unless it is gone, canceled, or another machine's."""
+        try:
+            line = self.cancels.tasks.line(request)
+        except BobSaseError:
+            return None
+        return line if self._ours(request, line) else None
+
+    def may_tell(self, request: Request, line: AgentRequest) -> bool:
+        """Whether the run goes on, and a draft would still send its task to a bead."""
+        assert request.bead_id is not None
+        try:
+            project = self._project(request)
+            bead = self.beads.bead(project.key, request.bead_id)
+            if not _takes_updates(bead):
+                return False
+            self._refuse_hidden(line, bead)
+            self._may_go(request, line, project, bead)
+        except _Refused:
+            return False
+        return True
+
+    def unsent(self, request: Request, text: LiveText) -> bool | None:
+        """Whether the task asks for something that its bead was never told.
+
+        This is for a run that has returned, so nothing is sent and the checks before a
+        write do not apply. ``None`` when nobody can say right now.
+        """
+        assert request.bead_id is not None
+        try:
+            line = self.cancels.tasks.line(request)
+        except BobSaseError as exc:
+            # A task that is gone was changed only if an edit was waiting by then.
+            return text.watch_digest is not None if _is_gone(exc) else None
+        if not owner_of(line).owned or line.lane == CANCELED_LANE:
+            return False
+        if text.reason is None and text.checked_digest == _reading(line):
+            return False
+        try:
+            bead = self.beads.bead(request.destination.key, request.bead_id)
+            if bead is None or BOB_TASK_FIELD not in bead.fields:
+                return False
+            project = self._project(request)
+            changes = self._news(request, text, line, project, bead).changes
+        except _Refused:
+            return True  # It was edited, and cannot even be rendered.
+        except (_Later, SaseApiError):
+            return None
+        return changes is not None and changes.remind
+
+    # ------------------------------------------------------------------ #
+    # Parts of one step
+    # ------------------------------------------------------------------ #
+
+    def _refuse_hidden(self, line: AgentRequest, bead: BeadRecord) -> None:
+        """Refuse a task that has moved under a private note.
+
+        A bead names the note of its task unless that note is private. Not even a
+        private store hears of the move.
+        """
+        was = parse_task(bead.fields[BOB_TASK_FIELD])
+        if (was is None or was.header) and private_source(line, self.config):
+            raise _Refused("private_note")
 
     def _ours(self, request: Request, line: AgentRequest) -> bool:
         """Whether the task still is this machine's, and nobody is canceling it."""
@@ -342,14 +417,7 @@ class UpdateDesk:
             if text.watch_digest is None:
                 raise _Later from exc
             raise _Refused("store_unavailable") from exc
-        if (
-            bead is None
-            or bead.is_closed
-            or bead.return_record is not None
-            or BOB_TASK_FIELD not in bead.fields
-        ):
-            return None
-        return bead
+        return bead if _takes_updates(bead) else None
 
     def _news(
         self,
@@ -509,7 +577,7 @@ class UpdateDesk:
                 request.bead_id,
                 replace(
                     update,
-                    launched=_launched(request),
+                    launched=was_launched(request),
                     known_notes=frozenset(note.note_id for note in known),
                 ),
             )
@@ -592,7 +660,7 @@ class UpdateDesk:
         return title if bead.title in written and title != bead.title else None
 
 
-def _followed(request: Request) -> bool:
+def is_followed(request: Request) -> bool:
     """Whether the request has a bead whose run has not returned.
 
     An interrupted attach belongs to the claiming worker until it is launched, and a
@@ -606,7 +674,17 @@ def _followed(request: Request) -> bool:
     )
 
 
-def _launched(request: Request) -> bool:
+def _takes_updates(bead: BeadRecord | None) -> TypeGuard[BeadRecord]:
+    """Whether the bead's run goes on. One drafted without a task text gets none."""
+    return (
+        bead is not None
+        and not bead.is_closed
+        and bead.return_record is None
+        and BOB_TASK_FIELD in bead.fields
+    )
+
+
+def was_launched(request: Request) -> bool:
     """Whether an agent may be at work, as far as the ledger knows."""
     return (
         request.state is S.LAUNCHED
@@ -688,6 +766,8 @@ __all__ = [
     "LiveStatus",
     "Reason",
     "UpdateDesk",
+    "is_followed",
     "load_live_status",
     "own_agents",
+    "was_launched",
 ]

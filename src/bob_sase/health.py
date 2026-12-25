@@ -52,6 +52,7 @@ from bob_sase.sase_api import (
     SaseBlockSupport,
     check_model,
     detect_sase_block_support,
+    live_updates_on,
     task_updates_available,
 )
 
@@ -267,6 +268,7 @@ def collect(
                 )
             )
             checks.extend(_agent_state_checks(agents))
+            checks.extend(_task_changes_checks(config, agents))
         try:
             report = client.requests()
         except BobSaseError as exc:
@@ -594,7 +596,7 @@ def _live_updates_check(config: BobSaseConfig, status: LiveStatus) -> Check:
     facts = (
         f"live updates: {_count(status.followed, 'bead')} followed, {status.behind} "
         f"behind; {_count(status.updates, 'text')} and {_count(status.notes, 'note')} "
-        "sent"
+        f"sent; {status.unread} unread, {status.missed} missed"
     )
     if not status.blocked:
         return Check(name, "ok", facts)
@@ -605,6 +607,25 @@ def _live_updates_check(config: BobSaseConfig, status: LiveStatus) -> Check:
         f"{facts}; blocked: {reasons}",
         hint="those beads keep their last text; see Live updates in docs/dispatch.md",
     )
+
+
+def _task_changes_checks(config: BobSaseConfig, agents: AgentList) -> list[Check]:
+    """Say when bob's agent notes cannot hold what became of an edited task."""
+    if (
+        not live_updates_on(config)
+        or not agents.agents
+        or any(note.task_changes is not None for note in agents.agents)
+    ):
+        return []
+    return [
+        Check(
+            "bob.task_changes",
+            "warn",
+            "live updates are on, but this bob's agent notes cannot say what became "
+            "of an edited task, so its card stays silent",
+            hint="upgrade bob-cli",
+        )
+    ]
 
 
 def _count(number: int, noun: str) -> str:

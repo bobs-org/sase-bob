@@ -268,7 +268,8 @@ The Bob Task section is the current version.
 
 It shows whole changes up to 20 lines, then `and N more`, and up to 6 lines of code on each
 side. The fence is longer than any backtick run inside it. New files follow the last line as
-`@attachment:` references.
+`@attachment:` references. An epic has no such section, so `note_for_epic` names the bead:
+`The Bob Task section of <bead> is the current version.`
 
 #### Linked tasks
 
@@ -588,8 +589,9 @@ and a false value refuses the task.
   `summary`, `verify`, `evidence` (a count), `evidence_items[]`, and `no_evidence`,
   plus a dispatch claim's `request` and `bead`, the sparse dispatch keys `size`
   (`xsmall`…`xlarge`), `visibility` (`private`|`public`), and `next` (the
-  superseding generation's stem), and the redo `change_request`
-  (`{id, requested_at, feedback}`) when one is pending.
+  superseding generation's stem), the redo `change_request`
+  (`{id, requested_at, feedback}`) when one is pending, and the keys of
+  [task changes](#task-changes).
 
 **States.** bob reserves `claimed`, `queued`, `held`, `running`, `needs_you`, `review`,
 `review_thin`, `declined`, `failed`, `unknown`, `accepted`, and `dropped`.
@@ -713,6 +715,28 @@ bob agents update --agent <bead> --run <request-id> --state <state> \
   [evidence objects](#evidence-links), or `{"no_evidence": "<reason>"}`), the same
   flags the `#bob` macro uses. Resolution runs before the update, in the run's
   own project key, and inside the harvest pass's resolver budget.
+
+#### Task changes
+
+[Live updates](dispatch.md#sent-read-and-missed) write what became of the edits to a task
+(`BobClient.record_task_changes`), in a call of their own:
+
+```bash
+bob agents update --agent <bead> --run <request-id> --request <request-id> \
+  --origin dispatch --task-changes-sent <n> --task-changes-at <time or ""> \
+  --task-changes-read-at <time or ""> \
+  --task-changes-state <sent|read|blocked|missed or ""> \
+  --task-changes-missed <n> --task-changes-reason <code or ""> \
+  --task-block-changed <true|false> -f json
+```
+
+- Every option is passed each time, and `""`, `0`, or `false` clears its key.
+- `--state` is left out, so a card that Bryan has just accepted stays accepted. bob adds no
+  timeline entry either.
+- `bob agents list -f json` has all seven keys on every note, `null` when unset. A note
+  without `task_changes_state` therefore comes from a bob that does not know them
+  (`AgentNote.task_changes` is `None`), and then nothing is written, because that bob would
+  refuse the options.
 
 The launch gate also checks that bob still accepts this host's writes, with a no-op
 `bob agents anchor` replay of the claimed line, passing the line's current

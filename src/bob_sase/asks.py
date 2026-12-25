@@ -26,6 +26,12 @@ from bob_sase.prompt import quote
 #: How every note about a changed task opens.
 UPDATE_LEAD: Final = "Bob task updated"
 UPDATE_CLOSING: Final = "The Bob Task section is the current version."
+#: How the note opens that says the task was marked done, and the whole note.
+DONE_LEAD: Final = "Bob task marked done"
+DONE_NOTE: Final = (
+    f"{DONE_LEAD}\n\nThe task was closed in Obsidian. Nothing was stopped, and the Bob "
+    "Task section is as it was. You can wrap up sooner."
+)
 #: What the note says when the two texts could not be compared part by part.
 REPLACED: Final = "The task text was replaced."
 #: Lines of changes one note may hold, and lines one code block may take on each side.
@@ -545,6 +551,17 @@ def update_note(changes: AskChanges, files: Iterable[str] = ()) -> str | None:
     return "\n\n".join([*blocks, names] if names else blocks)
 
 
+def note_for_epic(note: str, bead_id: str) -> str:
+    """The same note for the epic that ``bead_id``'s plan became.
+
+    An epic has no Bob Task section, so the note says whose it means. Only the last
+    mention of one is ours: the task's own words come before it.
+    """
+    section = "Bob Task section"
+    before, found, after = note.rpartition(section)
+    return f"{before}{section} of {bead_id}{after}" if found else note
+
+
 def _capped(changes: Sequence[AskChange]) -> list[str]:
     """Whole changes up to :data:`NOTE_LINES`, then how many were left out."""
     lines: list[str] = []
@@ -613,6 +630,8 @@ def _hanging(lead: str, lines: Sequence[str]) -> list[str]:
 
 __all__ = [
     "CODE_LINES",
+    "DONE_LEAD",
+    "DONE_NOTE",
     "NOTE_LINES",
     "REPLACED",
     "UPDATE_CLOSING",
@@ -622,6 +641,7 @@ __all__ = [
     "ParsedTask",
     "TaskPart",
     "compare_asks",
+    "note_for_epic",
     "parse_task",
     "update_note",
 ]

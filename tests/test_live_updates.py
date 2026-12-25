@@ -901,7 +901,8 @@ def test_doctor_says_what_went_out_and_what_did_not(
     assert _doctor(LiveStatus())[0] == "ok" and "off" in _doctor(LiveStatus())[1]
     assert _doctor(LiveStatus(2, 1, 5, 1), **on) == (
         "ok",
-        "live updates: 2 beads followed, 1 behind; 5 texts and 1 note sent",
+        "live updates: 2 beads followed, 1 behind; 5 texts and 1 note sent; "
+        "0 unread, 0 missed",
         None,
     )
     blocked = LiveStatus(2, 2, blocked={"private_note": 1, "store_unknown": 1})
@@ -914,15 +915,29 @@ def test_doctor_says_what_went_out_and_what_did_not(
 
 
 def test_status_counts_what_the_ledger_knows(world: LiveWorld) -> None:
-    empty = {"followed": 0, "behind": 0, "updates": 0, "notes": 0, "blocked": {}}
-    assert dispatch_status(world.config).to_json()["live_updates"] == empty
+    assert dispatch_status(world.config).to_json()["live_updates"] == {
+        "followed": 0,
+        "behind": 0,
+        "updates": 0,
+        "notes": 0,
+        "unread": 0,
+        "missed": 0,
+        "blocked": {},
+    }
     world.running()
     world.edit("Water the ferns")
     world.updated()
     world.edit("Water the moss")
     world.tick()
-    found = {"followed": 1, "behind": 1, "updates": 1, "notes": 1, "blocked": {}}
-    assert dispatch_status(world.config).to_json()["live_updates"] == found
+    assert dispatch_status(world.config).to_json()["live_updates"] == {
+        "followed": 1,
+        "behind": 1,
+        "updates": 1,
+        "notes": 1,
+        "unread": 1,
+        "missed": 0,
+        "blocked": {},
+    }
 
 
 def test_the_ledger_holds_no_words(world: LiveWorld) -> None:

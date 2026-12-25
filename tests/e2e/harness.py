@@ -201,6 +201,8 @@ class Suite:
         #: Extra Bob config, such as a ``questions:`` block.
         self.bob_config: str = ""
         self.private_sources: list[str] = []
+        #: Edited tasks reach their beads, if this sase lets them.
+        self.live_updates: bool = False
         self.env: dict[str, str] = {}
         self._faults: dict[str, str] = {}
 
@@ -292,6 +294,23 @@ class Suite:
             self._faults[name] = value
             self.monkeypatch.setenv(name, value)
         self._apply_env()
+
+    def sync(self) -> None:
+        """A whole vault sync began just now, as ``bob vault-sync`` records it."""
+        at = iso(self.clock.now)
+        state = {
+            "last_attempt_at": at,
+            "last_success_at": at,
+            "local_sha": None,
+            "remote_sha": None,
+            "files_committed": 0,
+            "push_retries": 0,
+            "duration_ms": 1,
+            "conflicts": [],
+            "interrupted_merge_recovered": False,
+            "last_error": None,
+        }
+        Path(self.env["BOB_VAULT_SYNC_STATE_FILE"]).write_text(json.dumps(state))
 
     def advance(self, seconds: int) -> None:
         self.clock.advance(seconds)
@@ -423,6 +442,7 @@ class Suite:
                 "private_sources": list(self.private_sources),
                 "dispatch": dict(self.dispatch),
                 "enforcement": {"enabled": self.host_completion is not None},
+                "live_updates": {"enabled": self.live_updates},
             },
             source="e2e",
         )

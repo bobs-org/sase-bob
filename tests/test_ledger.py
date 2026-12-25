@@ -31,6 +31,7 @@ from bob_sase.ledger import (
     LedgerSchemaError,
     LedgerState,
     LinkedTarget,
+    LiveCopy,
     LiveNote,
     LiveText,
     ObservedLine,
@@ -152,7 +153,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 15
+    assert ledger.schema_version == SCHEMA_VERSION == 16
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -267,7 +268,7 @@ def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> Non
     assert "grant_state" not in names and "granted_at" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 15
+    assert ledger.schema_version == SCHEMA_VERSION == 16
     assert ledger.launch_authority() == "gate"
     assert ledger.launch_decisions_enabled()
     conn = _raw(ledger)
@@ -287,7 +288,7 @@ def test_v5_adds_redo_change_id_defaulting_to_null(tmp_path: Path) -> None:
     assert "redo_change_id" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 15
+    assert ledger.schema_version == SCHEMA_VERSION == 16
     conn = _raw(ledger)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
     assert "redo_change_id" in columns
@@ -334,7 +335,7 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 15
+    assert ledger.schema_version == SCHEMA_VERSION == 16
     migrated = ledger.request("req-v5")
     assert migrated is not None
     assert migrated.mode == "direct"
@@ -439,7 +440,7 @@ def test_migrates_intake_rows_preserving_gateway_ids(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 15
+    assert ledger.schema_version == SCHEMA_VERSION == 16
     migrated = ledger.request("req-v6")
     assert migrated is not None
     assert migrated.gate_notification_id == ("pending" if version == 7 else None)
@@ -469,7 +470,7 @@ def test_v9_adds_nullable_plan_question_defaulting_to_null(tmp_path: Path) -> No
     assert "plan_question" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 15
+    assert ledger.schema_version == SCHEMA_VERSION == 16
     names = {row[1] for row in ledger._conn.execute("PRAGMA table_info(requests)")}
     assert "plan_question" in names
     req = _reserved(ledger)
@@ -503,7 +504,7 @@ def test_v10_adds_sase_block_dispatch_facts(tmp_path: Path) -> None:
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 15
+    assert ledger.schema_version == SCHEMA_VERSION == 16
     legacy = _reserved(ledger)
     assert legacy.sase_block_digest is None
     assert legacy.requires_cmdsub_gate is False
@@ -614,6 +615,9 @@ def test_a_live_text_and_its_notes_are_kept(tmp_path: Path) -> None:
         updated_at=now,
         reason="private_note",
         reason_since=now,
+        done_since=now,
+        block_changed=True,
+        missed=1,
     )
     ledger.save_live_text(text)
     assert ledger.live_text(rid) == text and ledger.live_texts() == (text,)
@@ -624,6 +628,42 @@ def test_a_live_text_and_its_notes_are_kept(tmp_path: Path) -> None:
     first, now = now, now + timedelta(minutes=5)
     ledger.record_live_notes(rid, ["n2", "n1"])
     assert ledger.live_notes(rid) == (LiveNote("n2", first), LiveNote("n1", now))
+
+    ledger.record_live_notes(rid, ["n3"], done=True)
+    ledger.record_live_read(rid, "n1", first)
+    ledger.record_live_read(rid, "n1", now)
+    assert ledger.live_notes(rid) == (
+        LiveNote("n2", first),
+        LiveNote("n1", now, read_at=first),
+        LiveNote("n3", now, done=True),
+    )
+    copies = (LiveCopy("n2", "e1", "c1"), LiveCopy("n2", "e2", "c2"))
+    for _ in range(2):
+        ledger.record_live_copies(rid, copies)
+    assert ledger.live_copies(rid) == copies
+    ledger.close()
+
+
+def test_v16_keeps_what_v15_knew(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:15])
+    at = "2026-12-25T12:00:00.000000+00:00"
+    conn.execute(
+        "INSERT INTO live_texts (request_id, checked_at) VALUES ('r', ?)", (at,)
+    )
+    conn.execute(
+        "INSERT INTO live_notes (request_id, note_id, sent_at) VALUES ('r', 'n1', ?)",
+        (at,),
+    )
+    conn.close()
+
+    ledger = Ledger.connect(path)
+    noon = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    assert ledger.schema_version == SCHEMA_VERSION == 16
+    assert ledger.live_text("r") == LiveText("r", checked_at=noon)
+    assert ledger.live_notes("r") == (LiveNote("n1", noon),)
+    assert ledger.live_copies("r") == ()
     ledger.close()
 
 

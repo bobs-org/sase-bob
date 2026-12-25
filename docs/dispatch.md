@@ -311,7 +311,7 @@ Each tick:
    `busy`, so two ticks never overlap.
 2. Sees to [canceled tasks](#canceled-tasks), whatever the intake switch says and before
    anything can launch, and then to edited ones ([live updates](#live-updates)), so that a
-   launch finds the current text.
+   launch finds the current text, and to who has read the changes.
 3. Runs the **intake-gated stages** only while `dispatch.enabled` is true and no trip
    is set: [intake](#intake), then [draft, then claim](#draft-and-claim). This is the
    kill switch: with intake off, no stage up to and including claim runs, so the tick
@@ -423,11 +423,14 @@ Ticks count `cancel_seen` (first sightings), `canceling` (agents are left), and
 
 A bead gets a copy of its task when it is drafted. With `live_updates.enabled`, the
 `updates` stage keeps that copy current: when Bryan edits the task, the bead gets the new
-text, and the agent at work gets one note about it. The stage runs right after `cancels`,
-reuses the task readings of that stage, and never writes to the vault.
+text, and the agent at work gets one note about it. The stage runs right after `cancels` and
+reuses the task readings of that stage. Then it follows each note: an open
+[epic gets it too](#the-epic-of-a-plan), and the agent note in Obsidian says
+[how far it got](#sent-read-and-missed). Those facts are all it ever writes to the vault.
 
-It needs a SASE that lets a plugin mark a task type field as `mutable`. On an older one the
-switch does nothing, and `sase bob doctor` says so.
+It needs a SASE that lets a plugin mark a task type field as `mutable` and that says which
+agents have read a note. On an older one the switch does nothing, and `sase bob doctor` says
+so.
 
 **Which beads.** Every request of this machine that has a bead, from its draft until its run
 returns. That includes tasks that an agent claimed itself, and public beads. A task that is
@@ -487,10 +490,62 @@ An approved launch stays approved, because the grant names the bead and not its 
 **After a crash** the next tick finishes the same write. The bead ends up with one note,
 wherever the first try stopped.
 
-Ticks count `task_updates` (texts sent), `update_notes` (notes among them), and
-`update_blocked` (new refusals). `sase bob doctor` reports `dispatch.live_updates`: the beads
-followed and behind, the texts and notes sent, and what is blocked and why. `sase bob
-dispatch status -f json` has the same numbers as `live_updates`.
+### The epic of a plan
+
+The land agent of the epic that a plan became follows the epic and not the bead. While the
+newest such epic is open, it gets each note that nobody has read yet, once, with the same
+files and with the bead named in the last line. Phase workers and swarm researchers are not
+told.
+
+A note that the planner had read before the epic was created is in the plan already, so the
+epic does not get it. A closed epic gets nothing.
+
+### A task that is marked done
+
+Marking the task `[x]` while its agent works stops nothing. The agent gets one note that
+starts with `Bob task marked done`, once per run, however often the task is reopened. It
+waits like an edit does, so a status key that only passes through `[x]` sends nothing. The
+bead's text stays as it is, and the note counts neither as sent nor as missed.
+
+A copy for an epic and this note repeat the checks of a draft, too. A task that is under a
+private note by then sends neither.
+
+### Sent, read, and missed
+
+SASE says which agents on this machine have to read a note, and which of them did. A change is
+**read** when all of them have. An agent that began to finish before the note came does not
+count, but then the next agent on the bead has to read it. Once a note is on an epic, the
+epic's agents count and not the bead's.
+
+When a run has returned, the first vault sync that began after that decides what the run
+**missed**: the notes nobody read, plus one if the task asks for something that was never
+sent. That number is recorded once. A later edit belongs to the next run and changes nothing.
+After an outage of more than an hour nobody can tell the two apart, so the number then comes
+from what the ledger knew.
+
+The stage writes the result on the agent note, as Bob's
+[`task_changes_*` keys](bob-contracts.md#task-changes), and only when it differs from what the
+note says. The state is one of these:
+
+| `task_changes_state` | Meaning |
+| -------------------- | ------- |
+| `sent` | the run goes on, and a change has not been read |
+| `read` | every change was read |
+| `blocked` | the newest text cannot go out; `task_changes_reason` is one of the reasons above |
+| `missed` | the run returned without `task_changes_missed` changes |
+
+`task_block_changed` is set while the task's `sase` block is not the one the run started with.
+A redo has the current text, so once its bead exists, the older note keeps only what was sent.
+
+### Counts
+
+Ticks count `task_updates` (texts sent), `update_notes` (notes among them), `update_blocked`
+(new refusals), `done_reminders`, `epic_notes` (copies on epics), `changes_read`,
+`changes_missed`, and `change_facts` (writes to agent notes). `sase bob doctor` reports
+`dispatch.live_updates`: the beads followed and behind, the texts and notes sent, the notes
+unread and missed, and what is blocked and why. It warns as `bob.task_changes` when this bob
+does not know the keys; everything else works without them. `sase bob dispatch status -f json`
+has the same numbers as `live_updates`.
 
 ## Intake
 
@@ -1444,8 +1499,9 @@ refuses to open rather than be written by code that does not know its shape.
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
 | `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only`; since v13 `links_recorded` (the draft recorded its linked tasks) and `links_checked_at`; since v14 `cancel_seen_at` |
 | `linked_targets` | linked task a request's bead has (since v13) | its locator, the bead it is linked to, the name of the file that copies it, when it was recorded; [the late check](#late-links) adds only what is missing here |
-| `live_texts`    | request with a followed bead (since v15)      | how far [live updates](#live-updates) are: the renderer that wrote the bead's text, a digest of the task and its parent notes when it was last compared, the digest of a text that waits and since when, whether a write is unfinished, texts sent and when, and the reason code of a refusal |
-| `live_notes`    | note that told an agent of an edit (since v15) | its ID on the bead, and when it was sent                                             |
+| `live_texts`    | request with a followed bead (since v15)      | how far [live updates](#live-updates) are: the renderer that wrote the bead's text, a digest of the task and its parent notes when it was last compared, the digest of a text that waits and since when, whether a write is unfinished, texts sent and when, and the reason code of a refusal; since v16 when the task was first seen done, whether its `sase` block changed, and how many changes the run missed |
+| `live_notes`    | note that told an agent of an edit (since v15) | its ID on the bead, and when it was sent; since v16 when it was read, and whether it says that the task was marked done |
+| `live_copies`   | copy of such a note on an epic (since v16)    | the note, the epic, and the ID of the copy                                            |
 | `budget`        | New York day                                  | requests counted that day                                                             |
 | `notifications` | failure notification posted                   | its dedupe key                                                                        |
 | `trips`         | automatic intake trip                         | reason, tripped and cleared times                                                     |

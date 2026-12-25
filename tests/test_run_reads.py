@@ -13,7 +13,7 @@ import pytest
 
 from bob_sase import sase_api
 from bob_sase.harvest import UNPROVEN, agents_to_follow
-from bob_sase.ledger import LedgerState, Request, ledger_path
+from bob_sase.ledger import LedgerState, LiveText, Request, ledger_path
 from bob_sase.models import AgentNote
 from bob_sase.sase_api import (
     INDEX_READS,
@@ -22,6 +22,7 @@ from bob_sase.sase_api import (
     AgentLookup,
     DraftResult,
     HostCompletionRecord,
+    NoteRead,
     RunReads,
     SaseAgents,
     SaseApiError,
@@ -230,6 +231,41 @@ def test_five_live_requests_in_two_projects_cost_two_stores_and_one_index_read(
     for request in requests:
         assert sase.h.vault.note(str(request.bead_id))[0] == "running"
         assert sase.h.vault.facts(str(request.bead_id))["model"] == "opus"
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_who_read_a_note_is_asked_while_the_store_is_open_anyway(
+    sase: Sase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broken: bool
+) -> None:
+    monkeypatch.setattr(sase_api, "task_updates_available", lambda: True)
+    asked: list[tuple[str, str]] = []
+    gone = ""
+
+    def reads(beads_dir: Path, notes: Any) -> dict[str, NoteRead]:
+        ((bead, note_ids),) = notes.items()
+        asked.append((beads_dir.name, bead))
+        if bead == gone:
+            raise SaseApiError("bead_store", KeyError(bead))
+        return dict.fromkeys(note_ids, NoteRead(read=True))
+
+    monkeypatch.setattr(sase_api, "note_reads_in_store", reads)
+    requests = _five_live(sase, tmp_path)
+    h = sase.h
+    h.block["live_updates"] = {"enabled": True}
+    told = [request for request in requests if request.mode != "plan"]
+    for request in told:
+        h.ledger.save_live_text(LiveText(request.request_id, checked_at=h.clock()))
+        h.ledger.record_live_notes(request.request_id, [f"{request.bead_id}-n1"])
+    if broken:
+        gone = str(told[0].bead_id)
+    result = sase.tick()
+    assert result.errors == ()
+    assert result.counts["changes_read"] == len(told) - int(broken)
+    # The bead that is gone is asked for once more, and hides no other.
+    home = told[0].destination.key
+    assert sorted(sase.opened) == sorted([BOB_CLI, SASE, *([home] if broken else [])])
+    beads = [(request.destination.key, str(request.bead_id)) for request in told]
+    assert sorted(asked) == sorted([*beads, *(beads[:1] if broken else [])])
 
 
 def test_the_run_reads_give_the_same_cards_as_a_read_for_each_lookup(

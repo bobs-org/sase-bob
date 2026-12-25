@@ -8,7 +8,8 @@ every machine bob's ``agents.machines`` lists, each for the tasks it owns
    at once with outcome ``busy``, so two ticks never overlap;
 2. sees to **canceled tasks** (:mod:`bob_sase.cancel`), whatever the intake switch
    says and before anything else can launch, and then to **edited tasks**
-   (:mod:`bob_sase.live_updates`), so that a launch finds the current text;
+   (:mod:`bob_sase.live_updates`), so that a launch finds the current text, and to
+   who has read the changes (:mod:`bob_sase.live_reach`);
 3. runs the **intake** stages only while ``bob_sase.dispatch.enabled`` is true
    and no trip is set (the kill switch): intake, then draft, then claim
    (:mod:`bob_sase.draft`);
@@ -61,6 +62,7 @@ from bob_sase.intake import (
 from bob_sase.launch_gate import GATE_COUNT_KEYS, GateBob, run_gates
 from bob_sase.ledger import Clock, Ledger, LedgerBusyError, LedgerError, open_ledger
 from bob_sase.ledger.rows import iso
+from bob_sase.live_reach import REACH_COUNT_KEYS, ReachBob, ReachDesk
 from bob_sase.live_updates import LIVE_COUNT_KEYS, LiveBob, UpdateDesk
 from bob_sase.models import AgentNote
 from bob_sase.reactions import REACTION_COUNT_KEYS, run_reactions
@@ -139,6 +141,9 @@ ACTION_KEYS: Final = frozenset(
         "late_notes",
         "task_updates",
         "update_notes",
+        "done_reminders",
+        "epic_notes",
+        "change_facts",
         *CANCEL_COUNT_KEYS,
     }
 )
@@ -153,6 +158,7 @@ TICK_COUNT_KEYS: Final = (
     *(key for key in HARVEST_COUNT_KEYS if key not in COUNT_KEYS),
     *CANCEL_COUNT_KEYS,
     *LIVE_COUNT_KEYS,
+    *REACH_COUNT_KEYS,
     *REPORT_COUNT_KEYS,
 )
 
@@ -177,7 +183,7 @@ class TickContext:
     admission: Admission | None = None
     image_uploader: object | None = None
     cancels: CancelDesk | None = None
-    updates: UpdateDesk | None = None
+    updates: ReachDesk | None = None
     report_failed: bool = False
     reads: RunReads = field(default_factory=RunReads)
     #: Bob's agent notes as the admission report read them, at the start of the tick.
@@ -423,16 +429,23 @@ def run_tick(
                 reads=reads,
             )
             assert ctx.cancels is not None
-            ctx.updates = UpdateDesk(
+            ctx.updates = ReachDesk(
                 ledger=ledger,
-                bob=cast(LiveBob, bob),
-                directory=ctx.directory,
+                bob=cast(ReachBob, bob),
                 config=config,
                 beads=ctx.beads,
-                cancels=ctx.cancels,
-                image_uploader=image_uploader,
+                updates=UpdateDesk(
+                    ledger=ledger,
+                    bob=cast(LiveBob, bob),
+                    directory=ctx.directory,
+                    config=config,
+                    beads=ctx.beads,
+                    cancels=ctx.cancels,
+                    image_uploader=image_uploader,
+                ),
             )
             ctx.cancels.ask_sync = ctx.updates.waiting
+            reads.read_notes_along(ctx.updates.unread)
             reads.read_together(lambda: agents_to_follow(ledger, ctx.beads, ctx.notes))
             return _run_stages(ctx, default_stages() if stages is None else stages)
     except LedgerBusyError:

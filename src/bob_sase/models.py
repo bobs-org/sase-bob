@@ -50,8 +50,10 @@ AGENT_STATES: Final[frozenset[str]] = frozenset(
 )
 #: The ``lane`` of a ``[-]`` task.
 CANCELED_LANE: Final = "cancelled"
+#: The ``lane`` of a ``[x]`` task.
+DONE_LANE: Final = "done"
 #: The lanes of a task that is over, one way or the other.
-CLOSED_LANES: Final = frozenset({"done", CANCELED_LANE})
+CLOSED_LANES: Final = frozenset({DONE_LANE, CANCELED_LANE})
 #: States in which the bound agent has not yet returned.
 ACTIVE_AGENT_STATES: Final[frozenset[str]] = frozenset(
     {"claimed", "queued", "held", "running", "needs_you"}
@@ -1456,6 +1458,53 @@ def _evidence_links(data: Json, context: str) -> tuple[EvidenceLink, ...]:
 
 
 @dataclass(frozen=True)
+class TaskChanges:
+    """What an agent note says about the changes to its task during the run.
+
+    These are Bob's ``task_changes_*`` keys and ``task_block_changed``. Bob leaves a key
+    out of the note while it has its default here.
+    """
+
+    sent: int = 0
+    at: str | None = None
+    read_at: str | None = None
+    #: ``sent``, ``read``, ``blocked``, or ``missed``.
+    state: str | None = None
+    missed: int = 0
+    #: Why a change could not go to the bead: one of Bob's codes, never task text.
+    reason: str | None = None
+    block_changed: bool = False
+
+    @classmethod
+    def from_json(cls, data: Json, context: str) -> TaskChanges | None:
+        """The facts of one note; ``None`` from a bob that does not know the keys."""
+        if "task_changes_state" not in data:
+            return None
+        return cls(
+            sent=_opt_int(data, "task_changes_sent", context) or 0,
+            at=_opt_str(data, "task_changes_at", context),
+            read_at=_opt_str(data, "task_changes_read_at", context),
+            state=_opt_str(data, "task_changes_state", context),
+            missed=_opt_int(data, "task_changes_missed", context) or 0,
+            reason=_opt_str(data, "task_changes_reason", context),
+            block_changed=data.get("task_block_changed") is True,
+        )
+
+    def flags(self) -> list[str]:
+        """Every option of ``bob agents update`` that sets, or clears, these facts."""
+        values = {
+            "--task-changes-sent": str(self.sent),
+            "--task-changes-at": self.at or "",
+            "--task-changes-read-at": self.read_at or "",
+            "--task-changes-state": self.state or "",
+            "--task-changes-missed": str(self.missed),
+            "--task-changes-reason": self.reason or "",
+            "--task-block-changed": "true" if self.block_changed else "false",
+        }
+        return [part for pair in values.items() for part in pair]
+
+
+@dataclass(frozen=True)
 class AgentNote:
     """The facts of one ``agents/<YYYY>/<stem>.md`` agent note."""
 
@@ -1498,6 +1547,8 @@ class AgentNote:
     report_artifact: str | None = None
     #: Sparse pending SASE notification ID on ``needs_you`` notes.
     gate_id: str | None = None
+    #: ``None`` when this bob does not know the keys.
+    task_changes: TaskChanges | None = None
 
     @property
     def is_active(self) -> bool:
@@ -1556,6 +1607,7 @@ class AgentNote:
             progress=_opt_str(data, "progress", context),
             report_artifact=_opt_str(data, "report_artifact", context),
             gate_id=_opt_str(data, "gate_id", context),
+            task_changes=TaskChanges.from_json(data, context),
         )
 
 
@@ -1838,6 +1890,7 @@ __all__ = [
     "AGENT_STATES",
     "ANSWER_ACTIONS",
     "CANCELED_LANE",
+    "DONE_LANE",
     "IMAGE_OWNER_KINDS",
     "MACHINE_SOURCES",
     "REFUSE_ACTIONS",
@@ -1877,6 +1930,7 @@ __all__ = [
     "SaseBlockDiagnostic",
     "SaseBlockState",
     "TaskAttachment",
+    "TaskChanges",
     "TaskMetadata",
     "TaskNote",
     "TaskRelation",

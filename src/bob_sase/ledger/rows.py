@@ -460,10 +460,23 @@ class LiveText:
     #: Why the newest text could not go to the bead: a code, never text.
     reason: str | None = None
     reason_since: datetime | None = None
+    #: When the task was first seen done, until it reads open again (v16).
+    done_since: datetime | None = None
+    #: Whether the task's ``sase`` block is not the one the run started with (v16).
+    block_changed: bool = False
+    #: How many changes the run returned without. ``None`` until that is known; then it
+    #: never changes again (v16).
+    missed: int | None = None
+
+    @property
+    def followed(self) -> bool:
+        """Whether live updates ever looked at this bead."""
+        return (self.checked_at or self.unsent_since) is not None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> LiveText:
         values = {name: row[name] for name in cls.__dataclass_fields__}
+        values["block_changed"] = bool(values["block_changed"])
         for name in _LIVE_TIMES:
             values[name] = maybe_when(values[name])
         return cls(**values)
@@ -482,6 +495,7 @@ _LIVE_TIMES: Final = (
     "unsent_since",
     "updated_at",
     "reason_since",
+    "done_since",
 )
 
 
@@ -491,6 +505,20 @@ class LiveNote:
 
     note_id: str
     sent_at: datetime
+    #: It says that the task was marked done, and not what the task asks for (v16).
+    done: bool = False
+    #: When every agent that has to read it had read it (v16).
+    read_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class LiveCopy:
+    """The same note on the epic that the bead's plan became (v16)."""
+
+    note_id: str
+    epic_id: str
+    #: The ID of the epic's note.
+    copy_id: str
 
 
 @dataclass(frozen=True)
@@ -528,6 +556,7 @@ __all__ = [
     "NEW_YORK",
     "BaselineEntry",
     "LinkedTarget",
+    "LiveCopy",
     "LiveNote",
     "LiveText",
     "Observation",

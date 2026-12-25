@@ -1026,7 +1026,7 @@ class Harvest:
 
     def _issue_tree(self, request: Request) -> Sequence[Mapping[str, Any]] | None:
         """Distinguish a validated tree without children from a failed read."""
-        return _read_issue_tree(self.beads, request.destination.key)
+        return read_issue_tree(self.beads, request.destination.key)
 
     def _map_plan(
         self,
@@ -1054,7 +1054,7 @@ class Harvest:
             issue_rows = self._issue_tree(request)
             if issue_rows is None:
                 return
-        child_epic = _child_plan(issue_rows, request.bead_id)
+        child_epic = child_plan(issue_rows, request.bead_id)
         if not worker_matched and child_epic is None:
             return
         if already_read:
@@ -1848,7 +1848,7 @@ class Harvest:
             return
         owner = _worker_agent_for(request)
         completion = self._host().lookup(owner)
-        if _child_plan(rows, request.bead_id) is None and not bead.is_closed:
+        if child_plan(rows, request.bead_id) is None and not bead.is_closed:
             clan_name = research_clan_from_lead(owner, request.bead_id)
             awaits = _awaits_research(owner, f"{clan_name}.final", lookup, completion)
             if awaits is not False:
@@ -2013,7 +2013,7 @@ class Harvest:
             and request.bead_id is not None
         ):
             rows = self._issue_tree(request)
-            if rows is not None and _child_plan(rows, request.bead_id) is not None:
+            if rows is not None and child_plan(rows, request.bead_id) is not None:
                 if self._escalate_direct_to_plan(
                     request, lookup, bead, issue_rows=rows, completion=completion
                 ):
@@ -2961,7 +2961,7 @@ def _stopped_cancellation(
     )
 
 
-def _read_issue_tree(beads: Beads, project: str) -> Sequence[Mapping[str, Any]] | None:
+def read_issue_tree(beads: Beads, project: str) -> Sequence[Mapping[str, Any]] | None:
     read_tree = getattr(beads, "issue_tree", None)
     if not callable(read_tree):
         return None
@@ -2989,7 +2989,7 @@ def _valid_issue_tree(rows: object) -> bool:
     )
 
 
-def _child_plan(
+def child_plan(
     rows: Sequence[Mapping[str, Any]], bead_id: str
 ) -> Mapping[str, Any] | None:
     children = (
@@ -3655,7 +3655,7 @@ def agents_to_follow(
             owner = research_owner_name(request, bead)
             names.add(owner)
             clans.add(research_clan_from_lead(owner, bead_id))
-        names.update(_child_plan_agents(_read_issue_tree(beads, project), bead_id))
+        names.update(_child_plan_agents(read_issue_tree(beads, project), bead_id))
     return names, clans
 
 
@@ -3663,7 +3663,7 @@ def _child_plan_agents(
     rows: Sequence[Mapping[str, Any]] | None, bead_id: str
 ) -> set[str]:
     """The land agent and the open phases of the epic that a bead's plan became."""
-    epic = None if rows is None else _child_plan(rows, bead_id)
+    epic = None if rows is None else child_plan(rows, bead_id)
     if rows is None or epic is None:
         return set()
     _progress, phases = _epic_progress(epic, rows)

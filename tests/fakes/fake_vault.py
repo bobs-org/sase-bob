@@ -52,12 +52,23 @@ from bob_sase.models import (
     RequestAttachment,
     RequestImage,
     RequestsReport,
+    TaskChanges,
     UpdateResult,
 )
 
 WRITE_VERBS = frozenset({"anchor", "refuse", "claim", "update", "relink"})
 #: The agents folder and year every fake agent link lives under.
 AGENTS_DIR = "agents/2026"
+#: What a note says about the changes to its task while there are none.
+NO_CHANGES: Mapping[str, object] = {
+    "task_changes_sent": None,
+    "task_changes_at": None,
+    "task_changes_read_at": None,
+    "task_changes_state": None,
+    "task_changes_missed": None,
+    "task_changes_reason": None,
+    "task_block_changed": None,
+}
 _IMAGE_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a4J8AAAAASUVORK5CYII="
 )
@@ -235,6 +246,8 @@ class FakeVault:
         self.image_export = True
         #: False plays a bob whose requests help has no ``--mail``.
         self.mail_read = True
+        #: False plays a bob whose agent notes have no ``task_changes_*`` keys.
+        self.task_facts = True
         #: Claimed agent notes by agent (bead) name: request, bead, and task.
         self.claims: dict[str, dict[str, Any]] = claims if claims is not None else {}
         #: Standalone agent notes for relink tests, by stem: full note rows
@@ -695,6 +708,8 @@ class FakeVault:
             ):
                 if note.get(key) is not None:
                     row[key] = note[key]
+            if self.task_facts:
+                row |= {**NO_CHANGES, **note.get("task_changes", {})}
             agents.append(row)
         return AgentList.from_json({"agents": agents}, 1)
 
@@ -1009,6 +1024,46 @@ class FakeVault:
         }
         if getattr(self, "closed_lane", False):
             data["lane"] = "done"
+        return UpdateResult.from_json(data, 1)
+
+    def record_task_changes(
+        self, *, agent: str, request: str, changes: TaskChanges
+    ) -> UpdateResult:
+        """The same for the changes to a task alone. It leaves the state as it is."""
+        self.calls.append(("task_changes", agent, request, changes.state or ""))
+        self._writer("update")
+        if not self.task_facts:
+            message = "unexpected argument '--task-changes-sent' found"
+            raise self._error("update", "usage", message)
+        if changes.reason and changes.state not in ("blocked", "missed"):
+            raise self._error("update", "invalid_argument", "a reason needs a state")
+        self._injected("task_changes")
+        note = self.claims.get(agent)
+        if note is None:
+            raise self._error("update", "agent_note_missing", "no agent note")
+        self._note_writer("update", note)
+        older = note["request"] != request
+        values = {
+            "task_changes_sent": changes.sent,
+            "task_changes_at": changes.at,
+            "task_changes_read_at": changes.read_at,
+            "task_changes_state": changes.state,
+            "task_changes_missed": changes.missed,
+            "task_changes_reason": changes.reason,
+            "task_block_changed": changes.block_changed,
+        }
+        said = {key: value for key, value in values.items() if value}
+        changed = not older and note.get("task_changes", {}) != said
+        if changed:
+            note["task_changes"] = said
+        state = note.get("state", "claimed")
+        data = {
+            "changed": changed,
+            "state": state,
+            "state_before": state,
+            "stale_run": older,
+            "agent_note": {"stem": agent, "state": state, "request": note["request"]},
+        }
         return UpdateResult.from_json(data, 1)
 
     def note(self, agent: str) -> tuple[str, str]:

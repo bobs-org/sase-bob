@@ -9,11 +9,13 @@ import pytest
 
 from bob_sase.asks import (
     CODE_LINES,
+    DONE_NOTE,
     NOTE_LINES,
     AskChanges,
     ParsedTask,
     TaskPart,
     compare_asks,
+    note_for_epic,
     parse_task,
     update_note,
 )
@@ -847,6 +849,23 @@ def test_new_files_are_attached_below_the_note() -> None:
     assert body.endswith(
         "current version.\n\n@attachment:image-1.png\n@attachment:pdf-1.pdf"
     )
+
+
+def test_the_note_of_an_epic_says_whose_task_it_means() -> None:
+    said = "The Bob Task section is mine."
+    body = update_note(compare_asks(text(), text(note(said))), ["image-1.png"])
+    assert body is not None
+    found = note_for_epic(body, "bob-cli-7")
+    # The task's own words stay as they are.
+    assert said in found and found.count("bob-cli-7") == 1
+    assert found.endswith(
+        "The Bob Task section of bob-cli-7 is the current version."
+        "\n\n@attachment:image-1.png"
+    )
+    assert "Bob Task section of bob-cli-7 is as it was" in note_for_epic(
+        DONE_NOTE, "bob-cli-7"
+    )
+    assert note_for_epic("Something else.", "bob-cli-7") == "Something else."
 
 
 def test_a_long_note_stops_after_whole_changes() -> None:

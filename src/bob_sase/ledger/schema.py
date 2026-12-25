@@ -272,6 +272,26 @@ _V15: Final = (
     """,
 )
 
+#: v16 (live updates that are followed up): when the agent had read a note, which notes
+#: say that the task was marked done, their copies on the epic that a plan became, and
+#: how each run ended.
+_V16: Final = (
+    "ALTER TABLE live_notes ADD COLUMN done INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE live_notes ADD COLUMN read_at TEXT",
+    """
+    CREATE TABLE live_copies (
+        request_id TEXT NOT NULL REFERENCES requests (request_id),
+        note_id TEXT NOT NULL,
+        epic_id TEXT NOT NULL,
+        copy_id TEXT NOT NULL,
+        PRIMARY KEY (request_id, note_id, epic_id)
+    )
+    """,
+    "ALTER TABLE live_texts ADD COLUMN done_since TEXT",
+    "ALTER TABLE live_texts ADD COLUMN block_changed INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE live_texts ADD COLUMN missed INTEGER",
+)
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     (1, _V1),
     (2, _V2),
@@ -288,6 +308,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (13, _V13),
     (14, _V14),
     (15, _V15),
+    (16, _V16),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 

@@ -11,8 +11,8 @@ fact the bridge must not forget across ticks, crashes, and restarts:
 - ``notifications``: the dedupe key of each failure notification posted;
 - ``trips``: the automatic intake kill switch and its reason;
 - ``linked_targets``: the linked tasks each bead already has;
-- ``live_texts`` and ``live_notes``: how far each bead's task text has been kept
-  current, and the notes that told its agent.
+- ``live_texts``, ``live_notes`` and ``live_copies``: how far each bead's task text has
+  been kept current, the notes that told its agent, and their copies on an epic.
 
 **One writer.** Every writer holds an exclusive ``flock`` on
 ``state_dir()/dispatch.lock`` (:func:`open_ledger` takes it). A second writer
@@ -46,6 +46,7 @@ from bob_sase.ledger.rows import (
     NEW_YORK,
     BaselineEntry,
     LinkedTarget,
+    LiveCopy,
     LiveNote,
     LiveText,
     Observation,
@@ -121,6 +122,7 @@ __all__ = [
     "LedgerSchemaError",
     "LedgerState",
     "LinkedTarget",
+    "LiveCopy",
     "LiveNote",
     "LiveText",
     "Observation",

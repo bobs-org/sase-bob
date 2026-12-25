@@ -19,6 +19,7 @@ from bob_sase.ledger.rows import (
     CLAIM_SOURCES,
     BaselineEntry,
     LinkedTarget,
+    LiveCopy,
     LiveNote,
     LiveText,
     Observation,
@@ -31,6 +32,7 @@ from bob_sase.ledger.rows import (
     iso,
     ledger_path,
     lock_path,
+    maybe_when,
     new_york_day,
     request_digest,
     request_fingerprint,
@@ -989,16 +991,53 @@ class Ledger:
             "SELECT * FROM live_notes WHERE request_id = ? ORDER BY rowid",
             (request_id,),
         )
-        return tuple(LiveNote(row["note_id"], when(row["sent_at"])) for row in rows)
+        return tuple(
+            LiveNote(
+                row["note_id"],
+                when(row["sent_at"]),
+                done=bool(row["done"]),
+                read_at=maybe_when(row["read_at"]),
+            )
+            for row in rows
+        )
 
-    def record_live_notes(self, request_id: str, note_ids: Iterable[str]) -> None:
+    def record_live_notes(
+        self, request_id: str, note_ids: Iterable[str], *, done: bool = False
+    ) -> None:
         """Remember notes that are on the bead. One already there keeps its time."""
         at = iso(self.now())
         with self._write() as conn:
             conn.executemany(
-                "INSERT OR IGNORE INTO live_notes (request_id, note_id, sent_at) "
-                "VALUES (?, ?, ?)",
-                [(request_id, note_id, at) for note_id in note_ids],
+                "INSERT OR IGNORE INTO live_notes (request_id, note_id, sent_at, done) "
+                "VALUES (?, ?, ?, ?)",
+                [(request_id, note_id, at, int(done)) for note_id in note_ids],
+            )
+
+    def record_live_read(self, request_id: str, note_id: str, at: datetime) -> None:
+        """Remember when a note had been read. The first time stays."""
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE live_notes SET read_at = ? "
+                "WHERE request_id = ? AND note_id = ? AND read_at IS NULL",
+                (iso(at), request_id, note_id),
+            )
+
+    def live_copies(self, request_id: str) -> tuple[LiveCopy, ...]:
+        """The copies of this request's notes on epics, oldest first."""
+        rows = self._conn.execute(
+            "SELECT * FROM live_copies WHERE request_id = ? ORDER BY rowid",
+            (request_id,),
+        )
+        return tuple(
+            LiveCopy(row["note_id"], row["epic_id"], row["copy_id"]) for row in rows
+        )
+
+    def record_live_copies(self, request_id: str, copies: Iterable[LiveCopy]) -> None:
+        with self._write() as conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO live_copies "
+                "(request_id, note_id, epic_id, copy_id) VALUES (?, ?, ?, ?)",
+                [(request_id, c.note_id, c.epic_id, c.copy_id) for c in copies],
             )
 
     def request(self, request_id: str) -> Request | None:

@@ -366,8 +366,9 @@ and `used`, and no longer `left` or `cap`, because there is no daily cap. `late_
 last [check for links added after dispatch](dispatch.md#late-links): `started_at`,
 `finished_at` (`null` while beads are left for the next tick), `watched`, `links`, `notes`,
 and `failed`. `live_updates` has what [live updates](dispatch.md#live-updates) have done:
-`followed` and `behind` count beads now, `updates` and `notes` count what was ever sent, and
-`blocked` maps each reason code to its beads.
+`followed` and `behind` count beads now, `updates` and `notes` count what was ever sent,
+`unread` counts the notes that a followed bead's agents have yet to read, `missed` counts the
+changes that runs returned without, and `blocked` maps each reason code to its beads.
 
 ```bash
 sase bob dispatch
@@ -559,7 +560,8 @@ answer is a warning. `dispatch.late_links` reports the last
 [check for links added after dispatch](dispatch.md#late-links), and warns when a write failed.
 `dispatch.live_updates` counts what [live updates](dispatch.md#live-updates) sent. It warns
 when they are on but this sase cannot change a bead's task text, and when the text of any bead
-is blocked.
+is blocked. `bob.task_changes` warns when they are on but this bob's agent notes cannot say
+what became of an edit.
 
 ## `sase bob area-check <area> [<area> ...] [-f text|json]`
 

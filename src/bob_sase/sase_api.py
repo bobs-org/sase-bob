@@ -28,7 +28,14 @@ from __future__ import annotations
 
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import AbstractContextManager, contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass, field, replace
@@ -38,7 +45,7 @@ from pathlib import Path
 from typing import Any, Final, Literal, Protocol
 from uuid import uuid4
 
-from bob_sase.asks import UPDATE_LEAD
+from bob_sase.asks import DONE_LEAD, UPDATE_LEAD, note_for_epic
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobSaseError
 from bob_sase.task_types import (
@@ -78,7 +85,7 @@ LATE_LINKS_LEAD: Final = "Linked since dispatch, for context."
 NEW_FILES_LEAD: Final = "New attachments mirrored from the Bob task."
 #: The notes that a bead gets on top of its draft, by their first line.
 _LATER_LEADS: Final = frozenset(
-    {LINKED_COPIES_LEAD, LATE_LINKS_LEAD, UPDATE_LEAD, NEW_FILES_LEAD}
+    {LINKED_COPIES_LEAD, LATE_LINKS_LEAD, UPDATE_LEAD, DONE_LEAD, NEW_FILES_LEAD}
 )
 #: What the note of copies says when the store refuses the files. The rows already name
 #: them, and sase never lets that field change.
@@ -612,6 +619,29 @@ class TaskUpdated:
     note_ids: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class NotesCopied:
+    """Notes of one bead that an epic has, too."""
+
+    #: Their commit reached the store's remote, or there is none.
+    published: bool = False
+    #: The epic's note for each note that has one, by the ID of the original.
+    copies: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class NoteRead:
+    """Whether every agent that has to read a note has read it."""
+
+    read: bool = False
+    #: When the last of them did. ``None`` when the note was there before they started.
+    at: datetime | None = None
+
+
+#: The IDs of notes, by the bead that holds them.
+NotesByBead = Mapping[str, Collection[str]]
+
+
 class Beads(Protocol):
     """The bead calls the dispatch stages make (:class:`SaseBeads`)."""
 
@@ -644,6 +674,20 @@ class Beads(Protocol):
     def update_task(
         self, project: str, bead_id: str, update: TaskUpdate
     ) -> TaskUpdated: ...
+
+    def remind_done(self, project: str, bead_id: str, note: str) -> TaskUpdated: ...
+
+    def copy_notes(
+        self,
+        project: str,
+        bead_id: str,
+        epic_id: str,
+        note_ids: Sequence[str],
+        *,
+        known: Collection[str] = (),
+    ) -> NotesCopied: ...
+
+    def note_reads(self, project: str, notes: NotesByBead) -> dict[str, NoteRead]: ...
 
 
 #: A launch gate's lifecycle as the bridge reads it.
@@ -736,10 +780,11 @@ def task_type_sections_available() -> bool:
 def task_updates_available() -> bool:
     """True when the installed sase lets the bridge replace a bead's task text.
 
-    An older one ignores the ``mutable`` mark and refuses every edit. The answer is
-    cached for the process, and any failure means no.
+    An older one ignores the ``mutable`` mark and refuses every edit, or cannot say who
+    has read a note. The answer is cached for the process, and any failure means no.
     """
     try:
+        from sase.bead.changes.followers import bead_followers
         from sase.bead.changes.origin import bead_event_origin
         from sase.bead.changes.signals import publish_changes
         from sase.task_types import mutable_task_type_field_names
@@ -749,6 +794,7 @@ def task_updates_available() -> bool:
         return False
     return (
         BOB_TASK_FIELD in mutable
+        and callable(bead_followers)
         and callable(bead_event_origin)
         and callable(publish_changes)
     )
@@ -1281,6 +1327,7 @@ def _tree_rows(issues: Sequence[Any]) -> list[dict[str, Any]]:
             "parent_id": wire(getattr(issue, "parent_id", None)),
             "status": wire(getattr(issue, "status", None)),
             "resolution": wire(getattr(issue, "resolution", None)),
+            "created_at": wire(getattr(issue, "created_at", None)),
         }
         for issue in issues
     ]
@@ -1417,8 +1464,7 @@ def update_task_in_store(
     not know, with this very text, is therefore the one an interrupted call wrote.
     """
     from sase.bead.changes.origin import bead_event_origin
-    from sase.bead.changes.signals import publish_changes
-    from sase.bead.cli_common import auto_commit_bead_store, bead_store_mutation
+    from sase.bead.cli_common import bead_store_mutation
 
     message = f"chore(beads): update the Bob task of {bead_id}"
     with bead_store_mutation(
@@ -1468,7 +1514,31 @@ def update_task_in_store(
             and str(item.id) not in update.known_notes
         )
         beads_dir = Path(project.beads_dir)
-    if not changed:
+    published = _publish_note(
+        checkout,
+        beads_dir,
+        bead_id,
+        message,
+        committed=changed,
+        operation_context=operation_context,
+    )
+    return TaskUpdated(True, published, found)
+
+
+def _publish_note(
+    checkout: Path,
+    beads_dir: Path,
+    bead_id: str,
+    message: str,
+    *,
+    committed: bool,
+    operation_context: Any | None,
+) -> bool:
+    """Push what an agent has to read, and signal the agent. Whether it is out."""
+    from sase.bead.changes.signals import publish_changes
+    from sase.bead.cli_common import auto_commit_bead_store
+
+    if not committed:
         # An interrupted call may have left its events without a commit.
         auto_commit_bead_store(
             message,
@@ -1481,7 +1551,161 @@ def update_task_in_store(
     if published:
         # Our push takes a path that can skip sase's own signal to the agent.
         publish_changes(beads_dir, [bead_id])
-    return TaskUpdated(True, published, found)
+    return published
+
+
+def remind_done_in_store(
+    checkout: Path,
+    bead_id: str,
+    note: str,
+    *,
+    operation_context: Any | None = None,
+) -> TaskUpdated:
+    """Tell the agent of a bead, once, that its task was marked done.
+
+    A bead gets one such note, so one that is there already is the one that an
+    interrupted call wrote.
+    """
+    from sase.bead.changes.origin import bead_event_origin
+    from sase.bead.cli_common import bead_store_mutation
+
+    message = f"chore(beads): remind the agent of {bead_id}"
+    with bead_store_mutation(
+        cwd=checkout,
+        no_push=True,
+        mutation_origin="machine",
+        operation_context=operation_context,
+    ) as mutation:
+        project = mutation.project
+        issue = project.show(bead_id)
+        record = BeadRecord.of(issue)
+        if record.is_closed or record.return_record is not None:
+            return TaskUpdated()
+        found = [item for item in issue.notes if _note_lead(item) == DONE_LEAD]
+        committed = not found
+        if not found:
+            with bead_event_origin("bridge"):
+                issue = project.append_note(bead_id, note, author=DRAFT_AUTHOR)
+            mutation.commit(message)
+            found = [issue.notes[-1]]
+        beads_dir = Path(project.beads_dir)
+    published = _publish_note(
+        checkout,
+        beads_dir,
+        bead_id,
+        message,
+        committed=committed,
+        operation_context=operation_context,
+    )
+    return TaskUpdated(True, published, (str(found[0].id),))
+
+
+def copy_notes_in_store(
+    checkout: Path,
+    bead_id: str,
+    epic_id: str,
+    note_ids: Sequence[str],
+    *,
+    known: Collection[str] = (),
+    operation_context: Any | None = None,
+) -> NotesCopied:
+    """Put notes of ``bead_id`` on the epic that its plan became, in one commit.
+
+    ``known`` are the copies that the caller has recorded. Any other note with the same
+    text is one that an interrupted call wrote. A closed epic gets nothing.
+    """
+    from sase.bead.changes.origin import bead_event_origin
+    from sase.bead.cli_common import bead_store_mutation
+
+    message = f"chore(beads): tell {epic_id} what changed in the Bob task of {bead_id}"
+    with bead_store_mutation(
+        cwd=checkout,
+        no_push=True,
+        mutation_origin="machine",
+        operation_context=operation_context,
+    ) as mutation:
+        project = mutation.project
+        epic = project.show(epic_id)
+        if BeadRecord.of(epic).is_closed:
+            return NotesCopied()
+        originals = {str(item.id): item for item in project.show(bead_id).notes}
+        loose = [item for item in epic.notes if str(item.id) not in known]
+        copies: dict[str, str] = {}
+        committed = False
+        for note_id in note_ids:
+            original = originals.get(note_id)
+            if original is None:
+                continue
+            text = note_for_epic(_note_text(original), bead_id)
+            copy_ = next((item for item in loose if _note_text(item) == text), None)
+            if copy_ is not None:
+                loose.remove(copy_)
+            else:
+                with bead_event_origin("bridge"):
+                    epic = project.append_note(
+                        epic_id,
+                        text,
+                        author=DRAFT_AUTHOR,
+                        attachments=_attachment_wires(original) or None,
+                    )
+                copy_, committed = epic.notes[-1], True
+            copies[note_id] = str(copy_.id)
+        if committed:
+            mutation.commit(message)
+        beads_dir = Path(project.beads_dir)
+    published = _publish_note(
+        checkout,
+        beads_dir,
+        epic_id,
+        message,
+        committed=committed,
+        operation_context=operation_context,
+    )
+    return NotesCopied(published, copies)
+
+
+def _attachment_wires(note: Any) -> list[dict[str, Any]]:
+    """A note's files as another note takes them. The store has the bytes already."""
+    return [
+        {
+            name: list(value) if isinstance(value, tuple) else value
+            for name, value in vars(item).items()
+            if value is not None
+        }
+        for item in getattr(note, "attachments", ()) or ()
+    ]
+
+
+def note_reads_in_store(beads_dir: Path, notes: NotesByBead) -> dict[str, NoteRead]:
+    """Which notes have been read, by the agents that this machine knows.
+
+    An agent that began to finish before a note came never sees it. The note is read
+    once another agent has it, for instance the coder that follows a planner.
+    """
+    from sase.bead.changes.followers import bead_followers
+
+    found: dict[str, NoteRead] = {}
+    for bead_id, note_ids in notes.items():
+        deliveries = bead_followers(bead_id).deliveries(beads_dir, note_ids)
+        for note_id, delivery in deliveries.items():
+            waiting = [agent for agent in delivery.agents if agent.step != "too_late"]
+            found[note_id] = NoteRead(
+                read=all(agent.step == "read" for agent in waiting)
+                and bool(waiting or delivery.started_with),
+                at=max(
+                    filter(None, (_instant(a.read_at) for a in waiting)), default=None
+                ),
+            )
+    return found
+
+
+def _instant(text: str | None) -> datetime | None:
+    """An RFC 3339 instant from sase; ``None`` when there is none to use."""
+    try:
+        at = datetime.fromisoformat(text) if text else None
+    except ValueError:
+        return None
+    return None if at is None or at.utcoffset() is None else at
 
 
 def _has_started(issue: Any) -> bool:
@@ -1657,6 +1881,8 @@ class SeenAgent:
 
 #: Names the agents and research clans a run is going to look up.
 AgentsToRead = Callable[[], tuple[Iterable[str], Iterable[str]]]
+#: The notes of one project whose readers a run is going to look up.
+NotesToRead = Callable[[str], NotesByBead]
 
 
 class RunReads:
@@ -1678,6 +1904,8 @@ class RunReads:
         self._agents: dict[str, SeenAgent] = {}
         self._clans: dict[str, ResearchClanRecord | None] = {}
         self._to_read: AgentsToRead | None = None
+        self._notes_to_read: NotesToRead | None = None
+        self._note_reads: dict[str, dict[str, NoteRead]] = {}
 
     def counted(self, open_store: StoreOpener) -> StoreOpener:
         """``open_store``, with every opening added to the run's counts."""
@@ -1697,8 +1925,9 @@ class RunReads:
         held = self._issues.get(project)
         if held is None:
             try:
-                with open_store(project) as (checkout, _beads_dir, _context):
+                with open_store(project) as (checkout, beads_dir, _context):
                     held = all_issues_in_store(checkout)
+                    self._note_reads[project] = self._read_notes(project, beads_dir)
             except Exception as exc:
                 self.counts[STORES_FAILED] += 1
                 held = exc
@@ -1710,6 +1939,28 @@ class RunReads:
     def forget_beads(self, project: str) -> None:
         """Read ``project`` again the next time: its store changed, or may have."""
         self._issues.pop(project, None)
+        self._note_reads.pop(project, None)
+
+    def read_notes_along(self, notes_to_read: NotesToRead) -> None:
+        """Set the notes whose readers are looked up whenever a store is open anyway.
+
+        A note that is missing here costs one more opening, never a wrong answer.
+        """
+        self._notes_to_read = notes_to_read
+
+    def _read_notes(self, project: str, beads_dir: Path) -> dict[str, NoteRead]:
+        """What can be told now. One bead that is gone does not hide the others."""
+        found: dict[str, NoteRead] = {}
+        with suppress(Exception):
+            notes = {} if self._notes_to_read is None else self._notes_to_read(project)
+            for bead_id, note_ids in notes.items():
+                with suppress(Exception):
+                    found |= note_reads_in_store(beads_dir, {bead_id: note_ids})
+        return found
+
+    def note_reads(self, project: str) -> Mapping[str, NoteRead]:
+        """What the last opening of the project's store found out about notes."""
+        return self._note_reads.get(project, {})
 
     def forget_agent(self, name: str) -> None:
         """Look ``name`` up again the next time."""
@@ -1952,21 +2203,84 @@ class SaseBeads:
     def update_task(
         self, project: str, bead_id: str, update: TaskUpdate
     ) -> TaskUpdated:
+        result = self._changing(
+            "bead_update_task",
+            project,
+            lambda checkout, context: update_task_in_store(
+                checkout, bead_id, update, operation_context=context
+            ),
+        )
+        if result.current:
+            _schedule_convergence(project)
+        return result
+
+    def remind_done(self, project: str, bead_id: str, note: str) -> TaskUpdated:
+        result = self._changing(
+            "bead_remind_done",
+            project,
+            lambda checkout, context: remind_done_in_store(
+                checkout, bead_id, note, operation_context=context
+            ),
+        )
+        if result.current:
+            _schedule_convergence(project)
+        return result
+
+    def copy_notes(
+        self,
+        project: str,
+        bead_id: str,
+        epic_id: str,
+        note_ids: Sequence[str],
+        *,
+        known: Collection[str] = (),
+    ) -> NotesCopied:
+        result = self._changing(
+            "bead_copy_notes",
+            project,
+            lambda checkout, context: copy_notes_in_store(
+                checkout,
+                bead_id,
+                epic_id,
+                note_ids,
+                known=known,
+                operation_context=context,
+            ),
+        )
+        if result.copies:
+            _schedule_convergence(project)
+        return result
+
+    def note_reads(self, project: str, notes: NotesByBead) -> dict[str, NoteRead]:
+        """Which of these notes have been read; raises when that cannot be known."""
+        wanted = {note_id for note_ids in notes.values() for note_id in note_ids}
+        try:
+            if self._reads is not None:
+                self._reads.issues(project, self._open_store)
+                found = self._reads.note_reads(project)
+                if wanted <= found.keys():
+                    return {note_id: found[note_id] for note_id in wanted}
+            with self._open_store(project) as (_checkout, beads_dir, _context):
+                return note_reads_in_store(beads_dir, notes)
+        except SaseApiError:
+            raise
+        except Exception as exc:
+            raise SaseApiError("bead_note_reads", exc) from exc
+
+    def _changing[Result](
+        self, operation: str, project: str, change: Callable[[Path, Any], Result]
+    ) -> Result:
+        """Make one change to the project's store, in the context it was opened in."""
         try:
             with (
                 self._writing(project),
                 self._open_store(project) as (checkout, _beads_dir, context),
             ):
-                result = update_task_in_store(
-                    checkout, bead_id, update, operation_context=context
-                )
+                return change(checkout, context)
         except SaseApiError:
             raise
         except Exception as exc:
-            raise SaseApiError("bead_update_task", exc) from exc
-        if result.current:
-            _schedule_convergence(project)
-        return result
+            raise SaseApiError(operation, exc) from exc
 
 
 # --------------------------------------------------------------------------- #
@@ -3977,6 +4291,9 @@ __all__ = [
     "LookupUnavailable",
     "ModelCheck",
     "NamedAgentRecord",
+    "NoteRead",
+    "NotesByBead",
+    "NotesCopied",
     "Notifier",
     "ResearchClanLookup",
     "ResearchClanRecord",
@@ -4026,6 +4343,7 @@ __all__ = [
     "complete_verified_research_in_store",
     "confirm_prepared_task_attachment",
     "confirm_prepared_task_image",
+    "copy_notes_in_store",
     "detect_sase_block_support",
     "draft_bead",
     "draft_in_store",
@@ -4036,11 +4354,13 @@ __all__ = [
     "live_updates_on",
     "machine_name",
     "machine_store",
+    "note_reads_in_store",
     "prepare_agent_task_attachment_import",
     "prepare_agent_task_image_import",
     "prepare_task_attachment_import",
     "prepare_task_image_import",
     "ready_in_store",
+    "remind_done_in_store",
     "task_attachment_import_available",
     "task_attachment_source_provenance",
     "task_image_errors",

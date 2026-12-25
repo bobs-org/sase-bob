@@ -13,9 +13,10 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -24,7 +25,7 @@ import pytest
 
 from bob_sase import sase_api
 from bob_sase.answer import answer_bead
-from bob_sase.asks import UPDATE_LEAD
+from bob_sase.asks import DONE_NOTE, UPDATE_CLOSING, UPDATE_LEAD
 from bob_sase.config import parse_config
 from bob_sase.draft import VAULT_INSTRUCTIONS, bead_description
 from bob_sase.launch_gate import (
@@ -271,6 +272,8 @@ def test_issue_tree_returns_text_free_hierarchy_facts(store: Path) -> None:
     made = draft_in_store(store, REF, _draft()).created
     assert made is not None
     (row,) = issue_tree_in_store(store)
+    created_at = datetime.fromisoformat(row.pop("created_at"))
+    assert created_at.utcoffset() == timedelta(0)
     assert row == {
         "id": made.id,
         "issue_type": "task",
@@ -937,6 +940,16 @@ def _origins(store: Path, bead_id: str) -> list[tuple[str, str]]:
     return found
 
 
+def _event_ids(store: Path, bead_id: str) -> list[str]:
+    """The ID of every event of the bead so far."""
+    return [
+        event["event_id"]
+        for path in sorted(_beads_dir(store).rglob("*.jsonl"))
+        for event in map(json.loads, path.read_text().splitlines())
+        if event.get("issue_id") == bead_id
+    ]
+
+
 def _late_note(title: str = "The other task", file: str = "") -> LateLinks:
     """What one late check writes for a linked task that has no bead."""
     world = LinkWorld()
@@ -1289,6 +1302,226 @@ def test_the_agent_is_signalled_once_the_change_is_out(
     assert signalled == [[own]] and hinted == ["gh_o__p"] * 2
 
 
+def _child_epic(store: Path, bead_id: str) -> str:
+    """The epic that ``bead_id``'s plan became."""
+    from sase.bead.cli_common import bead_store_mutation
+    from sase.bead.model import BeadTier, IssueType
+
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        epic = mutation.project.create(
+            title="Child epic",
+            issue_type=IssueType.PLAN,
+            tier=BeadTier.EPIC,
+            parent_id=bead_id,
+            creation_reason="Contract test",
+        ).id
+        mutation.commit("chore(beads): add a child epic")
+    return str(epic)
+
+
+@pytest.mark.contract
+@needs_task_updates
+def test_a_bead_is_told_once_that_its_task_is_done(
+    machines: tuple[_Machine, _Machine],
+) -> None:
+    ours, theirs = machines
+    created = ours.draft(3, **_with_task(3)).created
+    assert created is not None
+    own, before = created.id, ours.commits()
+    first, again = (
+        sase_api.remind_done_in_store(
+            ours.root, own, DONE_NOTE, operation_context=ours.context
+        )
+        for _ in range(2)
+    )
+    assert first.current and first.published and len(first.note_ids) == 1
+    assert again == first and ours.commits() == before + 1
+    theirs.pull()
+    assert _notes_of(theirs.root, own) == [(DONE_NOTE, [])]
+    assert dict(_origins(theirs.root, own))["note_appended"] == "bridge"
+    # Neither the text nor what recovery compares with the draft has changed.
+    record = _record(theirs.root, own)
+    assert record.fields == created.fields and record.initial_note == ""
+
+
+@pytest.mark.contract
+@needs_task_updates
+def test_a_bead_that_is_over_hears_nothing(store: Path) -> None:
+    own = _drafted(store, 3, **_with_task(3))
+    close_in_store(store, own, reason="over")
+    assert sase_api.remind_done_in_store(store, own, DONE_NOTE) == TaskUpdated()
+    assert _notes_of(store, own) == []
+
+
+@pytest.mark.contract
+@needs_task_updates
+@pytest.mark.parametrize("fault", ["none", "commit", "push", "ledger"])
+def test_an_epic_gets_each_note_once(
+    machines: tuple[_Machine, _Machine], monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    from sase.bead import cli_common
+
+    ours, theirs = machines
+    created = ours.draft(3, **_with_task(3)).created
+    assert created is not None
+    own = created.id
+    note = f"{CHANGED_NOTE}\n\n{UPDATE_CLOSING}\n\n@attachment:image-1.png"
+    wires = (_wire("image-1.png"),)
+    first = ours.update(own, _changed(launched=True, note=note, attachments=wires))
+    second = ours.update(
+        own,
+        TaskUpdate(
+            WET,
+            DRY,
+            note=f"{UPDATE_LEAD}\n\n{UPDATE_CLOSING}",
+            launched=True,
+            known_notes=frozenset(first.note_ids),
+        ),
+    )
+    note_ids = [*first.note_ids, *second.note_ids]
+    assert len(note_ids) == 2
+    epic = _child_epic(ours.root, own)
+    before, on_bead = ours.commits(), _notes_of(ours.root, own)
+
+    def copied(known: Sequence[str] = ()) -> sase_api.NotesCopied:
+        return sase_api.copy_notes_in_store(
+            ours.root, own, epic, note_ids, known=known, operation_context=ours.context
+        )
+
+    with monkeypatch.context() as crash:
+        if fault == "commit":
+            real = cli_common.bead_store_mutation
+
+            @contextmanager
+            def lost(**values: Any) -> Iterator[Any]:
+                with real(**values) as mutation:
+                    yield SimpleNamespace(project=mutation.project, commit=_refuses)
+
+            crash.setattr(cli_common, "bead_store_mutation", lost)
+        elif fault == "push":
+            crash.setattr(sase_api, "_publish", _refuses)
+        if fault == "ledger":
+            copied()
+        elif fault != "none":
+            with pytest.raises(RuntimeError, match="not today"):
+                copied()
+
+    result = copied()
+    assert result.published and list(result.copies) == note_ids
+    assert ours.commits() == before + 1
+    assert _run(["git", "status", "--porcelain"], ours.clone).stdout == ""
+    theirs.pull()
+    # The epic names the same file, and says whose Bob Task section is meant.
+    named = UPDATE_CLOSING.replace("section", f"section of {own}")
+    assert _notes_of(theirs.root, epic) == [
+        (note.replace(UPDATE_CLOSING, named), ["image-1.png"]),
+        (f"{UPDATE_LEAD}\n\n{named}", []),
+    ]
+    assert _notes_of(theirs.root, own) == on_bead
+    noted = [who for name, who in _origins(ours.root, epic) if name == "note_appended"]
+    assert noted == ["bridge", "bridge"]
+
+
+@pytest.mark.contract
+@needs_task_updates
+def test_the_same_words_twice_are_two_notes_on_the_epic(store: Path) -> None:
+    own = _drafted(store, 3, **_with_task(3))
+    epic = _child_epic(store, own)
+    known: list[str] = []
+    notes: list[str] = []
+    for _ in range(2):
+        update = _changed(launched=True, known_notes=frozenset(notes))
+        (note,) = sase_api.update_task_in_store(store, own, update).note_ids
+        copies = sase_api.copy_notes_in_store(store, own, epic, [note], known=known)
+        known += copies.copies.values()
+        notes.append(note)
+        back = TaskUpdate(WET, DRY, launched=True, known_notes=frozenset(notes))
+        assert sase_api.update_task_in_store(store, own, back).current
+    assert len(set(known)) == len(_notes_of(store, epic)) == 2
+
+
+@pytest.mark.contract
+@needs_task_updates
+def test_an_epic_that_closed_in_the_meantime_gets_no_note(store: Path) -> None:
+    own = _drafted(store, 3, **_with_task(3))
+    epic = _child_epic(store, own)
+    result = sase_api.update_task_in_store(store, own, _changed(launched=True))
+    close_in_store(store, epic, reason="over")
+    copied = sase_api.copy_notes_in_store(store, own, epic, result.note_ids)
+    assert copied == sase_api.NotesCopied() and _notes_of(store, epic) == []
+
+
+@pytest.mark.contract
+@needs_task_updates
+def test_a_note_is_read_when_every_agent_has_read_it(store: Path) -> None:
+    from sase.bead.changes.session import change_session_id
+    from sase.core.bead_changes_facade import update_session_record
+
+    own = _drafted(store, 3, **_with_task(3))
+    before = _event_ids(store, own)
+    (note,) = sase_api.update_task_in_store(
+        store, own, _changed(launched=True)
+    ).note_ids
+    beads_dir = _beads_dir(store)
+
+    def reads() -> sase_api.NoteRead:
+        found = sase_api.note_reads_in_store(beads_dir, {own: [note]})
+        assert list(found) == [note]
+        return found[note]
+
+    def step(agent: str, **events: list[str]) -> None:
+        steps = {f"{name}_event_ids": ids for name, ids in events.items()}
+        update_session_record(change_session_id(agent), own, **steps)
+
+    assert reads() == sase_api.NoteRead()
+    step("planner", baseline=before)
+    step("helper", baseline=before)
+    assert not reads().read
+    step("planner", shown=[note])
+    step("planner", read=[note])
+    assert not reads().read
+    # One that began to finish before never sees it, so nobody waits for that.
+    step("helper", cutoff=before)
+    seen = reads()
+    assert seen.read and seen.at is not None and seen.at.utcoffset() == timedelta(0)
+
+
+@pytest.mark.contract
+@needs_task_updates
+def test_a_note_that_came_too_late_is_read_by_the_next_agent(store: Path) -> None:
+    from sase.bead.changes.session import change_session_id
+    from sase.core.bead_changes_facade import update_session_record
+
+    own = _drafted(store, 3, **_with_task(3))
+    before = _event_ids(store, own)
+    planner, coder = map(change_session_id, ("planner", "coder"))
+    update_session_record(planner, own, baseline_event_ids=before)
+    update_session_record(planner, own, cutoff_event_ids=before)
+    (note,) = sase_api.update_task_in_store(
+        store, own, _changed(launched=True)
+    ).note_ids
+    wanted = {own: [note]}
+    reads = sase_api.note_reads_in_store
+    assert reads(_beads_dir(store), wanted) == {note: sase_api.NoteRead()}
+    update_session_record(coder, own, baseline_event_ids=_event_ids(store, own))
+    assert reads(_beads_dir(store), wanted) == {note: sase_api.NoteRead(read=True)}
+
+
+@pytest.mark.contract
+@needs_task_updates
+def test_a_store_that_cannot_say_who_read_a_note_raises(store: Path) -> None:
+    own = _drafted(store, 3, **_with_task(3))
+    with _opener_for(store) as (opener, calls):
+        beads = SaseBeads(open_store=opener)
+        assert beads.note_reads("gh_o__p", {own: ["gone"]}) == {
+            "gone": sase_api.NoteRead()
+        }
+        with pytest.raises(SaseApiError) as excinfo:
+            beads.note_reads("gh_o__p", {"nobody-1": ["gone"]})
+    assert excinfo.value.operation == "bead_note_reads"
+    assert calls == ["gh_o__p", "gh_o__p"]
+
+
 @pytest.fixture
 def fresh_update_probe() -> Iterator[None]:
     sase_api.task_updates_available.cache_clear()
@@ -1316,6 +1549,7 @@ def test_the_update_probe_needs_a_sase_that_knows_the_mark(
     for module, function in (
         ("sase.bead.changes.origin", "bead_event_origin"),
         ("sase.bead.changes.signals", "publish_changes"),
+        ("sase.bead.changes.followers", "bead_followers"),
     ):
         fake = ModuleType(module)
         setattr(fake, function, lambda *_: None)
@@ -3277,19 +3511,8 @@ def test_a_repeated_cancel_adds_nothing_to_the_bead(
 def test_a_cancel_closes_everything_open_below_the_bead(
     store: Path, cancels: sase_api.SaseBeadCancels
 ) -> None:
-    from sase.bead.cli_common import bead_store_mutation
-    from sase.bead.model import BeadTier, IssueType
-
     bead = _drafted(store, 2)
-    with bead_store_mutation(cwd=store, no_push=True) as mutation:
-        epic = mutation.project.create(
-            title="Child epic",
-            issue_type=IssueType.PLAN,
-            tier=BeadTier.EPIC,
-            parent_id=bead,
-            creation_reason="Contract test",
-        ).id
-        mutation.commit("chore(beads): add a child epic")
+    epic = _child_epic(store, bead)
     assert cancels.cancel(PROJECT, bead, reason="x", seconds=30.0) is not None
     below = {row["id"]: row for row in issue_tree_in_store(store)}[epic]
     assert (below["status"], below["resolution"]) == ("closed", "canceled")

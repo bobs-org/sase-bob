@@ -49,6 +49,7 @@ from bob_sase.models import (
     RequestAttachment,
     RequestImage,
     RequestsReport,
+    TaskChanges,
     UpdateResult,
     require_mapping,
 )
@@ -731,6 +732,20 @@ class BobClient:
             evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
             args += ["--evidence-json", f"@{evidence_path}"]
             data, version = self._run_json("agents update", args)
+        return UpdateResult.from_json(data, version)
+
+    def record_task_changes(
+        self, *, agent: str, request: str, changes: TaskChanges
+    ) -> UpdateResult:
+        """``bob agents update --origin dispatch``: only what became of task changes.
+
+        It names no state, so a card that Bryan has answered in the meantime stays
+        answered. A bob that does not know these options refuses them; its notes have no
+        ``task_changes``.
+        """
+        args = ["--agent", agent, "--run", request, "--request", request]
+        args += ["--origin", DISPATCH_ORIGIN, *changes.flags()]
+        data, version = self._run_json("agents update", args)
         return UpdateResult.from_json(data, version)
 
     def refuse(

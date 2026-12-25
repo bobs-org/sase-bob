@@ -43,7 +43,12 @@ tagged again. Another case checks that a project that is public, or turns public
 the launch, never runs an email task. The privacy scan looks for the made-up emails on
 every output. It skips when that bob has no `requests --mail`.
 
-`test_linked_tasks.py` needs only `BOB_E2E_BIN` as well. It dispatches a task that links to
+`test_live_updates.py` needs only `BOB_E2E_BIN` as well. It edits a running agent's task and
+checks what the agent note says: sent, read, blocked, missed, and cleared by a redo. An open
+epic gets the same note, and a task marked done one of its own. It skips when that bob has no
+`--task-changes-state`.
+
+`test_linked_tasks.py` needs only `BOB_E2E_BIN` too. It dispatches a task that links to
 others by a label, a plain link, and a backlink, and checks the bead's Linked Tasks section,
 the titles in its text, the file that copies a linked task without a bead, the off switch,
 and that a public bead only counts a private task. `test_real_sase_mirror.py` uploads such a

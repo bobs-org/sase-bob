@@ -23,6 +23,7 @@ from bob_sase.models import (
     RequestsReport,
     SaseBlock,
     SaseBlockDiagnostic,
+    TaskChanges,
     TaskNote,
     TaskReq,
     UpdateResult,
@@ -369,6 +370,33 @@ def test_agent_note_parses_progress_and_report_artifact() -> None:
     assert note.progress == "2/4"
     assert note.report_artifact == "file:explicit:99ab"
     assert note.gate_id == "n-bob-launch-sase-1"
+
+
+def test_an_agent_note_tells_what_became_of_the_changes_to_its_task() -> None:
+    data = fixture_json("agents_show.json")["agent_note"]
+    # A bob that does not know the keys says nothing, and not that there are none.
+    assert AgentNote.from_json(data).task_changes is None
+    keys = ("sent", "at", "read_at", "state", "missed", "reason")
+    unset = {f"task_changes_{key}": None for key in keys} | {"task_block_changed": None}
+    assert AgentNote.from_json(data | unset).task_changes == TaskChanges()
+    at = "2026-12-25T12:00:00+00:00"
+    facts = {
+        "task_changes_sent": 2,
+        "task_changes_at": at,
+        "task_changes_state": "missed",
+        "task_changes_missed": 1,
+        "task_changes_reason": "private_link",
+        "task_block_changed": True,
+    }
+    changes = AgentNote.from_json(data | unset | facts).task_changes
+    assert changes == TaskChanges(
+        sent=2,
+        at=at,
+        state="missed",
+        missed=1,
+        reason="private_link",
+        block_changed=True,
+    )
 
 
 def test_bind_and_update_results() -> None:
