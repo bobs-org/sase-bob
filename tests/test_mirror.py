@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ import pytest
 
 from bob_sase.draft import bead_description, leaks_links
 from bob_sase.mirror import (
+    RENDERER_VERSION,
     MirrorPolicy,
     mirror_digest,
     render_instructions,
@@ -792,3 +794,108 @@ def test_a_real_bobs_unreadable_value_refuses_the_task() -> None:
     # What an agent that is already running still gets: the notes bob can read.
     text = render_instructions(cut_short, MirrorPolicy.bead)
     assert text is not None and text.startswith("From bob:\n")
+
+
+# --------------------------------------------------------------------------- #
+# The renderer's version
+# --------------------------------------------------------------------------- #
+
+#: What each version makes of :func:`_fixed_tasks`. Never edit an entry: add one.
+RENDERED = {1: "d259360ae90f40c0"}
+
+
+def _fixed_tasks() -> list[str]:
+    """Tasks that hold every row, state, part and file kind. Changing one of these
+    changes the digest too, so leave them alone unless the renderer learns more."""
+    kinds = ("image", "video", "audio", "pdf", "text", "transclusion", "remote")
+    states = ("pending", "met", "moot", "dropped", "carried", "excluded")
+
+    def row(role: str, *parts: Any, depth: int = 1, **fields: Any) -> dict[str, Any]:
+        return {"role": role, "depth": depth, "parts": list(parts), **fields}
+
+    rows: list[dict[str, Any]] = [
+        row("req", _text(state), state=state, path=str(n), req_n=n)
+        for n, state in enumerate(states, 1)
+    ]
+    rows[0]["created_at"] = "2026-12-20T10:18"
+    rows += [
+        row("continuation", _text("after a closed one"), depth=2),
+        row("req", _text("nested"), depth=2, state="pending", path="6.1", req_n=7),
+        row("note", _text("beneath it"), depth=3, stamp="2026-12-20 10:19"),
+        row("continuation", _text("that goes on"), depth=4),
+        row("note", _text("signed"), stamp="2026-12-20 10:20", signer="athena.x"),
+        row("drawer", _text("What to check"), name="What to check"),
+        row("checklist", _text("open"), depth=2, checked=False),
+        row("checklist", _text("closed"), depth=2, checked=True),
+        {"role": "code", "depth": 2, "info": "sh", "text": "echo '```'\n\nmake"},
+        row("continuation", _text("after code"), depth=2),
+        {"role": "code", "depth": 1, "text": ""},
+        row("subtask", _text("Buy seeds"), title="Buy seeds", lane="next"),
+        row("subtask", title="Dig", lane="done", locator="bob.md#^dig"),
+        row(
+            "note",
+            _peer("bob"),
+            _text(", "),
+            _peer("the peer"),
+            _text(", "),
+            _peer("x", mail=True),
+            _text(", "),
+            _to("Garden", stem="garden"),
+            _text(", "),
+            _to("", kind="missing"),
+            _text(" [[raw]] and bob.md"),
+        ),
+        row(
+            "note",
+            {"t": "url", "display": "docs", "url": "https://example.com/x"},
+            _text(" "),
+            {"t": "url", "display": "wiki", "url": "http://box.local/x"},
+        ),
+        row("note", *({"t": "embed", "attachment": n + 1} for n in range(len(kinds)))),
+    ]
+    above: list[tuple[int, str]] = []
+    for n, item in enumerate(rows, 1):
+        above = [entry for entry in above if entry[0] < item["depth"]]
+        item |= {"id": f"r{n}", "parent": above[-1][1] if above else None}
+        above.append((item["depth"], f"r{n}"))
+    metadata = {
+        "type": "dev",
+        "priority": "high",
+        "created": "2026-12-20",
+        "scheduled": "2026-12-21",
+        "start": "2026-12-22",
+        "due": "2026-12-23",
+        "tags": ["#work", "#release"],
+    }
+    chain = [{"stem": stem, "kind": "area"} for stem in ("bob", "dev", "root")]
+    files = [
+        {
+            "n": n,
+            "kind": kind,
+            "ext": "bin",
+            "status": "remote" if kind == "remote" else "resolved",
+            "path": f"files/{kind}.bin",
+            "owners": [f"r{len(rows)}"],
+        }
+        for n, kind in enumerate(kinds, 1)
+    ]
+    full = _capable(rows=rows, attachments=files, metadata=metadata, parent_chain=chain)
+    names = {"bound_beads": {PEER: "k3"}, "linked_titles": {PEER: "Ship it"}}
+    made = [
+        render_task_mirror(full, MirrorPolicy.bead),
+        render_task_mirror(full, MirrorPolicy.bead, **names),
+        render_task_mirror(full, MirrorPolicy.bead, private_sources=["dev"]),
+        render_task_mirror(_capable(), MirrorPolicy.bead),
+    ]
+    assert not any(render.holds for render in made)
+    return [render.text for render in made]
+
+
+def test_new_output_needs_a_new_renderer_version() -> None:
+    """Beads keep rendered text. A silent change would look like Bryan's edit."""
+    digest = hashlib.sha256("\0".join(_fixed_tasks()).encode()).hexdigest()[:16]
+    assert RENDERED.get(RENDERER_VERSION) == digest, (
+        "The same tasks render as other text. If that is intended, raise "
+        f"mirror.RENDERER_VERSION and add its entry to RENDERED: {digest!r}"
+    )
+    assert max(RENDERED) == RENDERER_VERSION

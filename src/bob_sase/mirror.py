@@ -30,6 +30,10 @@ class MirrorPolicy(StrEnum):
     local_prompt = "local_prompt"
 
 
+#: Raise this whenever the same task renders as different text on a bead. Beads then get
+#: the new text without a note, because nobody changed the task.
+RENDERER_VERSION: Final = 1
+
 LinkRenderer = Callable[[InlinePart, MirrorPolicy], str]
 Disposition = Literal["rendered", "placeholdered", "held"]
 HOLD_MESSAGES: Final = {
@@ -50,6 +54,18 @@ class MirrorAttachment:
 
 
 @dataclass(frozen=True)
+class TaskLinkText:
+    """One link to another task: what the render shows, and the link's own words.
+
+    ``shown`` can hold the other task's title and bead ID, so it can change while this
+    task stays as it is. ``name`` is the alias Bryan wrote, else the note's name.
+    """
+
+    shown: str
+    name: str
+
+
+@dataclass(frozen=True)
 class MirrorParity:
     rows: Mapping[str, Disposition] = field(default_factory=dict)
     attachments: Mapping[int, Disposition] = field(default_factory=dict)
@@ -64,6 +80,8 @@ class MirrorRender:
     #: ``text`` with every link as Bob displays it, when linked tasks changed it. The
     #: digest covers this one, so another task never moves it.
     plain_text: str | None = field(default=None, repr=False)
+    #: The links to other tasks in ``text``, once each.
+    task_links: tuple[TaskLinkText, ...] = field(default=(), repr=False)
 
 
 _CREDENTIAL_QUERY_KEYS: Final = frozenset(
@@ -325,6 +343,7 @@ class _Renderer:
         self.labels: dict[int, str] = {}
         self.attachment_states: dict[int, Disposition] = {}
         self.row_states: dict[str, Disposition] = {}
+        self.task_links: dict[TaskLinkText, None] = {}
         snap = request.snapshot
         paths = {request.residence, *snap.images}
         paths.update(item.path for item in snap.attachments or () if item.path)
@@ -416,6 +435,7 @@ class _Renderer:
                 pieces.append(literal)
             else:
                 link = self.links(part, self.policy)
+                self._note_task_link(part, link)
                 stripped |= not link
                 pieces.append(link or " ")
         body = "".join(pieces).strip()
@@ -424,6 +444,17 @@ class _Renderer:
             if not body:
                 return "[link withheld]", "placeholdered"
         return body, state
+
+    def _note_task_link(self, part: InlinePart, shown: str) -> None:
+        target = part.target
+        if (
+            shown
+            and target is not None
+            and target.kind == "task"
+            and not is_private_target(target, self.private_sources)
+        ):
+            name = part.display.strip() or target.stem or ""
+            self.task_links[TaskLinkText(shown, name)] = None
 
     def render(self, request: AgentRequest) -> MirrorRender:
         snap = request.snapshot
@@ -498,6 +529,7 @@ class _Renderer:
             attachments=tuple(self.attachments),
             holds=tuple(dict.fromkeys(self.holds)),
             parity=MirrorParity(self.row_states, self.attachment_states),
+            task_links=tuple(self.task_links),
         )
 
 

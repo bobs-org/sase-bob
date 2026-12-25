@@ -1,0 +1,627 @@
+"""What changed in what a Bob task asks for, and the note that tells its agent.
+
+A bead keeps its task as the text that :mod:`bob_sase.mirror` rendered. This module
+reads that text back, compares it with a newer render of the same task, and writes the
+note for the agent at work. It is free of IO: it never opens a store, the ledger, or
+the vault.
+
+Only a change to what the task asks for reminds an agent: its title, requirements,
+notes, checklist items, code, subtasks, and files. Dates, priority, tags, lanes, the
+note the task lives in, a row that only moved, and another task's new title or bead ID
+do not.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+from itertools import chain
+from typing import Final, Literal
+
+from bob_sase.mirror import TaskLinkText
+from bob_sase.prompt import quote
+
+#: How every note about a changed task opens.
+UPDATE_LEAD: Final = "Bob task updated"
+UPDATE_CLOSING: Final = "The Bob Task section is the current version."
+#: What the note says when the two texts could not be compared part by part.
+REPLACED: Final = "The task text was replaced."
+#: Lines of changes one note may hold, and lines one code block may take on each side.
+NOTE_LINES: Final = 20
+CODE_LINES: Final = 6
+
+Kind = Literal[
+    "requirement", "note", "checklist", "subtask", "code", "drawer", "continuation"
+]
+Sign = Literal["+", "~", "-"]
+
+_LABELS: Final[Mapping[Kind, str]] = {
+    "requirement": "Requirement",
+    "note": "Note",
+    "checklist": "Checklist item",
+    "subtask": "Subtask",
+    "code": "Code block",
+    "drawer": "Section",
+    "continuation": "Text",
+}
+_HEADINGS: Final = ("Requirements:", "Retired requirements:", "Notes:")
+#: A subtask in one of these lanes no longer needs doing. The other lanes only plan it.
+_CLOSED_LANES: Final = frozenset({"done", "cancelled"})
+#: Two texts at least this alike, counted in words, are one item that was reworded.
+_ALIKE: Final = 0.5
+
+_METADATA: Final = re.compile(
+    r"(?:Type|Priority|Created|Scheduled|Start|Due|Tags): .*", re.DOTALL
+)
+_FENCE: Final = re.compile(r"(`{3,})(.*)", re.DOTALL)
+_REQUIREMENT: Final = re.compile(r"(\d+(?:\.\d+)*)\. \[([^\]]*)\] (.*)", re.DOTALL)
+_BIRTH: Final = re.compile(r" \+(\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?)(?= |$)")
+_CHECKLIST: Final = re.compile(r"- \[([ x])\] (.*)", re.DOTALL)
+_SUBTASK: Final = re.compile(r"- Subtask(?: \[([^\]]*)\])?: (.*)", re.DOTALL)
+_STAMPED: Final = re.compile(
+    r"(\d{4}-\d\d-\d\d(?: \d\d:\d\d)?)(?: · (\S+))? — (.*)", re.DOTALL
+)
+_DRAWER: Final = re.compile(r"\*\*.+?\*\*(?: .*)?", re.DOTALL)
+_KIND: Final = r"(?:image|video|audio|pdf|text|file)-\d+\."
+_FILE: Final = re.compile(rf"{_KIND}[A-Za-z0-9]+?(?={_KIND}|\b)")
+#: Two embeds without a space between them render as one word.
+_FILES: Final = re.compile(rf"\b(?:{_FILE.pattern})+")
+_BEAD: Final = r"(?: \(bead:([^()\s]+)\))?"
+
+
+# --------------------------------------------------------------------------- #
+# Reading a rendered task
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class TaskPart:
+    """One row of a rendered task."""
+
+    kind: Kind
+    #: The words alone, without number, state, dates, or signer. Code keeps its lines.
+    text: str = field(repr=False)
+    depth: int = 1
+    #: Index of the row this one sits under, when that row is in the same section.
+    parent: int | None = None
+    #: A requirement's path (``1.2``) and state, a checklist item's ``x``, or a
+    #: subtask's lane.
+    number: str = ""
+    state: str = ""
+    #: The minute a requirement or a note says it was written.
+    born: str = ""
+    signer: str = ""
+    #: A code block's language.
+    info: str = ""
+
+    @property
+    def files(self) -> tuple[str, ...]:
+        """The attachments this row shows, by the names they have on the bead."""
+        return () if self.kind == "code" else _files(self.text)
+
+
+@dataclass(frozen=True)
+class ParsedTask:
+    """A Bob Task section, read back into its parts."""
+
+    title: str = field(repr=False)
+    #: The ``Task: …`` line, which names the note the task lives in.
+    header: str = field(default="", repr=False)
+    metadata: Mapping[str, str] = field(default_factory=dict, repr=False)
+    parts: tuple[TaskPart, ...] = ()
+
+    def of(self, kind: Kind) -> tuple[TaskPart, ...]:
+        return tuple(part for part in self.parts if part.kind == kind)
+
+    @property
+    def files(self) -> tuple[str, ...]:
+        """Every attachment the task shows, once each, in task order."""
+        rows = (part.files for part in self.parts)
+        return tuple(dict.fromkeys(chain(_files(self.title), *rows)))
+
+
+def _files(text: str) -> tuple[str, ...]:
+    return tuple(
+        name for run in _FILES.finditer(text) for name in _FILE.findall(run[0])
+    )
+
+
+def parse_task(text: str) -> ParsedTask | None:
+    """Read what :func:`~bob_sase.mirror.render_task_mirror` wrote for a bead.
+
+    ``None`` means that the text has another shape, as one from a much older renderer or
+    from a person does.
+    """
+    head, _, body = text.rstrip("\n").partition("\n\n")
+    title, *above = head.split("\n")
+    header = above.pop(0) if above and above[0].startswith("Task: ") else ""
+    metadata = above.pop(0) if above and _METADATA.fullmatch(above[0]) else ""
+    if not title.strip() or above:
+        return None
+    parts = _parse_rows(body.split("\n")) if body else ()
+    if parts is None:
+        return None
+    pairs = (item.partition(": ") for item in metadata.split(" · ") if item)
+    return ParsedTask(
+        title, header, {name: value for name, _, value in pairs}, tuple(parts)
+    )
+
+
+def _parse_rows(lines: Sequence[str]) -> list[TaskPart] | None:
+    """The rows under each heading, or ``None`` when a line does not fit."""
+    parts: list[TaskPart] = []
+    #: Rows that may own the next one, as ``(depth, index)``, outermost first.
+    owners: list[tuple[int, int]] = []
+    headings = list(_HEADINGS)
+    at = 0
+    in_section = False
+    while at < len(lines):
+        line = lines[at]
+        # Only a code block holds blank lines, so any other one ends a section.
+        if not in_section or not line:
+            at += in_section
+            if at + 1 >= len(lines) or lines[at] not in headings:
+                return None
+            del headings[: headings.index(lines[at]) + 1]
+            owners.clear()
+            in_section = True
+            at += 1
+            continue
+        body = line.lstrip(" ")
+        indent = line[: len(line) - len(body)]
+        depth = len(indent) // 2 + 1
+        while owners and owners[-1][0] >= depth:
+            owners.pop()
+        parent = owners[-1][1] if owners else None
+        end = _code_end(lines, at, indent, body)
+        if end is not None:
+            opened = _FENCE.fullmatch(body)
+            assert opened is not None
+            code = [item.removeprefix(indent) for item in lines[at + 1 : end]]
+            parts.append(
+                TaskPart("code", "\n".join(code), depth, parent, info=opened[2])
+            )
+            at = end + 1
+            continue
+        part = _parse_row(body, depth, parent)
+        if part.kind not in ("continuation", "subtask"):
+            owners.append((depth, len(parts)))
+        parts.append(part)
+        at += 1
+    return parts
+
+
+def _code_end(lines: Sequence[str], at: int, indent: str, body: str) -> int | None:
+    """Where the code block that opens at ``at`` closes, if one opens there.
+
+    A line of prose can start with a code span in three backticks. It closes on the same
+    line, which a fence never does.
+    """
+    opened = _FENCE.fullmatch(body)
+    if opened is None:
+        return None
+    fence = opened[1]
+    if any(len(run) == len(fence) for run in re.findall("`+", opened[2])):
+        return None
+    try:
+        return lines.index(indent + fence, at + 1)
+    except ValueError:
+        return None
+
+
+def _parse_row(body: str, depth: int, parent: int | None) -> TaskPart:
+    if found := _REQUIREMENT.fullmatch(body):
+        text, born = _birth(found[3])
+        state = "pending" if found[2] == " " else found[2]
+        return TaskPart(
+            "requirement",
+            _words(text),
+            depth,
+            parent,
+            number=found[1],
+            state=state,
+            born=born,
+        )
+    if found := _CHECKLIST.fullmatch(body):
+        return TaskPart(
+            "checklist", _words(found[2]), depth, parent, state=found[1].strip()
+        )
+    if found := _SUBTASK.fullmatch(body):
+        return TaskPart(
+            "subtask", _words(found[2]), depth, parent, state=found[1] or ""
+        )
+    if body.startswith("- "):
+        stamp = signer = ""
+        text = body[2:]
+        if found := _STAMPED.fullmatch(text):
+            stamp, signer, text = found[1], found[2] or "", found[3]
+        return TaskPart("note", _words(text), depth, parent, born=stamp, signer=signer)
+    kind: Kind = "drawer" if _DRAWER.fullmatch(body) else "continuation"
+    return TaskPart(kind, _words(body), depth, parent)
+
+
+def _birth(text: str) -> tuple[str, str]:
+    """A requirement's words and birth minute, which stands before any added text."""
+    found = list(_BIRTH.finditer(text))
+    if not found:
+        return text, ""
+    mark = found[-1] if found[-1].end() == len(text) else found[0]
+    return text[: mark.start()] + text[mark.end() :], mark[1]
+
+
+def _words(text: str) -> str:
+    return " ".join(text.split())
+
+
+# --------------------------------------------------------------------------- #
+# Comparing two versions
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class AskChange:
+    """One thing that was added, reworded, or removed."""
+
+    sign: Sign
+    label: str
+    was: tuple[str, ...] = field(default=(), repr=False)
+    now: tuple[str, ...] = field(default=(), repr=False)
+
+    def lines(self) -> list[str]:
+        if self.sign == "~":
+            return [
+                f"~ {self.label}",
+                *_hanging("    was: ", self.was),
+                *_hanging("    now: ", self.now),
+            ]
+        shown = self.now if self.sign == "+" else self.was
+        if len(shown) == 1:
+            return [f"{self.sign} {self.label}: {shown[0]}"]
+        return [f"{self.sign} {self.label}:", *_hanging("    ", shown)]
+
+
+@dataclass(frozen=True)
+class AskChanges:
+    """How a task's current text differs from the one on its bead."""
+
+    #: What the agent should hear about: additions, rewordings, then removals.
+    changes: tuple[AskChange, ...] = ()
+    #: Changes made only by the bead's own agents, which already know them.
+    own: int = 0
+    #: The texts differ, and one of them could not be read part by part.
+    replaced: bool = False
+
+    @property
+    def remind(self) -> bool:
+        """The agent at work has to read the new text."""
+        return self.replaced or bool(self.changes)
+
+    @property
+    def update(self) -> bool:
+        """The bead should get the new text now, with or without a reminder.
+
+        When this is false the texts can still differ, for example in a due date. Such a
+        difference waits for the next real change.
+        """
+        return self.remind or self.own > 0
+
+
+def compare_asks(
+    old: str,
+    new: str,
+    *,
+    task_links: Iterable[TaskLinkText] = (),
+    own_agents: Collection[str] = (),
+) -> AskChanges:
+    """Compare the task on a bead with the same task as it renders now.
+
+    ``task_links`` are those of the new render
+    (:attr:`~bob_sase.mirror.MirrorRender.task_links`). A link shows another task's
+    title and bead, so its words can change when nobody touched this task.
+
+    ``own_agents`` names the agents that work on this bead. Bob signs a note with the
+    machine's name in front (``athena.research.4k``), and either form matches.
+    """
+    if old == new:
+        return AskChanges()
+    before, after = parse_task(old), parse_task(new)
+    if before is None or after is None:
+        return AskChanges(replaced=_words(old) != _words(new))
+    same = _SameWords(task_links)
+    changes: list[AskChange] = []
+    if not same(_words(before.title), _words(after.title)):
+        changes.append(AskChange("~", "Title", (before.title,), (after.title,)))
+    pairs = _pair_all(before.parts, after.parts, same, own_agents)
+    kept_old = {o for o, _ in pairs}
+    kept_new = {n for _, n in pairs}
+
+    own = 0
+    for index, part in enumerate(after.parts):
+        if index not in kept_new:
+            if _is_own(after.parts, index, kept_new, own_agents):
+                own += 1
+            else:
+                changes.append(AskChange("+", _label(part), now=_shown(part)))
+    for o, n in sorted(pairs, key=lambda pair: pair[1]):
+        was, now = before.parts[o], after.parts[n]
+        if same(was.text, now.text) and _open_state(was) == _open_state(now):
+            continue
+        if _signed(now, own_agents):
+            own += 1
+        else:
+            changes.append(_reworded(was, now))
+    for index, part in enumerate(before.parts):
+        if index not in kept_old:
+            if _is_own(before.parts, index, kept_old, own_agents):
+                own += 1
+            else:
+                changes.append(AskChange("-", _label(part), was=_shown(part)))
+    changes.sort(key=lambda change: "+~-".index(change.sign))
+    return AskChanges(tuple(changes), own)
+
+
+class _SameWords:
+    """Whether two rows say the same, whatever the tasks they link to are called now."""
+
+    def __init__(self, links: Iterable[TaskLinkText]) -> None:
+        #: What a link shows now, to the words it has without the other task's help.
+        self._names = {
+            shown: _words(link.name) for link in links if (shown := _words(link.shown))
+        }
+        longest_first = sorted(self._names, key=len, reverse=True)
+        self._shown = (
+            re.compile("|".join(map(re.escape, longest_first)))
+            if longest_first
+            else None
+        )
+
+    def __call__(self, old: str, new: str) -> bool:
+        if old == new:
+            return True
+        if self._shown is None:
+            return False
+        pattern, at = "", 0
+        beads: list[str | None] = []
+        for link in self._shown.finditer(new):
+            name = re.escape(self._names[link[0]])
+            pattern += re.escape(new[at : link.start()])
+            pattern += f"(?:“[^”]*”|{name}){_BEAD}"
+            named = re.search(rf"{_BEAD}$", link[0])
+            beads.append(named[1] if named else None)
+            at = link.end()
+        found = re.fullmatch(pattern + re.escape(new[at:]), old)
+        # Two different beads are two tasks, so the link leads somewhere else now.
+        return found is not None and all(
+            was is None or now is None or was == now
+            for was, now in zip(found.groups(), beads, strict=True)
+        )
+
+
+def _pair_all(
+    old: Sequence[TaskPart],
+    new: Sequence[TaskPart],
+    same: Callable[[str, str], bool],
+    own_agents: Collection[str],
+) -> list[tuple[int, int]]:
+    """Each old row with the new row that it became, by index."""
+    pairs: list[tuple[int, int]] = []
+    for kind in _LABELS:
+        left = [index for index, part in enumerate(old) if part.kind == kind]
+        right = [index for index, part in enumerate(new) if part.kind == kind]
+        pairs += _pair_kind(old, new, left, right, same, own_agents)
+    return pairs
+
+
+def _pair_kind(
+    old: Sequence[TaskPart],
+    new: Sequence[TaskPart],
+    left: list[int],
+    right: list[int],
+    same: Callable[[str, str], bool],
+    own_agents: Collection[str],
+) -> list[tuple[int, int]]:
+    """Pair rows of one kind, by birth minute first and by text second.
+
+    Two different birth minutes are two different items, so only a row without one is
+    ever matched by likeness, or by a requirement's number.
+    """
+    pairs: list[tuple[int, int]] = []
+
+    def take(score: Callable[[TaskPart, TaskPart], float]) -> None:
+        """Pair the best matches first, and never one with a score of zero."""
+        ranked = [
+            (-value, old[o].number != new[n].number, abs(o - n), o, n)
+            for o in left
+            for n in right
+            if (value := score(old[o], new[n])) > 0
+        ]
+        for *_, o, n in sorted(ranked):
+            if o in left and n in right:
+                left.remove(o)
+                right.remove(n)
+                pairs.append((o, n))
+
+    def says_same(was: TaskPart, now: TaskPart) -> bool:
+        return same(was.text, now.text)
+
+    def one_birth(was: TaskPart, now: TaskPart) -> bool:
+        return bool(was.born) and was.born == now.born
+
+    def one_author(was: TaskPart, now: TaskPart) -> bool:
+        return _signed(was, own_agents) == _signed(now, own_agents)
+
+    def may_be_one(was: TaskPart, now: TaskPart) -> bool:
+        return one_author(was, now) and not (was.born and now.born)
+
+    take(lambda was, now: one_birth(was, now) and says_same(was, now))
+    take(
+        lambda was, now: (
+            0.01 + _likeness(was, now)
+            if one_birth(was, now) and one_author(was, now)
+            else 0
+        )
+    )
+    take(says_same)
+    take(
+        lambda was, now: (
+            likeness
+            if may_be_one(was, now) and (likeness := _likeness(was, now)) >= _ALIKE
+            else 0
+        )
+    )
+    take(
+        lambda was, now: (
+            bool(was.number) and was.number == now.number and may_be_one(was, now)
+        )
+    )
+    return pairs
+
+
+def _likeness(was: TaskPart, now: TaskPart) -> float:
+    def pieces(part: TaskPart) -> list[str]:
+        if part.kind == "code":
+            return part.text.split("\n")
+        return part.text.casefold().split()
+
+    return SequenceMatcher(None, pieces(was), pieces(now)).ratio()
+
+
+def _signed(part: TaskPart, own_agents: Collection[str]) -> bool:
+    """True when one of the bead's own agents signed this note."""
+    names = {part.signer, part.signer.partition(".")[2]} - {""}
+    return not names.isdisjoint(own_agents)
+
+
+def _is_own(
+    parts: Sequence[TaskPart],
+    index: int,
+    kept: Collection[int],
+    own_agents: Collection[str],
+) -> bool:
+    """True when a row came, or went, with a note that one of the bead's agents signed.
+
+    Bob signs only the first line of a note. An unsigned row beneath it is the agent's
+    when both arrived together. Under a note that was already there, it is a reply.
+    """
+    at: int | None = index
+    while at is not None and at not in kept:
+        part = parts[at]
+        if _signed(part, own_agents):
+            return True
+        if part.born or part.signer:
+            return False
+        at = part.parent
+    return False
+
+
+def _open_state(part: TaskPart) -> str:
+    """The state that decides whether a row still asks for work."""
+    if part.kind == "subtask":
+        return "closed" if part.state in _CLOSED_LANES else ""
+    return part.state
+
+
+# --------------------------------------------------------------------------- #
+# Telling the agent
+# --------------------------------------------------------------------------- #
+
+
+def update_note(changes: AskChanges, files: Iterable[str] = ()) -> str | None:
+    """The bead note that tells an agent what changed, or ``None`` when nothing did.
+
+    ``files`` names the attachments that are new on the bead. Task text stays inside a
+    fence, so words in it that look like a macro or an attachment stay words.
+    """
+    if not changes.remind:
+        return None
+    if changes.replaced:
+        body = REPLACED
+    else:
+        body = "\n".join(quote("\n".join(_capped(changes.changes))))
+    blocks = [UPDATE_LEAD, body, UPDATE_CLOSING]
+    names = "\n".join(f"@attachment:{name}" for name in files)
+    return "\n\n".join([*blocks, names] if names else blocks)
+
+
+def _capped(changes: Sequence[AskChange]) -> list[str]:
+    """Whole changes up to :data:`NOTE_LINES`, then how many were left out."""
+    lines: list[str] = []
+    for shown, change in enumerate(changes):
+        more = change.lines()
+        if len(lines) + len(more) > NOTE_LINES:
+            return [*lines, f"and {len(changes) - shown} more"]
+        lines += more
+    return lines
+
+
+def _label(part: TaskPart) -> str:
+    label = _LABELS[part.kind]
+    if part.number:
+        return f"{label} {part.number}"
+    return f"{label} ({part.info})" if part.info else label
+
+
+def _shown(part: TaskPart) -> tuple[str, ...]:
+    """A row that was added or removed. A state is named only when it matters."""
+    if part.kind == "code":
+        return _clipped(part.text.split("\n"))
+    ordinary = part.kind == "subtask" or part.state in ("", "pending")
+    return (part.text if ordinary else f"[{part.state}] {part.text}",)
+
+
+def _reworded(was: TaskPart, now: TaskPart) -> AskChange:
+    if was.kind == "code":
+        return AskChange("~", _label(now), *_changed_lines(was.text, now.text))
+    if _open_state(was) == _open_state(now):
+        return AskChange("~", _label(now), (was.text,), (now.text,))
+    return AskChange("~", _label(now), (_with_state(was),), (_with_state(now),))
+
+
+def _with_state(part: TaskPart) -> str:
+    state = "" if part.state == "pending" else part.state
+    return f"[{state or ' '}] {part.text}"
+
+
+def _changed_lines(was: str, now: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Only the lines of a code block that differ, on each side."""
+    old, new = was.split("\n"), now.split("\n")
+    gone: list[str] = []
+    came: list[str] = []
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, old, new).get_opcodes():
+        if tag != "equal":
+            gone += old[i1:i2]
+            came += new[j1:j2]
+    return _clipped(gone), _clipped(came)
+
+
+def _clipped(lines: Sequence[str]) -> tuple[str, ...]:
+    if not any(line.strip() for line in lines):
+        return ("(nothing)",)
+    if len(lines) <= CODE_LINES:
+        return tuple(lines)
+    kept = CODE_LINES - 1
+    return (*lines[:kept], f"… {len(lines) - kept} more lines")
+
+
+def _hanging(lead: str, lines: Sequence[str]) -> list[str]:
+    """``lines`` with ``lead`` before the first and the others aligned beneath it."""
+    leads = [lead, *[" " * len(lead)] * (len(lines) - 1)]
+    return [(start + line).rstrip() for start, line in zip(leads, lines, strict=True)]
+
+
+__all__ = [
+    "CODE_LINES",
+    "NOTE_LINES",
+    "REPLACED",
+    "UPDATE_CLOSING",
+    "UPDATE_LEAD",
+    "AskChange",
+    "AskChanges",
+    "ParsedTask",
+    "TaskPart",
+    "compare_asks",
+    "parse_task",
+    "update_note",
+]

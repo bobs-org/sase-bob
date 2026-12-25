@@ -48,6 +48,7 @@ Nothing here puts vault text in the ledger or the counts.
 from __future__ import annotations
 
 import contextlib
+import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -285,6 +286,10 @@ class TaskProjection:
         )
 
 
+#: The kind and number in the name of a file that the bridge put on a bead.
+_NUMBERED_FILE: Final = re.compile(r"([a-z]+)-([0-9]+)\.")
+
+
 class AttachmentBob(Protocol):
     """Attachment-export verbs used by the task mirror."""
 
@@ -296,8 +301,16 @@ class AttachmentBob(Protocol):
 
 
 def _name_attachments(
-    snapshot: TaskSnapshot, attachments: Sequence[RequestAttachment]
+    snapshot: TaskSnapshot,
+    attachments: Sequence[RequestAttachment],
+    existing: Mapping[str, str] | None = None,
 ) -> tuple[dict[int, str], tuple[ProjectedAttachment, ...]]:
+    """Name each distinct file by its kind and a number, as ``image-2.png``.
+
+    ``existing`` maps the names already on the bead to the sha256 of their bytes. Those
+    bytes keep their name, and a new file takes the number after the highest one of its
+    kind, so a name on the bead never comes to mean another file.
+    """
     names: dict[int, str] = {}
     digest_name: dict[str, str] = {}
     digest_indexes: dict[str, list[int]] = {}
@@ -305,8 +318,16 @@ def _name_attachments(
     order: list[str] = []
     # Bob exports by global index, but the renderer numbers each kind separately.
     counts: Counter[str] = Counter()
+    on_bead: dict[str, str] = {}
+    for name, digest in (existing or {}).items():
+        on_bead.setdefault(digest, name)
+        if numbered := _NUMBERED_FILE.match(name):
+            counts[numbered[1]] = max(counts[numbered[1]], int(numbered[2]))
     for attachment in attachments:
-        counts[attachment.kind] += 1
+        kept_name = on_bead.get(attachment.sha256)
+        # A first draft counts repeated bytes too, as the renderer does.
+        if not existing or (kept_name is None and attachment.sha256 not in digest_name):
+            counts[attachment.kind] += 1
         digest_indexes.setdefault(attachment.sha256, []).append(attachment.index)
         existing_name = digest_name.get(attachment.sha256)
         if existing_name is not None:
@@ -323,7 +344,9 @@ def _name_attachments(
             from bob_sase.store import StoreError
 
             raise StoreError("manifest_mismatch", "attachment identity changed")
-        name = f"{attachment.kind}-{counts[attachment.kind]}.{attachment.ext}"
+        name = (
+            kept_name or f"{attachment.kind}-{counts[attachment.kind]}.{attachment.ext}"
+        )
         digest_name[attachment.sha256] = name
         names[attachment.index] = name
         payloads[attachment.sha256] = attachment
@@ -376,12 +399,15 @@ def prepare_bead_projection(
     render: MirrorRender | None = None,
     private_sources: Iterable[str] = (),
     linked: LinkedTasks | None = None,
+    existing_files: Mapping[str, str] | None = None,
 ) -> TaskProjection:
     """Build the stable attachment note, deduplicating identical bytes.
 
     The task's inherited instructions are rendered here too, as they read now.
     ``linked`` names the beads that links in either text may show, and the titles that
-    links in the task's own text may.
+    links in the task's own text may. ``existing_files`` maps the names of the files
+    already on the bead to their sha256, so those files keep their names. The manifest
+    still lists them.
     """
     linked = linked or LinkedTasks()
     bound_beads = linked.bound_beads
@@ -401,7 +427,7 @@ def prepare_bead_projection(
         from bob_sase.store import StoreError
 
         raise StoreError("manifest_mismatch", "attachment set differs from task mirror")
-    names, manifest = _name_attachments(line.snapshot, attachments)
+    names, manifest = _name_attachments(line.snapshot, attachments, existing_files)
     if attachments and any(
         item.attachment_index is None or names.get(item.attachment_index) != item.label
         for item in worker.attachments

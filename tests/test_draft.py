@@ -955,6 +955,73 @@ def test_projection_reuses_a_name_for_repeated_bytes() -> None:
     assert "base64" not in repr(projection.manifest[0])
 
 
+def _existing(*files: tuple[str, bytes]) -> dict[str, str]:
+    return {name: hashlib.sha256(data).hexdigest() for name, data in files}
+
+
+def test_a_file_added_before_another_leaves_its_name_alone() -> None:
+    gif = b"GIF89a" + b"\x00" * 8
+    snapshot = _snapshot(
+        notes=[
+            _note("![[img/new.gif]]"),
+            _note("![[img/a.png]]"),
+            _note("![[img/copy.gif]]"),
+            _note("![[img/b.jpg]]"),
+        ],
+        images=["img/new.gif", "img/a.png", "img/copy.gif", "img/b.jpg"],
+    )
+    exported = [
+        _exported(
+            index=n, data=data, positions=(ImagePosition("note", n, 1, line=n + 11),)
+        )
+        for n, data in enumerate((gif, PNG, gif, JPEG), 1)
+    ]
+    projection = prepare_bead_projection(
+        snapshot, exported, existing_files=_existing(("image-1.png", PNG))
+    )
+    assert _notes(projection.worker) == [
+        "- image-2.gif",
+        "- image-1.png",
+        "- image-2.gif",
+        "- image-3.jpg",
+    ]
+    assert [(item.name, item.indexes) for item in projection.manifest] == [
+        ("image-2.gif", (1, 3)),
+        ("image-1.png", (2,)),
+        ("image-3.jpg", (4,)),
+    ]
+    # Without a file on the bead, the names are a first draft's.
+    first = prepare_bead_projection(snapshot, exported)
+    assert first == prepare_bead_projection(snapshot, exported, existing_files={})
+    assert [item.name for item in first.manifest] == [
+        "image-1.gif",
+        "image-2.png",
+        "image-4.jpg",
+    ]
+    # Rendered again with those files on the bead, nothing is renamed.
+    again = prepare_bead_projection(
+        snapshot,
+        exported,
+        existing_files={item.name: item.sha256 for item in first.manifest},
+    )
+    assert again == first
+
+
+def test_a_changed_file_never_takes_a_name_that_was_used() -> None:
+    snapshot = _snapshot(notes=[_note("![[img/a.png]]")], images=["img/a.png"])
+    projection = prepare_bead_projection(
+        snapshot,
+        (_exported(data=PNG),),
+        existing_files=_existing(
+            ("image-1.png", b"old"),
+            ("image-4.jpg", JPEG),
+            ("pdf-9.pdf", b"pdf"),
+            ("linked-beds-7.md", b"copy"),
+        ),
+    )
+    assert _notes(projection.worker) == ["- image-5.png"]
+
+
 def test_projection_keeps_plain_notes_and_stamps_without_signers() -> None:
     snapshot = _snapshot(
         notes=[_note("just a string"), _note("dated", stamp="2026-12-14 18:20")]

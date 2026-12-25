@@ -568,7 +568,9 @@ What those parts contain:
   ([the rule](bob-contracts.md#task-mirrors)). Vetted `https://` URLs are kept as autolinks; every other
   scheme, private-source target, and mail link is a labelled placeholder
   (`[link withheld]` or `[private link]`). Media embeds are represented by names
-  numbered separately by kind, such as `image-1.png` and `video-1.mp4`. The initial note links to each mirrored attachment. Attachment
+  numbered separately by kind, such as `image-1.png` and `video-1.mp4`. When a task is
+  rendered again for a bead that has files, the same bytes keep their name and a new file
+  takes the number after the highest one of its kind. The initial note links to each mirrored attachment. Attachment
   source paths and raw bytes never enter bead text or the manifest.
   Met, dropped, or carried requirements stay under Retired requirements. Retired
   rows render as one marked historical line each under a Retired requirements

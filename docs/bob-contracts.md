@@ -215,6 +215,60 @@ links always keep these placeholders, because each one marks a gap in a sentence
 Managed lines never enter the mirror text. They become rows of the bead's
 [Linked Tasks section](#the-linked-tasks-section).
 
+`mirror.RENDERER_VERSION` names the shape of this text. Raise it with any change that
+makes the same task render differently. `tests/test_mirror.py` fails until you do, because
+a bead keeps the old text and the difference would otherwise look like Bryan's edit.
+
+#### Comparing two versions of a task
+
+`bob_sase.asks` reads the `bob_task` text on a bead back into its parts, compares it with a
+newer render of the same task, and writes the note that tells the bead's agent what changed.
+It does no IO. The dispatch tick does not call it yet, so a bead still keeps the text it was
+drafted with.
+
+`compare_asks(old, new)` sorts every difference into one of three groups:
+
+| Difference | `update`: new text on the bead | `remind`: a note too |
+| --- | --- | --- |
+| Title, requirement, note, checklist item, code, subtask, section or file added, reworded or removed | yes | yes |
+| Requirement met, dropped or carried, checklist item checked, subtask closed | yes | yes |
+| Note signed by one of the bead's own agents, with the unsigned rows that came with it | yes | no |
+| Date, priority, type, tag, lane, block ID, or the note the task lives in | no | no |
+| A row that only moved, a note's stamp, a code block's language | no | no |
+| Another task's new title or bead ID, shown in a link (`task_links`) | no | no |
+
+- **When neither is set,** the texts can still differ. That difference waits for the next
+  real change.
+- **What counts as reworded.** Requirements and notes pair by birth minute first, then by
+  equal text, and then, if one of them has no minute, by likeness (half their words). A
+  requirement without a minute also pairs with the one that has its number. Anything else is
+  a removal and an addition.
+- **Whose note it is.** Bob signs as `<machine>.<agent>`, and `own_agents` holds the agents'
+  names with or without the machine. An unsigned row added later under an agent's note is a
+  reply, so it reminds.
+- **Text in another shape,** as from a much older renderer, is compared as a whole. The note
+  then says only that the text was replaced.
+
+`update_note` writes additions, then rewordings, then removals, each in task order:
+
+````text
+Bob task updated
+
+```text
++ Requirement 3: Show the old and the new value when a field changes.
+~ Requirement 1
+    was: Make launches fast
+    now: Make launches start within 90 seconds of the tag
+- Note: Try polling first
+```
+
+The Bob Task section is the current version.
+````
+
+It shows whole changes up to 20 lines, then `and N more`, and up to 6 lines of code on each
+side. The fence is longer than any backtick run inside it. New files follow the last line as
+`@attachment:` references.
+
 #### Linked tasks
 
 Each draft, redo, and claim reads the tasks that its task links to, on a managed line or
