@@ -29,8 +29,10 @@ bob_sase:
     tick_launch_cap: 5
     # More new claims than this in one tick get one batch gate.
     batch_gate_over: 5
-    # A tag settles after two sightings at least this many seconds apart.
-    settle_seconds: 60
+    # A tag settles after two sightings at least this many seconds apart, with a
+    # whole vault sync between them. While bob cannot say when it last synced, they
+    # have to be 60 seconds apart. 60 or more here brings back the slower start.
+    settle_seconds: 10
     # Write `observed_at` with any other change to the agent note, or when the
     # last one written is this many seconds old. 0 writes it on every tick, one
     # vault commit each. Keep it under 1200: Obsidian shows an agent as Checking
@@ -121,3 +123,31 @@ axe:
             bob, which checks the owning machine. A not_writer refusal (this host is not a configured
             machine) stops intake for the tick; a wrong_machine refusal skips that one task. The first
             tick with intake on only records a baseline of existing tags.
+    # The short lane, which makes new tags and edits faster. bob_dispatch does all of
+    # its work, too, a minute later, so disabling this job is always safe. The path is
+    # what `bob vault-sync status -j` calls agent_task_marker.path: name that file here
+    # when this machine sets XDG_STATE_HOME.
+    bob_dispatch_lane:
+      description: |-
+        Take new #agent tags and edits seconds after the vault sync that brought them
+
+        Looks every two seconds at the one file that bob touches when a sync brings in a change to an
+        agent's task, and starts nothing while that file is unchanged. It speeds up bob_dispatch, which
+        remains the owner of the #agent dispatch loop and the only lane that harvests.
+      interval: 2
+      job_timeout: "3m"
+      jobs:
+        dispatch_lane:
+          script: bob-sase-dispatch-lane
+          enabled: false
+          trigger:
+            provider: fs
+            max_quiet: "1h"
+            paths:
+              - path: "~/.local/state/bob-cli/agent-tasks-changed"
+          description: |-
+            Run cancels, intake, draft, claim, gates and live updates, and follow them for 45 seconds
+
+            Takes the dispatch ledger lock for one pass at a time, and never harvests. Between passes it
+            looks every few seconds, without the lock, for a tag or an edit that has settled. What is
+            still open after 45 seconds is left to dispatch_tick. A second lane exits as busy.

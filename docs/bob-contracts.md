@@ -42,9 +42,16 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 | `bob agents refuse`    | 1       | yes    | top level                              | `RefuseResult`   |
 | `bob questions answer` | 1       | yes    | top level + `question`                 | `AnswerResult`   |
 
-`bob vault-sync status --json` has no `schema_version`. sase-bob reads only its
-`last_success_at`, to tell when a [canceled](dispatch.md#canceled-tasks) or
-[edited](dispatch.md#live-updates) task has settled.
+`bob vault-sync status --json` has no `schema_version`. sase-bob reads three of its fields:
+
+- `last_success_at`, to tell when a [tag](dispatch.md#intake), a
+  [canceled](dispatch.md#canceled-tasks) task, or an [edited](dispatch.md#live-updates) one
+  has settled. Bob stamps a sync that had nothing to do at its end, so `duration_ms` is taken
+  off: a sync never reads as later than it began.
+- `agent_task_marker.touched_at`, the last time that a sync brought in a change to an agent's
+  task. It says when a tag [came to this machine](dispatch.md#start-times). The
+  [short lane](dispatch.md#the-short-lane) watches the file itself.
+
 A missing verb, field, or offset means that bob cannot say.
 
 ### Requests `schema_version` 3, `sase_block`, and `machine`

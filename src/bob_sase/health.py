@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from bob_sase import __version__, journal
 from bob_sase.bob_client import (
@@ -55,6 +55,7 @@ from bob_sase.sase_api import (
     live_updates_on,
     task_updates_available,
 )
+from bob_sase.start_times import TARGET_MEDIAN, TARGET_SLOWEST_TENTH, StartTimes
 
 CheckStatus = Literal["ok", "warn", "error"]
 REPORT_SCHEMA_VERSION = 1
@@ -511,6 +512,7 @@ def _dispatch_checks(
 ) -> tuple[dict[str, Any], list[Check]]:
     """Ledger, trip, intake, and the inert routine: report-only, never a write."""
     from bob_sase.harvest import dispatch_status
+    from bob_sase.lane import LANE_JOB_NAME, LANE_ROUTINE_NAME
     from bob_sase.ledger import ledger_path
     from bob_sase.tick import JOB_NAME, ROUTINE_NAME
 
@@ -538,12 +540,13 @@ def _dispatch_checks(
     checks.append(Check("dispatch.intake", "ok", f"intake {status.intake}"))
     checks.append(_late_links_check(config, status.late_links))
     checks.append(_live_updates_check(config, status.live_updates))
+    checks.append(_start_times_check(status.start_times))
     checks.append(
         Check(
             "dispatch.routine",
             "ok",
-            f"{ROUTINE_NAME}.{JOB_NAME} runs only where this host's sase config "
-            "enables it",
+            f"{ROUTINE_NAME}.{JOB_NAME} and {LANE_ROUTINE_NAME}.{LANE_JOB_NAME} run "
+            "only where this host's sase config enables them",
         )
     )
     checks.append(
@@ -606,6 +609,34 @@ def _live_updates_check(config: BobSaseConfig, status: LiveStatus) -> Check:
         "warn",
         f"{facts}; blocked: {reasons}",
         hint="those beads keep their last text; see Live updates in docs/dispatch.md",
+    )
+
+
+#: What to look at when a step of a start is the slow one.
+_SLOW_STEPS: Final = {
+    "taken": "taking the tag",
+    "granted": "drafting and granting it",
+    "admitted": "SASE's admission",
+}
+
+
+def _start_times_check(times: StartTimes) -> Check:
+    """Say whether tags become launches as fast as they should."""
+    name = "dispatch.start_times"
+    if times.median is None or times.slowest_tenth is None:
+        return Check(name, "ok", "no start from a tag in the last 7 days")
+    facts = (
+        f"{_count(times.starts, 'start')} from a tag in 7 days: half within "
+        f"{times.median:.0f}s, slowest tenth over {times.slowest_tenth:.0f}s"
+    )
+    if not times.misses_target or times.slowest_step is None:
+        return Check(name, "ok", facts)
+    return Check(
+        name,
+        "warn",
+        f"{facts}; the slowest step is {_SLOW_STEPS[times.slowest_step]}",
+        hint=f"the target is {TARGET_MEDIAN:.0f}s and {TARGET_SLOWEST_TENTH:.0f}s; see "
+        "Start times in docs/dispatch.md",
     )
 
 

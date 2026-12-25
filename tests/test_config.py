@@ -39,7 +39,7 @@ INERT_DISPATCH = {
     "enabled": False,
     "tick_launch_cap": 5,
     "batch_gate_over": 5,
-    "settle_seconds": 60,
+    "settle_seconds": 10,
     "heartbeat_seconds": 600,
     "held_revoke_hours": 24,
     "max_failed_launches": 2,
@@ -91,10 +91,10 @@ def test_packaged_dispatch_defaults_are_inert() -> None:
 def test_default_config_declares_exactly_the_known_keys() -> None:
     text = resources.files("bob_sase").joinpath("default_config.yml").read_text()
     raw = yaml.safe_load(text)
-    # `bob_sase:` plus the disabled dispatch routine (tests/test_tick.py).
+    # `bob_sase:` plus the disabled dispatch routines (test_tick.py, test_lane.py).
     assert list(raw) == ["bob_sase", "axe"]
     assert list(raw["axe"]) == ["routines"]
-    assert list(raw["axe"]["routines"]) == ["bob_dispatch"]
+    assert list(raw["axe"]["routines"]) == ["bob_dispatch", "bob_dispatch_lane"]
     assert tuple(raw["bob_sase"]) == KNOWN_KEYS
     assert tuple(raw["bob_sase"]["dispatch"]) == DISPATCH_KEYS
     assert tuple(raw["bob_sase"]["enforcement"]) == ENFORCEMENT_KEYS
@@ -303,7 +303,7 @@ def test_a_partial_dispatch_block_keeps_the_other_defaults() -> None:
     assert config.issues == ()
     assert config.dispatch.tick_launch_cap == 3
     assert config.dispatch.enabled is False
-    assert config.dispatch.settle_seconds == 60
+    assert config.dispatch.settle_seconds == 10
     assert config.dispatch.heartbeat_seconds == 600
 
 

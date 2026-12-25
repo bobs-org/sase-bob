@@ -6,11 +6,13 @@ every tagged task bob reports through:
 
 1. **observe**: ``bob agents requests`` once; each tagged line is recorded in
    the ledger by its locator, occurrence, and ``intent_digest``.
-2. **settle**: a line settles after two sightings at least
-   ``settle_seconds`` apart with one ``intent_digest``. The first intake run
-   ever only records a **baseline** of every tag present and fires none of
-   them; a baselined tag fires only after it disappears for one tick and
-   returns.
+2. **settle**: a line settles after two sightings at least ``settle_seconds``
+   apart with one ``intent_digest``, once a whole vault sync ran between them.
+   So a tag that a sync brought back by mistake is gone before it counts. When
+   bob cannot say when it last synced, the sightings have to be 60 seconds
+   apart. The first intake run ever only records a **baseline** of every tag
+   present and fires none of them; a baselined tag fires only after it
+   disappears for one tick and returns.
 3. **qualify**: epic 1's task refusals, then routing and exposure
    (:mod:`bob_sase.scan`). Neither the day's request count nor the returns
    awaiting review ever refuse a task.
@@ -36,6 +38,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any, Final, Literal, Protocol
 
 from bob_sase.config import BobSaseConfig
@@ -49,12 +52,14 @@ from bob_sase.ledger import (
     Request,
     request_fingerprint,
 )
+from bob_sase.ledger.rows import iso, when
 from bob_sase.ledger.states import HOLDABLE
 from bob_sase.models import (
     AgentRequest,
     AnchorResult,
     RefuseResult,
     RequestsReport,
+    VaultSync,
     moved_reason,
     owner_of,
 )
@@ -82,6 +87,10 @@ DIRECT_MODE: Final = "direct"
 DIRECT_SIZE: Final = "medium"
 #: The reason a request is held when its line no longer matches it.
 CHANGED: Final = "task changed"
+#: Meta key: when intake last read the vault, and for how long that tells when a tag it
+#: did not see can have come. While intake was off, nobody waited for one.
+READ_AT_KEY: Final = "intake_read_at"
+READ_LASTS: Final = timedelta(minutes=5)
 #: bob refusals that mean the task line is gone for good (forget it).
 _GONE_CODES: Final = frozenset(
     {"task_not_found", "task_closed", "not_a_task", "invalid_locator"}
@@ -229,6 +238,8 @@ class NotWriterError(BobSaseError):
 
 class IntakeBob(Protocol):
     """The ``bob`` verbs intake calls (:class:`~bob_sase.bob_client.BobClient`)."""
+
+    def vault_sync(self) -> VaultSync: ...
 
     def requests(self) -> RequestsReport: ...
 
@@ -385,13 +396,18 @@ class Intake:
         self._counts = self.report.counts
         self._tick_locators: frozenset[str] = frozenset()
         self._capabilities: Any | None = None
+        self._sync = VaultSync()
 
     # ------------------------------------------------------------------ #
     # The pass
     # ------------------------------------------------------------------ #
 
     def run(self) -> IntakeReport:
+        # Asked first, so that every line here was read after that sync.
+        self._sync = self.bob.vault_sync()
+        read_at = self.ledger.now()
         lines = self._observe()
+        arrived_at = self._arrived_at(read_at)
         self._counts["tagged"] = len(lines)
         self._tick_locators = frozenset(line.locator for line in lines)
         owned: list[AgentRequest] = []
@@ -435,9 +451,23 @@ class Intake:
         # stay present so this host does not treat them as vanished (and write).
         self._vanish({_key(line) for line in owned} | {_key(line) for line in foreign})
         for line in live:
-            obs = self.ledger.observe(_observed_line(line))
+            obs = self.ledger.observe(_observed_line(line), arrived_at=arrived_at)
             self._advance(obs, line)
         return self.report
+
+    def _arrived_at(self, read_at: datetime) -> datetime | None:
+        """When a tag that is new in this reading came to this machine, if bob knows.
+
+        That is the last sync with news about an agent's task, when nobody has read the
+        vault since. ``None`` means that only the reading itself is known.
+        """
+        text = self.ledger.get_meta(READ_AT_KEY)
+        last = None if text is None else when(text)
+        self.ledger.set_meta(READ_AT_KEY, iso(read_at))
+        news_at = self._sync.agent_tasks_at
+        if last is None or news_at is None or read_at - last > READ_LASTS:
+            return None
+        return news_at if last < news_at <= read_at else None
 
     def _observe(self) -> list[AgentRequest]:
         report = self.bob.requests()
@@ -465,7 +495,8 @@ class Intake:
 
     def _advance(self, obs: Observation, line: AgentRequest) -> None:
         if obs.state is S.OBSERVED:
-            if not obs.is_steady(self.config.dispatch.settle_seconds):
+            settle = self.config.dispatch.settle_seconds
+            if not obs.is_confirmed(settle, self._sync.began_at):
                 return
             obs = self.ledger.transition_observation(
                 obs.id, expect=S.OBSERVED, to=S.SETTLED
@@ -902,6 +933,7 @@ __all__ = [
     "COUNT_KEYS",
     "DIRECT_MODE",
     "DIRECT_SIZE",
+    "READ_AT_KEY",
     "Directory",
     "Intake",
     "IntakeBob",

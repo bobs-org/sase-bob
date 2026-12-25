@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from bob_sase import __version__
 from bob_sase.cli import main
 from bob_sase.commands import _print_dispatch_status
 from bob_sase.harvest import DispatchStatus
+from bob_sase.start_times import StartTimes
 from fakes.fake_bob import FakeBob, fixture_json, v3_envelope
 
 pytestmark = pytest.mark.usefixtures("use_config")
@@ -695,6 +697,37 @@ def test_dispatch_status_prints_the_days_requests(used: int, line: str) -> None:
     assert line in out.getvalue()
 
 
+def test_dispatch_status_prints_how_fast_tags_start() -> None:
+    status = DispatchStatus(
+        intake="on",
+        trip_reason=None,
+        trip_at=None,
+        budget_day="2026-12-21",
+        budget_used=1,
+        counts={},
+        last_tick={"outcome": "ok", "intake": "on", "reason": None},
+    )
+    out = io.StringIO()
+    _print_dispatch_status(status, out)
+    assert "  starts  none from a tag in 7 days\n" in out.getvalue()
+    assert "  last    outcome=ok intake=on reason=-\n" in out.getvalue()
+    assert "lane" not in out.getvalue()  # it never ran here
+    out = io.StringIO()
+    _print_dispatch_status(
+        replace(
+            status,
+            start_times=StartTimes(starts=12, median=41.6, slowest_tenth=95.0),
+            last_lane={"outcome": "no_op", "intake": "on", "reason": "quiet"},
+        ),
+        out,
+    )
+    assert (
+        "  starts  12 from a tag in 7 days: half within 42s of it, slowest tenth "
+        "over 95s\n"
+    ) in out.getvalue()
+    assert "  lane    outcome=no_op intake=on reason=quiet\n" in out.getvalue()
+
+
 def test_doctor_reports_dispatch_checks(
     fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -704,7 +737,9 @@ def test_doctor_reports_dispatch_checks(
     assert "✓ dispatch.ledger" in out
     assert "✓ dispatch.trip" in out
     assert "✓ dispatch.intake" in out
+    assert "✓ dispatch.start_times" in out
     assert "✓ dispatch.routine" in out
+    assert "bob_dispatch_lane.dispatch_lane" in out
     assert "✓ dispatch.writer" in out
     assert "✓ enforcement.sase" in out
     assert "enforcement is off" in out

@@ -17,6 +17,7 @@ import hashlib
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from itertools import chain
 from pathlib import PurePosixPath
 from typing import Any, Final, Literal, cast
@@ -1455,6 +1456,17 @@ def _evidence_links(data: Json, context: str) -> tuple[EvidenceLink, ...]:
         if link is not None:
             links.append(link)
     return tuple(links)
+
+
+@dataclass(frozen=True)
+class VaultSync:
+    """What bob says about this machine's vault syncs."""
+
+    #: A time no later than the start of the last sync that finished. ``None`` when bob
+    #: cannot say.
+    began_at: datetime | None = None
+    #: When a sync last brought in a change to a task of an agent, to the second.
+    agent_tasks_at: datetime | None = None
 
 
 @dataclass(frozen=True)

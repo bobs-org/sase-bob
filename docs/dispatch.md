@@ -4,12 +4,12 @@ The `#agent` dispatch loop turns one tag on an open Bob task into one request, o
 `bob` bead, one claimed agent note, and a launch authorization. The ledger chooses
 either a human "Launch <bead>?" gate or approved launch for each host-wide rollout
 period. This page covers
-the parts that hold its state and policy: the config keys, the routine and tick that
-run it, intake, draft and claim, the launch gate, the machine-local ledger, the `bob`
+the parts that hold its state and policy: the config keys, the routines that run it (the
+tick and the short lane), intake, draft and claim, the launch gate, the machine-local ledger, the `bob`
 task type, and the routing and exposure rules it shares with
 [`sase bob scan --dry-run`](commands.md#sase-bob-scan---dry-run--f-json).
 
-**Everything here is inert by default.** The routine's job is disabled, intake is off,
+**Everything here is inert by default.** The routines' jobs are disabled, intake is off,
 `allow_public` is off, and bob's `agents.writer` pin is unset (which refuses
 every dispatch write). Any routed project dispatches once exposure passes. Turning
 it on is a deliberate rollout step.
@@ -28,7 +28,7 @@ bob_sase:
     enabled: false # intake kill switch; harvest ignores it
     tick_launch_cap: 5 # launches executed per tick (burst breaker)
     batch_gate_over: 5 # more new claims than this in one tick → one batch gate
-    settle_seconds: 60
+    settle_seconds: 10 # a new tag has to last this long, and through a vault sync
     heartbeat_seconds: 600 # a note that only says "still running" is this rare; 0 = every tick
     held_revoke_hours: 24
     max_failed_launches: 2
@@ -53,7 +53,7 @@ bob_sase:
 | `dispatch.enabled`             | `true` / `false`    | the intake kill switch                                                     |
 | `dispatch.tick_launch_cap`     | whole number ≥ 0    | launches executed per tick                                                 |
 | `dispatch.batch_gate_over`     | whole number ≥ 0    | more new claims than this in one tick get one batch gate                   |
-| `dispatch.settle_seconds`      | whole number ≥ 0    | a tag settles after two sightings at least this far apart                  |
+| `dispatch.settle_seconds`      | whole number ≥ 0    | a tag [settles](#intake) after two sightings at least this far apart, with a whole vault sync between them |
 | `dispatch.heartbeat_seconds`   | whole number ≥ 0    | how often a [quiet agent's](#quiet-agents) `observed_at` is written; `0` writes it on every tick |
 | `dispatch.held_revoke_hours`   | whole number ≥ 1    | a request held this long is handed to ordinary triage                      |
 | `dispatch.max_failed_launches` | whole number ≥ 1    | failed launches before a request is handed to ordinary triage              |
@@ -309,8 +309,9 @@ axe:
 
 Each tick:
 
-1. Takes the ledger's writer lock. A tick that finds it held exits at once with outcome
-   `busy`, so two ticks never overlap.
+1. Takes a lock of its own. A second tick exits at once with outcome `busy`, so two ticks
+   never overlap. Then it takes the [ledger's lock](#the-ledger), for which it waits up to
+   30 seconds, because the [short lane](#the-short-lane) and gate answers use it, too.
 2. Sees to [canceled tasks](#canceled-tasks), whatever the intake switch says and before
    anything can launch, and then to edited ones ([live updates](#live-updates)), so that a
    launch finds the current text, and to who has read the changes.
@@ -322,7 +323,8 @@ Each tick:
    [launch gates](#the-launch-gate), then [card reactions](#card-reactions), then
    [harvest](#harvest). Reactions runs before harvest so a dropped note never gets
    overwritten; harvest still reads `bob agents list` so bind notes stay truthful
-   while intake is off.
+   while intake is off. Harvest is the slowest stage, so it
+   [lends out](#sharing-the-lock) the ledger's lock between two agents.
 
 Opening a bead store and reading SASE's agent index are the slow steps, so the stages of
 one tick share what they read:
@@ -358,11 +360,84 @@ no time.
 | --------- | ------------- | ------------------------------------------------------------------- |
 | `ok`      | `ok`          | the tick changed something                                          |
 | `no_op`   | `no_op`       | nothing to do (`quiet`), intake off (`intake_off`), or `tripped`    |
-| `busy`    | `no_op`       | another tick holds the ledger lock                                  |
+| `busy`    | `no_op`       | another tick is running, or the ledger lock did not come free       |
 | `refused` | `no_op`       | bob answered `not_writer`; intake stops and nothing is posted       |
 | `failed`  | `check_error` | a stage (or the ledger) failed                                      |
 
 A dry run (`dry_run` in the job context) touches nothing: no ledger, no vault, no bob.
+
+## The short lane
+
+The tick comes once a minute, so by itself it takes a tag a minute or two after the vault
+sync that brought it. The `bob_dispatch_lane` routine takes it seconds after that sync. It
+runs the tick's own stages through the `bob-sase-dispatch-lane` console script, and its job
+is **disabled** by default, too:
+
+```yaml
+axe:
+  routines:
+    bob_dispatch_lane:
+      interval: 2
+      job_timeout: "3m"
+      jobs:
+        dispatch_lane:
+          script: bob-sase-dispatch-lane
+          enabled: false # each dispatch machine's own sase config enables it
+          trigger:
+            provider: fs
+            max_quiet: "1h"
+            paths:
+              - path: "~/.local/state/bob-cli/agent-tasks-changed"
+```
+
+Bob touches that file whenever a sync brings in a change to an agent's task: a tag, an edit,
+a cancel. axe looks at it every two seconds and starts nothing while it is unchanged. A
+machine that sets `XDG_STATE_HOME` keeps the file elsewhere, and has to name that path in its
+own config; `bob vault-sync status` says where it is.
+
+One run of the lane:
+
+1. Runs one **pass** under the ledger's lock: `cancels`, `intake`, `draft`, `claim`, `gates`,
+   and `updates`, under the same switches as in the tick. It **never harvests** and never
+   answers card reactions. The pass reports the admission sources first, as every tick does,
+   so SASE never holds its grant as `source unknown`.
+2. **Follows** what that pass could not decide yet. A new tag has to last through another
+   sync, and an edit or a cancel has to settle. So the lane looks every 3 seconds, without
+   the lock, and runs another pass once one of them is ready or the vault has more news.
+   Something that a pass was free to decide and did not, as when bob was busy with a sync, is
+   tried three times.
+3. **Stops** when nothing is left that can be decided in time, and after 45 seconds in any
+   case. The tick does the rest.
+
+The lane and the tick can run side by side. Whoever has the ledger's lock takes a tag, and the
+other one finds it taken. A second lane exits as `busy`. A tag that never left this machine,
+because it was added here and not by a sync, wakes no lane and waits for the tick.
+
+The summary line is that of the tick, added up over all passes, with their number as
+`passes`. The last pass is stored in ledger `meta` as `last_lane`, and `last_tick` remains the
+tick's.
+
+**To turn it off**, disable the job. Nothing else depends on it. To get the slower
+confirmation back, set `dispatch.settle_seconds: 60`.
+
+### Start times
+
+For each tag, the ledger keeps when it came to this machine, when intake took it, when its
+launch was granted, and when SASE admitted that launch. `sase bob dispatch status` sums up the
+starts of the last 7 days: the median from the tag's arrival to its admission, and the time
+that the slowest tenth took longer than.
+
+- **The tag's arrival** is when the last sync brought news about an agent's task, if intake
+  has not read the vault since then. If bob cannot say, or intake had not run for 5 minutes,
+  it is when the tag was first read. The Mac's own sync comes before that and is not in here.
+- **The admission** is the first reservation in SASE's journal. Harvest copies it, so a start
+  shows up a tick later.
+- **What counts.** Only a launch with all four times: a [redo](#card-reactions) has no tag,
+  and a launch that a person approved has no grant.
+
+The target is a median of 90 seconds, and 2 minutes for nine in ten. `sase bob doctor` warns
+as `dispatch.start_times` when at least 10 starts missed it, and names the step that cost the
+slow ones the most: taking the tag, drafting and granting it, or SASE's admission.
 
 ## Canceled tasks
 
@@ -563,8 +638,11 @@ from the machine that owns the task.
    line that becomes foreign is forgotten without a vault write; the new owner
    always `--clear`s any leftover refusal row before reserving.
 2. **Settle.** A line settles after two sightings at least `settle_seconds` apart with
-   one `intent_digest`. Any edit restarts the clock. A `%o:agent` capture settles the
-   same way.
+   one `intent_digest`, once a whole vault sync ran between them. So a tag that a sync
+   brings back by mistake is gone again before it counts. The time of that sync is the one
+   that a [cancel](#canceled-tasks) waits for. While bob cannot say it, the two sightings
+   have to be at least 60 seconds apart. Any edit restarts the clock. A `%o:agent` capture
+   settles the same way.
    - **First enable.** The first intake run ever records a **baseline** of every tag
      present and fires none of them. A baselined tag fires only after it disappears
      for one tick and then returns.
@@ -1245,10 +1323,12 @@ stops; harvest does not.
 
 The last tick's counts and times are stored in ledger `meta` (`last_tick`; no schema
 bump). `sase bob dispatch status` prints intake, the trip, today's request count,
-counts by ledger state, and that last tick. `sase bob doctor` adds
+counts by ledger state, the [start times](#start-times), that last tick, and the last pass of
+the [short lane](#the-short-lane). `sase bob doctor` adds
 `dispatch.ledger`, `dispatch.trip`, `dispatch.intake`, `dispatch.routine`,
 `dispatch.writer`, [`dispatch.late_links`](#late-links),
-[`dispatch.live_updates`](#live-updates), `enforcement.sase`, and `gateway.gate_id` checks.
+[`dispatch.live_updates`](#live-updates),
+[`dispatch.start_times`](#start-times), `enforcement.sase`, and `gateway.gate_id` checks.
 `enforcement.sase` is an error when enforcement is on but this sase lacks
 `sase bead return` or `sase.agent.host_completion`. `gateway.gate_id` is `ok` / off
 when the switch is disabled; when it is on, doctor checks that Bob ships `--gate-id`
@@ -1267,8 +1347,8 @@ Harvest ends with a check for links that Bryan added to a task after its bead wa
 on whether the agent is running.
 
 - **When.** A pass starts at most once an hour, whether intake is on, off, or tripped. A tick
-  spends about 30 seconds on it and leaves the rest to the next one, because it holds the
-  ledger lock. Uploading copies has 30 seconds of its own.
+  spends about 30 seconds on it and leaves the rest to the next one. It holds the ledger's
+  lock for [one bead at a time](#sharing-the-lock). Uploading copies has 30 seconds of its own.
 - **Which beads.** Every claimed request in this machine's ledger, until 3 days after its run
   ended. The agent note's `ended_at` says when that was, and its `task` says where the task
   is now. Dropped requests are skipped, and so are tasks that may be
@@ -1506,9 +1586,25 @@ One sqlite database per host, `$SASE_HOME/bob_sase/dispatch.sqlite` (else
 digests, and destination identities, but never vault text.
 
 **One writer.** A writer holds an exclusive `flock` on `dispatch.lock` in the same
-directory. A second tick never waits: it gets `LedgerBusyError` (`code: busy`) at once,
-so a second tick process exits cleanly. A launch-gate command waits up to 90 s for a
-running tick instead.
+directory. Everyone else waits for it, or gets `LedgerBusyError` (`code: busy`). A tick waits
+up to 30 seconds, a launch-gate command 90, `pause` and `resume` 60, and the short lane as
+long as it may run. `dispatch-tick.lock` and `dispatch-lane.lock` keep a second tick and a
+second lane away.
+
+<a id="sharing-the-lock"></a>**Sharing the lock.** Harvest needs the lock for the longest time,
+so it lets go of it between two agents, before each bead of the
+[late check](#late-links), and while it reads the bead stores and the agent index. A new tag,
+an edit, or a gate answer then waits for one agent at most. When harvest has the lock back:
+
+- it reads each request again before it decides anything about it;
+- it forgets what it had read about the beads and the agents of the requests that someone
+  else changed;
+- if the lock does not come back within 60 seconds, it stops there without another write, and
+  the next tick goes on. That counts as `deferred`.
+
+`flock` keeps no queue, and a harvest that took the lock right back would win every time. So
+whoever waits for the lock first takes `dispatch-turn.lock`, and holds it until the lock is
+theirs. Harvest has to wait for that turn as well.
 
 **Schema.** The version lives in `PRAGMA user_version`. Opening the ledger applies
 every newer migration in one transaction. A ledger newer than the installed sase-bob
@@ -1516,9 +1612,9 @@ refuses to open rather than be written by code that does not know its shape.
 
 | Table           | One row per                                   | Holds                                                                                 |
 | --------------- | --------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state     |
+| `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state; since v18 when the tag came to this machine |
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
-| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only`; since v13 `links_recorded` (the draft recorded its linked tasks) and `links_checked_at`; since v14 `cancel_seen_at`; since v17 `note_observed_at` and `note_facts`, what the agent note last got from harvest (times, host, model, and counts) |
+| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only`; since v13 `links_recorded` (the draft recorded its linked tasks) and `links_checked_at`; since v14 `cancel_seen_at`; since v17 `note_observed_at` and `note_facts`, what the agent note last got from harvest (times, host, model, and counts); since v18 `tag_arrived_at` and `admitted_at` ([start times](#start-times)) |
 | `linked_targets` | linked task a request's bead has (since v13) | its locator, the bead it is linked to, the name of the file that copies it, when it was recorded; [the late check](#late-links) adds only what is missing here |
 | `live_texts`    | request with a followed bead (since v15)      | how far [live updates](#live-updates) are: the renderer that wrote the bead's text, a digest of the task and its parent notes when it was last compared, the digest of a text that waits and since when, whether a write is unfinished, texts sent and when, and the reason code of a refusal; since v16 when the task was first seen done, whether its `sase` block changed, and how many changes the run missed |
 | `live_notes`    | note that told an agent of an edit (since v15) | its ID on the bead, and when it was sent; since v16 when it was read, and whether it says that the task was marked done |
@@ -1612,6 +1708,7 @@ changes a state, a reason, or an identity:
 | `bead_settled`                        | `closed` after Drop, `ready` after a revoke, `left_open` after a card Drop that left a worker running; for a [canceled task](#canceled-tasks) also `canceling` until no agent is left, or `finished` when the bead had been closed first |
 | `cancel_seen_at`                      | when the task was first seen canceled; empty while it reads open (v14) |
 | `gate_only`                           | recovered revoked grant must return through an individual gate       |
+| `admitted_at`                         | when SASE first admitted the launch (v18)                            |
 
 ### Identity and generations
 

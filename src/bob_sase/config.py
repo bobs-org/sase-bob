@@ -94,7 +94,7 @@ class DispatchConfig:
     #: More new claims than this in one tick get one batch gate.
     batch_gate_over: int = 5
     #: A tag settles after two sightings at least this far apart.
-    settle_seconds: int = 60
+    settle_seconds: int = 10
     #: A sighting of an agent that is otherwise unchanged is written to its note this
     #: long after the last one. 0 writes every tick.
     heartbeat_seconds: int = 600

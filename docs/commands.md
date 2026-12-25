@@ -360,8 +360,9 @@ stale-expect indexes), `warnings`).
 
 Operate the `#agent` dispatch loop. With no subcommand this prints **status**: counts
 by ledger state, whether a trip is set, how many requests today's New York day has
-(`today   11 requests (2026-12-21)`), and the last tick. Counts only; no locators or
-vault text. JSON `schema_version` is 2 (`command: dispatch.status`): `budget` has `day`
+(`today   11 requests (2026-12-21)`), how fast tags became launches over the last 7 days, the
+last tick, and the last pass of the [short lane](dispatch.md#the-short-lane) where it runs.
+Counts and times only; no locators or vault text. JSON `schema_version` is 2 (`command: dispatch.status`): `budget` has `day`
 and `used`, and no longer `left` or `cap`, because there is no daily cap. `late_links` has the
 last [check for links added after dispatch](dispatch.md#late-links): `started_at`,
 `finished_at` (`null` while beads are left for the next tick), `watched`, `links`, `notes`,
@@ -369,6 +370,10 @@ and `failed`. `live_updates` has what [live updates](dispatch.md#live-updates) h
 `followed` and `behind` count beads now, `updates` and `notes` count what was ever sent,
 `unread` counts the notes that a followed bead's agents have yet to read, `missed` counts the
 changes that runs returned without, and `blocked` maps each reason code to its beads.
+`start_times` has the [start times](dispatch.md#start-times): `days`, `starts`,
+`median_seconds`, `slowest_tenth_seconds`, the median of each step in `step_seconds` (`taken`,
+`granted`, `admitted`), and the `slowest_step` of the starts that took too long. `last_lane`
+has the same fields as `last_tick`, or is `null` where the short lane never ran.
 
 ```bash
 sase bob dispatch
@@ -379,7 +384,8 @@ sase bob dispatch resume --reason "false Review was a fixture"
 
 **pause** sets the intake trip (reason `paused`). Harvest and the launch gates keep
 running. **resume** requires `--reason` (`-r`) and stores it on the ledger as the audit
-trail. Intake then follows `bob_sase.dispatch.enabled` again.
+trail. Intake then follows `bob_sase.dispatch.enabled` again. Both wait up to a minute for a
+running tick to lend them the ledger.
 
 ## `sase bob scan --dry-run [-f json]`
 
@@ -560,7 +566,9 @@ answer is a warning. `dispatch.late_links` reports the last
 [check for links added after dispatch](dispatch.md#late-links), and warns when a write failed.
 `dispatch.live_updates` counts what [live updates](dispatch.md#live-updates) sent. It warns
 when they are on but this sase cannot change a bead's task text, and when the text of any bead
-is blocked. `bob.task_changes` warns when they are on but this bob's agent notes cannot say
+is blocked. `dispatch.start_times` warns when tags take
+[longer than they should](dispatch.md#start-times) to become launches, and names the slowest
+step. `bob.task_changes` warns when they are on but this bob's agent notes cannot say
 what became of an edit.
 
 ## `sase bob area-check <area> [<area> ...] [-f text|json]`

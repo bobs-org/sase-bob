@@ -13,8 +13,9 @@ import pytest
 
 from bob_sase.harvest import UNPROVEN
 from bob_sase.intake import CHANGED, Intake
-from bob_sase.ledger import LedgerState, writer_lock
+from bob_sase.ledger import LedgerState, only_run
 from bob_sase.scan import Refusal
+from bob_sase.tick import TICK_RUN
 from e2e.harness import (
     OTHER_HOST,
     PROJECT_KEY,
@@ -305,7 +306,7 @@ def test_two_writers_refuse_then_busy(e2e: Suite) -> None:
         "print(json.dumps(run_tick(parse_config({}, source='t')).to_json()))\n"
     )
     child_env = {**os.environ, **e2e.env, "PYTHONPATH": str(ROOT / "src")}
-    with writer_lock(e2e.env):
+    with only_run(TICK_RUN, e2e.env):
         proc = subprocess.run(
             [sys.executable, "-c", code],
             check=True,

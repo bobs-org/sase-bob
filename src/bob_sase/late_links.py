@@ -24,6 +24,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, Protocol, cast
@@ -153,8 +154,12 @@ def run_late_check(
     beads: Beads,
     image_uploader: object | None = None,
     clock: Callable[[], float] = time.monotonic,
+    others_may_write: Callable[[], AbstractContextManager[None]] = nullcontext,
 ) -> dict[str, int]:
-    """Start the hourly pass when it is due, or go on with one that ran out of time."""
+    """Start the hourly pass when it is due, or go on with one that ran out of time.
+
+    ``others_may_write`` lends out the ledger lock. It is entered before each bead.
+    """
     if not config.linked_tasks.enabled:
         return {}
     now = ledger.now()
@@ -190,6 +195,7 @@ def run_late_check(
             gathering=deadline,
         ),
         check=check,
+        others_may_write=others_may_write,
     ).run()
     return {
         "late_links": done.links - check.links,
@@ -212,6 +218,7 @@ class _Pass:
     deadline: Deadline
     finder: LinkedTaskFinder
     check: LateCheck
+    others_may_write: Callable[[], AbstractContextManager[None]] = nullcontext
     _audiences: dict[str, str] = field(default_factory=dict)
 
     def run(self) -> LateCheck:
@@ -222,6 +229,12 @@ class _Pass:
             if self.deadline.spent:
                 finished = False
                 break
+            with self.others_may_write():
+                pass
+            now = self.ledger.request(request.request_id)
+            if now is None or _is_over(now):
+                continue
+            request = now
             try:
                 outcome = self._check(request, note, first=first)
             except Exception:
@@ -253,8 +266,7 @@ class _Pass:
                 note is None
                 or note.bead != request.bead_id
                 or note.state == "dropped"
-                or request.state is S.DROPPED
-                or request.cancel_seen_at is not None
+                or _is_over(request)
                 or (request.is_terminal and self._too_old(_settled_at(request, note)))
                 or (
                     request.links_checked_at is not None
@@ -509,6 +521,11 @@ def archived_address(task: str) -> str | None:
         return f"done/{note}_done.md#^{block}"
     # A bare name says nothing about folders, and Bob finds the archive by name too.
     return f"[[{note}_done#^{block}]]"
+
+
+def _is_over(request: Request) -> bool:
+    """Whether nobody will work on this bead: its task was dropped or canceled."""
+    return request.state is S.DROPPED or request.cancel_seen_at is not None
 
 
 def _settled_at(request: Request, note: AgentNote) -> datetime:

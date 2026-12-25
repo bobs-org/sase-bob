@@ -14,11 +14,17 @@ from typing import Any
 import pytest
 import yaml
 
-from bob_sase import dispatch_tick
+from bob_sase import dispatch_tick, tick
 from bob_sase.config import parse_config
 from bob_sase.errors import BobContractError
 from bob_sase.intake import SaseDirectory
-from bob_sase.ledger import Ledger, LedgerSchemaError, ledger_path, writer_lock
+from bob_sase.ledger import (
+    Ledger,
+    LedgerSchemaError,
+    ledger_path,
+    only_run,
+    writer_lock,
+)
 from bob_sase.tick import (
     CANCELS,
     CLAIM,
@@ -30,6 +36,7 @@ from bob_sase.tick import (
     REACTIONS,
     ROUTINE_NAME,
     TICK_COUNT_KEYS,
+    TICK_RUN,
     UPDATES,
     Stage,
     TickContext,
@@ -83,6 +90,7 @@ def _tick(
     kwargs.setdefault("agents", FakeAgents())
     kwargs.setdefault("notifier", FakeNotifier())
     kwargs.setdefault("admission", admission or FakeAdmission())
+    vault.synced_at = NOON
     return run_tick(
         config,
         bob=vault,
@@ -206,9 +214,13 @@ class _ledger:
         self.ledger.close()
 
 
-def test_a_second_tick_process_gets_busy() -> None:
+@pytest.mark.parametrize("held", [only_run(TICK_RUN), writer_lock()])
+def test_a_tick_that_cannot_run_alone_is_busy(
+    held: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tick, "LOCK_WAIT_SECONDS", 0.0)
     vault = FakeVault()
-    with writer_lock():
+    with held:
         result = _tick(vault, _config())
     assert result.outcome == "busy"
     assert result.reason == "busy"
@@ -223,7 +235,7 @@ def test_a_concurrent_tick_in_another_process_gets_busy(tmp_path: Path) -> None:
         "from bob_sase.tick import run_tick\n"
         "print(json.dumps(run_tick(parse_config({}, source='t')).to_json()))\n"
     )
-    with writer_lock():
+    with only_run(TICK_RUN):
         proc = subprocess.run(
             [sys.executable, "-c", code],
             check=True,
@@ -397,8 +409,6 @@ def test_the_job_reports_stage_problems_by_kind(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from bob_sase import tick
-
     use_config(None)
     failed = TickResult(outcome="failed", reason="stage_failed", errors=("x: E",))
     monkeypatch.setattr(tick, "run_tick", lambda config: failed)
@@ -433,13 +443,19 @@ def test_the_console_script_is_declared_and_installed() -> None:
 
     with (ROOT / "pyproject.toml").open("rb") as handle:
         scripts = tomllib.load(handle)["project"]["scripts"]
-    assert scripts == {"bob-sase-dispatch-tick": "bob_sase.dispatch_tick:main"}
-    (ep,) = [
-        ep
+    assert scripts == {
+        "bob-sase-dispatch-tick": "bob_sase.dispatch_tick:main",
+        "bob-sase-dispatch-lane": "bob_sase.dispatch_tick:lane_main",
+    }
+    installed = {
+        ep.name: ep.load()
         for ep in entry_points(group="console_scripts")
-        if ep.name == "bob-sase-dispatch-tick"
-    ]
-    assert ep.load() is dispatch_tick.main
+        if ep.name in scripts
+    }
+    assert installed == {
+        "bob-sase-dispatch-tick": dispatch_tick.main,
+        "bob-sase-dispatch-lane": dispatch_tick.lane_main,
+    }
 
 
 @pytest.mark.contract

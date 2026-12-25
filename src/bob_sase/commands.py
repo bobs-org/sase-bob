@@ -69,6 +69,7 @@ from bob_sase.scan import (
     scan,
     task_refusals,
 )
+from bob_sase.start_times import StartTimes
 from bob_sase.task_types import mode_size, request_tag_mode
 from bob_sase.visibility import (
     StoreVisibility,
@@ -1772,14 +1773,6 @@ def _print_dispatch_status(status: DispatchStatus, out: TextIO) -> None:
         " · ".join(f"{state} {n}" for state, n in sorted(status.counts.items()))
         or "none"
     )
-    last = status.last_tick
-    if last:
-        last_line = (
-            f"outcome={last.get('outcome')} intake={last.get('intake')}"
-            f" reason={last.get('reason') or '-'}"
-        )
-    else:
-        last_line = "none"
     out.write(f"Dispatch intake {status.intake}\n")
     out.write(f"  trip    {trip}\n")
     out.write(
@@ -1788,7 +1781,28 @@ def _print_dispatch_status(status: DispatchStatus, out: TextIO) -> None:
         f"({status.budget_day})\n"
     )
     out.write(f"  counts  {counts}\n")
-    out.write(f"  last    {last_line}\n")
+    out.write(f"  starts  {_start_times_line(status.start_times)}\n")
+    out.write(f"  last    {_last_run_line(status.last_tick)}\n")
+    if status.last_lane:
+        out.write(f"  lane    {_last_run_line(status.last_lane)}\n")
+
+
+def _last_run_line(last: Mapping[str, object] | None) -> str:
+    if not last:
+        return "none"
+    return (
+        f"outcome={last.get('outcome')} intake={last.get('intake')}"
+        f" reason={last.get('reason') or '-'}"
+    )
+
+
+def _start_times_line(times: StartTimes) -> str:
+    if times.median is None or times.slowest_tenth is None:
+        return "none from a tag in 7 days"
+    return (
+        f"{times.starts} from a tag in 7 days: half within {times.median:.0f}s of it, "
+        f"slowest tenth over {times.slowest_tenth:.0f}s"
+    )
 
 
 # --------------------------------------------------------------------------- #

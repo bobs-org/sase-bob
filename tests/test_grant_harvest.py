@@ -1106,6 +1106,32 @@ def _unix(h: Harness) -> int:
     return int(h.clock.now.timestamp())
 
 
+def test_the_first_reservation_is_when_the_launch_was_admitted(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.harvest()
+    req = h.request()
+    assert req.admitted_at is None
+    admitted_at = h.clock.now.replace(microsecond=0)
+    h.admission.seed_reservation(
+        project=BOB_CLI,
+        request_id=req.request_id,
+        bead_id=req.bead_id or "",
+        state="submitted",
+        proc_id="proc-1",
+        reserved_at=_unix(h),
+    )
+    h.admission.seed_proc_status("proc-1", "active")
+    h.clock.advance(seconds=60)
+    h.harvest()
+    assert h.request().admitted_at == admitted_at
+    # A later reservation is another try, and the tag no longer waits for it.
+    h.admission.reservations[(BOB_CLI, req.request_id)]["reserved_at"] = _unix(h)
+    h.harvest()
+    assert h.request().admitted_at == admitted_at
+
+
 def test_startup_stays_queued_while_the_launch_proc_is_active(h: Harness) -> None:
     """The 95-second startup: active proc, no proof, no alert, no submit."""
     h.claim("Water")
@@ -2349,6 +2375,7 @@ def test_run_tick_in_approved_mode_grants_instead_of_gating() -> None:
     finally:
         ledger.close()
     vault = FakeVault()
+    vault.synced_at = NOON
     vault.add("bob.md", tagged("Old"))
     beads = FakeBeads()
     gates = FakeGates()

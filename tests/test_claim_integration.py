@@ -87,8 +87,9 @@ def test_claim_cli_attaches_once_and_replay_is_vault_read_only(
 
 
 def test_dispatch_tick_cannot_double_launch_while_claim_holds_ledger(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("bob_sase.tick.LOCK_WAIT_SECONDS", 0.0)
     h = ClaimHarness(tmp_path, Clock(datetime(2026, 12, 18, 17, 0, tzinfo=UTC)))
     task = h.vault.add("bob.md", tagged("One worker only", block_id="race1"))[0]
     locator = h.vault.locator("bob.md", task)

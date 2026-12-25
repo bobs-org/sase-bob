@@ -15,8 +15,10 @@ fact the bridge must not forget across ticks, crashes, and restarts:
   been kept current, the notes that told its agent, and their copies on an epic.
 
 **One writer.** Every writer holds an exclusive ``flock`` on
-``state_dir()/dispatch.lock`` (:func:`open_ledger` takes it). A second writer
-never waits: it gets :class:`LedgerBusyError` (``code: busy``) at once.
+``state_dir()/dispatch.lock`` (:func:`open_ledger` takes it). A second writer gets
+:class:`LedgerBusyError` (``code: busy``), at once or after the wait it asked for. A
+long run lends the lock out between two agents (:meth:`Ledger.lent`), and a waiter is
+sure to get its turn then (:class:`WriterLock`).
 
 **Compare-and-set.** Every state change names the state it expects and runs
 inside one ``BEGIN IMMEDIATE`` transaction: a row that moved on raises
@@ -44,6 +46,8 @@ from bob_sase.ledger.rows import (
     EXTERNAL_REF_PREFIX,
     LOCK_FILE,
     NEW_YORK,
+    TURN_FILE,
+    UNSYNCED_SETTLE_SECONDS,
     BaselineEntry,
     LinkedTarget,
     LiveCopy,
@@ -89,6 +93,8 @@ from bob_sase.ledger.store import (
     DigestCollisionError,
     Ledger,
     LedgerBusyError,
+    WriterLock,
+    only_run,
     open_ledger,
     readonly_ledger,
     writer_lock,
@@ -112,6 +118,8 @@ __all__ = [
     "REQUEST_STATES",
     "SCHEMA_VERSION",
     "TERMINAL_STATES",
+    "TURN_FILE",
+    "UNSYNCED_SETTLE_SECONDS",
     "BaselineEntry",
     "Clock",
     "DigestCollisionError",
@@ -131,11 +139,13 @@ __all__ = [
     "Reservation",
     "StaleStateError",
     "Trip",
+    "WriterLock",
     "check_transition",
     "ledger_path",
     "lock_path",
     "migrate",
     "new_york_day",
+    "only_run",
     "open_ledger",
     "readonly_ledger",
     "request_digest",

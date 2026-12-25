@@ -105,9 +105,9 @@
             },
             "settle_seconds": {
               "type": "integer",
-              "description": "Seconds a tag must settle before it becomes a request.",
+              "description": "Seconds a tag must last before it becomes a request. A whole vault sync has to run in that time, too; while bob cannot say when it last synced, 60 seconds are the least.",
               "minimum": 0,
-              "default": 60
+              "default": 10
             },
             "heartbeat_seconds": {
               "type": "integer",

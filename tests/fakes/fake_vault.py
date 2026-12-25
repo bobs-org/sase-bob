@@ -54,6 +54,7 @@ from bob_sase.models import (
     RequestsReport,
     TaskChanges,
     UpdateResult,
+    VaultSync,
 )
 
 WRITE_VERBS = frozenset({"anchor", "refuse", "claim", "update", "relink"})
@@ -258,6 +259,8 @@ class FakeVault:
         self.closed_lane = False
         #: When the last successful vault sync began; None: bob cannot say.
         self.synced_at: datetime | None = None
+        #: When a sync last brought in a change to an agent's task.
+        self.news_at: datetime | None = None
         #: Extra ``bob agents list`` rows (bind-refresh tests set origin).
         self.listed: list[dict[str, Any]] = []
 
@@ -660,9 +663,12 @@ class FakeVault:
             1,
         )
 
-    def vault_synced_at(self) -> datetime | None:
+    def vault_sync(self) -> VaultSync:
         self.calls.append(("vault-sync", "status"))
-        return self.synced_at
+        return VaultSync(began_at=self.synced_at, agent_tasks_at=self.news_at)
+
+    def vault_synced_at(self) -> datetime | None:
+        return self.vault_sync().began_at
 
     def list_agents(self) -> AgentList:
         self.calls.append(("list",))

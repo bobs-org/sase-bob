@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -217,6 +218,32 @@ def test_one_check_writes_links_and_the_note_together(world: LateWorld) -> None:
     _links(world, world.peer("one", bead="sase-8"), world.peer("two"))
     assert world.check() == {**LINK, **NOTE}
     assert world.beads.ops == [("late", "gh_sase-org__sase", world.bead.id)]
+
+
+def test_others_may_write_before_each_bead(world: LateWorld) -> None:
+    """What they did to the request counts: a bead dropped just now gains nothing."""
+    world.dispatch()
+    _links(world, world.peer("one", bead="sase-8"))
+    turns: list[str] = []
+
+    @contextmanager
+    def others() -> Iterator[None]:
+        turns.append(world.request_row.state)
+        world.ledger.annotate(
+            world.request_row.request_id,
+            expect=world.request_row.state,
+            cancel_seen_at=world.now,
+        )
+        yield
+
+    world.now += CHECK_EVERY
+    run_late_check(
+        **world._stage(beads=world.beads),
+        image_uploader=world.uploads,
+        clock=lambda: world.seconds,
+        others_may_write=others,
+    )
+    assert len(turns) == 1 and world.beads.ops == []
 
 
 @pytest.mark.parametrize("phase", PHASES)

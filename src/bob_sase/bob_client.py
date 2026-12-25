@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
@@ -51,6 +51,7 @@ from bob_sase.models import (
     RequestsReport,
     TaskChanges,
     UpdateResult,
+    VaultSync,
     require_mapping,
 )
 
@@ -772,23 +773,31 @@ class BobClient:
     # Vault sync
     # ------------------------------------------------------------------ #
 
-    def vault_synced_at(self) -> datetime | None:
-        """When the last successful vault sync on this machine began.
+    def vault_sync(self) -> VaultSync:
+        """The last vault sync on this machine, and its last news about agents' tasks.
 
-        ``None`` when bob cannot say: an older bob, a machine that never synced,
-        or an answer without a usable time.
+        A time is ``None`` when bob cannot say: an older bob, a machine that never
+        synced, or an answer without a usable time.
         """
         try:
             proc = self._run(("vault-sync", "status", "--json"))
         except BobSaseError:
-            return None
+            return VaultSync()
         record = _try_json(proc.stdout)
-        text = record.get("last_success_at") if isinstance(record, Mapping) else None
-        try:
-            at = datetime.fromisoformat(text) if isinstance(text, str) else None
-        except ValueError:
-            return None
-        return None if at is None or at.utcoffset() is None else at
+        if not isinstance(record, Mapping):
+            return VaultSync()
+        began_at = _instant(record.get("last_success_at"))
+        took = record.get("duration_ms")
+        if began_at is not None and isinstance(took, int) and took > 0:
+            # A sync that finds nothing to do is stamped at its end, not at its start.
+            began_at -= timedelta(milliseconds=took)
+        marker = record.get("agent_task_marker")
+        touched = marker.get("touched_at") if isinstance(marker, Mapping) else None
+        return VaultSync(began_at, _instant(touched))
+
+    def vault_synced_at(self) -> datetime | None:
+        """When the last successful vault sync on this machine began, at the latest."""
+        return self.vault_sync().began_at
 
     # ------------------------------------------------------------------ #
     # Plumbing
@@ -1092,6 +1101,15 @@ def _try_json(text: str) -> object | None:
     except json.JSONDecodeError:
         return None
     return value
+
+
+def _instant(value: object) -> datetime | None:
+    """A time that names its zone, or ``None`` for anything else."""
+    try:
+        at = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    return None if at is None or at.utcoffset() is None else at
 
 
 def _error_message(payload: Mapping[str, Any] | None) -> str | None:

@@ -301,6 +301,14 @@ _V17: Final = (
     "ALTER TABLE requests ADD COLUMN note_facts TEXT",
 )
 
+#: v18 (how fast a tag starts): when each tag came to this machine, and when SASE
+#: admitted the launch. When it was taken and granted is on the request already.
+_V18: Final = (
+    "ALTER TABLE observations ADD COLUMN arrived_at TEXT",
+    "ALTER TABLE requests ADD COLUMN tag_arrived_at TEXT",
+    "ALTER TABLE requests ADD COLUMN admitted_at TEXT",
+)
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     (1, _V1),
     (2, _V2),
@@ -319,6 +327,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (15, _V15),
     (16, _V16),
     (17, _V17),
+    (18, _V18),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 

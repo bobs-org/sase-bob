@@ -36,7 +36,9 @@ from bob_sase.ledger.rows import (
     new_york_day,
     request_digest,
     request_fingerprint,
+    run_lock_path,
     state_of,
+    turn_path,
     utc_now,
     when,
 )
@@ -88,6 +90,7 @@ ANNOTATIONS: Final = frozenset(
         "mirror_digest",
         "gate_only",
         "cancel_seen_at",
+        "admitted_at",
     }
 )
 #: Which path may launch a request. ``gate`` until the handoff phase commits
@@ -110,6 +113,71 @@ class DigestCollisionError(LedgerError):
     """A fresh request ID (or its ``digest12``) is already in the ledger."""
 
 
+#: How often a waiting writer retries the lock.
+LOCK_POLL_SECONDS: Final = 0.25
+
+
+class WriterLock:
+    """The ledger's exclusive writer ``flock``, which its holder can lend out.
+
+    ``flock`` keeps no queue. A long run that let go of the lock and took it right back
+    would win every time, so a waiter first takes a second lock, the *turn*, and holds
+    it until it has the first. Whoever wants the lock back has to wait for the turn,
+    too.
+    """
+
+    def __init__(
+        self,
+        env: Mapping[str, str] | None = None,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.path = lock_path(env)
+        self._turn_path = turn_path(env)
+        self._sleep = sleep
+        self._fd: int | None = None
+
+    @property
+    def held(self) -> bool:
+        return self._fd is not None
+
+    def take(self, wait_seconds: float = 0.0) -> None:
+        """Take the lock, or raise busy. Without a wait, this is one try."""
+        deadline = time.monotonic() + max(wait_seconds, 0.0)
+        if wait_seconds <= 0:
+            self._fd = self._poll(self.path, deadline)
+            return
+        turn = self._poll(self._turn_path, deadline)
+        try:
+            self._fd = self._poll(self.path, deadline)
+        finally:
+            os.close(turn)
+
+    def release(self) -> None:
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+    def _poll(self, path: Path, deadline: float) -> int:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return fd
+                except BlockingIOError as exc:
+                    if time.monotonic() >= deadline:
+                        raise LedgerBusyError(
+                            "another process holds the dispatch ledger lock",
+                            hint="another dispatch run is at work; try again shortly",
+                        ) from exc
+                self._sleep(LOCK_POLL_SECONDS)
+        except BaseException:
+            os.close(fd)
+            raise
+
+
 # --------------------------------------------------------------------------- #
 # The ledger
 # --------------------------------------------------------------------------- #
@@ -124,10 +192,12 @@ class Ledger:
         *,
         clock: Clock | None = None,
         new_request_id: Callable[[], str] | None = None,
+        lock: WriterLock | None = None,
     ) -> None:
         self._conn = conn
         self._clock = clock or utc_now
         self._new_request_id = new_request_id or default_request_id
+        self._lock = lock
 
     @classmethod
     def connect(
@@ -137,6 +207,7 @@ class Ledger:
         clock: Clock | None = None,
         new_request_id: Callable[[], str] | None = None,
         synchronous: Synchronous = "FULL",
+        lock: WriterLock | None = None,
     ) -> Ledger:
         """Open (creating and migrating) the ledger at ``path``.
 
@@ -159,7 +230,7 @@ class Ledger:
         except BaseException:
             conn.close()
             raise
-        return cls(conn, clock=clock, new_request_id=new_request_id)
+        return cls(conn, clock=clock, new_request_id=new_request_id, lock=lock)
 
     def close(self) -> None:
         self._conn.close()
@@ -172,7 +243,33 @@ class Ledger:
         return aware(self._clock())
 
     @contextmanager
+    def lent(self, wait_seconds: float) -> Iterator[set[str]]:
+        """Let other processes write while the body runs, then take the lock back.
+
+        The set is filled at the end with the IDs of the requests that they changed.
+        What this run knows about those, or has read about their beads, is out of date.
+        A request they made is not in it. Raises :class:`LedgerBusyError` when the lock
+        does not come back in time, and from then on this ledger refuses to write. A
+        ledger that was opened without the lock has nothing to lend.
+        """
+        changed: set[str] = set()
+        if self._lock is None:
+            yield changed
+            return
+        before = {request.request_id: request for request in self.requests()}
+        self._lock.release()
+        try:
+            yield changed
+        finally:
+            self._lock.take(wait_seconds)
+        for request in self.requests():
+            if before.get(request.request_id, request) != request:
+                changed.add(request.request_id)
+
+    @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
+        if self._lock is not None and not self._lock.held:
+            raise LedgerBusyError("this run no longer holds the dispatch ledger lock")
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             yield self._conn
@@ -189,15 +286,22 @@ class Ledger:
     # Observations
     # ------------------------------------------------------------------ #
 
-    def observe(self, line: ObservedLine) -> Observation:
+    def observe(
+        self, line: ObservedLine, *, arrived_at: datetime | None = None
+    ) -> Observation:
         """Record one sighting of a tagged line.
 
         A new ``intent_digest`` restarts the settle clock (back to
         ``observed``), except on a line already handed to a request: that row
         keeps its request and only records the new digest, so the caller can
         hold the request as changed.
+
+        ``arrived_at`` is when the news came to this machine, if that is known to be
+        earlier than now. An edit does not make the tag any newer, unless it answers a
+        refusal.
         """
         at = iso(self.now())
+        arrived = at if arrived_at is None else iso(arrived_at)
         with self._write() as conn:
             row = self._one(
                 "SELECT * FROM observations WHERE locator = ? AND occurrence = ?",
@@ -208,7 +312,7 @@ class Ledger:
                 conn.execute(
                     "INSERT INTO observations (locator, occurrence, residence, "
                     "intent_digest, state, sightings, first_seen, last_seen, "
-                    "state_since) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)",
+                    "state_since, arrived_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
                     (
                         line.locator,
                         line.occurrence,
@@ -218,6 +322,7 @@ class Ledger:
                         at,
                         at,
                         at,
+                        arrived,
                     ),
                 )
             elif row["intent_digest"] != line.intent_digest and (
@@ -226,7 +331,7 @@ class Ledger:
                 conn.execute(
                     "UPDATE observations SET residence = ?, intent_digest = ?, "
                     "state = ?, reason = NULL, sightings = 1, first_seen = ?, "
-                    "last_seen = ?, state_since = ? WHERE id = ?",
+                    "last_seen = ?, state_since = ?, arrived_at = ? WHERE id = ?",
                     (
                         line.residence,
                         line.intent_digest,
@@ -234,6 +339,7 @@ class Ledger:
                         at,
                         at,
                         at,
+                        arrived if row["state"] == S.REFUSED else row["arrived_at"],
                         row["id"],
                     ),
                 )
@@ -308,6 +414,9 @@ class Ledger:
                 values["occurrence"] = (
                     row["occurrence"] if occurrence is None else occurrence
                 )
+                if current is S.REFUSED:
+                    # It could not start before now, however old the tag is.
+                    values["arrived_at"] = at
             self._update(conn, "observations", "id", observation_id, current, values)
         found = self.observation(observation_id)
         assert found is not None
@@ -468,6 +577,7 @@ class Ledger:
                 requires_cmdsub_gate=requires_cmdsub_gate,
                 bead_size=bead_size,
                 research_linker=research_linker,
+                tag_arrived_at=obs.arrived_at,
             )
             self._hand_off(conn, obs, made.request.request_id, at)
             return made
@@ -651,6 +761,7 @@ class Ledger:
         requires_cmdsub_gate: bool = False,
         bead_size: str | None = None,
         research_linker: bool = False,
+        tag_arrived_at: datetime | None = None,
     ) -> Reservation:
         """Draw one identity inside the caller's transaction.
 
@@ -673,9 +784,9 @@ class Ledger:
             "visibility, fingerprint, budget_day, state, created_at, "
             "state_since, updated_at, redo_change_id, mode, claim_source, "
             "worker_agent, worker_run, lead_agent, sase_block_digest, "
-            "requires_cmdsub_gate, bead_size, research_linker) "
+            "requires_cmdsub_gate, bead_size, research_linker, tag_arrived_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?)",
+            "?, ?, ?, ?, ?, ?, ?)",
             (
                 request_id,
                 digest12,
@@ -703,6 +814,7 @@ class Ledger:
                 int(requires_cmdsub_gate),
                 bead_size,
                 int(research_linker),
+                None if tag_arrived_at is None else iso(tag_arrived_at),
             ),
         )
         if counted:
@@ -1255,39 +1367,41 @@ class Ledger:
 # --------------------------------------------------------------------------- #
 
 
-#: How often a waiting writer retries the lock.
-LOCK_POLL_SECONDS: Final = 0.25
-
-
 @contextmanager
 def writer_lock(
     env: Mapping[str, str] | None = None,
     *,
     wait_seconds: float = 0.0,
     sleep: Callable[[float], None] = time.sleep,
-) -> Iterator[Path]:
+) -> Iterator[WriterLock]:
     """Hold the ledger's exclusive writer ``flock``, or raise busy.
 
-    A tick never waits (``wait_seconds=0``): a second tick exits at once. A
-    launch-gate command waits up to ``wait_seconds`` for a running tick.
+    With ``wait_seconds`` it queues for the lock that long: see :class:`WriterLock`.
     """
-    path = lock_path(env)
+    lock = WriterLock(env, sleep=sleep)
+    lock.take(wait_seconds)
+    try:
+        yield lock
+    finally:
+        lock.release()
+
+
+@contextmanager
+def only_run(name: str, env: Mapping[str, str] | None = None) -> Iterator[None]:
+    """Be the only running job called ``name``, or raise busy at once.
+
+    A tick lets others write while it runs, so the ledger's own lock does not keep a
+    second tick away.
+    """
+    path = run_lock_path(name, env)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        deadline = time.monotonic() + max(wait_seconds, 0.0)
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError as exc:
-                if time.monotonic() >= deadline:
-                    raise LedgerBusyError(
-                        "another process holds the dispatch ledger lock",
-                        hint="a dispatch tick is already running; this one exits",
-                    ) from exc
-                sleep(LOCK_POLL_SECONDS)
-        yield path
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LedgerBusyError(f"another dispatch {name} is running") from exc
+        yield
     finally:
         os.close(fd)
 
@@ -1301,9 +1415,9 @@ def open_ledger(
     wait_seconds: float = 0.0,
 ) -> Iterator[Ledger]:
     """Take the writer lock, then open (and migrate) this host's ledger."""
-    with writer_lock(env, wait_seconds=wait_seconds):
+    with writer_lock(env, wait_seconds=wait_seconds) as lock:
         ledger = Ledger.connect(
-            ledger_path(env), clock=clock, new_request_id=new_request_id
+            ledger_path(env), clock=clock, new_request_id=new_request_id, lock=lock
         )
         try:
             yield ledger
@@ -1347,6 +1461,8 @@ __all__ = [
     "Ledger",
     "LedgerBusyError",
     "Synchronous",
+    "WriterLock",
+    "only_run",
     "open_ledger",
     "readonly_ledger",
     "writer_lock",

@@ -1070,8 +1070,12 @@ def test_the_sync_time_is_read_before_any_task(world: World) -> None:
     assert kinds.index(("vault-sync", "status")) < kinds.index(("requests", "--task"))
 
 
-def test_the_sync_time_is_read_only_when_a_cancel_is_waiting(world: World) -> None:
+def test_a_cancel_asks_for_the_sync_time_only_while_it_is_waiting(world: World) -> None:
     world.running()
+    world.vault.calls.clear()
+    world.tick()
+    assert world.vault.calls.count(("vault-sync", "status")) == 1  # intake's own
+    world.block["dispatch"]["enabled"] = False
     world.vault.calls.clear()
     world.tick()
     assert ("vault-sync", "status") not in world.vault.calls

@@ -65,11 +65,13 @@ def _pair() -> tuple[FakeVault, FakeVault]:
         chains=athena.chains,
         claims=athena.claims,
     )
+    athena.synced_at = apollo.synced_at = NOON
     return athena, apollo
 
 
 def test_owner_of_and_moved_reason_helpers() -> None:
     vault = FakeVault(host="athena", machines=HOSTS)
+    vault.synced_at = NOON
     vault.add("bob.md", tagged("Mine"), tagged("Theirs", machine="apollo"))
     mine, theirs = vault.requests().requests
     assert owner_of(mine).owned is True
@@ -532,6 +534,7 @@ def test_the_fake_vault_checks_the_note_not_the_task_on_an_update(h: Harness) ->
 
 def test_scan_names_the_owner_and_hints_only_at_an_untagged_task() -> None:
     vault = FakeVault(host="athena", machines=HOSTS)
+    vault.synced_at = NOON
     vault.add(
         "bob.md",
         tagged("Tagged", machine="apollo"),
@@ -558,6 +561,7 @@ def test_scan_names_the_owner_and_hints_only_at_an_untagged_task() -> None:
 
 def test_scan_refuses_wrong_and_unknown_machines() -> None:
     vault = FakeVault(host="athena", machines=HOSTS)
+    vault.synced_at = NOON
     vault.add(
         "bob.md",
         tagged("Theirs", machine="apollo"),
@@ -588,6 +592,7 @@ def test_scan_refuses_wrong_and_unknown_machines() -> None:
 
 def test_sase_block_dispatch_and_old_client_payloads() -> None:
     vault = FakeVault(host="athena", machines=HOSTS)
+    vault.synced_at = NOON
     vault.add(
         "bob.md",
         tagged("Dispatch", sase_block=present_block("%dispatch\n#agent do it")),
@@ -633,6 +638,7 @@ def test_a_retired_dispatch_directive_answers_with_the_machine_it_named(
     recipe: str, machine: str | None, named: str
 ) -> None:
     vault = FakeVault(host="athena", machines=HOSTS)
+    vault.synced_at = NOON
     vault.add(
         "bob.md", tagged("Old", sase_block=present_block(recipe), machine=machine)
     )

@@ -208,6 +208,45 @@ def test_a_new_tag_settles_on_its_second_sighting(h: Harness) -> None:
     assert [o.state for o in h.obs()] == [S.RESERVED]
 
 
+def test_a_tag_settles_in_ten_seconds_once_the_vault_has_synced(h: Harness) -> None:
+    h.block["dispatch"].pop("settle_seconds")
+    h.start()
+    h.vault.synced_at = h.clock.now
+    h.vault.add("bob.md", tagged("Water the plants"))
+    h.tick(advance=5)
+    assert h.tick(advance=10).as_counts()["settled"] == 0  # no sync since
+    h.vault.synced_at = h.clock.now
+    assert h.tick(advance=1).as_counts()["reserved"] == 1
+
+
+def test_a_tag_came_with_the_last_sync_that_had_news(h: Harness) -> None:
+    h.start()
+    h.vault.news_at = came = h.clock.now + timedelta(seconds=20)
+    h.vault.add("bob.md", tagged("Water the plants"))
+    h.tick()
+    h.vault.news_at = h.clock.now + timedelta(seconds=5)  # news about something else
+    h.tick()
+    (request,) = h.ledger.requests()
+    assert request.tag_arrived_at == came
+    assert request.created_at - came == timedelta(seconds=100)
+
+
+@pytest.mark.parametrize("known", ["no news", "older news", "intake was off"])
+def test_a_tag_whose_arrival_is_unknown_came_when_it_was_seen(
+    h: Harness, known: str
+) -> None:
+    h.start()
+    if known == "older news":
+        h.vault.news_at = h.clock.now - timedelta(seconds=5)
+    h.vault.add("bob.md", tagged("Water the plants"))
+    if known == "intake was off":
+        h.vault.news_at = h.clock.now + timedelta(seconds=1)
+        h.clock.advance(hours=2)
+    h.tick()
+    (obs,) = h.obs()
+    assert obs.arrived_at == h.clock.now
+
+
 def test_settle_needs_settle_seconds_between_sightings(h: Harness) -> None:
     h.block["dispatch"]["settle_seconds"] = 120
     h.start()

@@ -24,6 +24,10 @@ every tick, whatever the intake switch says:
    the ledger. Duplicate launches, a false Review, an unintended settlement,
    and a privacy leak trip intake off and post one 🚨.
 
+This is the slowest stage, so it holds the ledger lock for one agent at a time.
+Between two agents, and while it reads what they all share, the short lane
+(:mod:`bob_sase.lane`) and gate answers can go ahead.
+
 Counts only: no vault text in the ledger, the tick summary, or a
 notification beyond a bead ID.
 """
@@ -33,7 +37,8 @@ from __future__ import annotations
 import json
 import math
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -106,6 +111,7 @@ from bob_sase.ledger import (
     Clock,
     IllegalTransitionError,
     Ledger,
+    LedgerBusyError,
     LedgerError,
     LedgerState,
     Request,
@@ -148,6 +154,7 @@ from bob_sase.sase_api import (
     SaseResearchClan,
 )
 from bob_sase.sase_client import SaseClient
+from bob_sase.start_times import StartTimes, load_start_times
 from bob_sase.swarm_owner import research_owner_name
 from bob_sase.task_types import BOB_TASK_TYPE, PROSE_FIELDS, is_question_bead
 
@@ -167,6 +174,8 @@ CORRECTABLE_REASONS: Final = frozenset(
 )
 #: Meta key for the last tick's counts-only summary (no schema bump).
 LAST_TICK_KEY: Final = "last_tick"
+#: The same for the last pass of the short lane.
+LAST_LANE_KEY: Final = "last_lane"
 #: Meta key for the reason the last ``resume`` cleared a trip.
 RESUME_REASON_KEY: Final = "resume_reason"
 #: Default pause trip reason.
@@ -201,6 +210,11 @@ TRIP_DUPLICATE: Final = "duplicate launch"
 TRIP_FALSE_REVIEW: Final = "false Review"
 TRIP_SETTLEMENT: Final = "unintended settlement"
 TRIP_PRIVACY: Final = "privacy incident"
+
+
+#: How long harvest waits for the ledger lock after it lent it out. A lane pass or the
+#: answer to a gate takes some seconds.
+LOCK_BACK_SECONDS: Final = 60.0
 
 
 class HarvestBob(GateBob, Protocol):
@@ -288,32 +302,63 @@ class Harvest:
         self._enrichment_budget = EnrichmentBudget(
             self.config.evidence_links.budget_seconds
         )
+        try:
+            self._run()
+        except LedgerBusyError:
+            # Someone else kept the lock. The next tick goes on where this one stopped.
+            self.counts["deferred"] += 1
+        return dict(self.counts)
+
+    def _run(self) -> None:
+        with self._others_may_write():
+            if self.reads is not None:
+                self.reads.read_ahead()
         self._notify_stale_refusals()
         self._recover_owned_grants()
         self._grant_decisions = self._evaluate_waiting_grants()
         for request in self.ledger.requests():
             if request.is_terminal and not self._failed_card_correction_due(request):
                 continue
+            with self._others_may_write():
+                pass
+            request = self._fresh(request)
+            if request.is_terminal and not self._failed_card_correction_due(request):
+                continue
             try:
-                self._harvest_one(self._fresh(request))
+                self._harvest_one(request)
             except NotWriterError:
                 self._notify_not_writer()
                 raise
             except (BobSaseError, SaseApiError, LedgerError):
                 self.counts["deferred"] += 1
-        self._refresh_binds()
+        with self._others_may_write():
+            # This writes agent notes that no request in the ledger tracks.
+            self._refresh_binds()
         self._notify_trip()
         self._check_late_links()
-        return dict(self.counts)
+
+    @contextmanager
+    def _others_may_write(self) -> Iterator[None]:
+        """Lend out the ledger lock for the body, and forget what that made stale.
+
+        Another process may launch, claim or cancel a request meanwhile. This run then
+        reads that project's beads and that request's agent again.
+        """
+        with self.ledger.lent(LOCK_BACK_SECONDS) as changed:
+            yield
+        if self.reads is None:
+            return
+        for request_id in changed:
+            request = self.ledger.request(request_id)
+            if request is not None:
+                self.reads.forget_beads(request.destination.key)
+                self.reads.forget_agent(_worker_agent_for(request))
+                if request.lead_agent is not None:
+                    self.reads.forget_agent(request.lead_agent)
 
     def _harvest_one(self, request: Request) -> None:
         correcting_failed = request.state is S.FAILED
-        # An interrupted attach belongs to the claiming worker until LAUNCHED.
-        if (
-            request.claim_source != "intake"
-            and request.state is not S.LAUNCHED
-            and not correcting_failed
-        ):
+        if _is_interrupted_attach(request):
             return
         # Drop is a card action. Reactions retries any required cancellation
         # or revocation and settles the ledger; harvest must leave the card's
@@ -613,6 +658,7 @@ class Harvest:
         ):
             self.counts["deferred"] += 1
             return None
+        request = self._note_admission(request, reservation)
         proof = _grant_proof(lookup, bead)
         res_state = None if reservation is None else str(reservation.get("state") or "")
         possibly_running = proof or res_state in RESERVATION_LIVE
@@ -675,6 +721,21 @@ class Harvest:
             return None
         self.counts["deferred"] += 1
         return None
+
+    def _note_admission(
+        self, request: Request, reservation: Mapping[str, object] | None
+    ) -> Request:
+        """Remember when SASE admitted the launch, which ends the wait of its tag."""
+        if reservation is None or request.admitted_at is not None:
+            return request
+        reserved_at = _parse_reserved_at(reservation.get("reserved_at"))
+        if reserved_at is None:
+            return request
+        return self.ledger.annotate(
+            request.request_id,
+            expect=request.state,
+            admitted_at=datetime.fromtimestamp(reserved_at, UTC),
+        )
 
     def _reconcile_in_flight(
         self,
@@ -2887,7 +2948,10 @@ class Harvest:
                 config=self.config,
                 beads=self.beads,
                 image_uploader=self.image_uploader,
+                others_may_write=self._others_may_write,
             )
+        except LedgerBusyError:
+            raise
         except Exception:
             found = {"late_failed": 1}
         self.counts.update(found)
@@ -3654,6 +3718,14 @@ def _bound_agents(notes: Iterable[AgentNote]) -> list[str]:
     ]
 
 
+def _is_interrupted_attach(request: Request) -> bool:
+    """Whether the request still belongs to the worker that claims it by hand."""
+    return request.claim_source != "intake" and request.state not in (
+        S.LAUNCHED,
+        S.FAILED,
+    )
+
+
 def agents_to_follow(
     ledger: Ledger, beads: Beads, notes: Iterable[AgentNote] = ()
 ) -> tuple[set[str], set[str]]:
@@ -3669,6 +3741,8 @@ def agents_to_follow(
         if bead_id is None or request.note_state == "dropped":
             continue
         if request.is_terminal and not _correction_due(ledger, request):
+            continue
+        if _is_interrupted_attach(request):
             continue
         project = request.destination.key
         names.add(_worker_agent_for(request))
@@ -3753,13 +3827,17 @@ def run_harvest(
     ).run()
 
 
-def record_last_tick(ledger: Ledger, payload: Mapping[str, object]) -> None:
+def record_last_tick(
+    ledger: Ledger, payload: Mapping[str, object], *, key: str = LAST_TICK_KEY
+) -> None:
     """Store the tick's counts-only summary in ``meta`` (no schema bump)."""
-    ledger.set_meta(LAST_TICK_KEY, json.dumps(dict(payload), sort_keys=True))
+    ledger.set_meta(key, json.dumps(dict(payload), sort_keys=True))
 
 
-def load_last_tick(ledger: Ledger) -> dict[str, object] | None:
-    raw = ledger.get_meta(LAST_TICK_KEY)
+def load_last_tick(
+    ledger: Ledger, *, key: str = LAST_TICK_KEY
+) -> dict[str, object] | None:
+    raw = ledger.get_meta(key)
     if not raw:
         return None
     try:
@@ -3784,6 +3862,10 @@ class DispatchStatus:
     late_links: LateCheck | None = None
     #: What keeping the beads' task texts current has done.
     live_updates: LiveStatus = field(default_factory=LiveStatus)
+    #: The last pass of the short lane, as ``last_tick``. ``None`` where it never ran.
+    last_lane: Mapping[str, object] | None = None
+    #: How fast tags became launches.
+    start_times: StartTimes = field(default_factory=StartTimes)
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -3804,6 +3886,8 @@ class DispatchStatus:
             "last_tick": dict(self.last_tick) if self.last_tick else None,
             "late_links": self.late_links.to_json() if self.late_links else None,
             "live_updates": self.live_updates.to_json(),
+            "last_lane": dict(self.last_lane) if self.last_lane else None,
+            "start_times": self.start_times.to_json(),
         }
 
 
@@ -3843,6 +3927,8 @@ def dispatch_status(
             last_tick=load_last_tick(ledger),
             late_links=load_late_check(ledger),
             live_updates=load_live_status(ledger),
+            last_lane=load_last_tick(ledger, key=LAST_LANE_KEY),
+            start_times=load_start_times(ledger),
         )
     finally:
         ledger.close()
@@ -3852,7 +3938,7 @@ def pause_dispatch(
     env: Mapping[str, str] | None = None, *, reason: str = PAUSED
 ) -> str:
     """Set the intake trip. Harvest keeps running."""
-    with open_ledger(env) as ledger:
+    with open_ledger(env, wait_seconds=LOCK_BACK_SECONDS) as ledger:
         trip = ledger.trip(reason)
         return trip.reason
 
@@ -3862,7 +3948,7 @@ def resume_dispatch(reason: str, env: Mapping[str, str] | None = None) -> str | 
     text = reason.strip()
     if not text:
         raise ValueError("resume needs a reason")
-    with open_ledger(env) as ledger:
+    with open_ledger(env, wait_seconds=LOCK_BACK_SECONDS) as ledger:
         ledger.set_meta(RESUME_REASON_KEY, text)
         trip = ledger.clear_trip()
         return trip.reason if trip else None
@@ -3880,7 +3966,9 @@ def _utc_now() -> datetime:
 
 __all__ = [
     "HARVEST_COUNT_KEYS",
+    "LAST_LANE_KEY",
     "LAST_TICK_KEY",
+    "LOCK_BACK_SECONDS",
     "PAUSED",
     "RESUME_REASON_KEY",
     "UNPROVEN",

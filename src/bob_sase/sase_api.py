@@ -1973,6 +1973,11 @@ class RunReads:
         """
         self._to_read = to_read
 
+    def read_ahead(self) -> None:
+        """Read those agents now instead of at the first lookup."""
+        if self._to_read is not None:
+            self._observe()
+
     def agent(self, name: str) -> SeenAgent | None:
         """One agent, or ``None`` when this sase can only look up one at a time."""
         name = name.strip()
@@ -2000,6 +2005,8 @@ class RunReads:
                 more_names, more_clans = to_read()
         wanted = {name.strip() for name in (*names, *more_names)} - set(self._agents)
         swarms = {clan.strip() for clan in (*clans, *more_clans)} - set(self._clans)
+        if not wanted and not swarms:
+            return True
         self.counts[INDEX_READS] += 1
         try:
             found = observe(sorted(wanted), clans=sorted(swarms))

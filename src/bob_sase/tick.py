@@ -4,8 +4,10 @@ The ``bob_dispatch`` axe routine runs :func:`run_tick` about once a minute on
 every machine bob's ``agents.machines`` lists, each for the tasks it owns
 (``agents.writer`` owns the tasks that name no machine). Each tick:
 
-1. takes the dispatch ledger's writer lock; a tick that finds it held exits
-   at once with outcome ``busy``, so two ticks never overlap;
+1. takes the tick's own lock, so two ticks never overlap, and then the dispatch
+   ledger's writer lock. A tick that finds another one running exits at once with
+   outcome ``busy``; for the ledger it waits a moment, because the short lane
+   (:mod:`bob_sase.lane`) and gate answers use it, too;
 2. sees to **canceled tasks** (:mod:`bob_sase.cancel`), whatever the intake switch
    says and before anything else can launch, and then to **edited tasks**
    (:mod:`bob_sase.live_updates`), so that a launch finds the current text, and to
@@ -15,7 +17,8 @@ every machine bob's ``agents.machines`` lists, each for the tasks it owns
    (:mod:`bob_sase.draft`);
 4. then runs the stages that do not depend on intake, whatever the switch
    says: the launch gates (:mod:`bob_sase.launch_gate`), the card reactions
-   (:mod:`bob_sase.reactions`), then harvest (:mod:`bob_sase.harvest`).
+   (:mod:`bob_sase.reactions`), then harvest (:mod:`bob_sase.harvest`), which
+   lends out the ledger's lock between two agents.
 
 The stages share what the run has read from sase
 (:class:`~bob_sase.sase_api.RunReads`): each project's bead store is opened once and the
@@ -35,7 +38,7 @@ from __future__ import annotations
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal, cast
 
@@ -47,6 +50,7 @@ from bob_sase.enforcement import PlanSupport, ResearchSupport
 from bob_sase.errors import BobSaseError
 from bob_sase.harvest import (
     HARVEST_COUNT_KEYS,
+    LAST_TICK_KEY,
     HarvestBob,
     agents_to_follow,
     record_last_tick,
@@ -60,7 +64,14 @@ from bob_sase.intake import (
     run_intake,
 )
 from bob_sase.launch_gate import GATE_COUNT_KEYS, GateBob, run_gates
-from bob_sase.ledger import Clock, Ledger, LedgerBusyError, LedgerError, open_ledger
+from bob_sase.ledger import (
+    Clock,
+    Ledger,
+    LedgerBusyError,
+    LedgerError,
+    only_run,
+    open_ledger,
+)
 from bob_sase.ledger.rows import iso
 from bob_sase.live_reach import REACH_COUNT_KEYS, ReachBob, ReachDesk
 from bob_sase.live_updates import LIVE_COUNT_KEYS, LiveBob, UpdateDesk
@@ -94,6 +105,10 @@ from bob_sase.visibility import VisibilityLookup, VisibilityResolver
 #: The axe routine and job that run the tick (``default_config.yml``).
 ROUTINE_NAME: Final = "bob_dispatch"
 JOB_NAME: Final = "dispatch_tick"
+#: Keeps two ticks apart (:func:`~bob_sase.ledger.only_run`).
+TICK_RUN: Final = "tick"
+#: How long a tick waits for the ledger. A lane pass or a gate answer takes seconds.
+LOCK_WAIT_SECONDS: Final = 30.0
 #: Agent-note states the source report counts as awaiting review. Core's report
 #: API requires the count; nothing in sase-bob holds on it.
 UNREVIEWED_STATES: Final = frozenset({"review", "review_thin"})
@@ -374,6 +389,26 @@ def _for_run[Client](client: Client, reads: RunReads) -> Client:
     return cast("Client", scoped(reads)) if callable(scoped) else client
 
 
+@dataclass(frozen=True)
+class Clients:
+    """Whom a run talks to. Each one that is left out is the real one."""
+
+    bob: GateBob | None = None
+    directory: Directory | None = None
+    beads: Beads | None = None
+    gates: Gates | None = None
+    launcher: Launcher | None = None
+    agents: Agents | None = None
+    notifier: Notifier | None = None
+    host_completion: HostCompletionLookup | None = None
+    research_clan: ResearchClanLookup | None = None
+    research_support: ResearchSupport | None = None
+    plan_support: PlanSupport | None = None
+    admission: Admission | None = None
+    image_uploader: object | None = None
+    cancels: BeadCancels | None = None
+
+
 def run_tick(
     config: BobSaseConfig,
     *,
@@ -395,35 +430,81 @@ def run_tick(
     cancels: BeadCancels | None = None,
     stages: Sequence[Stage] | None = None,
 ) -> TickResult:
-    """Run one tick under the ledger's writer lock (or report ``busy``)."""
-    bob = bob or BobClient(config.bob_bin, env=env)
-    admission = admission or SaseAdmission()
-    # Made here and dropped with the tick, so no run ever sees another run's reads.
+    """Run one tick, or report ``busy`` while another one runs."""
+    clients = Clients(
+        bob=bob,
+        directory=directory,
+        beads=beads,
+        gates=gates,
+        launcher=launcher,
+        agents=agents,
+        notifier=notifier,
+        host_completion=host_completion,
+        research_clan=research_clan,
+        research_support=research_support,
+        plan_support=plan_support,
+        admission=admission,
+        image_uploader=image_uploader,
+        cancels=cancels,
+    )
+    try:
+        with only_run(TICK_RUN, env):
+            return run_pass(
+                config,
+                clients,
+                stages=default_stages() if stages is None else stages,
+                env=env,
+                clock=clock,
+                wait_seconds=LOCK_WAIT_SECONDS,
+            )
+    except LedgerBusyError:
+        return TickResult(outcome="busy", reason="busy")
+
+
+def run_pass(
+    config: BobSaseConfig,
+    clients: Clients,
+    *,
+    stages: Sequence[Stage],
+    env: Mapping[str, str] | None = None,
+    clock: Clock | None = None,
+    wait_seconds: float = 0.0,
+    record_as: str = LAST_TICK_KEY,
+) -> TickResult:
+    """Run ``stages`` once on the ledger, whose lock it takes within ``wait_seconds``.
+
+    The result is also stored in the ledger's ``meta`` under ``record_as``.
+    """
+    bob = clients.bob or BobClient(config.bob_bin, env=env)
+    admission = clients.admission or SaseAdmission()
+    # Made here and dropped with the pass, so no run ever sees another run's reads.
     reads = RunReads()
     try:
-        with open_ledger(env, clock=clock) as ledger:
+        with open_ledger(env, clock=clock, wait_seconds=wait_seconds) as ledger:
             ctx = TickContext(
                 ledger=ledger,
                 bob=bob,
-                directory=directory or default_directory(env),
+                directory=clients.directory or default_directory(env),
                 config=config,
-                beads=_for_run(beads or SaseBeads(), reads),
-                gates=gates or SaseGates(),
-                launcher=_for_run(launcher or SaseLauncher(), reads),
-                agents=_for_run(agents or SaseAgents(), reads),
-                notifier=notifier or SaseNotifier(),
+                beads=_for_run(clients.beads or SaseBeads(), reads),
+                gates=clients.gates or SaseGates(),
+                launcher=_for_run(clients.launcher or SaseLauncher(), reads),
+                agents=_for_run(clients.agents or SaseAgents(), reads),
+                notifier=clients.notifier or SaseNotifier(),
                 host_completion=_for_run(
-                    host_completion or SaseHostCompletion(), reads
+                    clients.host_completion or SaseHostCompletion(), reads
                 ),
-                research_clan=_for_run(research_clan or SaseResearchClan(), reads),
-                research_support=research_support,
-                plan_support=plan_support,
+                research_clan=_for_run(
+                    clients.research_clan or SaseResearchClan(), reads
+                ),
+                research_support=clients.research_support,
+                plan_support=clients.plan_support,
                 admission=admission,
-                image_uploader=image_uploader,
+                image_uploader=clients.image_uploader,
                 cancels=CancelDesk(
                     ledger=ledger,
                     bob=cast(CancelBob, bob),
-                    sase=_for_run(cancels or SaseBeadCancels(), reads),
+                    sase=_for_run(clients.cancels or SaseBeadCancels(), reads),
                     admission=admission,
                 ),
                 reads=reads,
@@ -441,13 +522,13 @@ def run_tick(
                     config=config,
                     beads=ctx.beads,
                     cancels=ctx.cancels,
-                    image_uploader=image_uploader,
+                    image_uploader=clients.image_uploader,
                 ),
             )
             ctx.cancels.ask_sync = ctx.updates.waiting
             reads.read_notes_along(ctx.updates.unread)
             reads.read_together(lambda: agents_to_follow(ledger, ctx.beads, ctx.notes))
-            return _run_stages(ctx, default_stages() if stages is None else stages)
+            return _run_stages(ctx, stages, record_as)
     except LedgerBusyError:
         return TickResult(outcome="busy", reason="busy")
     except LedgerError as exc:
@@ -512,7 +593,9 @@ def _report_admission(
     return {"reported": 1}
 
 
-def _run_stages(ctx: TickContext, stages: Sequence[Stage]) -> TickResult:
+def _run_stages(
+    ctx: TickContext, stages: Sequence[Stage], record_as: str
+) -> TickResult:
     trip = ctx.ledger.active_trip()
     if trip is not None:
         intake: IntakeMode = "tripped"
@@ -577,20 +660,19 @@ def _run_stages(ctx: TickContext, stages: Sequence[Stage]) -> TickResult:
         stage_ms=stage_ms,
         reads={key: ctx.reads.counts[key] for key in READ_COUNT_KEYS},
     )
-    record_last_tick(
-        ctx.ledger,
-        {
-            "at": iso(ctx.ledger.now()),
-            "outcome": result.outcome,
-            "intake": result.intake,
-            "reason": result.reason,
-            "stages": list(result.stages),
-            "counts": {key: int(result.counts.get(key, 0)) for key in TICK_COUNT_KEYS},
-            "not_writer": result.reason == "not_writer",
-            "stage_ms": dict(result.stage_ms),
-            "reads": dict(result.reads),
-        },
-    )
+    record = {
+        "at": iso(ctx.ledger.now()),
+        "outcome": result.outcome,
+        "intake": result.intake,
+        "reason": result.reason,
+        "stages": list(result.stages),
+        "counts": {key: int(result.counts.get(key, 0)) for key in TICK_COUNT_KEYS},
+        "not_writer": result.reason == "not_writer",
+        "stage_ms": dict(result.stage_ms),
+        "reads": dict(result.reads),
+    }
+    with suppress(LedgerBusyError):  # harvest did not get the lock back
+        record_last_tick(ctx.ledger, record, key=record_as)
     return result
 
 
@@ -623,15 +705,19 @@ __all__ = [
     "HARVEST",
     "INTAKE",
     "JOB_NAME",
+    "LOCK_WAIT_SECONDS",
     "REPORT_COUNT_KEYS",
     "REPORT_STEP",
     "ROUTINE_NAME",
     "TICK_COUNT_KEYS",
+    "TICK_RUN",
     "UPDATES",
+    "Clients",
     "Stage",
     "TickContext",
     "TickResult",
     "default_directory",
     "default_stages",
+    "run_pass",
     "run_tick",
 ]

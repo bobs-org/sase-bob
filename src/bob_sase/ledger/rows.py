@@ -26,6 +26,10 @@ from bob_sase.visibility import Visibility
 CLAIM_SOURCES: Final = frozenset({"intake", "macro", "skill", "cli"})
 DB_FILE: Final = "dispatch.sqlite"
 LOCK_FILE: Final = "dispatch.lock"
+#: Held by whoever is next for :data:`LOCK_FILE`, while it waits.
+TURN_FILE: Final = "dispatch-turn.lock"
+#: How long a tag has to stay the same when bob cannot say when the vault last synced.
+UNSYNCED_SETTLE_SECONDS: Final = 60
 #: The day budgets roll over at midnight here, whatever the host's zone.
 NEW_YORK: Final = ZoneInfo("America/New_York")
 EXTERNAL_REF_PREFIX: Final = "bob:req:"
@@ -42,6 +46,15 @@ def ledger_path(env: Mapping[str, str] | None = None) -> Path:
 
 def lock_path(env: Mapping[str, str] | None = None) -> Path:
     return state_dir(env) / LOCK_FILE
+
+
+def turn_path(env: Mapping[str, str] | None = None) -> Path:
+    return state_dir(env) / TURN_FILE
+
+
+def run_lock_path(name: str, env: Mapping[str, str] | None = None) -> Path:
+    """The lock that keeps two runs of the job ``name`` apart."""
+    return state_dir(env) / f"dispatch-{name}.lock"
 
 
 def new_york_day(at: datetime) -> date:
@@ -180,11 +193,23 @@ class Observation:
     first_seen: datetime
     last_seen: datetime
     state_since: datetime
+    #: When the tag came to this machine, whatever was edited since (schema v18).
+    arrived_at: datetime | None = None
 
-    def is_steady(self, settle_seconds: int) -> bool:
-        """Seen twice, ``settle_seconds`` apart, with one ``intent_digest``."""
+    def is_confirmed(self, settle_seconds: int, synced_at: datetime | None) -> bool:
+        """Whether the last sighting shows that the tag is meant.
+
+        It was seen twice, ``settle_seconds`` apart, with one ``intent_digest``, and a
+        whole vault sync ran in between. ``synced_at`` is when the last finished sync
+        began, as bob said before the last sighting. ``None`` when bob cannot say; then
+        only time can tell.
+        """
         spread = (self.last_seen - self.first_seen).total_seconds()
-        return self.sightings >= 2 and spread >= settle_seconds
+        if self.sightings < 2:
+            return False
+        if synced_at is None:
+            return spread >= max(settle_seconds, UNSYNCED_SETTLE_SECONDS)
+        return spread >= settle_seconds and synced_at >= self.first_seen
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Observation:
@@ -202,6 +227,7 @@ class Observation:
             first_seen=when(row["first_seen"]),
             last_seen=when(row["last_seen"]),
             state_since=when(row["state_since"]),
+            arrived_at=maybe_when(_maybe_column(row, "arrived_at")),
         )
 
 
@@ -308,6 +334,10 @@ class Request:
     #: written so far as a JSON object; ``None`` before the first (v17).
     note_observed_at: datetime | None = None
     note_facts: str | None = None
+    #: When the tag of this generation came to this machine, and when SASE admitted its
+    #: launch (v18). Without a tag, as for a redo, or without a grant, there is none.
+    tag_arrived_at: datetime | None = None
+    admitted_at: datetime | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -434,6 +464,8 @@ class Request:
             cancel_seen_at=maybe_when(_maybe_column(row, "cancel_seen_at")),
             note_observed_at=maybe_when(_maybe_column(row, "note_observed_at")),
             note_facts=_maybe_column(row, "note_facts"),
+            tag_arrived_at=maybe_when(_maybe_column(row, "tag_arrived_at")),
+            admitted_at=maybe_when(_maybe_column(row, "admitted_at")),
         )
 
 

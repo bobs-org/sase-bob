@@ -29,7 +29,7 @@ from bob_sase.errors import (
     BobNotFoundError,
     BobSchemaVersionError,
 )
-from bob_sase.models import SaseBlock, TaskChanges, sase_block_digest
+from bob_sase.models import SaseBlock, TaskChanges, VaultSync, sase_block_digest
 from fakes.fake_bob import (
     FakeBob,
     agents_help,
@@ -1417,3 +1417,36 @@ def test_a_bob_that_cannot_tell_the_sync_time_gives_none(
 
 def test_a_missing_bob_gives_no_sync_time() -> None:
     assert BobClient("/nonexistent/bob").vault_synced_at() is None
+
+
+def test_a_sync_never_reads_as_later_than_it_began(fake_bob: FakeBob) -> None:
+    """bob stamps a sync that found nothing to do at its end."""
+    fake_bob.respond(
+        ["vault-sync", "status"],
+        json_data={
+            "last_success_at": "2026-12-24T12:00:00-05:00",
+            "duration_ms": 1500,
+        },
+    )
+    began_at = datetime(2026, 12, 24, 16, 59, 58, 500_000, tzinfo=UTC)
+    assert _client().vault_sync() == VaultSync(began_at, None)
+
+
+@pytest.mark.parametrize(
+    ("marker", "news_at"),
+    [
+        (
+            {"touched_at": "2026-12-24T11:59:00-05:00", "enabled": True},
+            datetime(2026, 12, 24, 16, 59, tzinfo=UTC),
+        ),
+        ({"touched_at": None, "enabled": True}, None),
+        ({}, None),
+        (None, None),
+        ("agent-tasks-changed", None),
+    ],
+)
+def test_the_marker_says_when_a_sync_last_changed_an_agents_task(
+    fake_bob: FakeBob, marker: Any, news_at: datetime | None
+) -> None:
+    fake_bob.respond(["vault-sync", "status"], json_data={"agent_task_marker": marker})
+    assert _client().vault_sync() == VaultSync(None, news_at)

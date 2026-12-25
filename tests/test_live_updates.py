@@ -781,7 +781,7 @@ def test_a_running_agent_hears_nothing_without_live_updates(world: LiveWorld) ->
     world.edit("Water the ferns")
     world.ticks(3)
     world.assert_untouched()
-    assert ("vault-sync", "status") not in world.vault.calls
+    assert world.vault.calls.count(("vault-sync", "status")) == 3  # intake's own
 
 
 # --------------------------------------------------------------------------- #

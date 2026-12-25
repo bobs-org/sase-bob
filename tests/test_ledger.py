@@ -8,6 +8,8 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import replace
@@ -42,6 +44,7 @@ from bob_sase.ledger import (
     lock_path,
     migrate,
     new_york_day,
+    only_run,
     open_ledger,
     request_digest,
     request_fingerprint,
@@ -154,7 +157,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 17
+    assert ledger.schema_version == SCHEMA_VERSION == 18
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -269,7 +272,7 @@ def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> Non
     assert "grant_state" not in names and "granted_at" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 17
+    assert ledger.schema_version == SCHEMA_VERSION == 18
     assert ledger.launch_authority() == "gate"
     assert ledger.launch_decisions_enabled()
     conn = _raw(ledger)
@@ -289,7 +292,7 @@ def test_v5_adds_redo_change_id_defaulting_to_null(tmp_path: Path) -> None:
     assert "redo_change_id" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 17
+    assert ledger.schema_version == SCHEMA_VERSION == 18
     conn = _raw(ledger)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
     assert "redo_change_id" in columns
@@ -336,7 +339,7 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 17
+    assert ledger.schema_version == SCHEMA_VERSION == 18
     migrated = ledger.request("req-v5")
     assert migrated is not None
     assert migrated.mode == "direct"
@@ -441,7 +444,7 @@ def test_migrates_intake_rows_preserving_gateway_ids(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 17
+    assert ledger.schema_version == SCHEMA_VERSION == 18
     migrated = ledger.request("req-v6")
     assert migrated is not None
     assert migrated.gate_notification_id == ("pending" if version == 7 else None)
@@ -471,7 +474,7 @@ def test_v9_adds_nullable_plan_question_defaulting_to_null(tmp_path: Path) -> No
     assert "plan_question" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 17
+    assert ledger.schema_version == SCHEMA_VERSION == 18
     names = {row[1] for row in ledger._conn.execute("PRAGMA table_info(requests)")}
     assert "plan_question" in names
     req = _reserved(ledger)
@@ -505,7 +508,7 @@ def test_v10_adds_sase_block_dispatch_facts(tmp_path: Path) -> None:
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 17
+    assert ledger.schema_version == SCHEMA_VERSION == 18
     legacy = _reserved(ledger)
     assert legacy.sase_block_digest is None
     assert legacy.requires_cmdsub_gate is False
@@ -661,7 +664,7 @@ def test_v16_keeps_what_v15_knew(tmp_path: Path) -> None:
 
     ledger = Ledger.connect(path)
     noon = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
-    assert ledger.schema_version == SCHEMA_VERSION == 17
+    assert ledger.schema_version == SCHEMA_VERSION == 18
     assert ledger.live_text("r") == LiveText("r", checked_at=noon)
     assert ledger.live_notes("r") == (LiveNote("n1", noon),)
     assert ledger.live_copies("r") == ()
@@ -929,10 +932,19 @@ def test_a_concurrent_second_process_gets_busy(tmp_path: Path) -> None:
         assert ledger.schema_version == SCHEMA_VERSION
 
 
+def test_undoing_a_tests_patches_stays_in_the_sandbox(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """The real ledger is one ``monkeypatch.undo()`` away otherwise."""
+    monkeypatch.setenv("BOB_SASE_TEST", "1")
+    monkeypatch.undo()
+    assert ledger_path().is_relative_to(tmp_path_factory.getbasetemp())
+
+
 def test_the_lock_alone_does_not_create_a_ledger(tmp_path: Path) -> None:
     env = {"SASE_HOME": str(tmp_path / "home")}
-    with writer_lock(env) as path:
-        assert path == lock_path(env)
+    with writer_lock(env) as lock:
+        assert lock.path == lock_path(env)
     assert not ledger_path(env).exists()
 
 
@@ -944,17 +956,40 @@ def test_the_lock_alone_does_not_create_a_ledger(tmp_path: Path) -> None:
 def test_observe_counts_sightings_and_settles(ledger: Ledger, clock: Clock) -> None:
     first = ledger.observe(LINE)
     assert (first.state, first.sightings) == (S.OBSERVED, 1)
-    assert not first.is_steady(60)
+    assert not first.is_confirmed(60, NOON)
     clock.advance(seconds=30)
-    assert not ledger.observe(LINE).is_steady(60)  # too close together
+    assert not ledger.observe(LINE).is_confirmed(60, NOON)  # too close together
     clock.advance(seconds=30)
     second = ledger.observe(LINE)
     assert second.sightings == 3
-    assert second.is_steady(60)
+    assert second.is_confirmed(60, NOON)
     assert second.first_seen == NOON
     assert ledger.observation_at(LINE.locator, LINE.occurrence) == second
     # Two sightings are needed even with no settle time at all.
-    assert not first.is_steady(0)
+    assert not first.is_confirmed(0, NOON)
+
+
+def test_a_tag_counts_only_after_a_sync_that_began_after_its_first_sighting(
+    ledger: Ledger, clock: Clock
+) -> None:
+    ledger.observe(LINE)
+    clock.advance(seconds=10)
+    second = ledger.observe(LINE)
+    assert not second.is_confirmed(10, NOON - timedelta(seconds=1))
+    assert second.is_confirmed(10, NOON)
+    assert not second.is_confirmed(11, NOON)
+
+
+def test_without_a_sync_time_the_sightings_are_a_minute_apart(
+    ledger: Ledger, clock: Clock
+) -> None:
+    ledger.observe(LINE)
+    clock.advance(seconds=59)
+    assert not ledger.observe(LINE).is_confirmed(10, None)
+    clock.advance(seconds=1)
+    minute = ledger.observe(LINE)
+    assert minute.is_confirmed(10, None)
+    assert not minute.is_confirmed(61, None)
 
 
 def test_new_intent_restarts_the_settle_clock(ledger: Ledger, clock: Clock) -> None:
@@ -1846,3 +1881,127 @@ def test_mode_upgrade_is_compare_and_set_and_one_way(ledger: Ledger) -> None:
     for target in ("direct", "plan", "research"):
         with pytest.raises(IllegalTransitionError):
             ledger.upgrade_mode(key, expect=S.LAUNCHED, to_mode=target)
+
+
+# --------------------------------------------------------------------------- #
+# Lending the lock, and running alone
+# --------------------------------------------------------------------------- #
+
+
+def test_lending_lets_another_writer_in_and_names_what_it_changed(clock: Clock) -> None:
+    with open_ledger(clock=clock) as ledger:
+        mine, theirs = _reserved(ledger), _reserved(ledger, "other")
+        with ledger.lent(5) as changed, open_ledger(clock=clock) as other:
+            other.annotate(theirs.request_id, expect=S.RESERVED, cancel_seen_at=NOON)
+        assert changed == {theirs.request_id}
+        # The lock is back: nobody else gets it, and this ledger writes again.
+        with pytest.raises(LedgerBusyError), open_ledger(clock=clock):
+            pass  # pragma: no cover - never reached
+        ledger.annotate(mine.request_id, expect=S.RESERVED, cancel_seen_at=NOON)
+
+
+def test_a_ledger_whose_lock_does_not_come_back_writes_nothing(clock: Clock) -> None:
+    with open_ledger(clock=clock) as ledger:
+        lent = ledger.lent(0)
+        lent.__enter__()
+        with writer_lock():
+            with pytest.raises(LedgerBusyError):
+                ledger.set_meta("k", "too early")
+            with pytest.raises(LedgerBusyError):
+                lent.__exit__(None, None, None)
+        with pytest.raises(LedgerBusyError):
+            ledger.set_meta("k", "too late")
+        assert ledger.get_meta("k") is None
+
+
+def test_a_ledger_without_a_lock_lends_nothing(ledger: Ledger) -> None:
+    with ledger.lent(0) as changed:
+        ledger.set_meta("k", "v")
+    assert changed == set() and ledger.get_meta("k") == "v"
+
+
+def test_a_waiting_writer_goes_before_one_that_lent_the_lock() -> None:
+    """Without a turn, a long run would take the lock right back every time."""
+    order: list[str] = []
+    waits = threading.Event()
+
+    def poll(seconds: float) -> None:
+        waits.set()
+        time.sleep(0.01)
+
+    def lane() -> None:
+        with writer_lock(wait_seconds=10, sleep=poll):
+            order.append("lane")
+
+    waiter = threading.Thread(target=lane)
+    with writer_lock() as lock:
+        waiter.start()
+        assert waits.wait(timeout=10)
+        lock.release()
+        lock.take(10)
+        order.append("tick")
+    waiter.join(timeout=10)
+    assert order == ["lane", "tick"]
+
+
+def test_only_one_run_of_a_name_at_a_time() -> None:
+    with only_run("lane"):
+        with only_run("tick"), writer_lock():
+            pass  # another job, and the ledger, are free
+        busy = pytest.raises(LedgerBusyError, match="another dispatch lane")
+        with busy, only_run("lane"):
+            pass  # pragma: no cover - never reached
+    with only_run("lane"):
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# When a tag came, and when its agent was admitted
+# --------------------------------------------------------------------------- #
+
+
+def test_v18_starts_with_no_known_arrival(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:17])
+    conn.execute(
+        "INSERT INTO observations (locator, occurrence, residence, intent_digest, "
+        "state, sightings, first_seen, last_seen, state_since) "
+        "VALUES ('bob.md#^old', 0, 'bob.md', 'old', 'observed', 1, ?, ?, ?)",
+        (NOON.isoformat(),) * 3,
+    )
+    conn.close()
+
+    ledger = Ledger.connect(path)
+    (old,) = ledger.observations()
+    assert old.arrived_at is None
+    assert _reserved(ledger).admitted_at is None
+    ledger.close()
+
+
+def test_a_request_keeps_the_time_its_tag_came(ledger: Ledger, clock: Clock) -> None:
+    came = NOON - timedelta(seconds=4)
+    assert ledger.observe(LINE, arrived_at=came).arrived_at == came
+    # A second sighting and an edit do not make the tag any newer.
+    clock.advance(seconds=10)
+    assert ledger.observe(LINE, arrived_at=NOON).arrived_at == came
+    edited = ObservedLine(LINE.locator, 0, LINE.residence, "bbbbbbbbbbbb")
+    assert ledger.observe(edited).arrived_at == came
+    request = _reserve(ledger, _anchored(ledger, edited))
+    assert request.tag_arrived_at == came
+    admitted = ledger.annotate(
+        request.request_id, expect=S.RESERVED, admitted_at=clock.now
+    )
+    assert admitted.admitted_at == clock.now
+
+
+def test_a_refused_tag_came_when_it_was_mended(ledger: Ledger, clock: Clock) -> None:
+    obs = ledger.observe(LINE)
+    assert obs.arrived_at == NOON
+    ledger.transition_observation(obs.id, expect=S.OBSERVED, to=S.SETTLED)
+    ledger.transition_observation(
+        obs.id, expect=S.SETTLED, to=S.REFUSED, reason="no_project"
+    )
+    clock.advance(hours=1)
+    mended = ObservedLine(LINE.locator, 0, LINE.residence, "bbbbbbbbbbbb")
+    assert ledger.observe(mended).arrived_at == clock.now

@@ -12,21 +12,24 @@ from fakes.fake_bob import FakeBob, FakeCli
 
 
 @pytest.fixture(autouse=True)
-def _isolate(
-    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
-) -> None:
+def _isolate(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
     """Never touch the real ~/.sase or the live Bob vault.
 
     ``SASE_HOME`` points at a throwaway dir (sase refuses the real state home
     under tests), and ``BOB_DIR`` points at an empty fixture vault.
     ``SASE_PYTEST_SANDBOX_DIR`` is where sase's own pytest guard sends the
     temp files its macro loader writes.
+
+    These are not set through the test's own ``monkeypatch``: a test that undoes its
+    patches would then go on in the real home.
     """
-    monkeypatch.setenv("SASE_HOME", str(tmp_path_factory.mktemp("sase-home")))
-    monkeypatch.setenv(
-        "SASE_PYTEST_SANDBOX_DIR", str(tmp_path_factory.mktemp("sase-sandbox"))
-    )
-    monkeypatch.setenv("BOB_DIR", str(tmp_path_factory.mktemp("vault")))
+    with pytest.MonkeyPatch.context() as sandbox:
+        sandbox.setenv("SASE_HOME", str(tmp_path_factory.mktemp("sase-home")))
+        sandbox.setenv(
+            "SASE_PYTEST_SANDBOX_DIR", str(tmp_path_factory.mktemp("sase-sandbox"))
+        )
+        sandbox.setenv("BOB_DIR", str(tmp_path_factory.mktemp("vault")))
+        yield
 
 
 @pytest.fixture(autouse=True)
