@@ -111,6 +111,7 @@ from bob_sase.sase_api import (
     Beads,
     Gates,
     Launcher,
+    RunReads,
     SaseApiError,
 )
 from bob_sase.task_types import BOB_TASK_TYPE
@@ -438,6 +439,7 @@ class LaunchDesk:
         gateway_support: GatewaySupport | None = None,
         analyzer: Any | None = None,
         cancels: CancelDesk | None = None,
+        reads: RunReads | None = None,
     ) -> None:
         self.ledger = ledger
         self.bob = bob
@@ -451,6 +453,7 @@ class LaunchDesk:
         self.gateway_support = gateway_support
         self.analyzer = analyzer
         self.cancels = cancels
+        self.reads = reads
         self.counts: Counter[str] = Counter()
         self._note_states: dict[str, str] | None = None
 
@@ -1168,6 +1171,9 @@ class LaunchDesk:
     def launch(self, request: Request) -> LaunchResult:
         """Re-check one approved request, then hand it to sase (or hold it)."""
         assert request.bead_id is not None
+        if self.reads is not None:
+            # The bead as it is now, not as the run first read it.
+            self.reads.forget_beads(request.destination.key)
         try:
             reason = self.recheck(request)
         except UNDECIDED:
@@ -1519,6 +1525,7 @@ def run_gates(
     gateway_support: GatewaySupport | None = None,
     analyzer: Any | None = None,
     cancels: CancelDesk | None = None,
+    reads: RunReads | None = None,
 ) -> dict[str, int]:
     """One tick's launch-gate pass; counts only."""
     desk = LaunchDesk(
@@ -1534,6 +1541,7 @@ def run_gates(
         gateway_support=gateway_support,
         analyzer=analyzer,
         cancels=cancels,
+        reads=reads,
     )
     return dict(desk.run_stage())
 

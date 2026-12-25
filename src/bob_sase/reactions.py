@@ -63,7 +63,14 @@ from bob_sase.models import (
     moved_reason,
     owner_of,
 )
-from bob_sase.sase_api import Admission, Beads, Gates, NamedAgentRecord, SaseApiError
+from bob_sase.sase_api import (
+    Admission,
+    Beads,
+    Gates,
+    NamedAgentRecord,
+    RunReads,
+    SaseApiError,
+)
 from bob_sase.sase_api import Agents as SaseAgents
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import ScanItem, classify
@@ -160,6 +167,7 @@ class Reactor:
     #: ``sase`` block analyzer for live re-checks (``None``: the real one).
     analyzer: Any | None = None
     cancels: CancelDesk | None = None
+    reads: RunReads | None = None
     counts: Counter[str] = None  # type: ignore[assignment]
     _agents: Sequence[AgentNote] | None = field(default=None, init=False, repr=False)
     _finder: LinkedTaskFinder | None = field(default=None, init=False, repr=False)
@@ -308,6 +316,9 @@ class Reactor:
     def _worker_live(self, request: Request) -> bool | None:
         if request.bead_id is None:
             return False
+        if self.reads is not None:
+            # A ``False`` closes the bead, so ask now rather than trust the run's copy.
+            self.reads.forget_beads(request.destination.key)
         bead_error = False
         try:
             bead = self.beads.bead(request.destination.key, request.bead_id)
@@ -320,6 +331,8 @@ class Reactor:
             agent_name = research_owner_name(request, bead)
         else:
             agent_name = _worker_agent_for(request)
+        if self.reads is not None:
+            self.reads.forget_agent(agent_name)
         try:
             lookup = self.agents.lookup(agent_name)
         except Exception:
@@ -936,6 +949,7 @@ def run_reactions(
     image_uploader: object | None = None,
     analyzer: Any | None = None,
     cancels: CancelDesk | None = None,
+    reads: RunReads | None = None,
 ) -> dict[str, int]:
     """One reactions pass; counts only, never vault text."""
     return dict(
@@ -951,6 +965,7 @@ def run_reactions(
             image_uploader=image_uploader,
             analyzer=analyzer,
             cancels=cancels,
+            reads=reads,
         ).run()
     )
 

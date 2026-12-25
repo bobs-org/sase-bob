@@ -317,13 +317,35 @@ Each tick:
    overwritten; harvest still reads `bob agents list` so bind notes stay truthful
    while intake is off.
 
+Opening a bead store and reading SASE's agent index are the slow steps, so the stages of
+one tick share what they read:
+
+- Each project's bead store is opened once and its beads stay in memory. A write opens the
+  store itself, and the next read of that project opens it again, so a later stage sees
+  what an earlier one wrote.
+- One read of the agent index covers every live agent, including the open phases and the
+  land agents of plans. A SASE without `sase.agent.host_completion.observe` is still asked
+  for one agent at a time.
+- A decision that is hard to undo reads again first: a launch, the closing of a dropped
+  card's bead, and an alert that a launch is unproven.
+- A store that cannot be opened is tried once. Its own requests wait for the next tick,
+  and the other projects carry on.
+
+The next tick starts over and trusts nothing from this one.
+
 A stage that fails is reported by its name and error class, never its message, and the
 next stage still runs. The tick prints one summary line and writes the job result,
-both **counts only**:
+both **counts and times only**:
 
 ```text
-dispatch_tick: outcome=ok intake=on tagged=3 foreign=0 baselined=0 settled=1 anchored=1 rows_written=0 rows_cleared=0 reserved=1 joined=0 held=0 raced=0 deferred=0 forgotten=0 dropped=0 drafted=1 adopted=0 claimed=1 reclaimed=0 unpublished=0 gated=1 restaged=0 launched=0 unacked=0 revoked=0 notes=1 errors=0
+dispatch_tick: outcome=ok intake=on tagged=3 foreign=0 baselined=0 settled=1 anchored=1 rows_written=0 rows_cleared=0 reserved=1 joined=0 held=0 raced=0 deferred=0 forgotten=0 dropped=0 drafted=1 adopted=0 claimed=1 reclaimed=0 unpublished=0 gated=1 restaged=0 launched=0 unacked=0 revoked=0 notes=1 stores_opened=2 stores_failed=0 index_reads=1 report_ms=210 cancels_ms=95 intake_ms=640 draft_ms=3100 claim_ms=420 gates_ms=380 reactions_ms=90 harvest_ms=2700 errors=0
 ```
+
+`stores_opened` counts every opening of a bead store, for reads and for writes.
+`stores_failed` counts the times one could not be read, and `index_reads` the reads of
+the agent index. Each `<stage>_ms` is how long that stage took, in milliseconds;
+`report_ms` is the admission report before the first stage. A stage that did not run has
+no time.
 
 | Outcome   | Job status    | When                                                                |
 | --------- | ------------- | ------------------------------------------------------------------- |
@@ -1064,7 +1086,7 @@ Harvest keeps running. Clear a trip with
 `sase bob dispatch resume --reason`. `sase bob dispatch pause` sets a trip so intake
 stops; harvest does not.
 
-The last tick's counts-only summary is stored in ledger `meta` (`last_tick`; no schema
+The last tick's counts and times are stored in ledger `meta` (`last_tick`; no schema
 bump). `sase bob dispatch status` prints intake, the trip, today's request count,
 counts by ledger state, and that last tick. `sase bob doctor` adds
 `dispatch.ledger`, `dispatch.trip`, `dispatch.intake`, `dispatch.routine`,

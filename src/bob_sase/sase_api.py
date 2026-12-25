@@ -27,8 +27,10 @@ sidecar-convergence hint.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
+from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -1006,11 +1008,7 @@ def draft_in_store(
         store_dir = Path(project.beads_dir)
         if beads_dir is not None and store_dir.resolve() != beads_dir.resolve():
             raise SaseApiError("bead_store")
-        matches = tuple(
-            BeadRecord.of(issue)
-            for issue in project.list_issues()
-            if issue.external_ref == external_ref
-        )
+        matches = _matching_beads(project.list_issues(), external_ref)
         if matches:
             if (
                 draft is not None
@@ -1169,6 +1167,46 @@ def _drop_stale_link(
                 project.remove_link(holder, target_ref, relation=item.relation)
 
 
+def _matching_beads(issues: Sequence[Any], external_ref: str) -> tuple[BeadRecord, ...]:
+    return tuple(
+        BeadRecord.of(issue) for issue in issues if issue.external_ref == external_ref
+    )
+
+
+def _evaluator_rows(issues: Sequence[Any]) -> list[dict[str, Any]]:
+    from sase.bead.approved_launch import issue_to_evaluator_dict
+
+    return [issue_to_evaluator_dict(issue) for issue in issues]
+
+
+def _tree_rows(issues: Sequence[Any]) -> list[dict[str, Any]]:
+    def wire(value: object) -> str | None:
+        if value is None:
+            return None
+        return str(getattr(value, "value", value))
+
+    return [
+        {
+            "id": str(issue.id),
+            "issue_type": wire(getattr(issue, "issue_type", None)),
+            "parent_id": wire(getattr(issue, "parent_id", None)),
+            "status": wire(getattr(issue, "status", None)),
+            "resolution": wire(getattr(issue, "resolution", None)),
+        }
+        for issue in issues
+    ]
+
+
+def all_issues_in_store(checkout: Path) -> list[Any]:
+    """Every sase issue in the store ``checkout`` resolves to; never writes."""
+    from sase.bead.cli_common import bead_store_mutation
+
+    with bead_store_mutation(
+        cwd=checkout, no_push=True, mutation_origin="machine"
+    ) as mutation:
+        return list(mutation.project.list_issues())
+
+
 def bead_in_store(checkout: Path, bead_id: str) -> BeadRecord | None:
     """One bead by ID in the store ``checkout`` resolves to; never writes."""
     from sase.bead.cli_common import bead_store_mutation
@@ -1185,39 +1223,12 @@ def bead_in_store(checkout: Path, bead_id: str) -> BeadRecord | None:
 
 def issues_in_store(checkout: Path) -> list[dict[str, Any]]:
     """Evaluator wire dicts for every issue in the store ``checkout`` resolves to."""
-    from sase.bead.approved_launch import issue_to_evaluator_dict
-    from sase.bead.cli_common import bead_store_mutation
-
-    with bead_store_mutation(
-        cwd=checkout, no_push=True, mutation_origin="machine"
-    ) as mutation:
-        return [
-            issue_to_evaluator_dict(issue) for issue in mutation.project.list_issues()
-        ]
+    return _evaluator_rows(all_issues_in_store(checkout))
 
 
 def issue_tree_in_store(checkout: Path) -> list[dict[str, Any]]:
     """Structural issue facts needed to follow a delegated plan, without titles."""
-    from sase.bead.cli_common import bead_store_mutation
-
-    def wire(value: object) -> str | None:
-        if value is None:
-            return None
-        return str(getattr(value, "value", value))
-
-    with bead_store_mutation(
-        cwd=checkout, no_push=True, mutation_origin="machine"
-    ) as mutation:
-        return [
-            {
-                "id": str(issue.id),
-                "issue_type": wire(getattr(issue, "issue_type", None)),
-                "parent_id": wire(getattr(issue, "parent_id", None)),
-                "status": wire(getattr(issue, "status", None)),
-                "resolution": wire(getattr(issue, "resolution", None)),
-            }
-            for issue in mutation.project.list_issues()
-        ]
+    return _tree_rows(all_issues_in_store(checkout))
 
 
 def close_in_store(checkout: Path, bead_id: str, *, reason: str) -> BeadRecord:
@@ -1451,18 +1462,213 @@ def _field_problems(fields: Mapping[str, str]) -> list[tuple[str, str]]:
         raise SaseApiError("bead_fields", exc) from exc
 
 
+# --------------------------------------------------------------------------- #
+# One run's reads
+# --------------------------------------------------------------------------- #
+
+#: What a run counts, in summary order.
+STORES_OPENED: Final = "stores_opened"
+STORES_FAILED: Final = "stores_failed"
+INDEX_READS: Final = "index_reads"
+READ_COUNT_KEYS: Final = (STORES_OPENED, STORES_FAILED, INDEX_READS)
+
+
+@dataclass(frozen=True)
+class SeenAgent:
+    """What one index read says about one agent name."""
+
+    lookup: AgentLookup
+    completion: HostCompletionRecord | None = None
+
+
+#: Names the agents and research clans a run is going to look up.
+AgentsToRead = Callable[[], tuple[Iterable[str], Iterable[str]]]
+
+
+class RunReads:
+    """What one run has read from sase, shared by every stage of that run.
+
+    Opening a project's bead store leases a workspace and fetches from its remote, and
+    one read of the agent index costs the same for one agent as for twenty. So a run
+    opens each store once, keeps its beads in memory, and reads all its agents together.
+
+    A run makes its own instance and drops it at the end: nothing here is refreshed, and
+    another run must never see it. The ``for_run`` method of each sase client returns a
+    copy that reads through one of these. A write through such a copy forgets what was
+    read for that project, so the next read opens its store again.
+    """
+
+    def __init__(self) -> None:
+        self.counts: Counter[str] = Counter()
+        self._issues: dict[str, list[Any] | Exception] = {}
+        self._agents: dict[str, SeenAgent] = {}
+        self._clans: dict[str, ResearchClanRecord | None] = {}
+        self._to_read: AgentsToRead | None = None
+
+    def counted(self, open_store: StoreOpener) -> StoreOpener:
+        """``open_store``, with every opening added to the run's counts."""
+
+        def opened(project: str) -> AbstractContextManager[tuple[Path, Path, Any]]:
+            self.counts[STORES_OPENED] += 1
+            return open_store(project)
+
+        return opened
+
+    def issues(self, project: str, open_store: StoreOpener) -> list[Any]:
+        """Every issue of ``project``, from the one time this run opens its store.
+
+        A store that fails to open fails for its own project only, and is not tried
+        again in this run.
+        """
+        held = self._issues.get(project)
+        if held is None:
+            try:
+                with open_store(project) as (checkout, _beads_dir, _context):
+                    held = all_issues_in_store(checkout)
+            except Exception as exc:
+                self.counts[STORES_FAILED] += 1
+                held = exc
+            self._issues[project] = held
+        if isinstance(held, Exception):
+            raise held
+        return held
+
+    def forget_beads(self, project: str) -> None:
+        """Read ``project`` again the next time: its store changed, or may have."""
+        self._issues.pop(project, None)
+
+    def forget_agent(self, name: str) -> None:
+        """Look ``name`` up again the next time."""
+        self._agents.pop(name.strip(), None)
+
+    def read_together(self, to_read: AgentsToRead) -> None:
+        """Set the agents that the first lookup of the run reads along with its own.
+
+        A name that is missing here costs one more read, never a wrong answer.
+        """
+        self._to_read = to_read
+
+    def agent(self, name: str) -> SeenAgent | None:
+        """One agent, or ``None`` when this sase can only look up one at a time."""
+        name = name.strip()
+        if name not in self._agents and not self._observe(names=(name,)):
+            return None
+        return self._agents[name]
+
+    def clan(self, clan: str) -> tuple[ResearchClanRecord | None] | None:
+        """One research clan (which may not exist), or ``None`` as for :meth:`agent`."""
+        clan = clan.strip()
+        if clan not in self._clans and not self._observe(clans=(clan,)):
+            return None
+        return (self._clans[clan],)
+
+    def _observe(self, *, names: Sequence[str] = (), clans: Sequence[str] = ()) -> bool:
+        try:
+            from sase.agent.host_completion import observe
+        except ImportError:
+            return False
+        to_read, self._to_read = self._to_read, None
+        more_names: Iterable[str] = ()
+        more_clans: Iterable[str] = ()
+        if to_read is not None:
+            with suppress(Exception):  # only a saving: this name is still read
+                more_names, more_clans = to_read()
+        wanted = {name.strip() for name in (*names, *more_names)} - set(self._agents)
+        swarms = {clan.strip() for clan in (*clans, *more_clans)} - set(self._clans)
+        self.counts[INDEX_READS] += 1
+        try:
+            found = observe(sorted(wanted), clans=sorted(swarms))
+        except Exception:  # an unreadable index proves nothing about anyone
+            for name in wanted:
+                self._agents[name] = SeenAgent(
+                    AgentLookup(unavailable=True), HostCompletionRecord("unknown")
+                )
+            for clan in swarms:
+                self._clans[clan] = _unknown_clan(clan)
+            return True
+        for name in wanted:
+            seen = found.agents.get(name)
+            self._agents[name] = (
+                SeenAgent(AgentLookup()) if seen is None else _copy_observation(seen)
+            )
+        for clan in swarms:
+            self._clans[clan] = _copy_research_clan(clan, found.clans.get(clan))
+        return True
+
+
+def _copy_observation(seen: Any) -> SeenAgent:
+    from sase.agent.host_completion import HostCompletion
+
+    completion = seen.completion
+    return SeenAgent(
+        lookup=(
+            AgentLookup(unavailable=True)
+            if seen.unavailable
+            else _agent_lookup(seen.agent, alive=lambda _artifacts: bool(seen.alive))
+        ),
+        completion=(
+            None
+            if completion is None
+            else _copy_host_completion(completion, HostCompletion)
+        ),
+    )
+
+
 class SaseBeads:
-    """:class:`Beads` over the installed sase."""
+    """:class:`Beads` over the installed sase.
+
+    Each call opens the project's store. :meth:`for_run` returns a copy whose reads
+    share one opening per project.
+    """
 
     def __init__(self, *, open_store: StoreOpener = machine_store) -> None:
         self._open_store = open_store
+        self._reads: RunReads | None = None
+
+    def for_run(self, reads: RunReads) -> SaseBeads:
+        """These beads for one run: see :class:`RunReads`."""
+        scoped = copy(self)
+        scoped._reads = reads
+        scoped._open_store = reads.counted(self._open_store)
+        return scoped
+
+    def _run_issues(self, operation: str, project: str) -> list[Any] | None:
+        """The run's copy of the project's issues; ``None`` outside a run."""
+        if self._reads is None:
+            return None
+        try:
+            return self._reads.issues(project, self._open_store)
+        except SaseApiError:
+            raise
+        except Exception as exc:
+            raise SaseApiError(operation, exc) from exc
+
+    @contextmanager
+    def _writing(self, project: str) -> Iterator[None]:
+        """Forget what the run read of ``project``, even when the write fails."""
+        try:
+            yield
+        finally:
+            if self._reads is not None:
+                self._reads.forget_beads(project)
 
     def draft(
         self, project: str, external_ref: str, draft: BeadDraft | None
     ) -> DraftResult:
-        return draft_bead(project, external_ref, draft, open_store=self._open_store)
+        if draft is None:
+            issues = self._run_issues("bead_draft", project)
+            if issues is not None:
+                return DraftResult(matches=_matching_beads(issues, external_ref))
+            return draft_bead(project, external_ref, None, open_store=self._open_store)
+        with self._writing(project):
+            return draft_bead(project, external_ref, draft, open_store=self._open_store)
 
     def bead(self, project: str, bead_id: str) -> BeadRecord | None:
+        issues = self._run_issues("bead_show", project)
+        if issues is not None:
+            return next(
+                (BeadRecord.of(issue) for issue in issues if issue.id == bead_id), None
+            )
         found: BeadRecord | None = _in_project_store(
             "bead_show",
             project,
@@ -1472,6 +1678,9 @@ class SaseBeads:
         return found
 
     def issues(self, project: str) -> list[dict[str, Any]]:
+        issues = self._run_issues("bead_list", project)
+        if issues is not None:
+            return _evaluator_rows(issues)
         listed: list[dict[str, Any]] = _in_project_store(
             "bead_list",
             project,
@@ -1482,6 +1691,9 @@ class SaseBeads:
 
     def issue_tree(self, project: str) -> list[dict[str, Any]]:
         """Read issue hierarchy and lifecycle facts; never return task text."""
+        issues = self._run_issues("bead_issue_tree", project)
+        if issues is not None:
+            return _tree_rows(issues)
         listed: list[dict[str, Any]] = _in_project_store(
             "bead_issue_tree",
             project,
@@ -1491,65 +1703,75 @@ class SaseBeads:
         return listed
 
     def close(self, project: str, bead_id: str, *, reason: str) -> BeadRecord:
-        closed: BeadRecord = _in_project_store(
-            "bead_close",
-            project,
-            lambda checkout: close_in_store(checkout, bead_id, reason=reason),
-            open_store=self._open_store,
-        )
+        with self._writing(project):
+            closed: BeadRecord = _in_project_store(
+                "bead_close",
+                project,
+                lambda checkout: close_in_store(checkout, bead_id, reason=reason),
+                open_store=self._open_store,
+            )
         _schedule_convergence(project)
         return closed
 
     def assign_in_progress(
         self, project: str, bead_id: str, *, assignee: str
     ) -> BeadRecord:
-        assigned: BeadRecord = _in_project_store(
-            "bead_assign",
-            project,
-            lambda checkout: assign_in_progress_in_store(
-                checkout, bead_id, assignee=assignee
-            ),
-            open_store=self._open_store,
-        )
+        with self._writing(project):
+            assigned: BeadRecord = _in_project_store(
+                "bead_assign",
+                project,
+                lambda checkout: assign_in_progress_in_store(
+                    checkout, bead_id, assignee=assignee
+                ),
+                open_store=self._open_store,
+            )
         _schedule_convergence(project)
         return assigned
 
     def complete_verified_research(
         self, project: str, bead_id: str, *, canonical_ref: str, canonical_label: str
     ) -> BeadRecord:
-        completed: BeadRecord = _in_project_store(
-            "bead_complete_research",
-            project,
-            lambda checkout: complete_verified_research_in_store(
-                checkout,
-                bead_id,
-                canonical_ref=canonical_ref,
-                canonical_label=canonical_label,
-            ),
-            open_store=self._open_store,
-        )
+        with self._writing(project):
+            completed: BeadRecord = _in_project_store(
+                "bead_complete_research",
+                project,
+                lambda checkout: complete_verified_research_in_store(
+                    checkout,
+                    bead_id,
+                    canonical_ref=canonical_ref,
+                    canonical_label=canonical_label,
+                ),
+                open_store=self._open_store,
+            )
         _schedule_convergence(project)
         return completed
 
     def hand_to_triage(self, project: str, bead_id: str) -> BeadRecord:
         """Move the bead to ``ready``; the hint lets TaskTriage's checkout see it."""
-        ready: BeadRecord = _in_project_store(
-            "bead_ready",
-            project,
-            lambda checkout: ready_in_store(checkout, bead_id),
-            open_store=self._open_store,
-        )
+        with self._writing(project):
+            ready: BeadRecord = _in_project_store(
+                "bead_ready",
+                project,
+                lambda checkout: ready_in_store(checkout, bead_id),
+                open_store=self._open_store,
+            )
         _schedule_convergence(project)
         return ready
 
     def add_late_links(self, project: str, bead_id: str, late: LateLinks) -> LateResult:
-        result: LateResult = _in_project_store(
-            "bead_late_links",
-            project,
-            lambda checkout: add_late_links_in_store(checkout, bead_id, late),
-            open_store=self._open_store,
-        )
-        if result.links_added or result.notes_added:
+        wrote = True  # until it says otherwise: a failure may have written
+        try:
+            result: LateResult = _in_project_store(
+                "bead_late_links",
+                project,
+                lambda checkout: add_late_links_in_store(checkout, bead_id, late),
+                open_store=self._open_store,
+            )
+            wrote = bool(result.links_added or result.notes_added)
+        finally:
+            if wrote and self._reads is not None:
+                self._reads.forget_beads(project)
+        if wrote:
             _schedule_convergence(project)
         return result
 
@@ -1678,7 +1900,15 @@ class SaseBeadCancels:
 
     def __init__(self, *, open_store: StoreOpener = machine_store) -> None:
         self._open_store = open_store
+        self._reads: RunReads | None = None
         self._ready: bool | None = None
+
+    def for_run(self, reads: RunReads) -> SaseBeadCancels:
+        """A copy that counts its store openings and forgets the beads it cancels."""
+        scoped = copy(self)
+        scoped._reads = reads
+        scoped._open_store = reads.counted(self._open_store)
+        return scoped
 
     def ready(self) -> bool:
         if self._ready is None:
@@ -1699,6 +1929,9 @@ class SaseBeadCancels:
                 work = canceled_work(project, bead_id, beads_dir, seconds=seconds)
         except Exception as exc:
             raise SaseApiError("bead_cancel", exc) from exc
+        finally:
+            if self._reads is not None:
+                self._reads.forget_beads(project)
         if work is None or published:
             return work
         return replace(work, remaining=True)
@@ -1834,9 +2067,20 @@ class SaseGates:
 class SaseLauncher:
     """:class:`Launcher` over ``sase.bead.task_launch``."""
 
+    def __init__(self) -> None:
+        self._reads: RunReads | None = None
+
+    def for_run(self, reads: RunReads) -> SaseLauncher:
+        """A copy that forgets a project's beads when it launches one of them."""
+        scoped = copy(self)
+        scoped._reads = reads
+        return scoped
+
     def submit(self, project: str, bead_id: str) -> LaunchAck:
         from sase.bead.task_launch import submit_task_launch_for_project
 
+        if self._reads is not None:
+            self._reads.forget_beads(project)
         proc = submit_task_launch_for_project(project, bead_id, origin=LAUNCH_ORIGIN)
         return LaunchAck(proc_id=str(proc.proc_id), status=str(proc.status))
 
@@ -1976,7 +2220,21 @@ def _copy_host_completion(
 class SaseHostCompletion:
     """:class:`HostCompletionLookup` over the installed sase plugin API."""
 
+    def __init__(self) -> None:
+        self._reads: RunReads | None = None
+
+    def for_run(self, reads: RunReads) -> SaseHostCompletion:
+        """A copy that answers from the run's one index read: see :class:`RunReads`."""
+        scoped = copy(self)
+        scoped._reads = reads
+        return scoped
+
     def lookup(self, name: str) -> HostCompletionRecord | None:
+        if self._reads is not None:
+            seen = self._reads.agent(name)
+            if seen is not None:
+                return seen.completion
+            self._reads.counts[INDEX_READS] += 1
         try:
             from sase.agent.host_completion import HostCompletion
             from sase.agent.host_completion import lookup as _lookup
@@ -2043,66 +2301,84 @@ def _copy_research_report(
     )
 
 
+def _unknown_clan(clan: str) -> ResearchClanRecord:
+    return ResearchClanRecord(
+        clan=clan,
+        lead_name=f"{clan}.final",
+        lead=HostCompletionRecord(verdict="unknown"),
+    )
+
+
+def _copy_research_clan(clan: str, found: Any) -> ResearchClanRecord | None:
+    from sase.agent.host_completion import (
+        HostCompletion,
+        ResearchClanStatus,
+        ResearchReportRecord,
+    )
+
+    if found is None:
+        return None
+    if not isinstance(found, ResearchClanStatus):
+        return _unknown_clan(clan)
+    lead = (
+        _copy_host_completion(found.lead, HostCompletion)
+        if found.lead is not None
+        else None
+    )
+    linker = (
+        _copy_host_completion(found.linker, HostCompletion)
+        if found.linker is not None
+        else None
+    )
+    raw_researchers = getattr(found, "researchers", None)
+    researchers: dict[str, HostCompletionRecord] = {}
+    if isinstance(raw_researchers, Mapping):
+        for name, entry in sorted(raw_researchers.items()):
+            if isinstance(name, str) and name:
+                researchers[name] = _copy_host_completion(entry, HostCompletion)
+    report = (
+        _copy_research_report(found.canonical_report, ResearchReportRecord)
+        if found.canonical_report is not None
+        else None
+    )
+    return ResearchClanRecord(
+        clan=_optional_text(found.clan) or clan,
+        lead_name=_optional_text(found.lead_name) or f"{clan}.final",
+        lead=lead,
+        linker_name=_optional_text(found.linker_name),
+        linker=linker,
+        researchers=researchers,
+        canonical_report=report,
+    )
+
+
 class SaseResearchClan:
     """:class:`ResearchClanLookup` over ``sase.agent.host_completion``."""
 
+    def __init__(self) -> None:
+        self._reads: RunReads | None = None
+
+    def for_run(self, reads: RunReads) -> SaseResearchClan:
+        """A copy that answers from the run's one index read: see :class:`RunReads`."""
+        scoped = copy(self)
+        scoped._reads = reads
+        return scoped
+
     def lookup_clan(self, clan: str) -> ResearchClanRecord | None:
+        if self._reads is not None:
+            seen = self._reads.clan(clan)
+            if seen is not None:
+                return seen[0]
+            self._reads.counts[INDEX_READS] += 1
         try:
-            from sase.agent.host_completion import (
-                HostCompletion,
-                ResearchClanStatus,
-                ResearchReportRecord,
-                lookup_research_clan,
-            )
+            from sase.agent.host_completion import lookup_research_clan
         except ImportError:
             return None
-        lead_fallback = f"{clan}.final"
         try:
             found = lookup_research_clan(clan)
         except Exception:
-            return ResearchClanRecord(
-                clan=clan,
-                lead_name=lead_fallback,
-                lead=HostCompletionRecord(verdict="unknown"),
-            )
-        if found is None:
-            return None
-        if not isinstance(found, ResearchClanStatus):
-            return ResearchClanRecord(
-                clan=clan,
-                lead_name=lead_fallback,
-                lead=HostCompletionRecord(verdict="unknown"),
-            )
-        lead = (
-            _copy_host_completion(found.lead, HostCompletion)
-            if found.lead is not None
-            else None
-        )
-        linker = (
-            _copy_host_completion(found.linker, HostCompletion)
-            if found.linker is not None
-            else None
-        )
-        raw_researchers = getattr(found, "researchers", None)
-        researchers: dict[str, HostCompletionRecord] = {}
-        if isinstance(raw_researchers, Mapping):
-            for name, entry in sorted(raw_researchers.items()):
-                if isinstance(name, str) and name:
-                    researchers[name] = _copy_host_completion(entry, HostCompletion)
-        report = (
-            _copy_research_report(found.canonical_report, ResearchReportRecord)
-            if found.canonical_report is not None
-            else None
-        )
-        return ResearchClanRecord(
-            clan=_optional_text(found.clan) or clan,
-            lead_name=_optional_text(found.lead_name) or lead_fallback,
-            lead=lead,
-            linker_name=_optional_text(found.linker_name),
-            linker=linker,
-            researchers=researchers,
-            canonical_report=report,
-        )
+            return _unknown_clan(clan)
+        return _copy_research_clan(clan, found)
 
     def lookup_report(self, agent_name: str) -> tuple[ResearchReportFacts, ...]:
         try:
@@ -2112,6 +2388,8 @@ class SaseResearchClan:
             )
         except ImportError:
             return ()
+        if self._reads is not None:
+            self._reads.counts[INDEX_READS] += 1
         try:
             found = lookup_research_report(agent_name)
         except Exception:
@@ -2203,9 +2481,27 @@ class LookupUnavailable(SaseApiError):
 
 
 class SaseAgents:
-    """:class:`Agents` over ``find_named_agent(..., include_dead=True)``."""
+    """:class:`Agents` over ``find_named_agent(..., include_dead=True)``.
+
+    :meth:`for_run` returns a copy that looks all of a run's agents up together, with
+    the same results.
+    """
+
+    def __init__(self) -> None:
+        self._reads: RunReads | None = None
+
+    def for_run(self, reads: RunReads) -> SaseAgents:
+        """These agents for one run: see :class:`RunReads`."""
+        scoped = copy(self)
+        scoped._reads = reads
+        return scoped
 
     def lookup(self, name: str) -> AgentLookup:
+        if self._reads is not None:
+            seen = self._reads.agent(name)
+            if seen is not None:
+                return seen.lookup
+            self._reads.counts[INDEX_READS] += 1
         try:
             from sase.agent.names._lookup_named import (
                 AgentNamedLookupUnavailable,
@@ -2220,22 +2516,27 @@ class SaseAgents:
             found = find_named_agent(name, include_dead=True)
         except AgentNamedLookupUnavailable:
             return AgentLookup(unavailable=True)
-        if found is None:
-            return AgentLookup()
-        artifacts = Path(found.artifacts_dir) if found.artifacts_dir else None
-        live = not found.is_done and _process_alive(artifacts)
-        record = NamedAgentRecord(
-            name=found.name,
-            artifacts_dir=artifacts,
-            is_done=bool(found.is_done),
-            outcome=found.outcome,
-            is_live=live,
-        )
-        return AgentLookup(
-            agent=record,
-            live_count=1 if live else 0,
-            pending_gate=record.has_pending_gate,
-        )
+        return _agent_lookup(found, alive=_process_alive)
+
+
+def _agent_lookup(found: Any, *, alive: Callable[[Path | None], bool]) -> AgentLookup:
+    """sase's named agent as the bridge reads it; ``None`` is a proven miss."""
+    if found is None:
+        return AgentLookup()
+    artifacts = Path(found.artifacts_dir) if found.artifacts_dir else None
+    live = not found.is_done and alive(artifacts)
+    record = NamedAgentRecord(
+        name=found.name,
+        artifacts_dir=artifacts,
+        is_done=bool(found.is_done),
+        outcome=found.outcome,
+        is_live=live,
+    )
+    return AgentLookup(
+        agent=record,
+        live_count=1 if live else 0,
+        pending_gate=record.has_pending_gate,
+    )
 
 
 def _process_alive(artifacts: Path | None) -> bool:
@@ -3441,6 +3742,7 @@ __all__ = [
     "DRAFT_WORKFLOW",
     "GATE_KIND",
     "GATE_SOURCE",
+    "INDEX_READS",
     "INVERSE_RELATIONS",
     "LATE_LINKS_LEAD",
     "LAUNCH_ORIGIN",
@@ -3449,7 +3751,10 @@ __all__ = [
     "NOTIFY_SENDER",
     "PENDING_QUESTION_FILE",
     "READY_STATUS",
+    "READ_COUNT_KEYS",
     "RELATED_RELATION",
+    "STORES_FAILED",
+    "STORES_OPENED",
     "WAITING_FILE",
     "Admission",
     "AgentLookup",
@@ -3482,6 +3787,7 @@ __all__ = [
     "ResearchClanLookup",
     "ResearchClanRecord",
     "ResearchReportFacts",
+    "RunReads",
     "SaseAdmission",
     "SaseAgents",
     "SaseApiError",
@@ -3503,6 +3809,7 @@ __all__ = [
     "SaseLauncher",
     "SaseNotifier",
     "SaseResearchClan",
+    "SeenAgent",
     "StoreOpener",
     "StoredAttachment",
     "TaskImageErrors",
@@ -3510,6 +3817,7 @@ __all__ = [
     "add_late_links_in_store",
     "agent_task_attachment_import_available",
     "agent_task_image_import_available",
+    "all_issues_in_store",
     "assign_in_progress_in_store",
     "bead_cancel_available",
     "bead_in_store",

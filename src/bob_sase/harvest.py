@@ -33,7 +33,7 @@ from __future__ import annotations
 import json
 import math
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -141,6 +141,7 @@ from bob_sase.sase_api import (
     ResearchClanLookup,
     ResearchClanRecord,
     ResearchReportFacts,
+    RunReads,
     SaseApiError,
     SaseHostCompletion,
     SaseResearchClan,
@@ -276,6 +277,7 @@ class Harvest:
     sase: SaseClient | None = None
     image_uploader: object | None = None
     cancels: CancelDesk | None = None
+    reads: RunReads | None = None
     counts: Counter[str] = field(default_factory=Counter)
     _tripped: bool = False
     _grant_decisions: dict[tuple[str, str], dict[str, object]] | None = None
@@ -421,17 +423,7 @@ class Harvest:
         self._map_note(request, lookup, bead)
 
     def _failed_card_correction_due(self, request: Request) -> bool:
-        if (
-            request.state is not S.FAILED
-            or request.reason not in CORRECTABLE_REASONS
-            or request.note_state == "dropped"
-        ):
-            return False
-        age = self.ledger.now() - request.state_since
-        if age < timedelta(0) or age > timedelta(days=7):
-            return False
-        current = self.ledger.current_request(request.anchor)
-        return current is not None and current.request_id == request.request_id
+        return _correction_due(self.ledger, request)
 
     def _correct_failed_from_host(
         self,
@@ -787,19 +779,7 @@ class Harvest:
             ):
                 fresh_res = latest_res
                 res_launched = str(latest_res.get("state") or "") == "launched"
-        try:
-            fresh_bead: BeadRecord | None = self.beads.bead(project, bead_id)
-        except Exception:
-            fresh_bead = None
-        lookup_name = (
-            research_owner_name(request, fresh_bead)
-            if request.mode == "research"
-            else _worker_agent_for(request)
-        )
-        try:
-            fresh_lookup = self.agents.lookup(lookup_name)
-        except Exception:
-            fresh_lookup = AgentLookup(unavailable=True)
+        fresh_lookup, fresh_bead = self._read_again(request)
         usable = not fresh_lookup.unavailable and (
             request.mode == "research"
             or _agent_matches_generation(request, fresh_lookup.agent)
@@ -811,6 +791,32 @@ class Harvest:
                 fresh_bead,
             )
         return None
+
+    def _read_again(self, request: Request) -> tuple[AgentLookup, BeadRecord | None]:
+        """The request's agent and bead as they are now, not as the run first read them.
+
+        The run's one read can be some seconds old. That is fine for a card, which the
+        next tick corrects, but not for an alert.
+        """
+        assert request.bead_id is not None
+        project = request.destination.key
+        if self.reads is not None:
+            self.reads.forget_beads(project)
+        try:
+            bead = self.beads.bead(project, request.bead_id)
+        except Exception:
+            bead = None
+        name = (
+            research_owner_name(request, bead)
+            if request.mode == "research"
+            else _worker_agent_for(request)
+        )
+        if self.reads is not None:
+            self.reads.forget_agent(name)
+        try:
+            return self.agents.lookup(name), bead
+        except Exception:
+            return AgentLookup(unavailable=True), bead
 
     def _recheck_waiting_grant(self, request: Request) -> Request | None:
         """Withdraw on drift or closure. ``None`` means this tick is done."""
@@ -941,11 +947,22 @@ class Harvest:
         return True
 
     def _resolve_unproven(
-        self, request: Request, lookup: AgentLookup, bead: object
+        self, request: Request, lookup: AgentLookup, bead: BeadRecord | None
     ) -> None:
-        in_progress = getattr(bead, "in_progress", False)
-        proven = in_progress or bool(lookup.agent and lookup.agent.is_live)
-        if not proven:
+        def proven() -> bool:
+            in_progress = bead is not None and bead.in_progress
+            return in_progress or bool(lookup.agent and lookup.agent.is_live)
+
+        if not proven() and self.reads is not None:
+            read_before = bead is not None
+            lookup, bead = self._read_again(request)
+            if lookup.unavailable or (read_before and bead is None):
+                return  # the next tick decides
+            if request.mode != "research" and not _agent_matches_generation(
+                request, lookup.agent
+            ):
+                lookup = AgentLookup()
+        if not proven():
             self.ledger.transition(
                 request.request_id, expect=S.LAUNCHING, to=S.HELD, reason=UNPROVEN
             )
@@ -1008,14 +1025,7 @@ class Harvest:
 
     def _issue_tree(self, request: Request) -> Sequence[Mapping[str, Any]] | None:
         """Distinguish a validated tree without children from a failed read."""
-        read_tree = getattr(self.beads, "issue_tree", None)
-        if not callable(read_tree):
-            return None
-        try:
-            rows = read_tree(request.destination.key)
-        except SaseApiError:
-            return None
-        return rows if _valid_issue_tree(rows) else None
+        return _read_issue_tree(self.beads, request.destination.key)
 
     def _map_plan(
         self,
@@ -2827,11 +2837,7 @@ class Harvest:
             notes = self.bob.list_agents().agents
         except BobSaseError:
             return
-        names = [
-            note.agent or note.stem
-            for note in notes
-            if note.origin and note.origin != "dispatch" and note.is_active
-        ]
+        names = _bound_agents(notes)
         if not names:
             return
         report = refresh(
@@ -2952,6 +2958,17 @@ def _stopped_cancellation(
         and not completion.pending_gate_kind
         and not completion.pending_notification_id
     )
+
+
+def _read_issue_tree(beads: Beads, project: str) -> Sequence[Mapping[str, Any]] | None:
+    read_tree = getattr(beads, "issue_tree", None)
+    if not callable(read_tree):
+        return None
+    try:
+        rows = read_tree(project)
+    except SaseApiError:
+        return None
+    return rows if _valid_issue_tree(rows) else None
 
 
 def _valid_issue_tree(rows: object) -> bool:
@@ -3233,6 +3250,21 @@ def _live_facts(
         "launched_at": _text(meta.get("started_at")) or _text(meta.get("launched_at")),
         "model": _text(meta.get("model")),
     }
+
+
+def _correction_due(ledger: Ledger, request: Request) -> bool:
+    """Whether a Failed card is recent enough to become a Review after all."""
+    if (
+        request.state is not S.FAILED
+        or request.reason not in CORRECTABLE_REASONS
+        or request.note_state == "dropped"
+    ):
+        return False
+    age = ledger.now() - request.state_since
+    if age < timedelta(0) or age > timedelta(days=7):
+        return False
+    current = ledger.current_request(request.anchor)
+    return current is not None and current.request_id == request.request_id
 
 
 def _worker_agent_for(request: Request) -> str:
@@ -3587,6 +3619,60 @@ def _text(value: object) -> str | None:
 # --------------------------------------------------------------------------- #
 
 
+def _bound_agents(notes: Iterable[AgentNote]) -> list[str]:
+    """The agents a person or a macro bound to a task, which no request tracks."""
+    return [
+        note.agent or note.stem
+        for note in notes
+        if note.origin and note.origin != "dispatch" and note.is_active
+    ]
+
+
+def agents_to_follow(
+    ledger: Ledger, beads: Beads, notes: Iterable[AgentNote] = ()
+) -> tuple[set[str], set[str]]:
+    """The agents and research clans that harvest is about to look up.
+
+    A run reads them from sase's index together (:class:`~bob_sase.sase_api.RunReads`).
+    It is only a forecast: a name missing here costs one more read.
+    """
+    names = set(_bound_agents(notes))
+    clans: set[str] = set()
+    for request in ledger.requests():
+        bead_id = request.bead_id
+        if bead_id is None or request.note_state == "dropped":
+            continue
+        if request.is_terminal and not _correction_due(ledger, request):
+            continue
+        project = request.destination.key
+        names.add(_worker_agent_for(request))
+        if request.mode == "research":
+            try:
+                bead = beads.bead(project, bead_id)
+            except SaseApiError:
+                bead = None
+            owner = research_owner_name(request, bead)
+            names.add(owner)
+            clans.add(research_clan_from_lead(owner, bead_id))
+        names.update(_child_plan_agents(_read_issue_tree(beads, project), bead_id))
+    return names, clans
+
+
+def _child_plan_agents(
+    rows: Sequence[Mapping[str, Any]] | None, bead_id: str
+) -> set[str]:
+    """The land agent and the open phases of the epic that a bead's plan became."""
+    epic = None if rows is None else _child_plan(rows, bead_id)
+    if rows is None or epic is None:
+        return set()
+    _progress, phases = _epic_progress(epic, rows)
+    return {f"{epic['id']}.land"} | {
+        str(row["id"])
+        for row in phases
+        if str(row.get("status", "")).casefold() != "closed"
+    }
+
+
 def run_harvest(
     *,
     ledger: Ledger,
@@ -3608,12 +3694,14 @@ def run_harvest(
     sase: SaseClient | None = None,
     image_uploader: object | None = None,
     cancels: CancelDesk | None = None,
+    reads: RunReads | None = None,
 ) -> Mapping[str, int]:
     """One harvest pass; raises :class:`NotWriterError` on bob's writer pin.
 
     ``sase`` is the host resolver for evidence links; without one (tests),
     evidence writes stay today's plain strings. ``image_uploader`` replaces the bead's
-    own attachment store.
+    own attachment store. ``reads`` is what the run has read so far, when its clients
+    share one.
     """
     return Harvest(
         ledger=ledger,
@@ -3635,6 +3723,7 @@ def run_harvest(
         sase=sase,
         image_uploader=image_uploader,
         cancels=cancels,
+        reads=reads,
     ).run()
 
 
@@ -3769,6 +3858,7 @@ __all__ = [
     "DispatchStatus",
     "Harvest",
     "HarvestBob",
+    "agents_to_follow",
     "dispatch_status",
     "load_last_tick",
     "pause_dispatch",

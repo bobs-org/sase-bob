@@ -15,20 +15,27 @@ every machine bob's ``agents.machines`` lists, each for the tasks it owns
    says: the launch gates (:mod:`bob_sase.launch_gate`), the card reactions
    (:mod:`bob_sase.reactions`), then harvest (:mod:`bob_sase.harvest`).
 
+The stages share what the run has read from sase
+(:class:`~bob_sase.sase_api.RunReads`): each project's bead store is opened once and the
+agent index is read once. A stage reads again just before it launches, closes a dropped
+card's bead or calls a launch unproven. The next tick starts over.
+
 A stage that fails is reported by its name and error class, and the next
 stage still runs. A ``not_writer`` refusal (this host is not a configured
 machine, or the default is unset) makes the tick's outcome ``refused`` and
 posts nothing: harvest owns notifications. A ``wrong_machine`` refusal (another
 machine owns the task) only skips or drops that request. The result is counts
-only, never vault text.
+and milliseconds only, never vault text.
 """
 
 from __future__ import annotations
 
+import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Final, Literal, cast
+from typing import Any, Final, Literal, cast
 
 from bob_sase.bob_client import BobClient
 from bob_sase.cancel import CANCEL_COUNT_KEYS, CancelBob, CancelDesk
@@ -39,6 +46,7 @@ from bob_sase.errors import BobSaseError
 from bob_sase.harvest import (
     HARVEST_COUNT_KEYS,
     HarvestBob,
+    agents_to_follow,
     record_last_tick,
     run_harvest,
 )
@@ -52,8 +60,10 @@ from bob_sase.intake import (
 from bob_sase.launch_gate import GATE_COUNT_KEYS, GateBob, run_gates
 from bob_sase.ledger import Clock, Ledger, LedgerBusyError, LedgerError, open_ledger
 from bob_sase.ledger.rows import iso
+from bob_sase.models import AgentNote
 from bob_sase.reactions import REACTION_COUNT_KEYS, run_reactions
 from bob_sase.sase_api import (
+    READ_COUNT_KEYS,
     Admission,
     Agents,
     BeadCancels,
@@ -63,13 +73,16 @@ from bob_sase.sase_api import (
     Launcher,
     Notifier,
     ResearchClanLookup,
+    RunReads,
     SaseAdmission,
     SaseAgents,
     SaseBeadCancels,
     SaseBeads,
     SaseGates,
+    SaseHostCompletion,
     SaseLauncher,
     SaseNotifier,
+    SaseResearchClan,
 )
 from bob_sase.sase_client import SaseClient
 from bob_sase.visibility import VisibilityLookup, VisibilityResolver
@@ -160,6 +173,9 @@ class TickContext:
     image_uploader: object | None = None
     cancels: CancelDesk | None = None
     report_failed: bool = False
+    reads: RunReads = field(default_factory=RunReads)
+    #: Bob's agent notes as the admission report read them, at the start of the tick.
+    notes: Sequence[AgentNote] = ()
 
 
 StageRun = Callable[[TickContext], Mapping[str, int]]
@@ -224,6 +240,7 @@ def _gates_stage(ctx: TickContext) -> Mapping[str, int]:
         admission=ctx.admission,
         skip_grants=ctx.report_failed,
         cancels=ctx.cancels,
+        reads=ctx.reads,
     )
 
 
@@ -239,6 +256,7 @@ def _reactions_stage(ctx: TickContext) -> Mapping[str, int]:
         admission=ctx.admission,
         image_uploader=ctx.image_uploader,
         cancels=ctx.cancels,
+        reads=ctx.reads,
     )
 
 
@@ -261,9 +279,12 @@ def _harvest_stage(ctx: TickContext) -> Mapping[str, int]:
         sase=SaseClient(),
         image_uploader=ctx.image_uploader,
         cancels=ctx.cancels,
+        reads=ctx.reads,
     )
 
 
+#: The step before the stages, as :attr:`TickResult.stage_ms` names it.
+REPORT_STEP: Final = "report"
 #: The tick's stages, in order: canceled tasks (every tick), then intake, draft,
 #: and claim (intake-gated), then the launch gates, reactions, and harvest (every
 #: tick).
@@ -282,7 +303,7 @@ def default_stages() -> tuple[Stage, ...]:
 
 @dataclass(frozen=True)
 class TickResult:
-    """What one tick did: an outcome and counts, never vault text."""
+    """What one tick did: an outcome, counts and times, never vault text."""
 
     outcome: Outcome
     intake: IntakeMode | None = None
@@ -290,6 +311,10 @@ class TickResult:
     reason: str | None = None
     stages: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
+    #: How long the admission report and each stage that ran took, in milliseconds.
+    stage_ms: Mapping[str, int] = field(default_factory=dict)
+    #: Bead stores opened, projects whose store failed, and reads of the agent index.
+    reads: Mapping[str, int] = field(default_factory=dict)
 
     @property
     def job_status(self) -> Literal["ok", "no_op", "check_error"]:
@@ -306,6 +331,10 @@ class TickResult:
         }
         for key in TICK_COUNT_KEYS:
             fields[key] = int(self.counts.get(key, 0))
+        for key in READ_COUNT_KEYS:
+            fields[key] = int(self.reads.get(key, 0))
+        for name, milliseconds in self.stage_ms.items():
+            fields[f"{name}_ms"] = milliseconds
         fields["errors"] = len(self.errors)
         return fields
 
@@ -317,7 +346,15 @@ class TickResult:
             "reason": self.reason,
             "stages": list(self.stages),
             "errors": list(self.errors),
+            "stage_ms": dict(self.stage_ms),
+            "reads": dict(self.reads),
         }
+
+
+def _for_run[Client](client: Client, reads: RunReads) -> Client:
+    """``client`` reading through ``reads``, when it is one that can."""
+    scoped: Any = getattr(client, "for_run", None)
+    return cast("Client", scoped(reads)) if callable(scoped) else client
 
 
 def run_tick(
@@ -344,6 +381,8 @@ def run_tick(
     """Run one tick under the ledger's writer lock (or report ``busy``)."""
     bob = bob or BobClient(config.bob_bin, env=env)
     admission = admission or SaseAdmission()
+    # Made here and dropped with the tick, so no run ever sees another run's reads.
+    reads = RunReads()
     try:
         with open_ledger(env, clock=clock) as ledger:
             ctx = TickContext(
@@ -351,13 +390,15 @@ def run_tick(
                 bob=bob,
                 directory=directory or default_directory(env),
                 config=config,
-                beads=beads or SaseBeads(),
+                beads=_for_run(beads or SaseBeads(), reads),
                 gates=gates or SaseGates(),
-                launcher=launcher or SaseLauncher(),
-                agents=agents or SaseAgents(),
+                launcher=_for_run(launcher or SaseLauncher(), reads),
+                agents=_for_run(agents or SaseAgents(), reads),
                 notifier=notifier or SaseNotifier(),
-                host_completion=host_completion,
-                research_clan=research_clan,
+                host_completion=_for_run(
+                    host_completion or SaseHostCompletion(), reads
+                ),
+                research_clan=_for_run(research_clan or SaseResearchClan(), reads),
                 research_support=research_support,
                 plan_support=plan_support,
                 admission=admission,
@@ -365,10 +406,12 @@ def run_tick(
                 cancels=CancelDesk(
                     ledger=ledger,
                     bob=cast(CancelBob, bob),
-                    sase=cancels or SaseBeadCancels(),
+                    sase=_for_run(cancels or SaseBeadCancels(), reads),
                     admission=admission,
                 ),
+                reads=reads,
             )
+            reads.read_together(lambda: agents_to_follow(ledger, ctx.beads, ctx.notes))
             return _run_stages(ctx, default_stages() if stages is None else stages)
     except LedgerBusyError:
         return TickResult(outcome="busy", reason="busy")
@@ -413,7 +456,7 @@ def _report_admission(
     admission = ctx.admission or SaseAdmission()
     backlog_ok = True
     try:
-        agents = ctx.bob.list_agents().agents
+        ctx.notes = agents = ctx.bob.list_agents().agents
         unreviewed = sum(1 for note in agents if note.state in UNREVIEWED_STATES)
     except Exception:
         backlog_ok = False
@@ -443,13 +486,24 @@ def _run_stages(ctx: TickContext, stages: Sequence[Stage]) -> TickResult:
     counts: Counter[str] = Counter()
     ran: list[str] = []
     errors: list[str] = []
+    stage_ms: dict[str, int] = {}
     refused = False
+
+    @contextmanager
+    def timed(name: str) -> Iterator[None]:
+        began = time.monotonic()
+        try:
+            yield
+        finally:
+            stage_ms[name] = round((time.monotonic() - began) * 1000)
+
     # Report before issuing any grant: a trip harvest raises is reported
     # by the next tick, not this one. A busy tick never reaches here, and
     # the dry-run job never calls run_tick, so neither reports.
     try:
-        mode, inhibiting = _admission_mode(ctx)
-        reported = _report_admission(ctx, mode, inhibiting)
+        with timed(REPORT_STEP):
+            mode, inhibiting = _admission_mode(ctx)
+            reported = _report_admission(ctx, mode, inhibiting)
         counts.update(reported)
         ctx.report_failed = int(reported.get("report_failed", 0)) > 0
     except Exception:
@@ -460,7 +514,8 @@ def _run_stages(ctx: TickContext, stages: Sequence[Stage]) -> TickResult:
             continue
         ran.append(stage.name)
         try:
-            counts.update(stage.run(ctx))
+            with timed(stage.name):
+                counts.update(stage.run(ctx))
         except NotWriterError:
             refused = True
         except (BobSaseError, LedgerError) as exc:
@@ -484,6 +539,8 @@ def _run_stages(ctx: TickContext, stages: Sequence[Stage]) -> TickResult:
         reason=reason,
         stages=tuple(ran),
         errors=tuple(errors),
+        stage_ms=stage_ms,
+        reads={key: ctx.reads.counts[key] for key in READ_COUNT_KEYS},
     )
     record_last_tick(
         ctx.ledger,
@@ -495,6 +552,8 @@ def _run_stages(ctx: TickContext, stages: Sequence[Stage]) -> TickResult:
             "stages": list(result.stages),
             "counts": {key: int(result.counts.get(key, 0)) for key in TICK_COUNT_KEYS},
             "not_writer": result.reason == "not_writer",
+            "stage_ms": dict(result.stage_ms),
+            "reads": dict(result.reads),
         },
     )
     return result
@@ -530,6 +589,7 @@ __all__ = [
     "INTAKE",
     "JOB_NAME",
     "REPORT_COUNT_KEYS",
+    "REPORT_STEP",
     "ROUTINE_NAME",
     "TICK_COUNT_KEYS",
     "Stage",
