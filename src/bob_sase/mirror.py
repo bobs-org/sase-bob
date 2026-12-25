@@ -589,8 +589,18 @@ def short_title(
     if request.flags.gmail and not any(
         _adds_words(part) for part in request.snapshot.title_parts or ()
     ):
-        return f"Email task · {block_id}" if block_id else "Email task"
-    title = render.text.split("\n", 1)[0]
+        return email_title(block_id)
+    return title_of(render.text)
+
+
+def email_title(block_id: str | None) -> str:
+    """What names a task that has no words but its email."""
+    return f"Email task · {block_id}" if block_id else "Email task"
+
+
+def title_of(text: str) -> str:
+    """The title in a rendered task, cut to :data:`TITLE_CHARS`."""
+    title = text.split("\n", 1)[0]
     if len(title) <= TITLE_CHARS:
         return title
     return title[: TITLE_CHARS - 1].rstrip() + "…"

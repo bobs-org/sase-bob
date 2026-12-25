@@ -12,9 +12,10 @@ bead and then fails (a crash between the bead commit and the ledger write),
 renames the bead at publication, and ``fail_next`` fails the next call.
 Every draft call is appended to :attr:`FakeBeads.calls`.
 
-The other calls (``bead``, ``close``, ``hand_to_triage``, ``add_late_links``) act on the
-same stores and are appended to :attr:`FakeBeads.ops`; ``fail_ops`` fails
-every one of them while set.
+The other calls (``bead``, ``close``, ``hand_to_triage``, ``add_late_links``,
+``update_task``) act on the same stores and are appended to :attr:`FakeBeads.ops`;
+``fail_ops`` fails every one of them while set, and ``crash_after_update`` lets one
+update reach the store and then fails.
 """
 
 from __future__ import annotations
@@ -31,7 +32,10 @@ from bob_sase.sase_api import (
     LateLinks,
     LateResult,
     SaseApiError,
+    TaskUpdate,
+    TaskUpdated,
 )
+from bob_sase.task_types import BOB_TASK_FIELD
 
 
 @dataclass
@@ -65,6 +69,10 @@ class StoredBead:
     #: Each note about tasks linked after dispatch, and the files on all of them.
     late_notes: list[str] = field(default_factory=list)
     late_files: list[dict[str, Any]] = field(default_factory=list)
+    #: Each note about an edit of the task, which reminds the agent once, and the files
+    #: that later edits brought, on such a note or without one.
+    update_notes: list[str] = field(default_factory=list)
+    update_files: list[dict[str, Any]] = field(default_factory=list)
 
     close_reason: str = ""
     resolution: str = ""
@@ -114,6 +122,12 @@ class StoredBead:
             assignee=self.assignee,
             initial_note=self.initial_note,
             attachments=stored,
+            files={
+                item.name: item.sha256
+                for item in _to_records(
+                    self.attachments + self.copies + self.late_files + self.update_files
+                )
+            },
             initial_attachments=_to_records(list(initial_source)),
             requires_answer=self.requires_answer,
         )
@@ -155,6 +169,9 @@ class FakeBeads:
     fail_next: bool = False
     ops: list[tuple[str, str, str]] = field(default_factory=list)
     fail_ops: bool = False
+    crash_after_update: bool = False
+    #: Every update that changed a bead.
+    updates: list[TaskUpdate] = field(default_factory=list)
     #: Projects whose ``issues`` listing raises the next time they are read.
     fail_list: set[str] = field(default_factory=set)
 
@@ -302,6 +319,36 @@ class FakeBeads:
             noted=noted,
             links_added=len(links),
             notes_added=notes,
+        )
+
+    def update_task(
+        self, project: str, bead_id: str, update: TaskUpdate
+    ) -> TaskUpdated:
+        found = self._op("update", project, bead_id)
+        if found is None:
+            raise SaseApiError("bead_update_task", KeyError(bead_id))
+        on_bead = found.fields.get(BOB_TASK_FIELD)
+        if (
+            found.status == "closed"
+            or found.return_record is not None
+            or on_bead not in (update.replaces, update.text)
+        ):
+            return TaskUpdated()
+        if on_bead != update.text:
+            self.updates.append(update)
+            found.fields[BOB_TASK_FIELD] = update.text
+            found.title = update.title or found.title
+            found.update_files += [dict(wire) for wire in update.attachments]
+            if update.note and (update.launched or found.status == "in_progress"):
+                found.update_notes.append(update.note)
+        if self.crash_after_update:
+            self.crash_after_update = False
+            raise SaseApiError("bead_update_task", RuntimeError("crashed after update"))
+        ids = (f"{bead_id}-n{n}" for n, _ in enumerate(found.update_notes, start=1))
+        return TaskUpdated(
+            current=True,
+            published=self.published,
+            note_ids=tuple(name for name in ids if name not in update.known_notes),
         )
 
     def _op(self, op: str, project: str, bead_id: str) -> StoredBead | None:

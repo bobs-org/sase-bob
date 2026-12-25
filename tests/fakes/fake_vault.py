@@ -96,10 +96,14 @@ class Task:
     #: Raw ``question`` facts. ``None`` omits them, as a bob older than question
     #: tasks does; ``answered()`` and ``UNANSWERED`` are the usual values.
     question: Any = None
+    #: Raise it with an edit that neither digest here reads by itself: bob's cover the
+    #: whole task, and these only its first line.
+    edits: int = 0
 
     @property
     def intent(self) -> str:
-        return f"{self.title}|{self.mode}|{self.lane}|{self.pickups}"
+        edits = f"|{self.edits}" if self.edits else ""
+        return f"{self.title}|{self.mode}|{self.lane}|{self.pickups}{edits}"
 
     @property
     def full(self) -> str:

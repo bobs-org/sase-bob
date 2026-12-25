@@ -43,7 +43,8 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 | `bob questions answer` | 1       | yes    | top level + `question`                 | `AnswerResult`   |
 
 `bob vault-sync status --json` has no `schema_version`. sase-bob reads only its
-`last_success_at`, to tell when a [canceled task](dispatch.md#canceled-tasks) has settled.
+`last_success_at`, to tell when a [canceled](dispatch.md#canceled-tasks) or
+[edited](dispatch.md#live-updates) task has settled.
 A missing verb, field, or offset means that bob cannot say.
 
 ### Requests `schema_version` 3, `sase_block`, and `machine`
@@ -223,8 +224,8 @@ a bead keeps the old text and the difference would otherwise look like Bryan's e
 
 `bob_sase.asks` reads the `bob_task` text on a bead back into its parts, compares it with a
 newer render of the same task, and writes the note that tells the bead's agent what changed.
-It does no IO. The dispatch tick does not call it yet, so a bead still keeps the text it was
-drafted with.
+It does no IO. [Live updates](dispatch.md#live-updates) call it on each tick, when that switch
+is on.
 
 `compare_asks(old, new)` sorts every difference into one of three groups:
 

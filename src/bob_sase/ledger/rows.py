@@ -432,6 +432,68 @@ class LinkedTarget:
 
 
 @dataclass(frozen=True)
+class LiveText:
+    """How far one bead's task text has been kept current with its Bob task (v15).
+
+    ``checked_digest`` and ``writing_digest`` cover the task's lines and the notes above
+    it, so any edit or move changes them. ``watch_digest`` is a digest of the text the
+    bead would get.
+    """
+
+    request_id: str
+    #: The renderer that wrote the text on the bead. ``None`` for a bead drafted
+    #: before v15.
+    renderer_version: int | None = None
+    #: The task as it read when the bead last needed nothing, or could not have it.
+    checked_digest: str | None = None
+    checked_at: datetime | None = None
+    #: The newest text that the bead lacks, and when it was first read.
+    watch_digest: str | None = None
+    watch_since: datetime | None = None
+    #: When the bead first lacked something, whatever has changed since.
+    unsent_since: datetime | None = None
+    #: Set from just before a write until its commit is known to be published.
+    writing_digest: str | None = None
+    #: Texts written so far, and when the last one was.
+    updates: int = 0
+    updated_at: datetime | None = None
+    #: Why the newest text could not go to the bead: a code, never text.
+    reason: str | None = None
+    reason_since: datetime | None = None
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> LiveText:
+        values = {name: row[name] for name in cls.__dataclass_fields__}
+        for name in _LIVE_TIMES:
+            values[name] = maybe_when(values[name])
+        return cls(**values)
+
+    def to_row(self) -> dict[str, str | int | None]:
+        values: dict[str, str | int | None] = {}
+        for name in self.__dataclass_fields__:
+            value = getattr(self, name)
+            values[name] = iso(value) if isinstance(value, datetime) else value
+        return values
+
+
+_LIVE_TIMES: Final = (
+    "checked_at",
+    "watch_since",
+    "unsent_since",
+    "updated_at",
+    "reason_since",
+)
+
+
+@dataclass(frozen=True)
+class LiveNote:
+    """One note that told a bead's agent what changed."""
+
+    note_id: str
+    sent_at: datetime
+
+
+@dataclass(frozen=True)
 class Reservation:
     """What :meth:`Ledger.reserve` did: a new generation, or the current one."""
 
@@ -466,6 +528,8 @@ __all__ = [
     "NEW_YORK",
     "BaselineEntry",
     "LinkedTarget",
+    "LiveNote",
+    "LiveText",
     "Observation",
     "ObservedLine",
     "Request",

@@ -211,6 +211,18 @@
               "default": true
             }
           }
+        },
+        "live_updates": {
+          "type": "object",
+          "description": "Edits to a Bob task after its bead was drafted.",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Keep the bead's Bob Task section current and tell the agent at work what changed; false keeps the text the bead was drafted with.",
+              "default": false
+            }
+          }
         }
       }
     }

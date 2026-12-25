@@ -1971,6 +1971,44 @@ def _claimed(h: Harness) -> tuple[Request, Task]:
     return h.request(), task
 
 
+def _live(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    h.block["live_updates"] = {"enabled": True}
+    monkeypatch.setattr("bob_sase.sase_api.task_updates_available", lambda: True)
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_a_reworded_restore_is_reclaimed_only_with_live_updates(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    if live:
+        _live(h, monkeypatch)
+    _, task = _claimed(h)
+    h.tick()
+    task.mode, task.lane, task.links, task.pickups = "agent", "ready", [], 0
+    task.title = "Water, edited"
+    h.tick()
+    h.tick()
+    if live:
+        assert task.mode is None and task.links == ["agents/2026/bob-cli-1"]
+        assert h.request().state is S.CLAIMED and len(h.beads.all()) == 1
+    else:
+        assert h.request().state is S.HELD and h.request().reason == CHANGED
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_another_mode_holds_before_the_draft(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    if live:
+        _live(h, monkeypatch)
+    request = h.reserve(tagged("Water"))
+    _, task = h.vault.resolve(request.anchor)
+    task.mode = "agent_plan"
+    h.draft()
+    assert h.request().state is S.HELD and h.request().reason == CHANGED
+    assert h.beads.all() == []
+
+
 def test_an_exact_restore_of_the_claimed_line_is_reclaimed(h: Harness) -> None:
     _, task = _claimed(h)
     assert h.tick()["forgotten"] == 1  # the consumed tag is gone
@@ -1985,7 +2023,12 @@ def test_an_exact_restore_of_the_claimed_line_is_reclaimed(h: Harness) -> None:
     assert len(h.beads.all()) == 1
 
 
-def test_a_restored_tag_next_to_its_link_is_held_not_reclaimed(h: Harness) -> None:
+@pytest.mark.parametrize("live", [False, True])
+def test_a_restored_tag_next_to_its_link_is_held_not_reclaimed(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    if live:
+        _live(h, monkeypatch)
     _, task = _claimed(h)
     task.mode = "agent"  # the tag comes back; the link and pickup stay
     h.tick()

@@ -58,6 +58,7 @@ from bob_sase.models import (
     moved_reason,
     owner_of,
 )
+from bob_sase.sase_api import live_updates_on
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import (
     Destination,
@@ -471,7 +472,7 @@ class Intake:
             )
             self._counts["settled"] += 1
         if obs.state is S.RESERVED:
-            self._check_reserved(obs)
+            self._check_reserved(obs, line)
             return
         try:
             self._decide(obs, line)
@@ -685,20 +686,37 @@ class Intake:
             self._counts["reserved"] += 1
             return
         self._counts["joined"] += 1
-        if made.request.intent_digest != line.intent_digest:
-            self._hold(made.request)
+        self._check_same(made.request, line)
 
     # ------------------------------------------------------------------ #
     # Identity
     # ------------------------------------------------------------------ #
 
-    def _check_reserved(self, obs: Observation) -> None:
+    def _check_reserved(self, obs: Observation, line: AgentRequest) -> None:
         """A handed-off line whose intent moved holds its request as changed."""
         if obs.request_id is None:
             return
         request = self.ledger.request(obs.request_id)
-        if request is not None and request.intent_digest != obs.intent_digest:
-            self._hold(request)
+        if request is not None:
+            self._check_same(request, line)
+
+    def _check_same(self, request: Request, line: AgentRequest) -> None:
+        """Hold ``request`` when its line asks for something else than it reserved.
+
+        With live updates new text goes to the bead instead. Another ``sase`` block
+        still holds, and so does a tag that is back next to the link of its own bead.
+        """
+        from bob_sase.block_reservation import live_block_matches
+
+        if request.intent_digest == line.intent_digest:
+            return
+        if (
+            live_updates_on(self.config)
+            and live_block_matches(request, line)
+            and request.bead_id not in line.link_stems
+        ):
+            return
+        self._hold(request)
 
     def _restored_owner(self, line: AgentRequest) -> tuple[Lookup, Request | None]:
         """The live request an id-less line is an older copy of, if any.

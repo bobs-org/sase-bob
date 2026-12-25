@@ -31,6 +31,8 @@ from bob_sase.ledger import (
     LedgerSchemaError,
     LedgerState,
     LinkedTarget,
+    LiveNote,
+    LiveText,
     ObservedLine,
     Request,
     StaleStateError,
@@ -150,7 +152,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 14
+    assert ledger.schema_version == SCHEMA_VERSION == 15
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -265,7 +267,7 @@ def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> Non
     assert "grant_state" not in names and "granted_at" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 14
+    assert ledger.schema_version == SCHEMA_VERSION == 15
     assert ledger.launch_authority() == "gate"
     assert ledger.launch_decisions_enabled()
     conn = _raw(ledger)
@@ -285,7 +287,7 @@ def test_v5_adds_redo_change_id_defaulting_to_null(tmp_path: Path) -> None:
     assert "redo_change_id" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 14
+    assert ledger.schema_version == SCHEMA_VERSION == 15
     conn = _raw(ledger)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
     assert "redo_change_id" in columns
@@ -332,7 +334,7 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 14
+    assert ledger.schema_version == SCHEMA_VERSION == 15
     migrated = ledger.request("req-v5")
     assert migrated is not None
     assert migrated.mode == "direct"
@@ -437,7 +439,7 @@ def test_migrates_intake_rows_preserving_gateway_ids(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 14
+    assert ledger.schema_version == SCHEMA_VERSION == 15
     migrated = ledger.request("req-v6")
     assert migrated is not None
     assert migrated.gate_notification_id == ("pending" if version == 7 else None)
@@ -467,7 +469,7 @@ def test_v9_adds_nullable_plan_question_defaulting_to_null(tmp_path: Path) -> No
     assert "plan_question" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 14
+    assert ledger.schema_version == SCHEMA_VERSION == 15
     names = {row[1] for row in ledger._conn.execute("PRAGMA table_info(requests)")}
     assert "plan_question" in names
     req = _reserved(ledger)
@@ -501,7 +503,7 @@ def test_v10_adds_sase_block_dispatch_facts(tmp_path: Path) -> None:
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 14
+    assert ledger.schema_version == SCHEMA_VERSION == 15
     legacy = _reserved(ledger)
     assert legacy.sase_block_digest is None
     assert legacy.requires_cmdsub_gate is False
@@ -577,6 +579,51 @@ def test_v14_starts_with_no_task_seen_canceled(tmp_path: Path) -> None:
     assert kept.cancel_seen_at == seen
     again = ledger.annotate(old.request_id, expect=old.state, cancel_seen_at=None)
     assert again.cancel_seen_at is None
+    ledger.close()
+
+
+def test_v15_starts_with_no_live_text(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:14])
+    tables = "SELECT name FROM sqlite_master WHERE type = 'table'"
+    assert not {"live_texts", "live_notes"} & {row[0] for row in conn.execute(tables)}
+    conn.close()
+
+    ledger = Ledger.connect(path)
+    old = _reserved(ledger).request_id
+    assert ledger.live_text(old) == LiveText(old) and ledger.live_texts() == ()
+    assert ledger.live_notes(old) == ()
+    ledger.close()
+
+
+def test_a_live_text_and_its_notes_are_kept(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    ledger = Ledger.connect(tmp_path / "dispatch.sqlite", clock=lambda: now)
+    rid = _reserved(ledger).request_id
+    text = LiveText(
+        rid,
+        renderer_version=1,
+        checked_digest="c",
+        checked_at=now,
+        watch_digest="w",
+        watch_since=now,
+        unsent_since=now,
+        writing_digest="w",
+        updates=2,
+        updated_at=now,
+        reason="private_note",
+        reason_since=now,
+    )
+    ledger.save_live_text(text)
+    assert ledger.live_text(rid) == text and ledger.live_texts() == (text,)
+    ledger.save_live_text(replace(text, reason=None, reason_since=None))
+    assert ledger.live_text(rid).reason is None
+
+    ledger.record_live_notes(rid, ["n2"])
+    first, now = now, now + timedelta(minutes=5)
+    ledger.record_live_notes(rid, ["n2", "n1"])
+    assert ledger.live_notes(rid) == (LiveNote("n2", first), LiveNote("n1", now))
     ledger.close()
 
 

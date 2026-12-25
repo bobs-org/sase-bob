@@ -114,6 +114,7 @@ from bob_sase.ledger import (
     open_ledger,
 )
 from bob_sase.ledger.rows import NEW_YORK, iso
+from bob_sase.live_updates import LiveStatus, load_live_status
 from bob_sase.models import (
     AgentList,
     AgentNote,
@@ -3756,6 +3757,8 @@ class DispatchStatus:
     last_tick: Mapping[str, object] | None
     #: The last check for links added after dispatch.
     late_links: LateCheck | None = None
+    #: What keeping the beads' task texts current has done.
+    live_updates: LiveStatus = field(default_factory=LiveStatus)
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -3775,6 +3778,7 @@ class DispatchStatus:
             "counts": dict(self.counts),
             "last_tick": dict(self.last_tick) if self.last_tick else None,
             "late_links": self.late_links.to_json() if self.late_links else None,
+            "live_updates": self.live_updates.to_json(),
         }
 
 
@@ -3813,6 +3817,7 @@ def dispatch_status(
             counts=ledger.counts_by_state(),
             last_tick=load_last_tick(ledger),
             late_links=load_late_check(ledger),
+            live_updates=load_live_status(ledger),
         )
     finally:
         ledger.close()

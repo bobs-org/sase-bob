@@ -88,6 +88,8 @@ def test_section_support_adds_exactly_the_prose_fields() -> None:
         assert "pattern" not in field
     # Agents must follow the instructions, so those are not marked as quoted data.
     assert [field.get("quoted_data") for field in added] == [True, True, None, True]
+    # Only the task itself is kept current after the draft.
+    assert [field.get("mutable") for field in added] == [True, None, None, None]
 
 
 def test_the_spec_follows_the_probe(no_section_fields: None) -> None:

@@ -270,7 +270,8 @@ sase bob mirror sase_bob:fix-sase-bob -f json
 
 The digest is sha256 over the canonical JSON of the ordered render plus the
 attachment content digests. It reads every link as Bob displays it, so the titles and
-bead IDs of linked tasks never change it. Draft and redo persist it on the ledger request row
+bead IDs of linked tasks never change it. Draft, redo, and
+[live updates](dispatch.md#live-updates) persist it on the ledger request row
 (schema v11 `mirror_digest`); the command prints both the freshly computed
 digest and the stored one (`stored_digest`, `none` when no generation was
 recorded yet) so a future sync can compare instead of re-reading the task.
@@ -364,7 +365,9 @@ vault text. JSON `schema_version` is 2 (`command: dispatch.status`): `budget` ha
 and `used`, and no longer `left` or `cap`, because there is no daily cap. `late_links` has the
 last [check for links added after dispatch](dispatch.md#late-links): `started_at`,
 `finished_at` (`null` while beads are left for the next tick), `watched`, `links`, `notes`,
-and `failed`.
+and `failed`. `live_updates` has what [live updates](dispatch.md#live-updates) have done:
+`followed` and `behind` count beads now, `updates` and `notes` count what was ever sent, and
+`blocked` maps each reason code to its beads.
 
 ```bash
 sase bob dispatch
@@ -554,6 +557,9 @@ doctor's `dispatch.default_model` check asks the installed sase whether it knows
 model: an unknown one is an error with sase's own message, and a sase that cannot
 answer is a warning. `dispatch.late_links` reports the last
 [check for links added after dispatch](dispatch.md#late-links), and warns when a write failed.
+`dispatch.live_updates` counts what [live updates](dispatch.md#live-updates) sent. It warns
+when they are on but this sase cannot change a bead's task text, and when the text of any bead
+is blocked.
 
 ## `sase bob area-check <area> [<area> ...] [-f text|json]`
 

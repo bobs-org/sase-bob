@@ -94,7 +94,7 @@ from bob_sase.ledger import (
     open_ledger,
 )
 from bob_sase.models import (
-    CANCELED_LANE,
+    CLOSED_LANES,
     AgentList,
     AgentRequest,
     UpdateResult,
@@ -113,6 +113,7 @@ from bob_sase.sase_api import (
     Launcher,
     RunReads,
     SaseApiError,
+    live_updates_on,
 )
 from bob_sase.task_types import BOB_TASK_TYPE
 
@@ -167,8 +168,6 @@ APPROVED_REFUSED_DETAIL: Final = (
     "launch authority moved to approved launch; nothing changed"
 )
 
-#: bob lanes that mean the task is no longer open.
-CLOSED_LANES: Final = frozenset({"done", CANCELED_LANE})
 #: What :meth:`LaunchDesk.recheck` raises when nothing can be decided yet.
 UNDECIDED: Final = (BobCommandError, SaseApiError, TaskCancelPendingError)
 #: A request gets at most this many gates; a last one that closes with no
@@ -1275,6 +1274,8 @@ class LaunchDesk:
                 if self.cancels is not None and self.cancels.decides(request):
                     raise TaskCancelPendingError from exc  # done, or canceled?
                 return TASK_CLOSED
+            if code == "digest_mismatch" and live_updates_on(self.config):
+                raise  # edited in this very moment: ask again next tick
             if code == "digest_mismatch" or code in GONE_CODES:
                 return CHANGED
             raise

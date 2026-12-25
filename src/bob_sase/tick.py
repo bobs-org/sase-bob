@@ -7,7 +7,8 @@ every machine bob's ``agents.machines`` lists, each for the tasks it owns
 1. takes the dispatch ledger's writer lock; a tick that finds it held exits
    at once with outcome ``busy``, so two ticks never overlap;
 2. sees to **canceled tasks** (:mod:`bob_sase.cancel`), whatever the intake switch
-   says and before anything else can launch;
+   says and before anything else can launch, and then to **edited tasks**
+   (:mod:`bob_sase.live_updates`), so that a launch finds the current text;
 3. runs the **intake** stages only while ``bob_sase.dispatch.enabled`` is true
    and no trip is set (the kill switch): intake, then draft, then claim
    (:mod:`bob_sase.draft`);
@@ -60,6 +61,7 @@ from bob_sase.intake import (
 from bob_sase.launch_gate import GATE_COUNT_KEYS, GateBob, run_gates
 from bob_sase.ledger import Clock, Ledger, LedgerBusyError, LedgerError, open_ledger
 from bob_sase.ledger.rows import iso
+from bob_sase.live_updates import LIVE_COUNT_KEYS, LiveBob, UpdateDesk
 from bob_sase.models import AgentNote
 from bob_sase.reactions import REACTION_COUNT_KEYS, run_reactions
 from bob_sase.sase_api import (
@@ -135,6 +137,8 @@ ACTION_KEYS: Final = frozenset(
         "granted",
         "late_links",
         "late_notes",
+        "task_updates",
+        "update_notes",
         *CANCEL_COUNT_KEYS,
     }
 )
@@ -148,6 +152,7 @@ TICK_COUNT_KEYS: Final = (
     *(key for key in REACTION_COUNT_KEYS if key not in COUNT_KEYS),
     *(key for key in HARVEST_COUNT_KEYS if key not in COUNT_KEYS),
     *CANCEL_COUNT_KEYS,
+    *LIVE_COUNT_KEYS,
     *REPORT_COUNT_KEYS,
 )
 
@@ -172,6 +177,7 @@ class TickContext:
     admission: Admission | None = None
     image_uploader: object | None = None
     cancels: CancelDesk | None = None
+    updates: UpdateDesk | None = None
     report_failed: bool = False
     reads: RunReads = field(default_factory=RunReads)
     #: Bob's agent notes as the admission report read them, at the start of the tick.
@@ -196,6 +202,10 @@ class Stage:
 
 def _cancels_stage(ctx: TickContext) -> Mapping[str, int]:
     return {} if ctx.cancels is None else ctx.cancels.run()
+
+
+def _updates_stage(ctx: TickContext) -> Mapping[str, int]:
+    return {} if ctx.updates is None else ctx.updates.run()
 
 
 def _intake_stage(ctx: TickContext) -> Mapping[str, int]:
@@ -285,10 +295,11 @@ def _harvest_stage(ctx: TickContext) -> Mapping[str, int]:
 
 #: The step before the stages, as :attr:`TickResult.stage_ms` names it.
 REPORT_STEP: Final = "report"
-#: The tick's stages, in order: canceled tasks (every tick), then intake, draft,
-#: and claim (intake-gated), then the launch gates, reactions, and harvest (every
+#: The tick's stages, in order: canceled and edited tasks (every tick), then intake,
+#: draft, and claim (intake-gated), then the launch gates, reactions, and harvest (every
 #: tick).
 CANCELS: Final = Stage("cancels", _cancels_stage, intake=False)
+UPDATES: Final = Stage("updates", _updates_stage, intake=False)
 INTAKE: Final = Stage("intake", _intake_stage, intake=True)
 DRAFT: Final = Stage("draft", _draft_stage, intake=True)
 CLAIM: Final = Stage("claim", _claim_stage, intake=True)
@@ -298,7 +309,7 @@ HARVEST: Final = Stage("harvest", _harvest_stage, intake=False)
 
 
 def default_stages() -> tuple[Stage, ...]:
-    return (CANCELS, INTAKE, DRAFT, CLAIM, GATES, REACTIONS, HARVEST)
+    return (CANCELS, UPDATES, INTAKE, DRAFT, CLAIM, GATES, REACTIONS, HARVEST)
 
 
 @dataclass(frozen=True)
@@ -411,6 +422,17 @@ def run_tick(
                 ),
                 reads=reads,
             )
+            assert ctx.cancels is not None
+            ctx.updates = UpdateDesk(
+                ledger=ledger,
+                bob=cast(LiveBob, bob),
+                directory=ctx.directory,
+                config=config,
+                beads=ctx.beads,
+                cancels=ctx.cancels,
+                image_uploader=image_uploader,
+            )
+            ctx.cancels.ask_sync = ctx.updates.waiting
             reads.read_together(lambda: agents_to_follow(ledger, ctx.beads, ctx.notes))
             return _run_stages(ctx, default_stages() if stages is None else stages)
     except LedgerBusyError:
@@ -592,6 +614,7 @@ __all__ = [
     "REPORT_STEP",
     "ROUTINE_NAME",
     "TICK_COUNT_KEYS",
+    "UPDATES",
     "Stage",
     "TickContext",
     "TickResult",

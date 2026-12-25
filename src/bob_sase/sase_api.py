@@ -38,9 +38,12 @@ from pathlib import Path
 from typing import Any, Final, Literal, Protocol
 from uuid import uuid4
 
+from bob_sase.asks import UPDATE_LEAD
+from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobSaseError
 from bob_sase.task_types import (
     BOB_DEFAULT_SIZE,
+    BOB_TASK_FIELD,
     BOB_TASK_TYPE,
     PROSE_FIELDS,
     QUESTION_FIELD,
@@ -71,10 +74,14 @@ LINK_REASON_CHARS: Final = 240
 LINKED_COPIES_LEAD: Final = "Linked tasks copied from Bob, for context."
 #: How the note about tasks linked after dispatch opens. Recovery skips it too.
 LATE_LINKS_LEAD: Final = "Linked since dispatch, for context."
-#: The notes that only tell of linked tasks, by their first line.
-_LINKED_TASK_LEADS: Final = frozenset({LINKED_COPIES_LEAD, LATE_LINKS_LEAD})
+#: How the note opens that carries a task's new files when no agent has to hear of them.
+NEW_FILES_LEAD: Final = "New attachments mirrored from the Bob task."
+#: The notes that a bead gets on top of its draft, by their first line.
+_LATER_LEADS: Final = frozenset(
+    {LINKED_COPIES_LEAD, LATE_LINKS_LEAD, UPDATE_LEAD, NEW_FILES_LEAD}
+)
 #: What the note of copies says when the store refuses the files. The rows already name
-#: them, and sase never lets a bead's fields change.
+#: them, and sase never lets that field change.
 LOST_COPIES: Final = (
     "The copies could not be attached. Ignore the snapshot names in Linked Tasks."
 )
@@ -228,8 +235,10 @@ class BeadRecord:
     #: The generated initial note text, when the bead was drafted with one.
     initial_note: str = ""
     #: The stored attachment roster, for retry-recovery comparison. Neither this nor
-    #: the initial note counts a note about linked tasks.
+    #: the initial note counts a note about linked tasks or a later edit.
     attachments: tuple[StoredAttachment, ...] = ()
+    #: Every file on the bead, whichever note holds it: its name and sha256.
+    files: Mapping[str, str] = field(default_factory=dict)
     #: The initial note identifies the mirror files within the current roster.
     initial_attachments: tuple[StoredAttachment, ...] = ()
     #: sase refuses a ``done`` close until the return has an answer receipt.
@@ -295,6 +304,7 @@ class BeadRecord:
             assignee=_optional_text(getattr(issue, "assignee", None)),
             initial_note=_initial_note_text(issue),
             attachments=_stored_attachments(issue),
+            files=_every_file(issue),
             initial_attachments=_initial_attachments(issue),
             requires_answer=bool(getattr(issue, "close_requires_answer", False)),
         )
@@ -307,15 +317,20 @@ def _note_text(note: Any) -> str:
     return str(getattr(note, "body", "") or "")
 
 
-def _task_notes(issue: Any) -> list[Any]:
-    """The bead's notes without the ones about linked tasks.
+def _note_lead(note: Any) -> str:
+    return _note_text(note).split("\n", 1)[0]
 
-    Linked tasks change on their own, so recovery reads a bead as if it had no copies.
+
+def _task_notes(issue: Any) -> list[Any]:
+    """The bead's notes without the ones the bridge adds after the draft.
+
+    Linked tasks, and the task itself, change later. Recovery compares a bead with its
+    draft, so it reads the bead as if it had none of those notes.
     """
     return [
         note
         for note in getattr(issue, "notes", ()) or ()
-        if _note_text(note).split("\n", 1)[0] not in _LINKED_TASK_LEADS
+        if _note_lead(note) not in _LATER_LEADS
     ]
 
 
@@ -375,6 +390,16 @@ def _stored_attachments(issue: Any) -> tuple[StoredAttachment, ...]:
     for item in found:
         by_name[item.name] = item
     return tuple(by_name[name] for name in sorted(by_name))
+
+
+def _every_file(issue: Any) -> dict[str, str]:
+    """Each file on the bead, by name. The latest note wins, as in sase's roster."""
+    return {
+        record.name: record.sha256
+        for note in getattr(issue, "notes", ()) or ()
+        for attachment in getattr(note, "attachments", ()) or ()
+        if (record := _attachment_record(attachment)) is not None
+    }
 
 
 def draft_manifest_matches(draft: BeadDraft, record: BeadRecord) -> bool:
@@ -554,6 +579,39 @@ class LateResult:
     failed: int = 0
 
 
+@dataclass(frozen=True)
+class TaskUpdate:
+    """The task text a bead should hold now, and at most one note about it."""
+
+    text: str = field(repr=False)
+    #: The text this one was compared with. A bead that says something else by then is
+    #: left alone, and compared again.
+    replaces: str = field(repr=False)
+    #: The new title, when the bridge wrote the old one and it changed.
+    title: str | None = field(default=None, repr=False)
+    #: Tells the agent what changed. Empty when no agent has to hear of it.
+    note: str = field(default="", repr=False)
+    #: One wire per file that is new on the bead.
+    attachments: tuple[Mapping[str, Any], ...] = field(default=(), repr=False)
+    #: The launch was submitted. A bead that says so itself counts, too.
+    launched: bool = False
+    #: The notes about changes that the ledger knows. Any other is one that an
+    #: interrupted update wrote.
+    known_notes: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class TaskUpdated:
+    """What a bead has after one :class:`TaskUpdate`."""
+
+    #: It holds the text. False when it was closed or changed in the meantime.
+    current: bool = False
+    #: Its commit reached the store's remote, or there is none.
+    published: bool = False
+    #: The notes about changes that the ledger did not know.
+    note_ids: tuple[str, ...] = ()
+
+
 class Beads(Protocol):
     """The bead calls the dispatch stages make (:class:`SaseBeads`)."""
 
@@ -582,6 +640,10 @@ class Beads(Protocol):
     def add_late_links(
         self, project: str, bead_id: str, late: LateLinks
     ) -> LateResult: ...
+
+    def update_task(
+        self, project: str, bead_id: str, update: TaskUpdate
+    ) -> TaskUpdated: ...
 
 
 #: A launch gate's lifecycle as the bridge reads it.
@@ -668,6 +730,33 @@ def task_type_sections_available() -> bool:
     except Exception:
         return False
     return callable(render_task_type_sections)
+
+
+@lru_cache(maxsize=1)
+def task_updates_available() -> bool:
+    """True when the installed sase lets the bridge replace a bead's task text.
+
+    An older one ignores the ``mutable`` mark and refuses every edit. The answer is
+    cached for the process, and any failure means no.
+    """
+    try:
+        from sase.bead.changes.origin import bead_event_origin
+        from sase.bead.changes.signals import publish_changes
+        from sase.task_types import mutable_task_type_field_names
+
+        mutable = mutable_task_type_field_names(task_type_spec())
+    except Exception:
+        return False
+    return (
+        BOB_TASK_FIELD in mutable
+        and callable(bead_event_origin)
+        and callable(publish_changes)
+    )
+
+
+def live_updates_on(config: BobSaseConfig) -> bool:
+    """Whether an edited task updates its bead instead of holding its request."""
+    return config.live_updates.enabled and task_updates_available()
 
 
 def bob_field_problems(fields: Mapping[str, str]) -> list[tuple[str, str]]:
@@ -1310,6 +1399,91 @@ def add_late_links_in_store(
     return result
 
 
+def update_task_in_store(
+    checkout: Path,
+    bead_id: str,
+    update: TaskUpdate,
+    *,
+    operation_context: Any | None = None,
+) -> TaskUpdated:
+    """Give a bead its task's current text, and tell the agent at work once.
+
+    Text, title, note, and files go into one commit. The new text has the ``host``
+    origin, which reminds nobody. The note has ``bridge``, because Bryan made the
+    change in Bob, and an agent has to read it before it can finish.
+
+    It is safe to repeat after a crash at any point. The note is written before the
+    text, so a bead that holds the text has the note too. A note that the caller does
+    not know, with this very text, is therefore the one an interrupted call wrote.
+    """
+    from sase.bead.changes.origin import bead_event_origin
+    from sase.bead.changes.signals import publish_changes
+    from sase.bead.cli_common import auto_commit_bead_store, bead_store_mutation
+
+    message = f"chore(beads): update the Bob task of {bead_id}"
+    with bead_store_mutation(
+        cwd=checkout,
+        no_push=True,
+        mutation_origin="machine",
+        operation_context=operation_context,
+    ) as mutation:
+        project = mutation.project
+        issue = project.show(bead_id)
+        record = BeadRecord.of(issue)
+        on_bead = record.fields.get(BOB_TASK_FIELD)
+        if (
+            record.is_closed
+            or record.return_record is not None
+            or on_bead not in (update.replaces, update.text)
+        ):
+            return TaskUpdated()
+        changed = on_bead != update.text
+        if changed:
+            wires = [dict(wire) for wire in update.attachments]
+            origin: Literal["bridge", "host"] = "bridge"
+            note = update.note
+            if not (note and (update.launched or _has_started(issue))):
+                names = "\n".join(f"@attachment:{wire['name']}" for wire in wires)
+                origin, note = "host", f"{NEW_FILES_LEAD}\n\n{names}" if wires else ""
+            if note and not any(
+                _note_text(item) == note and str(item.id) not in update.known_notes
+                for item in issue.notes
+            ):
+                with bead_event_origin(origin):
+                    issue = project.append_note(
+                        bead_id, note, author=DRAFT_AUTHOR, attachments=wires or None
+                    )
+            fields: dict[str, Any] = {
+                "task_type_fields": {**record.fields, BOB_TASK_FIELD: update.text}
+            }
+            if update.title is not None and update.title != record.title:
+                fields["title"] = update.title
+            with bead_event_origin("host"):
+                project.update(bead_id, **fields)
+            mutation.commit(message)
+        found = tuple(
+            str(item.id)
+            for item in issue.notes
+            if _note_lead(item) == UPDATE_LEAD
+            and str(item.id) not in update.known_notes
+        )
+        beads_dir = Path(project.beads_dir)
+    if not changed:
+        # An interrupted call may have left its events without a commit.
+        auto_commit_bead_store(
+            message,
+            cwd=checkout,
+            push_after_commit=False,
+            mutation_origin="machine",
+            operation_context=operation_context,
+        )
+    published, _ = _publish(beads_dir, bead_id)
+    if published:
+        # Our push takes a path that can skip sase's own signal to the agent.
+        publish_changes(beads_dir, [bead_id])
+    return TaskUpdated(True, published, found)
+
+
 def _has_started(issue: Any) -> bool:
     """An agent works on this bead, or did: a launch claims it before the agent runs."""
     return BeadRecord.of(issue).status in {"in_progress", "closed"}
@@ -1772,6 +1946,25 @@ class SaseBeads:
             if wrote and self._reads is not None:
                 self._reads.forget_beads(project)
         if wrote:
+            _schedule_convergence(project)
+        return result
+
+    def update_task(
+        self, project: str, bead_id: str, update: TaskUpdate
+    ) -> TaskUpdated:
+        try:
+            with (
+                self._writing(project),
+                self._open_store(project) as (checkout, _beads_dir, context),
+            ):
+                result = update_task_in_store(
+                    checkout, bead_id, update, operation_context=context
+                )
+        except SaseApiError:
+            raise
+        except Exception as exc:
+            raise SaseApiError("bead_update_task", exc) from exc
+        if result.current:
             _schedule_convergence(project)
         return result
 
@@ -3748,6 +3941,7 @@ __all__ = [
     "LAUNCH_ORIGIN",
     "LINKED_COPIES_LEAD",
     "LINK_REASON_CHARS",
+    "NEW_FILES_LEAD",
     "NOTIFY_SENDER",
     "PENDING_QUESTION_FILE",
     "READY_STATUS",
@@ -3813,6 +4007,8 @@ __all__ = [
     "StoreOpener",
     "StoredAttachment",
     "TaskImageErrors",
+    "TaskUpdate",
+    "TaskUpdated",
     "TurnBeadConflictError",
     "add_late_links_in_store",
     "agent_task_attachment_import_available",
@@ -3837,6 +4033,7 @@ __all__ = [
     "gate_state",
     "issue_tree_in_store",
     "issues_in_store",
+    "live_updates_on",
     "machine_name",
     "machine_store",
     "prepare_agent_task_attachment_import",
@@ -3849,6 +4046,8 @@ __all__ = [
     "task_image_errors",
     "task_image_source_provenance",
     "task_type_sections_available",
+    "task_updates_available",
+    "update_task_in_store",
     "upload_prepared_task_attachment",
     "upload_prepared_task_image",
     "validate_gate_spec",

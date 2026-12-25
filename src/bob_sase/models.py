@@ -50,6 +50,8 @@ AGENT_STATES: Final[frozenset[str]] = frozenset(
 )
 #: The ``lane`` of a ``[-]`` task.
 CANCELED_LANE: Final = "cancelled"
+#: The lanes of a task that is over, one way or the other.
+CLOSED_LANES: Final = frozenset({"done", CANCELED_LANE})
 #: States in which the bound agent has not yet returned.
 ACTIVE_AGENT_STATES: Final[frozenset[str]] = frozenset(
     {"claimed", "queued", "held", "running", "needs_you"}

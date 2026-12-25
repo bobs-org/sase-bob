@@ -39,6 +39,7 @@ from bob_sase.enforcement import (
 from bob_sase.errors import BobSaseError
 from bob_sase.gateway import GatewaySupport, detect_gateway_support
 from bob_sase.late_links import LateCheck
+from bob_sase.live_updates import LiveStatus
 from bob_sase.models import (
     AGENT_STATES,
     SASE_BLOCK_SCHEMA_VERSION,
@@ -51,6 +52,7 @@ from bob_sase.sase_api import (
     SaseBlockSupport,
     check_model,
     detect_sase_block_support,
+    task_updates_available,
 )
 
 CheckStatus = Literal["ok", "warn", "error"]
@@ -533,6 +535,7 @@ def _dispatch_checks(
         checks.append(Check("dispatch.trip", "ok", "intake is not tripped"))
     checks.append(Check("dispatch.intake", "ok", f"intake {status.intake}"))
     checks.append(_late_links_check(config, status.late_links))
+    checks.append(_live_updates_check(config, status.live_updates))
     checks.append(
         Check(
             "dispatch.routine",
@@ -572,6 +575,35 @@ def _late_links_check(config: BobSaseConfig, last: LateCheck | None) -> Check:
         "warn" if last.failed else "ok",
         f"late links {state} {last.started_at:%Y-%m-%d %H:%M} UTC: {facts}",
         hint="the next hourly check tries again" if last.failed else None,
+    )
+
+
+def _live_updates_check(config: BobSaseConfig, status: LiveStatus) -> Check:
+    """Say whether edited tasks reach their beads, and why some did not."""
+    name = "dispatch.live_updates"
+    if not config.live_updates.enabled:
+        return Check(name, "ok", "live updates are off; a bead keeps its first text")
+    if not task_updates_available():
+        return Check(
+            name,
+            "warn",
+            "live updates are on, but this sase cannot change a bead's task text, so "
+            "they stay off",
+            hint="upgrade sase, or set bob_sase.live_updates.enabled false",
+        )
+    facts = (
+        f"live updates: {_count(status.followed, 'bead')} followed, {status.behind} "
+        f"behind; {_count(status.updates, 'text')} and {_count(status.notes, 'note')} "
+        "sent"
+    )
+    if not status.blocked:
+        return Check(name, "ok", facts)
+    reasons = ", ".join(f"{count} {code}" for code, count in status.blocked.items())
+    return Check(
+        name,
+        "warn",
+        f"{facts}; blocked: {reasons}",
+        hint="those beads keep their last text; see Live updates in docs/dispatch.md",
     )
 
 

@@ -70,12 +70,13 @@ from bob_sase.sase_api import (
     NamedAgentRecord,
     RunReads,
     SaseApiError,
+    live_updates_on,
 )
 from bob_sase.sase_api import Agents as SaseAgents
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import ScanItem, classify
 from bob_sase.swarm_owner import research_owner_name
-from bob_sase.task_types import BOB_TASK_TYPE
+from bob_sase.task_types import BOB_TASK_FIELD, BOB_TASK_TYPE
 from bob_sase.visibility import StoreVisibility
 
 if TYPE_CHECKING:
@@ -722,7 +723,11 @@ class Reactor:
                 if current is None:
                     return False
                 if current.digest != line.digest:
-                    self._hold_redo(made, CHANGED)
+                    if live_updates_on(self.config):
+                        # Edited in this very moment. The next tick drafts it.
+                        self.counts["deferred"] += 1
+                    else:
+                        self._hold_redo(made, CHANGED)
                     return False
                 project = next(
                     (
@@ -796,8 +801,13 @@ class Reactor:
             if not bead_recipe_matches(made, match):
                 self._hold_redo(made, CHANGED)
                 return False
-            if not recovered_draft_matches(draft, match) or not verify_recovered(
-                match, uploader=uploader
+            # An edit since the crash: the update stage replaces the bead's older text.
+            reworded = live_updates_on(self.config) and match.fields.get(
+                BOB_TASK_FIELD
+            ) != draft.fields.get(BOB_TASK_FIELD)
+            if not reworded and (
+                not recovered_draft_matches(draft, match)
+                or not verify_recovered(match, uploader=uploader)
             ):
                 self._hold_redo(made, "manifest_mismatch")
                 return False
@@ -808,7 +818,8 @@ class Reactor:
                 bead_id=match.id,
                 enforced=self.config.enforcement.enabled,
             )
-            persist_mirror_digest(self.ledger, made.request_id, projection)
+            if not reworded:
+                persist_mirror_digest(self.ledger, made.request_id, projection)
             self.counts["redo_drafted"] += 1
             return True
         if found.created is None:

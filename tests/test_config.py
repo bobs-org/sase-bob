@@ -19,6 +19,7 @@ from bob_sase.config import (
     GATEWAY_KEYS,
     KNOWN_KEYS,
     LINKED_TASKS_KEYS,
+    LIVE_UPDATES_KEYS,
     MODES_KEYS,
     RESEARCH_KEYS,
     DispatchConfig,
@@ -26,6 +27,7 @@ from bob_sase.config import (
     EvidenceLinksConfig,
     GatewayConfig,
     LinkedTasksConfig,
+    LiveUpdatesConfig,
     ModesConfig,
     ResearchConfig,
     load_config,
@@ -48,6 +50,7 @@ INERT_RESEARCH = {"linker": False}
 INERT_GATEWAY = {"gate_id": False}
 INERT_EVIDENCE_LINKS = {"enabled": True, "budget_seconds": 30}
 INERT_LINKED_TASKS = {"enabled": True}
+INERT_LIVE_UPDATES = {"enabled": False}
 
 
 def test_packaged_defaults_are_clean_and_fail_closed() -> None:
@@ -81,6 +84,7 @@ def test_packaged_dispatch_defaults_are_inert() -> None:
     assert defaults.evidence_links.enabled is True
     assert defaults.evidence_links.summary() == INERT_EVIDENCE_LINKS
     assert defaults.linked_tasks == LinkedTasksConfig(enabled=True)
+    assert defaults.live_updates == LiveUpdatesConfig(enabled=False)
 
 
 def test_default_config_declares_exactly_the_known_keys() -> None:
@@ -98,6 +102,7 @@ def test_default_config_declares_exactly_the_known_keys() -> None:
     assert tuple(raw["bob_sase"]["gateway"]) == GATEWAY_KEYS
     assert tuple(raw["bob_sase"]["evidence_links"]) == EVIDENCE_LINKS_KEYS
     assert tuple(raw["bob_sase"]["linked_tasks"]) == LINKED_TASKS_KEYS
+    assert tuple(raw["bob_sase"]["live_updates"]) == LIVE_UPDATES_KEYS
 
 
 def test_packaged_config_schema_matches_the_config_contract() -> None:
@@ -124,6 +129,7 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
     assert set(properties["gateway"]["properties"]) == set(GATEWAY_KEYS)
     assert set(properties["evidence_links"]["properties"]) == set(EVIDENCE_LINKS_KEYS)
     assert set(properties["linked_tasks"]["properties"]) == set(LINKED_TASKS_KEYS)
+    assert set(properties["live_updates"]["properties"]) == set(LIVE_UPDATES_KEYS)
     allow_description = properties["allow_public"]["description"].casefold()
     assert "public" in allow_description
     assert properties["allow_public"]["type"] == "boolean"
@@ -151,6 +157,7 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
             "gateway": {"gate_id": True},
             "evidence_links": {"enabled": False, "budget_seconds": 5},
             "linked_tasks": {"enabled": False},
+            "live_updates": {"enabled": True},
         }
     )
     # Retired lists still validate when well-formed (back-compat).
@@ -188,6 +195,8 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
         (("evidence_links", "budget_seconds"), -1),
         (("linked_tasks",), True),
         (("linked_tasks", "enabled"), "yes"),
+        (("live_updates",), True),
+        (("live_updates", "enabled"), "yes"),
     ],
 )
 def test_config_schema_rejects_invalid_plugin_values(
@@ -208,6 +217,7 @@ def test_config_schema_rejects_invalid_plugin_values(
         "gateway": dict(INERT_GATEWAY),
         "evidence_links": dict(INERT_EVIDENCE_LINKS),
         "linked_tasks": dict(INERT_LINKED_TASKS),
+        "live_updates": dict(INERT_LIVE_UPDATES),
     }
     target = config
     for key in path[:-1]:
@@ -245,6 +255,7 @@ def test_custom_values() -> None:
         "gateway": INERT_GATEWAY,
         "evidence_links": INERT_EVIDENCE_LINKS,
         "linked_tasks": INERT_LINKED_TASKS,
+        "live_updates": INERT_LIVE_UPDATES,
         "issues": [],
     }
 
@@ -425,6 +436,21 @@ def test_the_linked_tasks_switch() -> None:
     ):
         bad = parse_config({"linked_tasks": block}, source="test")
         assert bad.linked_tasks.enabled is True
+        assert bad.issues[0].startswith(issue)
+
+
+def test_the_live_updates_switch() -> None:
+    on = parse_config({"live_updates": {"enabled": True}}, source="test")
+    assert on.live_updates.enabled is True and on.issues == ()
+    assert on.summary()["live_updates"] == {"enabled": True}
+
+    for block, issue in (
+        ({"enabled": "yes"}, "bob_sase.live_updates.enabled: expected true or false"),
+        ({"enabeld": True}, "bob_sase.live_updates.enabeld: unknown key"),
+        (True, "bob_sase.live_updates: expected a mapping, got bool"),
+    ):
+        bad = parse_config({"live_updates": block}, source="test")
+        assert bad.live_updates.enabled is False
         assert bad.issues[0].startswith(issue)
 
 

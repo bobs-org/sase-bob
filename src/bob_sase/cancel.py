@@ -100,6 +100,57 @@ class CancelBob(Protocol):
 
 
 @dataclass
+class TaskReads:
+    """The task of each open request, as one tick read it.
+
+    This stage reads them all, and the update stage after it asks for the same ones
+    (:mod:`bob_sase.live_updates`), so Bob answers once.
+    """
+
+    bob: CancelBob
+    #: When the last finished sync began. Every task here was read after that.
+    synced_at: datetime | None = None
+    _begun: bool = False
+    _notes: Mapping[str, AgentNote] | None = None
+    _lines: dict[str, AgentRequest | BobCommandError] = field(default_factory=dict)
+
+    def begin(self, *, synced: bool) -> None:
+        """Call before reading any task. ``synced`` asks Bob about its last sync.
+
+        The first call of a tick decides: a later answer could name a sync that some
+        of the tasks were read before.
+        """
+        if not self._begun:
+            self._begun = True
+            self.synced_at = self.bob.vault_synced_at() if synced else None
+
+    def note(self, request: Request) -> AgentNote | None:
+        """The request's agent note, if it has one."""
+        if self._notes is None:
+            self._notes = {note.stem: note for note in self.bob.list_agents().agents}
+        return self._notes.get(request.bead_id or "")
+
+    def line(self, request: Request, *, again: bool = False) -> AgentRequest:
+        """The request's task, wherever it is now.
+
+        Asks through the agent note, whose link bob updates when the task moves.
+        ``again`` reads it anew.
+        """
+        found = None if again else self._lines.get(request.request_id)
+        if found is None:
+            note = self.note(request)
+            locator = (None if note is None else note.task) or request.anchor
+            try:
+                found = self.bob.request_for_task(locator)
+            except BobCommandError as exc:
+                found = exc
+            self._lines[request.request_id] = found
+        if isinstance(found, BobCommandError):
+            raise found
+        return found
+
+
+@dataclass
 class CancelDesk:
     """Canceled tasks and beads over one ledger (the caller holds the lock)."""
 
@@ -109,6 +160,13 @@ class CancelDesk:
     admission: Admission | None = None
     monotonic: Callable[[], float] = time.monotonic
     counts: Counter[str] = field(default_factory=Counter)
+    #: Whether the update stage needs to know about the last sync, too.
+    ask_sync: Callable[[], bool] = lambda: False
+    #: What :meth:`run` read, for the stages after this one.
+    tasks: TaskReads = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.tasks = TaskReads(self.bob)
 
     # ------------------------------------------------------------------ #
     # What the other stages ask
@@ -172,14 +230,13 @@ class CancelDesk:
         ]
         if not requests or not self.sase.ready():
             return dict(self.counts)
-        # Before any task is read, so that every read is newer than this sync.
-        synced_at = (
-            self.bob.vault_synced_at()
-            if any(request.cancel_seen_at for request in requests)
-            else None
+        self.tasks = TaskReads(self.bob)
+        self.tasks.begin(
+            synced=any(request.cancel_seen_at for request in requests)
+            or self.ask_sync()
         )
         try:
-            notes = {note.stem: note for note in self.bob.list_agents().agents}
+            self.tasks.note(requests[0])
         except BobSaseError:
             self.counts["deferred"] += 1
             return dict(self.counts)
@@ -189,20 +246,18 @@ class CancelDesk:
             if self.monotonic() >= ends_at:
                 break
             try:
-                self._one(request, notes.get(request.bead_id or ""), synced_at)
+                self._one(request)
             except NotWriterError:
                 raise
             except (BobSaseError, LedgerError):
                 self.counts["deferred"] += 1
         return dict(self.counts)
 
-    def _one(
-        self, request: Request, note: AgentNote | None, synced_at: datetime | None
-    ) -> None:
+    def _one(self, request: Request) -> None:
         if self.finishing(request):
             self._finish(request)
             return
-        canceled = self._reads_canceled(request, note)
+        canceled = self._reads_canceled(request)
         if canceled is None:
             return
         finished = request.bead_settled == FINISHED
@@ -217,19 +272,18 @@ class CancelDesk:
         if request.cancel_seen_at is None:
             request = self._annotate(request, cancel_seen_at=self.ledger.now())
             self.counts["cancel_seen"] += 1
-        elif synced_at is not None and synced_at >= request.cancel_seen_at + SETTLE:
+        elif (
+            self.tasks.synced_at is not None
+            and self.tasks.synced_at >= request.cancel_seen_at + SETTLE
+        ):
             self._finish(self._annotate(request, bead_settled=CANCELING))
             return
         self._withdraw_grant(request)
 
-    def _reads_canceled(self, request: Request, note: AgentNote | None) -> bool | None:
-        """Whether the task reads canceled now; ``None`` when bob cannot say.
-
-        Asks through the agent note, whose link bob updates when the task moves.
-        """
-        locator = (None if note is None else note.task) or request.anchor
+    def _reads_canceled(self, request: Request) -> bool | None:
+        """Whether the task reads canceled now; ``None`` when bob cannot say."""
         try:
-            line = self.bob.request_for_task(locator)
+            line = self.tasks.line(request)
         except BobCommandError as exc:
             if exc.error_code in GONE_CODES:
                 return False
@@ -357,4 +411,5 @@ __all__ = [
     "TASK_CANCELED",
     "CancelBob",
     "CancelDesk",
+    "TaskReads",
 ]

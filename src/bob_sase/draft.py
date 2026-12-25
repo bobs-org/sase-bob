@@ -50,7 +50,7 @@ from __future__ import annotations
 import contextlib
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
@@ -82,6 +82,7 @@ from bob_sase.linked_section import render_linked_tasks, task_row
 from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
 from bob_sase.mirror import (
     HOLD_MESSAGES,
+    RENDERER_VERSION,
     TITLE_CHARS,
     MirrorPolicy,
     MirrorRender,
@@ -92,6 +93,7 @@ from bob_sase.mirror import (
     short_title,
 )
 from bob_sase.models import (
+    CLOSED_LANES,
     AgentList,
     AgentRequest,
     BindResult,
@@ -115,6 +117,7 @@ from bob_sase.sase_api import (
     Beads,
     DraftResult,
     SaseApiError,
+    live_updates_on,
 )
 from bob_sase.task_types import (
     BOB_TASK_TYPE,
@@ -124,6 +127,7 @@ from bob_sase.task_types import (
 
 if TYPE_CHECKING:
     from bob_sase.cancel import CancelDesk
+    from bob_sase.sase_client import SaseProject
     from bob_sase.store import PreparedMirror, Uploader
 
 S = LedgerState
@@ -283,6 +287,13 @@ class TaskProjection:
 
         return mirror_digest(
             self.worker, {item.name: item.sha256 for item in self.manifest}
+        )
+
+    def without_files(self, names: Container[str]) -> TaskProjection:
+        """The same text, with only the files that ``names`` lacks left to attach."""
+        manifest = tuple(item for item in self.manifest if item.name not in names)
+        return replace(
+            self, manifest=manifest, initial_note=_initial_bead_note(manifest)
         )
 
 
@@ -596,25 +607,57 @@ def prepare_task_mirror(
     ignore the block's stores and could observe a polluted resolver cache. A
     private reservation never advances onto fresh public beads; unknown holds.
     """
-    from bob_sase.store import (
-        CopyPlan,
-        MemoryUploader,
-        StoreError,
-        agent_uploader_for,
-        beads_store_fresh,
-        host_uploader_for,
-        manifest_from_projection,
-        owner_authorizes_public,
-    )
-
-    private_sources = frozenset(
-        stem.casefold() for stem in (getattr(config, "private_sources", ()) or ())
-    )
     project = next(
         (item for item in directory.projects() if item.key == destination_key),
         None,
     )
-    linked = finder.find(line, project=project, visibility=authorized_visibility)
+    projection = project_task(
+        bob=bob,
+        project=project,
+        line=line,
+        config=config,
+        finder=finder,
+        image_uploader=image_uploader,
+        caller=caller,
+        visibility=authorized_visibility,
+    )
+    prepared, uploader = prepare_projection(
+        projection,
+        project=project,
+        directory=directory,
+        config=config,
+        finder=finder,
+        image_uploader=image_uploader,
+        caller=caller,
+        authorized_visibility=authorized_visibility,
+    )
+    return projection, prepared, uploader
+
+
+def project_task(
+    *,
+    bob: AttachmentBob,
+    project: SaseProject | None,
+    line: AgentRequest,
+    config: BobSaseConfig,
+    finder: LinkedTaskFinder,
+    image_uploader: Any = None,
+    caller: Literal["host", "agent"] = "host",
+    visibility: str | None = None,
+    existing_files: Mapping[str, str] | None = None,
+) -> TaskProjection:
+    """The task as its bead in ``project`` would show it now. Nothing is written.
+
+    ``visibility`` decides which linked tasks may be named, and ``existing_files`` are
+    those already on the bead (:func:`prepare_bead_projection`). What this returns has
+    not been cleared for any store: :func:`prepare_projection` does that.
+    """
+    from bob_sase.store import StoreError
+
+    private_sources = frozenset(
+        stem.casefold() for stem in (getattr(config, "private_sources", ()) or ())
+    )
+    linked = finder.find(line, project=project, visibility=visibility)
     bound_beads = linked.bound_beads
     render = _require_complete(
         render_task_mirror(
@@ -645,13 +688,39 @@ def prepare_task_mirror(
         private_sources=private_sources,
         bound_beads=bound_beads,
     )
-    projection = prepare_bead_projection(
+    return prepare_bead_projection(
         line,
         attachments,
         render=render,
         private_sources=private_sources,
         linked=linked,
+        existing_files=existing_files,
     )
+
+
+def prepare_projection(
+    projection: TaskProjection,
+    *,
+    project: SaseProject | None,
+    directory: Directory,
+    config: BobSaseConfig,
+    finder: LinkedTaskFinder,
+    image_uploader: Any = None,
+    caller: Literal["host", "agent"] = "host",
+    authorized_visibility: str | None = None,
+) -> tuple[PreparedMirror, Uploader]:
+    """Clear ``projection`` for the project's bead store, without uploading bytes."""
+    from bob_sase.store import (
+        CopyPlan,
+        MemoryUploader,
+        StoreError,
+        agent_uploader_for,
+        beads_store_fresh,
+        host_uploader_for,
+        manifest_from_projection,
+        owner_authorizes_public,
+    )
+
     if project is None:
         raise StoreError("store_unknown", "destination project is unknown")
     store = beads_store_fresh(directory, project)
@@ -682,24 +751,31 @@ def prepare_task_mirror(
     # Text-only drafts still publish the mirror text to the bead store, so they
     # take the same boundary. The placeholder carries no wires; its visibility
     # is the fresh store, never a private probe.
-    uploader = store_uploader() if attachments else image_uploader or MemoryUploader()
+    uploader = (
+        store_uploader() if projection.manifest else image_uploader or MemoryUploader()
+    )
     prepared = manifest_from_projection(
         projection,
         visibility=store_visibility,
         uploader=uploader,
         store_visibility=store_visibility,
     )
-    copies = plan_copies(linked, private_sources=private_sources)
+    copies = plan_copies(
+        projection.linked,
+        private_sources=frozenset(
+            stem.casefold() for stem in (getattr(config, "private_sources", ()) or ())
+        ),
+    )
     if copies:
         plan = CopyPlan(
-            linked=linked,
+            linked=projection.linked,
             copies=copies,
             budget=finder.copying,
             uploader=store_uploader,
             audience=lambda: str(beads_store_fresh(directory, project).visibility),
         )
         prepared = replace(prepared, copy_plan=plan)
-    return projection, prepared, uploader
+    return prepared, uploader
 
 
 def prepare_dispatch_mirror(
@@ -1241,6 +1317,8 @@ class Drafter:
         self.image_uploader = image_uploader
         self.analyzer = analyzer
         self.cancels = cancels
+        #: An edit to the task goes to its bead, so it holds nothing.
+        self.live = live_updates_on(config)
         self.finder = LinkedTaskFinder(
             bob=bob,
             directory=directory,
@@ -1300,7 +1378,12 @@ class Drafter:
                     return self._hold(request, ID_COLLISION)
                 bead = adopted.id
                 reason = None
-                if not drifted and line is not None:
+                if (
+                    not drifted
+                    and line is not None
+                    # The bead has the older text, and the update stage replaces it.
+                    and line.intent_digest == request.intent_digest
+                ):
                     draft, prepared, uploader, projection = (
                         self._prepare_dispatch_draft(request, line, enforced=enforced)
                     )
@@ -1312,7 +1395,7 @@ class Drafter:
                             request, current, prepared.store_visibility
                         )
                         if changed or current is None or current.digest != line.digest:
-                            return self._hold(request, CHANGED)
+                            return self._raced(request, changed, current)
                     if not recovered_draft_matches(draft, adopted):
                         return self._hold(request, "manifest_mismatch")
                     if not verify_recovered(adopted, uploader=uploader):
@@ -1334,7 +1417,7 @@ class Drafter:
                         request, current, prepared.store_visibility
                     )
                 if changed or current is None or current.digest != line.digest:
-                    return self._hold(request, CHANGED)
+                    return self._raced(request, changed, current)
                 from bob_sase.store import upload_all, with_linked_copies
 
                 upload_all(prepared, uploader=uploader)
@@ -1417,6 +1500,15 @@ class Drafter:
             attachments=prepared.draft.attachments,
         )
         return draft, prepared, uploader, projection
+
+    def _raced(
+        self, request: Request, drifted: bool, line: AgentRequest | None
+    ) -> bool:
+        """The task changed while its draft was prepared. The next tick drafts it."""
+        if self.live and not drifted and line is not None:
+            self.counts["raced"] += 1
+            return False
+        return self._hold(request, CHANGED)
 
     def _check_image_destination(
         self, request: Request, line: AgentRequest | None, expected: str
@@ -1571,7 +1663,7 @@ class Drafter:
 
         Intake hands such a line back to its live generation; only a line
         that still reads as the request did is re-claimed (intake holds the
-        rest as ``task changed``).
+        rest as ``task changed``). With live updates its text may be another.
         """
         for obs in self.ledger.observations(S.RESERVED):
             if obs.request_id is None or obs.request_id in skip:
@@ -1599,7 +1691,8 @@ class Drafter:
                 if request.sase_block_digest is not None
                 else request_tag_mode(request.mode)
             )
-            or line.intent_digest != request.intent_digest
+            or self._reworded(request, line)
+            or (self.live and request.bead_id in line.link_stems)
             or not live_block_matches(request, line)
         ):
             return False
@@ -1635,7 +1728,7 @@ class Drafter:
                 if request.sase_block_digest is not None
                 else request_tag_mode(request.mode)
             )
-            or line.intent_digest != request.intent_digest
+            or self._reworded(request, line)
         ):
             return True
         if not live_block_matches(request, line):
@@ -1652,6 +1745,15 @@ class Drafter:
             analyzer=self.analyzer,
         )
         return reservation_drift(request, item) is not None
+
+    def _reworded(self, request: Request, line: AgentRequest) -> bool:
+        """Whether the task no longer reads as it was reserved, and that matters.
+
+        With live updates only its end does: an edit goes on to the bead.
+        """
+        if self.live:
+            return line.lane in CLOSED_LANES
+        return line.intent_digest != request.intent_digest
 
     def _hold(self, request: Request, reason: str) -> bool:
         """Hold a request in the ledger (only from a holdable state)."""
@@ -1733,8 +1835,14 @@ class Drafter:
 def persist_mirror_digest(
     ledger: Ledger, request_id: str, projection: TaskProjection
 ) -> None:
-    """Record the content-bound mirror digest for one drafted generation."""
+    """Record the content-bound mirror digest for one drafted generation.
+
+    Also which renderer wrote its text, so a later one can tell that it did not.
+    """
     ledger.record_mirror_digest(request_id, projection.digest())
+    ledger.save_live_text(
+        replace(ledger.live_text(request_id), renderer_version=RENDERER_VERSION)
+    )
 
 
 def record_linked_targets(
@@ -1850,7 +1958,9 @@ __all__ = [
     "persist_mirror_digest",
     "prepare_bead_projection",
     "prepare_dispatch_mirror",
+    "prepare_projection",
     "prepare_task_mirror",
+    "project_task",
     "record_linked_targets",
     "run_claim",
     "run_draft",

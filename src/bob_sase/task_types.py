@@ -90,17 +90,23 @@ def _field(name: str, *, required: bool = True, **spec: Any) -> dict[str, Any]:
 
 
 def _section_field(
-    name: str, *, label: str, help: str, quoted: bool = True
+    name: str, *, label: str, help: str, quoted: bool = True, mutable: bool = False
 ) -> dict[str, Any]:
     """An optional prose field every bead surface shows as its own section.
 
-    ``quoted`` text is data to agents; anything else is theirs to follow.
+    ``quoted`` text is data to agents; anything else is theirs to follow. The bridge
+    may replace a ``mutable`` field after the draft. An older sase ignores that mark
+    and refuses every edit.
     """
     field = {
         **_field(name, required=False, type="string", label=label, help=help),
         "role": ["data", "section"],
     }
-    return {**field, "quoted_data": True} if quoted else field
+    if quoted:
+        field["quoted_data"] = True
+    if mutable:
+        field["mutable"] = True
+    return field
 
 
 def task_type_spec(
@@ -209,6 +215,7 @@ def task_type_spec(
                 BOB_TASK_FIELD,
                 label="Bob Task",
                 help="The Obsidian task as sanitized text: the complete mirror",
+                mutable=True,
             ),
             _section_field(
                 REQUESTED_CHANGES_FIELD,

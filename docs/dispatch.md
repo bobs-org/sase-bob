@@ -41,6 +41,8 @@ bob_sase:
     gate_id: false # sparse Agent Note gate_id; harvest ignores it when off
   linked_tasks:
     enabled: true # show the tasks a task links to on its bead, and link their beads
+  live_updates:
+    enabled: false # send an edited task's new text to its bead, and tell the agent
 ```
 
 | Key                            | Type                | Meaning                                                                    |
@@ -59,6 +61,7 @@ bob_sase:
 | `modes.research`               | `true` / `false`    | allow `#research_swarm` recipes; requires enforcement and research APIs       |
 | `gateway.gate_id`              | `true` / `false`    | publish the pending SASE notification ID on `needs_you` notes               |
 | `linked_tasks.enabled`         | `true` / `false`    | the kill switch for [linked tasks](bob-contracts.md#linked-tasks): off writes no bead links, no Linked Tasks section, and no copies, never checks for later links, and shows links as Bob does |
+| `live_updates.enabled`         | `true` / `false`    | [live updates](#live-updates): an edited task updates its bead and tells the agent. Off, a bead keeps the text it was drafted with, and an edit before the claim holds the request |
 
 A bad value never crashes anything: that one key keeps its default and
 `sase bob doctor` names the problem. An unknown key under `dispatch:` is reported with
@@ -227,7 +230,8 @@ approved grant recovered through an individual Launch/Drop gate.
 approved-grant admission re-reads the live vault line and the bead and requires
 `line.sase_block.revision == request.sase_block_digest` (or absent on both
 sides when the request has none). Adding a block after reserve is drift
-(`task changed`); nothing launches.
+(`task changed`); nothing launches. This holds with [live updates](#live-updates) too:
+they carry the task's text, never its recipe.
 
 **Recovery keeps the reservation.** A reserved block is the recipe of record.
 Before redo or claim recovery reuses a draft, adopts a recovered bead, or binds
@@ -306,7 +310,8 @@ Each tick:
 1. Takes the ledger's writer lock. A tick that finds it held exits at once with outcome
    `busy`, so two ticks never overlap.
 2. Sees to [canceled tasks](#canceled-tasks), whatever the intake switch says and before
-   anything can launch.
+   anything can launch, and then to edited ones ([live updates](#live-updates)), so that a
+   launch finds the current text.
 3. Runs the **intake-gated stages** only while `dispatch.enabled` is true and no trip
    is set: [intake](#intake), then [draft, then claim](#draft-and-claim). This is the
    kill switch: with intake off, no stage up to and including claim runs, so the tick
@@ -338,7 +343,7 @@ next stage still runs. The tick prints one summary line and writes the job resul
 both **counts and times only**:
 
 ```text
-dispatch_tick: outcome=ok intake=on tagged=3 foreign=0 baselined=0 settled=1 anchored=1 rows_written=0 rows_cleared=0 reserved=1 joined=0 held=0 raced=0 deferred=0 forgotten=0 dropped=0 drafted=1 adopted=0 claimed=1 reclaimed=0 unpublished=0 gated=1 restaged=0 launched=0 unacked=0 revoked=0 notes=1 stores_opened=2 stores_failed=0 index_reads=1 report_ms=210 cancels_ms=95 intake_ms=640 draft_ms=3100 claim_ms=420 gates_ms=380 reactions_ms=90 harvest_ms=2700 errors=0
+dispatch_tick: outcome=ok intake=on tagged=3 foreign=0 baselined=0 settled=1 anchored=1 rows_written=0 rows_cleared=0 reserved=1 joined=0 held=0 raced=0 deferred=0 forgotten=0 dropped=0 drafted=1 adopted=0 claimed=1 reclaimed=0 unpublished=0 gated=1 restaged=0 launched=0 unacked=0 revoked=0 notes=1 stores_opened=2 stores_failed=0 index_reads=1 report_ms=210 cancels_ms=95 updates_ms=60 intake_ms=640 draft_ms=3100 claim_ms=420 gates_ms=380 reactions_ms=90 harvest_ms=2700 errors=0
 ```
 
 `stores_opened` counts every opening of a bead store, for reads and for writes.
@@ -414,6 +419,79 @@ does `bead.cancel.stops_agents: false`. A canceled task is then handled like a d
 Ticks count `cancel_seen` (first sightings), `canceling` (agents are left), and
 `canceled` (requests dropped).
 
+## Live updates
+
+A bead gets a copy of its task when it is drafted. With `live_updates.enabled`, the
+`updates` stage keeps that copy current: when Bryan edits the task, the bead gets the new
+text, and the agent at work gets one note about it. The stage runs right after `cancels`,
+reuses the task readings of that stage, and never writes to the vault.
+
+It needs a SASE that lets a plugin mark a task type field as `mutable`. On an older one the
+switch does nothing, and `sase bob doctor` says so.
+
+**Which beads.** Every request of this machine that has a bead, from its draft until its run
+returns. That includes tasks that an agent claimed itself, and public beads. A task that is
+canceled, missing, ambiguous, or another machine's is left alone.
+
+**What counts.** The bead is the memory: the task is rendered as a draft renders it, and
+compared with the text on the bead.
+[This table](bob-contracts.md#comparing-two-versions-of-a-task) says which differences send
+the new text, and which of those also remind the agent. A new date, priority, or lane alone
+sends nothing and goes along with the next real change.
+
+**When.** A text goes out once all of this is true:
+
+- it was read twice, and a whole vault sync ran between the two readings, as for a
+  [cancel](#canceled-tasks);
+- it has stayed the same for 60 seconds, or the bead has been behind for 5 minutes, so
+  steady typing cannot hold it back forever.
+
+A text that goes back to what the bead says sends nothing. If bob cannot say when the vault
+last synced, the text waits.
+
+**What is written.** New files are uploaded first. Then one commit replaces `bob_task` and
+adds the note, and the bead's title follows the task's unless a person changed it. The note
+starts with `Bob task updated` and lists what changed.
+
+- Before the launch is submitted there is no note, because the agent will read the bead
+  anyway. New files then sit on a note that reminds nobody.
+- A file that is on the bead already keeps its name, and a new file never takes a used one.
+  A picture that is replaced under the same file name is noticed only with the next edit.
+- When sase-bob itself renders tasks differently (`mirror.RENDERER_VERSION`), beads get the
+  new text without a note.
+- `description`, `agent_instructions`, `linked_tasks`, and the stored recipe stay as they
+  were drafted. New links have [their own check](#late-links).
+
+**Checks before every write.** The task and its destination pass the checks of a draft
+again. If one fails, the bead stays as it is and the ledger records a reason. Nothing is
+held, and no trip is set, because the text never reached the bead.
+
+| Reason | Meaning |
+| ------ | ------- |
+| `private_note` | the task has moved under a note in `private_sources`, whatever store its bead is in; recorded right after the move, without waiting for an edit |
+| `private_link` | the text still holds a raw link |
+| `destination_changed` | the task routes elsewhere, its bead store changed visibility, or public output is off |
+| `store_unknown` | the project or the visibility of its bead store cannot be read |
+| `store_unavailable` | the bead or attachment store did not answer; tried again every tick |
+| `attachment_not_found`, `attachment_too_large`, `attachment_unsupported` | a file cannot be mirrored |
+| `needs_update` | this bob cannot export the task's files |
+| `task_unavailable` | an edited task disappeared, or bob finds it twice, before its text went out |
+| `other` | anything else |
+
+A refused text is checked again after the next edit, and every 10 minutes without one.
+
+**Before the claim** an edit does not hold the request as `task changed`: the bead gets the
+new text and the request goes on. Another mode, `sase` block, or destination still holds it.
+An approved launch stays approved, because the grant names the bead and not its text.
+
+**After a crash** the next tick finishes the same write. The bead ends up with one note,
+wherever the first try stopped.
+
+Ticks count `task_updates` (texts sent), `update_notes` (notes among them), and
+`update_blocked` (new refusals). `sase bob doctor` reports `dispatch.live_updates`: the beads
+followed and behind, the texts and notes sent, and what is blocked and why. `sase bob
+dispatch status -f json` has the same numbers as `live_updates`.
+
 ## Intake
 
 Intake turns a settled tag into a reserved request, or into one inline refusal row. It
@@ -469,7 +547,7 @@ A Done or Cancelled task keeps its row: bob never edits a closed task.
 
 - A line whose block already has a **live** generation joins it, with no routing, no
   refusal row, and no new count. If its intent changed, the request is held as
-  `task changed`.
+  `task changed`. With [live updates](#live-updates), new text alone does not hold it.
 - A line whose block's generation is **terminal** starts the next generation only when
   it still links that generation's agent (Bryan's explicit re-tag). Otherwise it gets
   the re-tag refusal row.
@@ -498,7 +576,8 @@ Each `reserved` request is drafted into its **persisted** destination project, t
 sase-bob's one adapter for sase's Python surface (`bob_sase.sase_api`):
 
 1. **Re-check.** `bob agents requests --task <anchor>` re-reads the line. It must still
-   carry the tag with the intent it was reserved with, still route to the same project
+   carry the tag with the intent it was reserved with (with [live updates](#live-updates),
+   only the same mode and recipe, on an open task), still route to the same project
    key and pass [exposure](#routing-and-exposure), and its bead store must still have
    the visibility it was reserved with. If the live line belongs to another machine,
    the request is **dropped** (not held): its unlaunched bead is closed as canceled
@@ -538,7 +617,8 @@ and the rules about it are stored apart:
   task and to any inherited instructions or linked tasks, any plan or research delivery
   text, the TODO line, and the return contract. It never holds task text, feedback,
   instructions, or a linked task.
-- `bob_task` holds the complete task mirror, unchanged and with no length cap.
+- `bob_task` holds the complete task mirror, with no length cap. It is the one field that
+  can change later, through [live updates](#live-updates).
 - `requested_changes` holds the feedback, on a redo only.
 - `agent_instructions` holds what the area and project notes above the task tell every
   agent, when any of them does.
@@ -795,8 +875,9 @@ bob agents bind --task <path#^id> --agent <bead> --run <request-id> \
 **Re-claim.** When a claimed request's tag reappears on its anchored line, intake hands
 the line back to its live generation (`joined`). Claim re-runs the same bind only when
 the line reads exactly as the request did (a sync restored the pre-claim copy), and bob
-heals it with one link and one pickup (`reclaimed`). Any other reappearance no longer
-matches the request, and intake holds it as `task changed`.
+heals it with one link and one pickup (`reclaimed`). With [live updates](#live-updates) the
+restored copy may have other text. Any other reappearance, as of a tag next to its own link,
+no longer matches the request, and intake holds it as `task changed`.
 
 Holds from draft and claim are ledger-only: a request held before its claim has no
 agent note yet. Once a request is claimed, the [launch gate](#notes) keeps its note in
@@ -1090,8 +1171,8 @@ The last tick's counts and times are stored in ledger `meta` (`last_tick`; no sc
 bump). `sase bob dispatch status` prints intake, the trip, today's request count,
 counts by ledger state, and that last tick. `sase bob doctor` adds
 `dispatch.ledger`, `dispatch.trip`, `dispatch.intake`, `dispatch.routine`,
-`dispatch.writer`, [`dispatch.late_links`](#late-links), `enforcement.sase`, and
-`gateway.gate_id` checks.
+`dispatch.writer`, [`dispatch.late_links`](#late-links),
+[`dispatch.live_updates`](#live-updates), `enforcement.sase`, and `gateway.gate_id` checks.
 `enforcement.sase` is an error when enforcement is on but this sase lacks
 `sase bead return` or `sase.agent.host_completion`. `gateway.gate_id` is `ok` / off
 when the switch is disabled; when it is on, doctor checks that Bob ships `--gate-id`
@@ -1363,6 +1444,8 @@ refuses to open rather than be written by code that does not know its shape.
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
 | `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only`; since v13 `links_recorded` (the draft recorded its linked tasks) and `links_checked_at`; since v14 `cancel_seen_at` |
 | `linked_targets` | linked task a request's bead has (since v13) | its locator, the bead it is linked to, the name of the file that copies it, when it was recorded; [the late check](#late-links) adds only what is missing here |
+| `live_texts`    | request with a followed bead (since v15)      | how far [live updates](#live-updates) are: the renderer that wrote the bead's text, a digest of the task and its parent notes when it was last compared, the digest of a text that waits and since when, whether a write is unfinished, texts sent and when, and the reason code of a refusal |
+| `live_notes`    | note that told an agent of an edit (since v15) | its ID on the bead, and when it was sent                                             |
 | `budget`        | New York day                                  | requests counted that day                                                             |
 | `notifications` | failure notification posted                   | its dedupe key                                                                        |
 | `trips`         | automatic intake trip                         | reason, tripped and cleared times                                                     |
@@ -1504,7 +1587,7 @@ exist only when the installed sase supports section fields (see [Draft](#draft))
 | `sase_block`        | string                   | the exact vault block text (only when reserved with one) |
 | `sase_block_digest` | string, `^sha256:[0-9a-f]{64}$` | SHA-256 of the block text (paired with `sase_block`) |
 | `question`          | enum                     | `true` when the task is a [question](#question-beads), else absent |
-| `bob_task`          | string, section, quoted data | the complete sanitized task mirror              |
+| `bob_task`          | string, section, quoted data, mutable | the complete sanitized task mirror; [live updates](#live-updates) replace it |
 | `requested_changes` | string, section, quoted data | the redo's feedback, on one line (redo only)    |
 | `agent_instructions` | string, section         | the [inherited instructions](#inherited-instructions), when a parent note has any |
 | `linked_tasks`      | string, section, quoted data | the [linked tasks](#linked-tasks), when there are any |

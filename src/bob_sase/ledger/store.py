@@ -19,6 +19,8 @@ from bob_sase.ledger.rows import (
     CLAIM_SOURCES,
     BaselineEntry,
     LinkedTarget,
+    LiveNote,
+    LiveText,
     Observation,
     ObservedLine,
     Request,
@@ -961,6 +963,42 @@ class Ledger:
             conn.execute(
                 "UPDATE requests SET links_checked_at = ? WHERE request_id = ?",
                 (iso(self.now()), request_id),
+            )
+
+    def live_text(self, request_id: str) -> LiveText:
+        """What is known about keeping this request's bead current; blank at first."""
+        row = self._one("SELECT * FROM live_texts WHERE request_id = ?", request_id)
+        return LiveText(request_id) if row is None else LiveText.from_row(row)
+
+    def live_texts(self) -> tuple[LiveText, ...]:
+        rows = self._conn.execute("SELECT * FROM live_texts ORDER BY rowid")
+        return tuple(LiveText.from_row(row) for row in rows)
+
+    def save_live_text(self, text: LiveText) -> None:
+        values = text.to_row()
+        names = ", ".join(values)
+        marks = ", ".join(f":{name}" for name in values)
+        with self._write() as conn:
+            conn.execute(
+                f"INSERT OR REPLACE INTO live_texts ({names}) VALUES ({marks})", values
+            )
+
+    def live_notes(self, request_id: str) -> tuple[LiveNote, ...]:
+        """The notes that told this request's agent of a change, oldest first."""
+        rows = self._conn.execute(
+            "SELECT * FROM live_notes WHERE request_id = ? ORDER BY rowid",
+            (request_id,),
+        )
+        return tuple(LiveNote(row["note_id"], when(row["sent_at"])) for row in rows)
+
+    def record_live_notes(self, request_id: str, note_ids: Iterable[str]) -> None:
+        """Remember notes that are on the bead. One already there keeps its time."""
+        at = iso(self.now())
+        with self._write() as conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO live_notes (request_id, note_id, sent_at) "
+                "VALUES (?, ?, ?)",
+                [(request_id, note_id, at) for note_id in note_ids],
             )
 
     def request(self, request_id: str) -> Request | None:

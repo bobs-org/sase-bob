@@ -36,6 +36,7 @@ KNOWN_KEYS = (
     "gateway",
     "evidence_links",
     "linked_tasks",
+    "live_updates",
 )
 #: Retired enrollment lists: accepted for back-compat, ignored, one issue each.
 RETIRED_KEYS: tuple[str, ...] = (
@@ -69,6 +70,8 @@ GATEWAY_KEYS = ("gate_id",)
 EVIDENCE_LINKS_KEYS = ("enabled", "budget_seconds")
 #: Keys of the ``bob_sase.linked_tasks:`` block, in ``default_config.yml`` order.
 LINKED_TASKS_KEYS = ("enabled",)
+#: Keys of the ``bob_sase.live_updates:`` block, in ``default_config.yml`` order.
+LIVE_UPDATES_KEYS = ("enabled",)
 
 
 def _empty_routes() -> Mapping[str, str]:
@@ -183,6 +186,18 @@ class LinkedTasksConfig:
 
 
 @dataclass(frozen=True)
+class LiveUpdatesConfig:
+    """The ``bob_sase.live_updates:`` block: later edits to a task reach its bead."""
+
+    #: ``False`` keeps the text a bead was drafted with, and a task edited before its
+    #: launch is held as ``task changed``.
+    enabled: bool = False
+
+    def summary(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class BobSaseConfig:
     """Effective ``bob_sase:`` settings plus any problems found reading them."""
 
@@ -197,6 +212,7 @@ class BobSaseConfig:
     gateway: GatewayConfig = field(default_factory=GatewayConfig)
     evidence_links: EvidenceLinksConfig = field(default_factory=EvidenceLinksConfig)
     linked_tasks: LinkedTasksConfig = field(default_factory=LinkedTasksConfig)
+    live_updates: LiveUpdatesConfig = field(default_factory=LiveUpdatesConfig)
     source: str = "defaults"
     issues: tuple[str, ...] = ()
 
@@ -215,6 +231,7 @@ class BobSaseConfig:
             "gateway": self.gateway.summary(),
             "evidence_links": self.evidence_links.summary(),
             "linked_tasks": self.linked_tasks.summary(),
+            "live_updates": self.live_updates.summary(),
             "issues": list(self.issues),
         }
 
@@ -253,6 +270,7 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
     gateway = _read_gateway(block.get("gateway"), issues)
     evidence_links = _read_evidence_links(block.get("evidence_links"), issues)
     linked_tasks = _read_linked_tasks(block.get("linked_tasks"), issues)
+    live_updates = _read_live_updates(block.get("live_updates"), issues)
     return BobSaseConfig(
         bob_bin=bob_bin,
         allow_public=allow_public,
@@ -265,6 +283,7 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
         gateway=gateway,
         evidence_links=evidence_links,
         linked_tasks=linked_tasks,
+        live_updates=live_updates,
         source=source,
         issues=tuple(issues),
     )
@@ -389,6 +408,24 @@ def _read_linked_tasks(block: object, issues: list[str]) -> LinkedTasksConfig:
     for key in block:
         if key not in LINKED_TASKS_KEYS:
             issues.append(_unknown_key_issue(str(key), LINKED_TASKS_KEYS, where))
+    enabled = _read(block, "enabled", defaults.enabled, _as_bool, issues, where=where)
+    return replace(defaults, enabled=enabled)
+
+
+def _read_live_updates(block: object, issues: list[str]) -> LiveUpdatesConfig:
+    """Validate ``bob_sase.live_updates:``; a bad key keeps its default."""
+    defaults = LiveUpdatesConfig()
+    if block is None:
+        return defaults
+    where = f"{CONFIG_KEY}.live_updates"
+    if not isinstance(block, Mapping):
+        issues.append(
+            f"{where}: expected a mapping, got {_type_name(block)}; using the defaults"
+        )
+        return defaults
+    for key in block:
+        if key not in LIVE_UPDATES_KEYS:
+            issues.append(_unknown_key_issue(str(key), LIVE_UPDATES_KEYS, where))
     enabled = _read(block, "enabled", defaults.enabled, _as_bool, issues, where=where)
     return replace(defaults, enabled=enabled)
 

@@ -24,6 +24,8 @@ import pytest
 
 from bob_sase import sase_api
 from bob_sase.answer import answer_bead
+from bob_sase.asks import UPDATE_LEAD
+from bob_sase.config import parse_config
 from bob_sase.draft import VAULT_INSTRUCTIONS, bead_description
 from bob_sase.launch_gate import (
     DROP_CLOSE_REASON,
@@ -54,6 +56,8 @@ from bob_sase.sase_api import (
     SaseGates,
     SaseLauncher,
     SaseNotifier,
+    TaskUpdate,
+    TaskUpdated,
     add_late_links_in_store,
     bead_in_store,
     close_in_store,
@@ -661,6 +665,11 @@ class _Machine:
         assert created is not None
         return created.id
 
+    def update(self, bead_id: str, update: TaskUpdate) -> TaskUpdated:
+        return sase_api.update_task_in_store(
+            self.root, bead_id, update, operation_context=self.context
+        )
+
     def link_by_hand(self, source: str, target: str, relation: str) -> None:
         from sase.bead.cli_common import bead_store_mutation
 
@@ -1067,6 +1076,255 @@ def test_a_late_write_hints_the_primary_only_when_it_wrote(
         with pytest.raises(SaseApiError):
             beads.add_late_links("gh_o__p", "nobody-1", _late_note())
     assert hinted == ["gh_o__p"]
+
+
+# --------------------------------------------------------------------------- #
+# A task that changes after the draft
+# --------------------------------------------------------------------------- #
+
+needs_task_updates = pytest.mark.skipif(
+    not sase_api.task_updates_available(),
+    reason="this sase cannot change a bead's task text",
+)
+WET, DRY = "Water the plants", "Water the plants\n\nNotes:\n- Not the cactus."
+CHANGED_NOTE = f"{UPDATE_LEAD}\n\n+ Not the cactus."
+
+
+def _wire(name: str) -> dict[str, Any]:
+    return {
+        "name": name,
+        "sha256": "b" * 64,
+        "size_bytes": 5,
+        "mime_type": "image/png",
+        "visibility": "private",
+    }
+
+
+def _changed(**values: Any) -> TaskUpdate:
+    return TaskUpdate(**({"text": DRY, "replaces": WET, "note": CHANGED_NOTE} | values))
+
+
+def _with_task(n: int, text: str = WET) -> dict[str, Any]:
+    """The fields of synthetic request ``n``, whose bead holds a task text."""
+    digest = request_digest(f"00000000-0000-4000-8000-{n:012d}")
+    return {
+        "fields": bob_task_fields(request_digest=digest, generation=1, bob_task=text)
+    }
+
+
+def _record(store: Path, bead_id: str) -> BeadRecord:
+    record = bead_in_store(store, bead_id)
+    assert record is not None
+    return record
+
+
+@pytest.mark.contract
+@needs_task_updates
+def test_a_changed_task_is_one_commit_that_reminds_once(
+    machines: tuple[_Machine, _Machine],
+) -> None:
+    ours, theirs = machines
+    created = ours.draft(3, **_with_task(3)).created
+    assert created is not None
+    own, before = created.id, ours.commits()
+    events = _origins(ours.root, own)
+    result = ours.update(own, _changed(launched=True, title="Water some plants"))
+    assert result.current and result.published and len(result.note_ids) == 1
+    assert ours.commits() == before + 1
+
+    theirs.pull()
+    record = _record(theirs.root, own)
+    assert record.fields["bob_task"] == DRY and record.title == "Water some plants"
+    # The rest of the bead is as it was drafted.
+    assert record.fields == {**created.fields, "bob_task": DRY}
+    assert _notes_of(theirs.root, own) == [(CHANGED_NOTE, [])]
+    # Only the note is a change that the agent has to read.
+    added = _origins(ours.root, own)[len(events) :]
+    assert [origin for _, origin in added if origin == "bridge"] == ["bridge"]
+    assert dict(added)["note_appended"] == "bridge"
+    assert {origin for name, origin in added if name != "note_appended"} == {"host"}
+
+
+@pytest.mark.contract
+@needs_task_updates
+@pytest.mark.parametrize("fault", ["text", "commit", "push", "ledger"])
+def test_a_crash_at_any_point_ends_with_one_note(
+    machines: tuple[_Machine, _Machine], monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """The next tick reads the bead again, and finishes what was begun."""
+    from sase.bead import cli_common
+    from sase.bead.project import BeadProject
+
+    ours, theirs = machines
+    created = ours.draft(3, **_with_task(3)).created
+    assert created is not None
+    own, before = created.id, ours.commits()
+    note = f"{CHANGED_NOTE}\n\n@attachment:image-1.png"
+    wires = (_wire("image-1.png"),)
+    update = _changed(launched=True, note=note, attachments=wires)
+    with monkeypatch.context() as crash:
+        if fault == "text":  # The note is written, and the new text is not.
+            crash.setattr(BeadProject, "update", _refuses)
+        elif fault == "commit":
+            real = cli_common.bead_store_mutation
+
+            @contextmanager
+            def lost(**values: Any) -> Iterator[Any]:
+                with real(**values) as mutation:
+                    yield SimpleNamespace(project=mutation.project, commit=_refuses)
+
+            crash.setattr(cli_common, "bead_store_mutation", lost)
+        elif fault == "push":
+            crash.setattr(sase_api, "_publish", _refuses)
+        if fault == "ledger":
+            ours.update(own, update)
+        else:
+            with pytest.raises(RuntimeError, match="not today"):
+                ours.update(own, update)
+
+    on_bead = _record(ours.root, own).fields["bob_task"]
+    assert on_bead == (WET if fault == "text" else DRY)
+    again = update if on_bead == WET else TaskUpdate(DRY, DRY, launched=True)
+    result = ours.update(own, again)
+    assert result.current and result.published and len(result.note_ids) == 1
+    assert ours.commits() == before + 1
+    assert _run(["git", "status", "--porcelain"], ours.clone).stdout == ""
+    theirs.pull()
+    assert _record(theirs.root, own).fields["bob_task"] == DRY
+    assert _notes_of(theirs.root, own) == [(note, ["image-1.png"])]
+
+    # Once the ledger knows the note, there is nothing more to find or to write.
+    known = frozenset(result.note_ids)
+    rest = replace(again, text=DRY, replaces=DRY, known_notes=known)
+    assert ours.update(own, rest).note_ids == ()
+    assert ours.commits() == before + 1
+
+
+@pytest.mark.contract
+@needs_task_updates
+def test_the_same_change_twice_is_two_notes(store: Path) -> None:
+    own = _drafted(store, 3, **_with_task(3))
+    known: frozenset[str] = frozenset()
+    for _ in range(2):
+        update = _changed(launched=True, known_notes=known)
+        known |= set(sase_api.update_task_in_store(store, own, update).note_ids)
+        back = TaskUpdate(WET, DRY, launched=True, known_notes=known)
+        assert sase_api.update_task_in_store(store, own, back).current
+    assert len(known) == len(_notes_of(store, own)) == 2
+
+
+@pytest.mark.contract
+@needs_task_updates
+@pytest.mark.parametrize("files", [False, True])
+def test_a_change_before_the_launch_reminds_nobody(store: Path, files: bool) -> None:
+    own = _drafted(store, 3, **_with_task(3))
+    before = len(_origins(store, own))
+    wires = (_wire("image-1.png"),) if files else ()
+    result = sase_api.update_task_in_store(store, own, _changed(attachments=wires))
+    assert result.current and result.note_ids == ()
+    note = f"{sase_api.NEW_FILES_LEAD}\n\n@attachment:image-1.png"
+    assert _notes_of(store, own) == ([(note, ["image-1.png"])] if files else [])
+    assert {origin for _, origin in _origins(store, own)[before:]} == {"host"}
+    record = _record(store, own)
+    assert set(record.files) == ({"image-1.png"} if files else set())
+    # Recovery compares a bead with its draft, and that had no such note.
+    assert (record.initial_note, record.attachments) == ("", ())
+
+
+@pytest.mark.contract
+@needs_task_updates
+def test_a_bead_with_an_agent_is_told_whatever_the_ledger_knows(store: Path) -> None:
+    own = _drafted(store, 3, **_with_task(3))
+    sase_api.assign_in_progress_in_store(store, own, assignee="k3")
+    result = sase_api.update_task_in_store(store, own, _changed(launched=False))
+    assert len(result.note_ids) == 1
+    assert dict(_origins(store, own))["note_appended"] == "bridge"
+
+
+@pytest.mark.contract
+@needs_task_updates
+@pytest.mark.parametrize("why", ["closed", "changed"])
+def test_a_bead_that_moved_on_is_left_alone(store: Path, why: str) -> None:
+    text = WET if why == "closed" else "Water nothing"
+    own = _drafted(store, 3, **_with_task(3, text))
+    if why == "closed":
+        close_in_store(store, own, reason="over")
+    result = sase_api.update_task_in_store(store, own, _changed(launched=True))
+    assert result == TaskUpdated()
+    assert _record(store, own).fields["bob_task"] == text
+    assert _notes_of(store, own) == []
+
+
+@pytest.mark.contract
+@needs_task_updates
+def test_the_agent_is_signalled_once_the_change_is_out(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sase.bead.background_store as background_store
+    from sase.bead.changes import signals
+
+    hinted: list[str] = []
+    signalled: list[list[str]] = []
+    monkeypatch.setattr(
+        background_store, "schedule_beads_sidecar_convergence", hinted.append
+    )
+    monkeypatch.setattr(
+        signals, "publish_changes", lambda _dir, beads: signalled.append(list(beads))
+    )
+    own = _drafted(store, 3, **_with_task(3))
+    signalled.clear()
+    with _opener_for(store) as (opener, _calls):
+        beads = SaseBeads(open_store=opener)
+        with monkeypatch.context() as offline:
+            offline.setattr(sase_api, "_publish", lambda *_: (False, str))
+            assert not beads.update_task("gh_o__p", own, _changed()).published
+        assert signalled == []
+        done = beads.update_task("gh_o__p", own, TaskUpdate(DRY, DRY))
+        assert done.published and signalled == [[own]]
+        # A bead that says something else is not touched, and nobody hears of it.
+        stale = TaskUpdate("Water", "Never said")
+        assert beads.update_task("gh_o__p", own, stale) == TaskUpdated()
+        with pytest.raises(SaseApiError):
+            beads.update_task("gh_o__p", "nobody-1", _changed())
+    assert signalled == [[own]] and hinted == ["gh_o__p"] * 2
+
+
+@pytest.fixture
+def fresh_update_probe() -> Iterator[None]:
+    sase_api.task_updates_available.cache_clear()
+    yield
+    sase_api.task_updates_available.cache_clear()
+
+
+@pytest.mark.parametrize("sase", ["current", "older", "without the mark"])
+def test_the_update_probe_needs_a_sase_that_knows_the_mark(
+    monkeypatch: pytest.MonkeyPatch, fresh_update_probe: None, sase: str
+) -> None:
+    from types import ModuleType
+
+    import sase.task_types as task_types
+
+    def known(spec: Any) -> frozenset[str]:
+        marked = {field["name"] for field in spec["fields"] if field.get("mutable")}
+        return frozenset(marked if sase == "current" else ())
+
+    name = "mutable_task_type_field_names"
+    if sase == "older":
+        monkeypatch.delattr(task_types, name, raising=False)
+    else:
+        monkeypatch.setattr(task_types, name, known, raising=False)
+    for module, function in (
+        ("sase.bead.changes.origin", "bead_event_origin"),
+        ("sase.bead.changes.signals", "publish_changes"),
+    ):
+        fake = ModuleType(module)
+        setattr(fake, function, lambda *_: None)
+        monkeypatch.setitem(sys.modules, module, fake)
+    probe = sase_api.task_updates_available
+    assert probe() is (sase == "current")
+    on = parse_config({"live_updates": {"enabled": True}}, source="test")
+    assert sase_api.live_updates_on(on) is (sase == "current")
+    assert not sase_api.live_updates_on(parse_config({}, source="test"))
 
 
 @pytest.mark.contract

@@ -243,6 +243,35 @@ _V13: Final = (
 #: it reads open again.
 _V14: Final = ("ALTER TABLE requests ADD COLUMN cancel_seen_at TEXT",)
 
+#: v15 (live updates): how far each bead's task text has been kept current, and the
+#: notes that told its agent. Digests, times, and counts only, never vault text.
+_V15: Final = (
+    """
+    CREATE TABLE live_texts (
+        request_id TEXT PRIMARY KEY REFERENCES requests (request_id),
+        renderer_version INTEGER,
+        checked_digest TEXT,
+        checked_at TEXT,
+        watch_digest TEXT,
+        watch_since TEXT,
+        unsent_since TEXT,
+        writing_digest TEXT,
+        updates INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT,
+        reason TEXT,
+        reason_since TEXT
+    )
+    """,
+    """
+    CREATE TABLE live_notes (
+        request_id TEXT NOT NULL REFERENCES requests (request_id),
+        note_id TEXT NOT NULL,
+        sent_at TEXT NOT NULL,
+        PRIMARY KEY (request_id, note_id)
+    )
+    """,
+)
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     (1, _V1),
     (2, _V2),
@@ -258,6 +287,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (12, _V12),
     (13, _V13),
     (14, _V14),
+    (15, _V15),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 

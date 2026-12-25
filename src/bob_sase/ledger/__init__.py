@@ -10,7 +10,9 @@ fact the bridge must not forget across ticks, crashes, and restarts:
 - ``budget``: New York day (``America/New_York``) -> requests counted;
 - ``notifications``: the dedupe key of each failure notification posted;
 - ``trips``: the automatic intake kill switch and its reason;
-- ``linked_targets``: the linked tasks each bead already has.
+- ``linked_targets``: the linked tasks each bead already has;
+- ``live_texts`` and ``live_notes``: how far each bead's task text has been kept
+  current, and the notes that told its agent.
 
 **One writer.** Every writer holds an exclusive ``flock`` on
 ``state_dir()/dispatch.lock`` (:func:`open_ledger` takes it). A second writer
@@ -44,6 +46,8 @@ from bob_sase.ledger.rows import (
     NEW_YORK,
     BaselineEntry,
     LinkedTarget,
+    LiveNote,
+    LiveText,
     Observation,
     ObservedLine,
     Request,
@@ -117,6 +121,8 @@ __all__ = [
     "LedgerSchemaError",
     "LedgerState",
     "LinkedTarget",
+    "LiveNote",
+    "LiveText",
     "Observation",
     "ObservedLine",
     "Request",

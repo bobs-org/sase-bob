@@ -1404,6 +1404,60 @@ def test_text_only_redo_never_drafts_a_private_scope_on_fresh_public_beads(
     assert h.launcher.submits == []
 
 
+def _live(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    h.block["live_updates"] = {"enabled": True}
+    monkeypatch.setattr(
+        "bob_sase.sase_api.task_updates_available", lambda: True, raising=True
+    )
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_a_redo_whose_task_is_edited_meanwhile(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    prior = _prepare_redo(h)
+    if live:
+        _live(h, monkeypatch)
+    _, task = h.vault.resolve(prior.anchor)
+    task.images = ["one.png"]
+    real = h.vault.request_image
+
+    def export(*args: Any, **values: Any) -> Any:
+        monkeypatch.setattr(h.vault, "request_image", real)
+        task.title = "Fix every leak"
+        return real(*args, **values)
+
+    monkeypatch.setattr(h.vault, "request_image", export)
+    h.react()
+    current = h.ledger.current_request(prior.anchor)
+    assert current is not None and len(h.beads.all()) == 1
+    # Only the next draft has the new words, so there is nothing to ask about.
+    assert current.state is (S.RESERVED if live else S.HELD)
+    if live:
+        assert h.react()["redo_claimed"] == 1
+        assert "Fix every leak" in h.beads.all()[1].fields["bob_task"]
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_a_redo_bead_that_a_crash_left_is_adopted_after_an_edit(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    prior = _prepare_redo(h)
+    if live:
+        _live(h, monkeypatch)
+    h.beads.crash_after_create = True
+    h.react()
+    _, task = h.vault.resolve(prior.anchor)
+    task.images = ["one.png"]
+    h.react()
+    current = h.ledger.current_request(prior.anchor)
+    assert current is not None and len(h.beads.all()) == 2
+    if live:
+        assert current.state is S.CLAIMED and current.mirror_digest is None
+    else:
+        assert (current.state, current.reason) == (S.HELD, "manifest_mismatch")
+
+
 def test_redo_drafts_flicker_video_in_generation_two(
     h: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:

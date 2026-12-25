@@ -79,6 +79,14 @@ bob_sase:
     # nothing, checks for no later links, and leaves links in the task text as
     # Bob displays them.
     enabled: true
+  # Edits to a Bob task after its bead was drafted. On: the bead's Bob Task
+  # section follows the task until the run returns, and a note tells the agent
+  # at work what changed. Needs a sase that can edit a bead's fields; `sase bob
+  # doctor` says when this one cannot.
+  live_updates:
+    # false keeps the text the bead was drafted with, and holds a task that was
+    # edited before its launch.
+    enabled: false
 
 # The `#agent` dispatch tick, an axe routine for each machine in bob's
 # agents.machines. Its job ships disabled: that machine's own sase config
