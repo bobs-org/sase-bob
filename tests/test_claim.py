@@ -20,6 +20,7 @@ from bob_sase.ledger import (
     new_york_day,
     open_ledger,
 )
+from bob_sase.ledger.rows import merged_facts, when
 from bob_sase.models import AnchorResult
 from bob_sase.prompt import email_instructions
 from bob_sase.sase_api import (
@@ -729,6 +730,9 @@ def test_direct_attach_full_lifecycle_and_idempotent_replay(
     assert facts["host"] == "athena"
     assert facts["model"] == "claude/opus"
     assert facts["launched_at"] and facts["observed_at"]
+    # The ledger knows what the note has, so the next tick has nothing to add.
+    assert req.note_observed_at == when(facts["observed_at"])
+    assert req.note_facts == merged_facts(None, facts)
     assert h.read_meta()["bead_id"] == "bob-cli-1"
 
     # Idempotent replay on anchored locator: zero vault writes, single generation.

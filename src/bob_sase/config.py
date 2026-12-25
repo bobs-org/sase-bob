@@ -49,6 +49,7 @@ DISPATCH_KEYS = (
     "tick_launch_cap",
     "batch_gate_over",
     "settle_seconds",
+    "heartbeat_seconds",
     "held_revoke_hours",
     "max_failed_launches",
     "default_model",
@@ -94,6 +95,9 @@ class DispatchConfig:
     batch_gate_over: int = 5
     #: A tag settles after two sightings at least this far apart.
     settle_seconds: int = 60
+    #: A sighting of an agent that is otherwise unchanged is written to its note this
+    #: long after the last one. 0 writes every tick.
+    heartbeat_seconds: int = 600
     #: A request held this long is handed to ordinary triage.
     held_revoke_hours: int = 24
     #: Failed launches before a request is handed to ordinary triage.
@@ -571,6 +575,7 @@ _DISPATCH_COERCERS: Mapping[str, Callable[[object], Any]] = MappingProxyType(
         "tick_launch_cap": _as_count(0),
         "batch_gate_over": _as_count(0),
         "settle_seconds": _as_count(0),
+        "heartbeat_seconds": _as_count(0),
         "held_revoke_hours": _as_count(1),
         "max_failed_launches": _as_count(1),
         "default_model": _as_model,

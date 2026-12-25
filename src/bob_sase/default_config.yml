@@ -31,6 +31,11 @@ bob_sase:
     batch_gate_over: 5
     # A tag settles after two sightings at least this many seconds apart.
     settle_seconds: 60
+    # Write `observed_at` with any other change to the agent note, or when the
+    # last one written is this many seconds old. 0 writes it on every tick, one
+    # vault commit each. Keep it under 1200: Obsidian shows an agent as Checking
+    # when its note is 25 minutes old.
+    heartbeat_seconds: 600
     # A request held this many hours is handed to ordinary triage.
     held_revoke_hours: 24
     # Failed launches before a request is handed to ordinary triage.

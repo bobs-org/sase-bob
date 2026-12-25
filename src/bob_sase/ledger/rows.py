@@ -8,6 +8,7 @@ sort as text.
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import uuid
 from collections.abc import Mapping
@@ -87,6 +88,21 @@ def iso(at: datetime) -> str:
 
 def when(text: str) -> datetime:
     return datetime.fromisoformat(text)
+
+
+def merged_facts(known: str | None, facts: Mapping[str, str | None]) -> str | None:
+    """``known``, the JSON of an agent note's run facts, after an update with ``facts``.
+
+    bob keeps a fact that an update omits, and so does this. ``observed_at`` is left
+    out: it says when the agent was seen, not something new about it.
+    """
+    merged = {} if known is None else dict(json.loads(known))
+    merged.update(
+        (key, value)
+        for key, value in facts.items()
+        if value is not None and key != "observed_at"
+    )
+    return json.dumps(merged, sort_keys=True) if merged else None
 
 
 def maybe_when(text: str | None) -> datetime | None:
@@ -288,6 +304,10 @@ class Request:
     links_checked_at: datetime | None = None
     #: When the task was first seen canceled; ``None`` while it reads open (v14).
     cancel_seen_at: datetime | None = None
+    #: The ``observed_at`` last written to the agent note, and the other run facts
+    #: written so far as a JSON object; ``None`` before the first (v17).
+    note_observed_at: datetime | None = None
+    note_facts: str | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -412,6 +432,8 @@ class Request:
             links_recorded=bool(_maybe_column_int(row, "links_recorded", 0)),
             links_checked_at=maybe_when(_maybe_column(row, "links_checked_at")),
             cancel_seen_at=maybe_when(_maybe_column(row, "cancel_seen_at")),
+            note_observed_at=maybe_when(_maybe_column(row, "note_observed_at")),
+            note_facts=_maybe_column(row, "note_facts"),
         )
 
 
@@ -571,6 +593,7 @@ __all__ = [
     "lock_path",
     "maybe_state_of",
     "maybe_when",
+    "merged_facts",
     "new_york_day",
     "request_digest",
     "request_fingerprint",

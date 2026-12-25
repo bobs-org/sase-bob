@@ -109,6 +109,12 @@
               "minimum": 0,
               "default": 60
             },
+            "heartbeat_seconds": {
+              "type": "integer",
+              "description": "Seconds between vault writes that only say an agent was seen. 0 writes every tick. Keep it under 1200: Obsidian shows Checking after 25 minutes.",
+              "minimum": 0,
+              "default": 600
+            },
             "held_revoke_hours": {
               "type": "integer",
               "description": "Hours before a held request returns to ordinary triage.",

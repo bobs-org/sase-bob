@@ -71,7 +71,7 @@ from bob_sase.ledger import (
     open_ledger,
     readonly_ledger,
 )
-from bob_sase.ledger.rows import iso
+from bob_sase.ledger.rows import iso, merged_facts
 from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
 from bob_sase.mirror import instruction_sources, unreadable_instructions
 from bob_sase.models import (
@@ -1836,6 +1836,15 @@ def _drive_attach_pipeline(
             expect=S.CLAIMED,
             note_state="running",
             note_reason=None,
+            note_observed_at=stamp,
+            note_facts=merged_facts(
+                None,
+                {
+                    "host": host_slug(env),
+                    "model": caller.facts.model,
+                    "launched_at": stamp,
+                },
+            ),
         )
         req = ledger.transition(req.request_id, expect=S.CLAIMED, to=S.LAUNCHED)
 

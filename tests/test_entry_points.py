@@ -200,6 +200,7 @@ def test_installed_sase_merges_the_plugin_defaults(tmp_path: Path) -> None:
             "tick_launch_cap": 5,
             "batch_gate_over": 5,
             "settle_seconds": 60,
+            "heartbeat_seconds": 600,
             "held_revoke_hours": 24,
             "max_failed_launches": 2,
             "default_model": "",

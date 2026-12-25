@@ -29,6 +29,7 @@ bob_sase:
     tick_launch_cap: 5 # launches executed per tick (burst breaker)
     batch_gate_over: 5 # more new claims than this in one tick → one batch gate
     settle_seconds: 60
+    heartbeat_seconds: 600 # a note that only says "still running" is this rare; 0 = every tick
     held_revoke_hours: 24
     max_failed_launches: 2
     default_model: "" # model for tasks whose sase block sets none, e.g. "@xlarge"
@@ -53,6 +54,7 @@ bob_sase:
 | `dispatch.tick_launch_cap`     | whole number ≥ 0    | launches executed per tick                                                 |
 | `dispatch.batch_gate_over`     | whole number ≥ 0    | more new claims than this in one tick get one batch gate                   |
 | `dispatch.settle_seconds`      | whole number ≥ 0    | a tag settles after two sightings at least this far apart                  |
+| `dispatch.heartbeat_seconds`   | whole number ≥ 0    | how often a [quiet agent's](#quiet-agents) `observed_at` is written; `0` writes it on every tick |
 | `dispatch.held_revoke_hours`   | whole number ≥ 1    | a request held this long is handed to ordinary triage                      |
 | `dispatch.max_failed_launches` | whole number ≥ 1    | failed launches before a request is handed to ordinary triage              |
 | `dispatch.default_model`       | one model, or `""`  | the [worker's model](#which-model-runs) when the `sase` block sets none; quote an `"@alias"` |
@@ -1106,6 +1108,25 @@ a dropped note.
 Each non-terminal request is looked up by bead name (`find_named_agent`, including dead
 runs). An unavailable lookup writes nothing, so a stale `observed_at` shows Checking.
 
+### Quiet agents
+
+Every write to an agent note is a vault commit, and ticks run once a minute. So harvest
+writes `observed_at` only:
+
+- **with news**: a new state, reason, progress, gate, report or return, or a run fact
+  (such as the model) that differs from what the note has; or
+- **when the last one written is `dispatch.heartbeat_seconds` old**, 10 minutes by default.
+
+Only the note is quieter. Each tick still looks up every agent, writes a finished, failed
+or waiting one at once, and moves `updated_at` in the ledger.
+
+Obsidian shows a running agent as Checking when its `observed_at` is more than 25 minutes
+old. Keep the setting under 1200, so that one missed write does not reach that. A device
+whose Bob plugins predate the 25-minute rule says Checking after 3 minutes, so run
+`bob plugins sync` there first, or set the key to `0`, which writes on every tick.
+
+### What harvest writes
+
 | What harvest sees | Note | Ledger |
 | ----------------- | ---- | ------ |
 | live process | `running`, with host-attested facts | `launching` → `launched` if still unacked |
@@ -1497,7 +1518,7 @@ refuses to open rather than be written by code that does not know its shape.
 | --------------- | --------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state     |
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
-| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only`; since v13 `links_recorded` (the draft recorded its linked tasks) and `links_checked_at`; since v14 `cancel_seen_at` |
+| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only`; since v13 `links_recorded` (the draft recorded its linked tasks) and `links_checked_at`; since v14 `cancel_seen_at`; since v17 `note_observed_at` and `note_facts`, what the agent note last got from harvest (times, host, model, and counts) |
 | `linked_targets` | linked task a request's bead has (since v13) | its locator, the bead it is linked to, the name of the file that copies it, when it was recorded; [the late check](#late-links) adds only what is missing here |
 | `live_texts`    | request with a followed bead (since v15)      | how far [live updates](#live-updates) are: the renderer that wrote the bead's text, a digest of the task and its parent notes when it was last compared, the digest of a text that waits and since when, whether a write is unfinished, texts sent and when, and the reason code of a refusal; since v16 when the task was first seen done, whether its `sase` block changed, and how many changes the run missed |
 | `live_notes`    | note that told an agent of an edit (since v15) | its ID on the bead, and when it was sent; since v16 when it was read, and whether it says that the task was marked done |

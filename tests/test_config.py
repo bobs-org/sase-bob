@@ -40,6 +40,7 @@ INERT_DISPATCH = {
     "tick_launch_cap": 5,
     "batch_gate_over": 5,
     "settle_seconds": 60,
+    "heartbeat_seconds": 600,
     "held_revoke_hours": 24,
     "max_failed_launches": 2,
     "default_model": "",
@@ -270,6 +271,7 @@ def test_custom_dispatch_values() -> None:
                 "tick_launch_cap": 1,
                 "batch_gate_over": 2,
                 "settle_seconds": 0,
+                "heartbeat_seconds": 0,
                 "held_revoke_hours": 6,
                 "max_failed_launches": 1,
                 "default_model": " @xlarge ",
@@ -285,6 +287,7 @@ def test_custom_dispatch_values() -> None:
         tick_launch_cap=1,
         batch_gate_over=2,
         settle_seconds=0,
+        heartbeat_seconds=0,
         held_revoke_hours=6,
         max_failed_launches=1,
         default_model="@xlarge",
@@ -301,6 +304,7 @@ def test_a_partial_dispatch_block_keeps_the_other_defaults() -> None:
     assert config.dispatch.tick_launch_cap == 3
     assert config.dispatch.enabled is False
     assert config.dispatch.settle_seconds == 60
+    assert config.dispatch.heartbeat_seconds == 600
 
 
 @pytest.mark.parametrize(
@@ -319,6 +323,10 @@ def test_a_partial_dispatch_block_keeps_the_other_defaults() -> None:
         (
             {"tick_launch_cap": 2.5},
             "bob_sase.dispatch.tick_launch_cap: expected a whole number",
+        ),
+        (
+            {"heartbeat_seconds": -1},
+            "bob_sase.dispatch.heartbeat_seconds: expected a whole number",
         ),
         (
             {"held_revoke_hours": 0},

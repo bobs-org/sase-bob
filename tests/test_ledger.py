@@ -48,6 +48,7 @@ from bob_sase.ledger import (
     schema_version,
     writer_lock,
 )
+from bob_sase.ledger.rows import merged_facts
 from bob_sase.ledger.states import HOLDABLE
 from bob_sase.scan import Destination
 
@@ -153,7 +154,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 16
+    assert ledger.schema_version == SCHEMA_VERSION == 17
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -268,7 +269,7 @@ def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> Non
     assert "grant_state" not in names and "granted_at" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 16
+    assert ledger.schema_version == SCHEMA_VERSION == 17
     assert ledger.launch_authority() == "gate"
     assert ledger.launch_decisions_enabled()
     conn = _raw(ledger)
@@ -288,7 +289,7 @@ def test_v5_adds_redo_change_id_defaulting_to_null(tmp_path: Path) -> None:
     assert "redo_change_id" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 16
+    assert ledger.schema_version == SCHEMA_VERSION == 17
     conn = _raw(ledger)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
     assert "redo_change_id" in columns
@@ -335,7 +336,7 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 16
+    assert ledger.schema_version == SCHEMA_VERSION == 17
     migrated = ledger.request("req-v5")
     assert migrated is not None
     assert migrated.mode == "direct"
@@ -440,7 +441,7 @@ def test_migrates_intake_rows_preserving_gateway_ids(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 16
+    assert ledger.schema_version == SCHEMA_VERSION == 17
     migrated = ledger.request("req-v6")
     assert migrated is not None
     assert migrated.gate_notification_id == ("pending" if version == 7 else None)
@@ -470,7 +471,7 @@ def test_v9_adds_nullable_plan_question_defaulting_to_null(tmp_path: Path) -> No
     assert "plan_question" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 16
+    assert ledger.schema_version == SCHEMA_VERSION == 17
     names = {row[1] for row in ledger._conn.execute("PRAGMA table_info(requests)")}
     assert "plan_question" in names
     req = _reserved(ledger)
@@ -504,7 +505,7 @@ def test_v10_adds_sase_block_dispatch_facts(tmp_path: Path) -> None:
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 16
+    assert ledger.schema_version == SCHEMA_VERSION == 17
     legacy = _reserved(ledger)
     assert legacy.sase_block_digest is None
     assert legacy.requires_cmdsub_gate is False
@@ -660,11 +661,41 @@ def test_v16_keeps_what_v15_knew(tmp_path: Path) -> None:
 
     ledger = Ledger.connect(path)
     noon = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
-    assert ledger.schema_version == SCHEMA_VERSION == 16
+    assert ledger.schema_version == SCHEMA_VERSION == 17
     assert ledger.live_text("r") == LiveText("r", checked_at=noon)
     assert ledger.live_notes("r") == (LiveNote("n1", noon),)
     assert ledger.live_copies("r") == ()
     ledger.close()
+
+
+def test_v17_starts_with_no_run_facts(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    migrate(conn, MIGRATIONS[:16])
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
+    assert not columns & {"note_observed_at", "note_facts"}
+    conn.close()
+
+    ledger = Ledger.connect(path)
+    old = _reserved(ledger)
+    assert (old.note_observed_at, old.note_facts) == (None, None)
+    seen = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    kept = ledger.annotate(
+        old.request_id, expect=old.state, note_observed_at=seen, note_facts="{}"
+    )
+    assert (kept.note_observed_at, kept.note_facts) == (seen, "{}")
+    ledger.close()
+
+
+def test_merged_facts_keeps_what_an_update_omits() -> None:
+    seen = {"observed_at": "2026-12-25T12:00:00+00:00"}
+    assert merged_facts(None, seen) is None
+    known = merged_facts(None, {"model": "opus", "host": "athena", **seen})
+    assert known == '{"host": "athena", "model": "opus"}'
+    assert merged_facts(known, {"host": None, **seen}) == known
+    assert merged_facts(known, {"host": "apollo"}) == (
+        '{"host": "apollo", "model": "opus"}'
+    )
 
 
 def test_linked_targets_only_gain_facts(tmp_path: Path) -> None:

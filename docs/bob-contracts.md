@@ -710,6 +710,8 @@ bob agents update --agent <bead> --run <request-id> --state <state> \
   `--host`, `--launched-at`, `--ended-at`, `--model`, `--host-outcome`
   (`completed` / `failed` / `unknown`), `--host-commits`, and `--host-artifacts`
   (comma-separated non-dot names from the artifacts dir). The launch gate omits them.
+  An update whose only news would be `--observed-at` is sent
+  [every ten minutes](dispatch.md#quiet-agents), not on every tick.
   For an enforced generation with a recorded bead return, harvest also passes
   `--outcome`, `--summary`, `--verify`, and `--evidence-json @file` (strings or
   [evidence objects](#evidence-links), or `{"no_evidence": "<reason>"}`), the same

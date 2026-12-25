@@ -73,6 +73,8 @@ ANNOTATIONS: Final = frozenset(
         "launch_acked_at",
         "note_state",
         "note_reason",
+        "note_observed_at",
+        "note_facts",
         "bead_settled",
         "grant_state",
         "granted_at",

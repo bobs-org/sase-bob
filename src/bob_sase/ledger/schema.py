@@ -292,6 +292,15 @@ _V16: Final = (
     "ALTER TABLE live_texts ADD COLUMN missed INTEGER",
 )
 
+#: v17 (quiet heartbeats): what the agent note last got from harvest, so that a tick
+#: with no news costs no vault commit. ``note_observed_at`` is the ``observed_at`` last
+#: written, and ``note_facts`` the other run facts as JSON (host, model, times, counts),
+#: never vault text. ``updated_at`` still moves on every tick that sees the agent.
+_V17: Final = (
+    "ALTER TABLE requests ADD COLUMN note_observed_at TEXT",
+    "ALTER TABLE requests ADD COLUMN note_facts TEXT",
+)
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     (1, _V1),
     (2, _V2),
@@ -309,6 +318,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (14, _V14),
     (15, _V15),
     (16, _V16),
+    (17, _V17),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 

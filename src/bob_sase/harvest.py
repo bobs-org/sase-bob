@@ -113,7 +113,7 @@ from bob_sase.ledger import (
     new_york_day,
     open_ledger,
 )
-from bob_sase.ledger.rows import NEW_YORK, iso
+from bob_sase.ledger.rows import NEW_YORK, iso, merged_facts
 from bob_sase.live_updates import LiveStatus, load_live_status
 from bob_sase.models import (
     AgentList,
@@ -2720,13 +2720,31 @@ class Harvest:
                 and (gate_id or None) != (request.note_gate_id or None)
             )
         )
+        annotations: dict[str, object] = {
+            "note_state": state,
+            "note_reason": reason,
+        }
+        if progress is not None:
+            annotations["note_progress"] = progress or None
+        if report_artifact is not None:
+            annotations["report_artifact"] = report_artifact or None
+        if gate_id is not None:
+            annotations["note_gate_id"] = gate_id or None
+        elif state != "needs_you":
+            annotations["note_gate_id"] = None
         if (
             (state, reason) == (request.note_state, request.note_reason)
-            and not payload
             and not returning
             and not extra_changed
         ):
-            return True
+            if not payload:
+                return True
+            if not self._facts_due(request, payload):
+                # The ledger still learns on every tick that the agent was seen.
+                self.ledger.annotate(
+                    request.request_id, expect=request.state, **annotations
+                )
+                return True
         kwargs: dict[str, object] = {
             "agent": request.bead_id,
             "request": request.request_id,
@@ -2758,6 +2776,7 @@ class Harvest:
                 state=state,
                 reason=reason,
             )
+            payload = {}
         except BobCommandError as exc:
             if prepared.was_enriched and is_evidence_invalid(exc):
                 mark_downgraded()
@@ -2774,18 +2793,10 @@ class Harvest:
         if not dropping and _reports_closed_lane(result):
             self._trip(TRIP_SETTLEMENT)
             return False
-        annotations: dict[str, object] = {
-            "note_state": state,
-            "note_reason": reason,
-        }
-        if progress is not None:
-            annotations["note_progress"] = progress or None
-        if report_artifact is not None:
-            annotations["report_artifact"] = report_artifact or None
-        if gate_id is not None:
-            annotations["note_gate_id"] = gate_id or None
-        elif state != "needs_you":
-            annotations["note_gate_id"] = None
+        if payload:
+            annotations["note_facts"] = merged_facts(request.note_facts, payload)
+            if "observed_at" in payload:
+                annotations["note_observed_at"] = payload["observed_at"]
         self.ledger.annotate(
             request.request_id,
             expect=request.state,
@@ -2793,6 +2804,20 @@ class Harvest:
         )
         self.counts["notes"] += 1
         return True
+
+    def _facts_due(self, request: Request, payload: Mapping[str, str]) -> bool:
+        """Whether these run facts are worth a vault commit on this tick.
+
+        News is. A mere sighting waits until the last one written is
+        ``dispatch.heartbeat_seconds`` old, because each write is a commit.
+        """
+        if merged_facts(request.note_facts, payload) != request.note_facts:
+            return True
+        last = request.note_observed_at
+        if last is None:
+            return True
+        age = (self.ledger.now() - last).total_seconds()
+        return not 0 <= age < self.config.dispatch.heartbeat_seconds
 
     def _enriched_evidence(
         self, request: Request, evidence: object | None
