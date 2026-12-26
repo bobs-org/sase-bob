@@ -341,8 +341,8 @@ class Harvest:
     def _others_may_write(self) -> Iterator[None]:
         """Lend out the ledger lock for the body, and forget what that made stale.
 
-        Another process may launch, claim or cancel a request meanwhile. This run then
-        reads that project's beads and that request's agent again.
+        Another process may make, launch, claim or cancel a request meanwhile. This run
+        then reads that project's beads and that request's agent again.
         """
         with self.ledger.lent(LOCK_BACK_SECONDS) as changed:
             yield

@@ -6,6 +6,7 @@ as it does on the server. Each sync takes one.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import subprocess
@@ -42,7 +43,7 @@ from bob_sase.ledger import (
     writer_lock,
 )
 from bob_sase.models import RequestsReport, VaultSync
-from bob_sase.sase_api import RunReads
+from bob_sase.sase_api import BeadRecord, RunReads
 from bob_sase.task_types import BOB_TASK_FIELD
 from bob_sase.tick import HARVEST, REACTIONS, Clients, TickResult, default_stages
 from fakes.fake_vault import FakeVault, Task, tagged
@@ -415,6 +416,56 @@ def test_harvest_reads_again_what_the_lane_changed(
         monkeypatch.setattr(RunReads, name, forget)
     world.tick(stages=(HARVEST,))
     assert ("beads", BOB_CLI) in forgotten and ("agent", BEAD) in forgotten
+
+
+def test_a_tag_that_starts_while_harvest_reads_the_beads_keeps_its_grant(
+    world: LaneWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Harvest read the project's beads just before the lane drafted another one."""
+    runs: list[Any] = []
+
+    def for_run(reads: RunReads) -> Any:
+        """The beads as harvest has them: read once, and again where it forgot them."""
+        if runs:
+            return world.beads  # This one is for the lane.
+        run, held = copy.copy(world.beads), dict[str, dict[str, BeadRecord]]()
+        forget = reads.forget_beads
+
+        def bead(project: str, bead_id: str) -> BeadRecord | None:
+            if project not in held:
+                stored = world.beads.stores.get(project, [])
+                held[project] = {row.id: row.record() for row in stored}
+            return held[project].get(bead_id)
+
+        def forget_beads(project: str) -> None:
+            held.pop(project, None)
+            forget(project)
+
+        monkeypatch.setattr(run, "bead", bead, raising=False)
+        monkeypatch.setattr(reads, "forget_beads", forget_beads)
+        runs.append(run)
+        return run
+
+    lend = Ledger.lent
+
+    @contextmanager
+    def lent(ledger: Ledger, wait_seconds: float) -> Iterator[set[str]]:
+        with lend(ledger, wait_seconds) as changed:
+            if world.requests == []:
+                assert runs[0].bead(BOB_CLI, BEAD) is None
+                world.tag()
+                assert world.lane().counts["granted"] == 1
+            yield changed
+
+    monkeypatch.setattr(world.beads, "for_run", for_run, raising=False)
+    monkeypatch.setattr(Ledger, "lent", lent)
+    world.tick(stages=(HARVEST,))
+    world.lane()
+    world.tick()
+    request = world.request
+    assert (request.state, request.reason) == (S.CLAIMED, None)
+    assert (request.grant_state, request.gate_only) == ("granted", False)
+    assert world.gates.pending() == [] and world.note == ("queued", "")
 
 
 def test_harvest_stops_when_the_lock_does_not_come_back(

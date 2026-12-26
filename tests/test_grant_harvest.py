@@ -1668,6 +1668,7 @@ def test_real_bindings_approved_plan_incident_replay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Replay the 95s approved-plan startup through actual host bindings."""
+    import sase.agent._host_completion_history as host_completion_history
     import sase.agent.host_completion as host_completion
     from sase.core.rust import require_rust_binding
     from sase.procs import update_proc
@@ -1681,9 +1682,10 @@ def test_real_bindings_approved_plan_incident_replay(
 
     projects_dir = tmp_path / "projects"
     named_agents: dict[str, Any] = {}
-    monkeypatch.setattr(host_completion, "projects_root", lambda: projects_dir)
+    for module in (host_completion, host_completion_history):
+        monkeypatch.setattr(module, "projects_root", lambda: projects_dir)
     monkeypatch.setattr(
-        host_completion,
+        host_completion_history,
         "default_agent_artifact_index_path",
         lambda *_a, **_k: tmp_path / "agent_artifact_index.sqlite",
     )
@@ -1949,7 +1951,10 @@ class _Triage:
     def run(self) -> dict[str, int]:
         def _log(_message: str) -> None: ...
 
-        runtime = SimpleNamespace(log=SimpleNamespace(info=_log, warning=_log))
+        runtime = SimpleNamespace(
+            name="approved_launch_admission",
+            log=SimpleNamespace(info=_log, warning=_log),
+        )
         counts: dict[str, int] = self.admission.run_approved_launch_admission(
             runtime, inventory_stores=[]
         )

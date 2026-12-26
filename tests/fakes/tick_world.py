@@ -1,12 +1,14 @@
 """Whole ticks over one vault, bead store, and set of agents.
 
-Tests of what the stages do to each other run them all here, a minute apart, each on
-the real ledger.
+Tests of what the stages do to each other run them all here, a minute apart, on one
+ledger file that belongs to the test.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import pwd
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -53,10 +55,26 @@ class Directory:
         return StoreVisibility("o/r", self.audience, "gh")
 
 
+def _refuse_real_ledger() -> None:
+    """Raise where a tick would write to the ledger that this machine works with.
+
+    Only the sandbox of ``tests/conftest.py`` moves ``SASE_HOME`` away from it, and a
+    test in any other folder runs without that.
+    """
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    path = ledger_path()
+    if path.resolve().is_relative_to((home / ".sase").resolve()):
+        raise RuntimeError(
+            f"{path} is the real dispatch ledger. Put this test inside tests/, whose "
+            "conftest.py gives each test a ledger of its own."
+        )
+
+
 class World:
-    """One vault, bead store, and set of agents. Every tick opens the real ledger."""
+    """One vault, bead store, and set of agents. Every tick opens the ledger on disk."""
 
     def __init__(self, tmp_path: Path) -> None:
+        _refuse_real_ledger()
         self.tmp_path = tmp_path
         self.now = NOON
         self.vault = FakeVault()

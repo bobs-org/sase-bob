@@ -639,6 +639,56 @@ def test_a_task_that_is_done_before_its_run_returns_missed_nothing(
     assert world.known.missed == 0 and world.changes == {}
 
 
+def _archive(world: ReachWorld) -> None:
+    """Bryan marks the task done, and Bob moves it to the archive of its note."""
+    task = world.task
+    task.lane = "done"
+    world.vault.claims[BEAD]["task"] = world.vault.archive(task)
+
+
+def test_an_archived_task_with_a_picture_is_done_like_any_other(
+    world: ReachWorld,
+) -> None:
+    """Bob serves no files from an archive, and nothing here needs them."""
+    world.running(images=["one.png"])
+    text = world.text
+    _archive(world)
+    counts = [world.tick().counts for _ in range(5)]
+    assert [count.get("deferred", 0) for count in counts] == [0] * 5
+    assert sum(count.get("done_reminders", 0) for count in counts) == 1
+    assert world.bead.done_notes == [DONE_NOTE]
+    assert world.text == text and world.beads.updates == []
+    assert world.changes == {} and world.known.watch_digest is None
+
+
+def test_a_run_whose_task_with_a_picture_is_archived_missed_nothing(
+    world: ReachWorld,
+) -> None:
+    world.running(images=["one.png"])
+    world.returns()
+    _archive(world)
+    counts = [world.tick().counts for _ in range(3)]
+    assert [count.get("deferred", 0) for count in counts] == [0] * 3
+    assert world.known.missed == 0 and world.changes == {}
+
+
+def test_an_interrupted_text_is_finished_after_its_task_is_archived(
+    world: ReachWorld,
+) -> None:
+    world.running(images=["one.png"])
+    world.edit("Water the ferns")
+    world.tick()
+    world.beads.published = False
+    world.tick()
+    assert world.known.writing_digest is not None
+    _archive(world)
+    world.beads.published = True
+    assert world.tick().counts.get("deferred", 0) == 0
+    assert world.known.writing_digest is None and world.known_notes() == [NOTE]
+    assert world.text.startswith("Water the ferns\n")
+    assert len(world.bead.update_notes) == 1
+
+
 def test_a_status_key_that_passes_through_done_reminds_nobody(
     world: ReachWorld,
 ) -> None:

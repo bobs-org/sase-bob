@@ -201,13 +201,10 @@ def _texts(ledger: Ledger) -> list[tuple[Request, LiveText]]:
 class _News:
     """One task as it reads now, next to its bead."""
 
-    projection: TaskProjection = field(repr=False)
+    #: ``None`` for a done task, which nobody has to render.
+    projection: TaskProjection | None = field(default=None, repr=False)
     #: What the bead lacks, or ``None`` when it needs nothing now.
     changes: AskChanges | None = field(default=None, repr=False)
-
-    @property
-    def text(self) -> str:
-        return self.projection.worker.text
 
 
 @dataclass
@@ -307,14 +304,15 @@ class UpdateDesk:
             if self._settled(text, f"task:{line.digest}"):
                 raise
             return
-        if news.changes is None:
+        now = news.projection
+        if now is None or news.changes is None:
             if text.writing_digest is not None:
                 old = bead.fields[BOB_TASK_FIELD]
-                text = self._write(request, text, line, news, TaskUpdate(old, old))
+                text = self._write(request, text, line, now, TaskUpdate(old, old))
             self._rest(text, line)
-        elif self._settled(text, news.projection.digest()):
-            update = self._cleared(request, line, project, bead, news, news.changes)
-            self._rest(self._write(request, text, line, news, update), line)
+        elif self._settled(text, now.digest()):
+            update = self._cleared(request, line, project, bead, now, news.changes)
+            self._rest(self._write(request, text, line, now, update), line)
 
     # ------------------------------------------------------------------ #
     # What the follow-up asks (:mod:`bob_sase.live_reach`)
@@ -433,6 +431,11 @@ class UpdateDesk:
         project: SaseProject,
         bead: BeadRecord,
     ) -> _News:
+        if line.lane == DONE_LANE:
+            # A done task asks for nothing more, and bob then counts what is open in it
+            # as met. The agent hears that it is done (:mod:`bob_sase.live_reach`). Its
+            # files are not even read: bob serves none from a ``done/`` archive.
+            return _News()
         with _draft_rules():
             projection = project_task(
                 bob=self.bob,
@@ -445,9 +448,7 @@ class UpdateDesk:
                 existing_files=bead.files,
             )
         old, new = bead.fields[BOB_TASK_FIELD], projection.worker.text
-        if old == new or line.lane == DONE_LANE:
-            # A done task asks for nothing more, and bob then counts what is open in it
-            # as met. The agent hears that it is done (:mod:`bob_sase.live_reach`).
+        if old == new:
             return _News(projection)
         if (text.renderer_version or 1) != RENDERER_VERSION:
             # The renderer changed, not the task, so there is nobody to tell.
@@ -527,7 +528,7 @@ class UpdateDesk:
         line: AgentRequest,
         project: SaseProject,
         bead: BeadRecord,
-        news: _News,
+        projection: TaskProjection,
         changes: AskChanges,
     ) -> TaskUpdate:
         """The update, once everything that a draft checks allows it.
@@ -536,10 +537,11 @@ class UpdateDesk:
         nobody can open.
         """
         self._may_go(request, line, project, bead)
-        fresh = news.projection.without_files(bead.files)
-        title = self._title(request, line, bead, news)
+        text = projection.worker.text
+        fresh = projection.without_files(bead.files)
+        title = self._title(request, line, bead, projection)
         note = update_note(changes, [item.name for item in fresh.manifest]) or ""
-        if any(leaks_links(words) for words in (news.text, title or "", note)):
+        if any(leaks_links(words) for words in (text, title or "", note)):
             raise _Refused("private_link")
         with _draft_rules():
             prepared, uploader = prepare_projection(
@@ -554,7 +556,7 @@ class UpdateDesk:
             self._still_reads(request, line)
             upload_all(prepared, uploader=uploader)
         return TaskUpdate(
-            news.text,
+            text,
             bead.fields[BOB_TASK_FIELD],
             title=title,
             note=note,
@@ -566,7 +568,7 @@ class UpdateDesk:
         request: Request,
         text: LiveText,
         line: AgentRequest,
-        news: _News,
+        projection: TaskProjection | None,
         update: TaskUpdate,
     ) -> LiveText:
         """Hand the update to the store, and record what the bead has after it.
@@ -595,8 +597,8 @@ class UpdateDesk:
             # The run returned, or the store has a text this tick did not see.
             self.ledger.save_live_text(replace(text, writing_digest=None))
             raise _Later
-        if update.text == news.text:
-            digest = news.projection.digest()
+        if projection is not None and update.text == projection.worker.text:
+            digest = projection.digest()
             self.ledger.record_mirror_digest(request.request_id, digest)
         self.ledger.record_live_notes(request.request_id, result.note_ids)
         self.counts["update_notes"] += len(result.note_ids)
@@ -656,7 +658,10 @@ class UpdateDesk:
 
     @staticmethod
     def _title(
-        request: Request, line: AgentRequest, bead: BeadRecord, news: _News
+        request: Request,
+        line: AgentRequest,
+        bead: BeadRecord,
+        projection: TaskProjection,
     ) -> str | None:
         """The bead's new title, or ``None`` to keep it, as one that a person wrote."""
         written = {
@@ -664,7 +669,7 @@ class UpdateDesk:
             email_title(request.block_id),
             email_title(None),
         }
-        title = short_title(line, news.projection.worker, request.block_id)
+        title = short_title(line, projection.worker, request.block_id)
         return title if bead.title in written and title != bead.title else None
 
 

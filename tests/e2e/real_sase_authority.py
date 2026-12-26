@@ -43,6 +43,8 @@ class _AdmissionLog:
 
 
 class _AdmissionRuntime:
+    name = "approved_launch_admission"
+
     def __init__(self) -> None:
         self.log = _AdmissionLog()
 

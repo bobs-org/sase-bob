@@ -496,7 +496,10 @@ class FakeVault:
         return self.image_export
 
     def request_image(self, locator: str, *, expect: str, index: int) -> RequestImage:
-        """Return one deterministic synthetic image for dispatch tests."""
+        """Return one deterministic synthetic image for dispatch tests.
+
+        Like bob, it serves no file of a task in ``done/``, though it reads the task.
+        """
         import hashlib
 
         self.calls.append(
@@ -511,6 +514,8 @@ class FakeVault:
             )
         )
         path, task = self.resolve(locator)
+        if path.startswith("done/"):
+            raise self._error("requests", "task_not_found", f"no task {locator}")
         if index < 1 or index > len(task.images):
             raise self._error("requests", "invalid_image_index", "invalid image index")
         payload = self.image_payloads.get(index, self.image_bytes)

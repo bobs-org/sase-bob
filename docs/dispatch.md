@@ -1652,7 +1652,7 @@ an edit, or a gate answer then waits for one agent at most. When harvest has the
 
 - it reads each request again before it decides anything about it;
 - it forgets what it had read about the beads and the agents of the requests that someone
-  else changed;
+  else made or changed;
 - if the lock does not come back within 60 seconds, it stops there without another write, and
   the next tick goes on. That counts as `deferred`.
 

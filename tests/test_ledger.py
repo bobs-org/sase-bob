@@ -1893,7 +1893,8 @@ def test_lending_lets_another_writer_in_and_names_what_it_changed(clock: Clock) 
         mine, theirs = _reserved(ledger), _reserved(ledger, "other")
         with ledger.lent(5) as changed, open_ledger(clock=clock) as other:
             other.annotate(theirs.request_id, expect=S.RESERVED, cancel_seen_at=NOON)
-        assert changed == {theirs.request_id}
+            made = _reserved(other, "new")
+        assert changed == {theirs.request_id, made.request_id}
         # The lock is back: nobody else gets it, and this ledger writes again.
         with pytest.raises(LedgerBusyError), open_ledger(clock=clock):
             pass  # pragma: no cover - never reached

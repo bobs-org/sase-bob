@@ -246,11 +246,12 @@ class Ledger:
     def lent(self, wait_seconds: float) -> Iterator[set[str]]:
         """Let other processes write while the body runs, then take the lock back.
 
-        The set is filled at the end with the IDs of the requests that they changed.
-        What this run knows about those, or has read about their beads, is out of date.
-        A request they made is not in it. Raises :class:`LedgerBusyError` when the lock
-        does not come back in time, and from then on this ledger refuses to write. A
-        ledger that was opened without the lock has nothing to lend.
+        The set is filled at the end with the IDs of the requests that they made or
+        changed. What this run knows about those, or has read about their beads, is out
+        of date: the bead of a new request is not even there yet. Raises
+        :class:`LedgerBusyError` when the lock does not come back in time, and from then
+        on this ledger refuses to write. A ledger that was opened without the lock has
+        nothing to lend.
         """
         changed: set[str] = set()
         if self._lock is None:
@@ -263,7 +264,7 @@ class Ledger:
         finally:
             self._lock.take(wait_seconds)
         for request in self.requests():
-            if before.get(request.request_id, request) != request:
+            if before.get(request.request_id) != request:
                 changed.add(request.request_id)
 
     @contextmanager
