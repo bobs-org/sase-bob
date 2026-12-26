@@ -43,6 +43,10 @@ tagged again. Another case checks that a project that is public, or turns public
 the launch, never runs an email task. The privacy scan looks for the made-up emails on
 every output. It skips when that bob has no `requests --mail`.
 
+`test_machine_hosts.py` needs only `BOB_E2E_BIN` too. It runs a `sase @mac` task on a
+computer that bob knows only by a hostname in the `hosts` of the `mac` row, from the tag to
+the harvested return. That bob has to know `hosts`.
+
 `test_live_updates.py` needs only `BOB_E2E_BIN` as well. It edits a running agent's task and
 checks what the agent note says: sent, read, blocked, missed, and cleared by a redo. An open
 epic gets the same note, and a task marked done one of its own. It skips when that bob has no

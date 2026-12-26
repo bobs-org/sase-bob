@@ -284,7 +284,20 @@ planning swarm refused while plan mode is disabled.
 Every machine listed in bob's `agents.machines` runs its own tick, for the tasks it
 owns. A task's `sase` fence can name that machine (`%sase:apollo`), and `agents.writer`
 is the default for tasks that name none. Each machine has its own ledger, so two ticks
-never share a request. bob refuses a dispatch write in one of two ways:
+never share a request.
+
+bob knows a machine by its row's `name` and by every hostname in the row's `hosts`:
+
+```yaml
+- name: mac
+  hosts: [kellys-macbook-pro-local, kellys-mbp]
+```
+
+An agent note's `dispatch_host` is that name, and its `host` stays the real hostname. When
+a computer gets a new hostname, add it to `hosts`. Until then bob does not know the
+computer, and its tasks wait.
+
+bob refuses a dispatch write in one of two ways:
 
 - `not_writer`: this host is not a configured machine, or the default is unset. No
   dispatch write can work here.

@@ -56,17 +56,18 @@ def _config(**dispatch: Any) -> Any:
     )
 
 
-def _pair() -> tuple[FakeVault, FakeVault]:
-    athena = FakeVault(host="athena", machines=HOSTS)
-    apollo = FakeVault(
-        host="apollo",
-        machines=HOSTS,
+def _pair(other: str = "apollo") -> tuple[FakeVault, FakeVault]:
+    machines = ("athena", other)
+    athena = FakeVault(host="athena", machines=machines)
+    second = FakeVault(
+        host=other,
+        machines=machines,
         notes=athena.notes,
         chains=athena.chains,
         claims=athena.claims,
     )
-    athena.synced_at = apollo.synced_at = NOON
-    return athena, apollo
+    athena.synced_at = second.synced_at = NOON
+    return athena, second
 
 
 def test_owner_of_and_moved_reason_helpers() -> None:
@@ -126,6 +127,39 @@ def test_intake_skips_foreign_without_writes_or_budget(tmp_path: Path) -> None:
     finally:
         athena_ledger.close()
         apollo_ledger.close()
+
+
+def test_the_mac_takes_only_its_own_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """bob calls the machine ``mac``, whatever the hostname of the computer is."""
+    monkeypatch.setenv("HOSTNAME", "Kellys-MacBook-Pro.local")
+    athena, mac = _pair("mac")
+    ledger = Ledger.connect(tmp_path / "mac.sqlite", clock=lambda: NOON)
+    world: dict[str, Any] = {
+        "ledger": ledger,
+        "bob": mac,
+        "directory": Directory(),
+        "config": _config(),
+    }
+    try:
+        run_intake(**world)
+        mine, theirs = athena.add(
+            "bob.md", tagged("Mac job", machine="mac"), tagged("Athena job")
+        )
+        run_intake(**world)
+        counts = run_intake(**world).as_counts()
+        assert (counts["reserved"], counts["foreign"]) == (1, 1)
+        beads = FakeBeads()
+        assert run_draft(**world, beads=beads)["drafted"] == 1
+        assert run_claim(**world, beads=beads)["claimed"] == 1
+        (request,) = ledger.requests()
+        assert request.state is S.CLAIMED
+        (claim,) = mac.claims.values()
+        assert claim["dispatch_host"] == "mac"
+        assert mine.links and not theirs.links
+    finally:
+        ledger.close()
 
 
 def test_a_fence_with_only_a_machine_runs_there_and_blocks_nobody(

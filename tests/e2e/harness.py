@@ -49,6 +49,10 @@ PROJECT_NAME: Final = "Garden Lab"
 NOTE: Final = "areas/garden-lab.md"
 WRITER: Final = "athena"
 OTHER_HOST: Final = "apollo"
+#: A machine whose computer has another hostname than its row has a name.
+MAC: Final = "mac"
+MAC_HOSTNAME: Final = "Kellys-MacBook-Pro.local"
+MAC_HOSTS: Final = ("kellys-macbook-pro-local", "kellys-mbp")
 START: Final = datetime(2026, 12, 15, 17, 0, tzinfo=UTC)
 SETTLE: Final = 60
 BLOCK: Final = "garden-water"
@@ -204,6 +208,7 @@ class Suite:
         #: Edited tasks reach their beads, if this sase lets them.
         self.live_updates: bool = False
         self.env: dict[str, str] = {}
+        self.host = WRITER
         self._faults: dict[str, str] = {}
 
     # ------------------------------------------------------------------ #
@@ -236,7 +241,12 @@ class Suite:
         if run_baseline:
             self.tick()  # first-enable baseline, no tags
 
-    def _write_config(self, writer: str, machines: Sequence[str] = ()) -> None:
+    def _write_config(
+        self,
+        writer: str,
+        machines: Sequence[str] = (),
+        hosts: Mapping[str, Sequence[str]] | None = None,
+    ) -> None:
         text = f"agents:\n  writer: {writer}\n"
         if machines:
             text += "  machines:\n"
@@ -245,8 +255,12 @@ class Suite:
         ):
             text += (
                 f"    - name: {name}\n      label: {name.title()}\n"
-                f"      color: {color}\n      key: {key}\n"
+                f"      color: {color}\n"
             )
+            if key in name:
+                text += f"      key: {key}\n"
+            if hosts and name in hosts:
+                text += f"      hosts: [{', '.join(hosts[name])}]\n"
         (self.root / "bob-config.yml").write_text(text + self.bob_config)
 
     def _apply_env(self) -> None:
@@ -259,7 +273,7 @@ class Suite:
             "BOB_NOW": self.clock.bob_now,
             "TZ": "UTC",
             "NO_COLOR": "1",
-            "HOSTNAME": WRITER,
+            "HOSTNAME": self.host,
             "BOB_CONFIG_FILE": str(self.root / "bob-config.yml"),
             "BOB_VAULT_SYNC_LOCK_FILE": str(self.root / "vault.lock"),
             "BOB_VAULT_SYNC_STATE_FILE": str(self.root / "sync.json"),
@@ -276,15 +290,21 @@ class Suite:
             self.monkeypatch.delenv(key, raising=False)
 
     def set_host(self, host: str) -> None:
+        self.host = host
         self.env["HOSTNAME"] = host
         self.monkeypatch.setenv("HOSTNAME", host)
 
     def set_writer(self, writer: str) -> None:
         self._write_config(writer)
 
-    def set_machines(self, *machines: str) -> None:
-        """Let each of ``machines`` dispatch its own tasks; the first is default."""
-        self._write_config(machines[0], machines)
+    def set_machines(
+        self, *machines: str, hosts: Mapping[str, Sequence[str]] | None = None
+    ) -> None:
+        """Let each of ``machines`` dispatch its own tasks; the first is default.
+
+        ``hosts`` has the hostnames that a machine goes by besides its name.
+        """
+        self._write_config(machines[0], machines, hosts)
 
     def set_fault(self, name: str, value: str | None) -> None:
         if value is None:

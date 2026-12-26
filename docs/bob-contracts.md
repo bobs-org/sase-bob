@@ -173,6 +173,8 @@ dispatch mode.
     else `default`. `owned` is true when `owner` is this host.
 
 The envelope also carries `machines`: `{current_host, default, configured: [names]}`.
+`current_host` is the machine's [name](dispatch.md#the-tick), or its hostname when bob
+does not know the computer.
 Intake, draft, claim, and the launch gate skip or drop a request this host does not
 own. Scan refuses `wrong_machine` (owned elsewhere) and `unknown_sase_machine`
 (named but not in `configured`).
