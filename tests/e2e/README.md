@@ -55,6 +55,14 @@ and that a public bead only counts a private task. `test_real_sase_mirror.py` up
 copy through real SASE, for a dispatch and for a claim, and checks that a copy holding a
 secret is left out.
 
+`test_real_sase_live.py` drills live updates with only the launch of the agent faked: two
+vault clones with a real `bob vault-sync` and note queue between them, a real bead store,
+and a real SASE session as the agent. The Mac tags a task and edits it while the server
+claims it, then changes it under the running agent, which SASE reminds and refuses to let
+finish until it has read its bead. The case also covers edits that ask for nothing, a move
+under a private note, a bridge stopped between commit and push, a task marked done, and the
+land agent of a plan's epic. It runs with the other real-SASE cases.
+
 Each real-SASE case launches a fresh `python -I` process with an explicit
 environment and a pytest-owned sandbox. It registers a local Git fixture with
 source `sase project add`, initializes and reads its bead store through the

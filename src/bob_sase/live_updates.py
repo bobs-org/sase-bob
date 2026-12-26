@@ -54,7 +54,13 @@ from bob_sase.mirror import (
     short_title,
     title_of,
 )
-from bob_sase.models import CANCELED_LANE, AgentRequest, SaseBlock, owner_of
+from bob_sase.models import (
+    CANCELED_LANE,
+    DONE_LANE,
+    AgentRequest,
+    SaseBlock,
+    owner_of,
+)
 from bob_sase.sase_api import (
     BeadRecord,
     Beads,
@@ -439,7 +445,9 @@ class UpdateDesk:
                 existing_files=bead.files,
             )
         old, new = bead.fields[BOB_TASK_FIELD], projection.worker.text
-        if old == new:
+        if old == new or line.lane == DONE_LANE:
+            # A done task asks for nothing more, and bob then counts what is open in it
+            # as met. The agent hears that it is done (:mod:`bob_sase.live_reach`).
             return _News(projection)
         if (text.renderer_version or 1) != RENDERER_VERSION:
             # The renderer changed, not the task, so there is nobody to tell.

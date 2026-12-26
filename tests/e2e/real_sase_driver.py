@@ -34,6 +34,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "routes",
         "sase_blocks",
         "gateway",
+        "live",
     }:
         raise ValueError(f"unsupported e2e driver mode: {mode!r}")
     if mode == "gateway":
@@ -124,6 +125,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "E2E_CAPTURE_URL_RESULT",
         "E2E_PLANS_SCENARIO",
         "E2E_ROUTES_SCENARIO",
+        "E2E_LIVE_SCENARIO",
         "BOB_E2E_RESEARCH_CAPTURE",
     ):
         value = source_env.get(key, "").strip()
@@ -345,6 +347,12 @@ def main() -> int:
             from e2e.real_sase_blocks import run_sase_blocks_proofs
 
             report, owned = run_sase_blocks_proofs(world, bob_bin)
+            suite.close()
+            suite = owned
+        elif mode == "live":
+            from e2e.real_sase_live import run_live_driver
+
+            report, owned = run_live_driver(world, bob_bin)
             suite.close()
             suite = owned
         elif mode == "sandbox-reopen":

@@ -112,7 +112,7 @@ sase-bob never refuses or holds a task for the number of requests that day or fo
 returns awaiting review. These pace launches instead:
 
 - `dispatch.tick_launch_cap` launches per tick here, and
-  `bead.approved_launch.tick_cap` per TaskTriage pass in core;
+  `bead.approved_launch.tick_cap` per admission pass in core, which runs on every grant;
 - `dispatch.batch_gate_over`, which asks once for a large batch under gate authority;
 - SASE's host-wide `max_running_agents`;
 - `sase bob dispatch pause` and `dispatch.enabled`, which stop intake.
@@ -439,6 +439,54 @@ The target is a median of 90 seconds, and 2 minutes for nine in ten. `sase bob d
 as `dispatch.start_times` when at least 10 starts missed it, and names the step that cost the
 slow ones the most: taking the tag, drafting and granting it, or SASE's admission.
 
+### Turning fast starts and live updates on
+
+Every part has a switch of its own, so each can be turned on, checked, and turned off without
+the others. Do one machine at a time, and check each step before the next.
+
+1. **Builds.** The bobs on the dispatch machine and on the enrolled Mac know
+   `bob agents update --task-changes-state` and `claim_task` version 2 (`bob vault-sync status`
+   lists the versions under `note_queue`). SASE and sase-bob are updated with `sase update`.
+   `sase bob doctor` says what an older build lacks.
+2. **Obsidian.** Bob Ledger Tools is 1.214.0 or later on every device that shows agent chips.
+   An older one shows a quiet agent as `Checking` after 3 minutes, because its note is now
+   written every 10. Until then, set `dispatch.heartbeat_seconds: 0`.
+3. **Live updates.** Set `live_updates.enabled: true` in the machine's own `sase.yml` overlay.
+   Edit a task whose agent is running: its bead gets one note, and the chip shows a pencil
+   until the agent has read it.
+4. **The short lane.** Enable `axe.routines.bob_dispatch_lane.jobs.dispatch_lane` only after
+   the update has added the routine. Before that, SASE rejects the whole axe configuration,
+   because the routine has no description yet. Turn it on after live updates: a faster start
+   leaves Bryan less time to finish a task, and live updates carry what he adds later.
+
+```yaml
+bob_sase:
+  live_updates:
+    enabled: true
+axe:
+  routines:
+    bob_dispatch_lane:
+      jobs:
+        dispatch_lane:
+          enabled: true
+```
+
+To go back:
+
+| Part | Off switch | What is left |
+| ---- | ---------- | ------------ |
+| Live updates, the epic's note, the done note | `live_updates.enabled: false` | a bead keeps the text it has, and an edit before the claim holds the request again |
+| The short lane | disable its `dispatch_lane` job | the tick takes tags once a minute |
+| The 10-second confirmation | `dispatch.settle_seconds: 60` | a tag has to last a minute, as before |
+| The rare heartbeats | `dispatch.heartbeat_seconds: 0` | one vault commit per live agent and tick |
+| Fast admission | disable SASE's `approved_launch_admission` job | TaskTriage admits every 5 minutes |
+| Queued note changes and claims on edited tasks | remove `notes.servers` from Bob's configuration on every machine | servers write notes directly ([steps](https://bobs-org.github.io/vault-git-sync/#turning-it-on)) |
+| The Mac's early sync | Bob Ledger Tools setting "Sync agent tasks after edits" | the Mac syncs once a minute |
+
+An older sase-bob refuses a ledger that a newer one has opened. Going back to one therefore
+needs a copy of `dispatch.sqlite` from before the update, and that copy does not know the
+requests made since.
+
 ## Canceled tasks
 
 Canceling a Bob task (`[-]`) cancels its bead, and SASE stops the agents that work for
@@ -582,7 +630,9 @@ epic does not get it. A closed epic gets nothing.
 Marking the task `[x]` while its agent works stops nothing. The agent gets one note that
 starts with `Bob task marked done`, once per run, however often the task is reopened. It
 waits like an edit does, so a status key that only passes through `[x]` sends nothing. The
-bead's text stays as it is, and the note counts neither as sent nor as missed.
+bead's text stays as it is for as long as the task is done, because Bob then counts every
+open requirement as met. An edit made meanwhile goes out if the task is reopened. The note
+counts neither as sent nor as missed.
 
 A copy for an epic and this note repeat the checks of a draft, too. A task that is under a
 private note by then sends neither.
@@ -1436,10 +1486,13 @@ keeps the research mapping.
 
 The approved-launch path is selected only when the local ledger records
 `launch_authority=approved`. With the `approved_launch` feature flag enabled, each
-approved claim receives a durable core grant. TaskTriage remains its only submitter;
-the bridge reconciles grant, reservation, and launch-proof facts during harvest. A flag
-change by itself never switches ledger authority. If the flag is off, grant admission
-pauses while harvest continues.
+approved claim receives a durable core grant. Only SASE's admission pass submits it. A grant
+wakes the `approved_launch_admission` job of the `launch_admission` routine within seconds,
+and TaskTriage runs the same pass every five minutes, so a disabled or missing job only makes
+starts slower. One host-wide lock lets a single pass run at a time. The bridge reconciles
+grant, reservation, and launch-proof facts during harvest. A flag change by itself never
+switches ledger authority. If the flag is off, grant admission pauses while harvest
+continues.
 
 When harvest withdraws a grant after a non-transient refusal, the gate stage keeps
 checking the revoked request. Once its check passes and the journal has no unresolved
@@ -1476,9 +1529,9 @@ reservation age). Missing APIs on an older host, invalid timestamps, and unreada
 data stay on the safe uncertainty path, and harvest rechecks proof before alerting
 when a proc ends between reads. Legacy gate-backed launches are unchanged.
 
-A restart, reboot, or timeout can kill TaskTriage after it reserves a launch and before
+A restart, reboot, or timeout can kill an admission pass after it reserves a launch and before
 it submits the proc. The journal marks such a reservation `preparing`: nothing was
-submitted, so a later TaskTriage pass finishes the launch. Core allows that for 15
+submitted, so a later pass, from either job, finishes the launch. Core allows that for 15
 minutes from `reserved_at`. The bridge keeps no copy of that limit and shows core's
 decision, evaluated once at the start of each harvest:
 
@@ -1487,10 +1540,10 @@ decision, evaluated once at the start of each harvest:
 | admit (`submit_resumable`) or defer              | `queued`, with no hold and no alert                                    |
 | hold for another reason, such as a pause         | `held` with that reason and no alert                                   |
 | hold as `launch_unproven`, once the limit passes | `held / launch unproven`, with one deduplicated alert                  |
-| retire, for example because the bead closed      | no change; TaskTriage releases the reservation                         |
+| retire, for example because the bead closed      | no change; the admission pass releases the reservation                 |
 | none, because the evaluation failed              | the 60-second rule above, then `held / launch unproven` with one alert |
 
-Launch proof wins over every row. Just before the submit, TaskTriage changes the mark to
+Launch proof wins over every row. Just before the submit, the pass changes the mark to
 `submitting` and records the proc ID. From then on a proc may exist, so nothing resumes
 the launch and the proc rules above apply. An older host records no mark, so its
 reservations follow the 60-second rule.
@@ -1541,8 +1594,9 @@ new path. Then inspect the dry-run decisions and status output. The dry-run curr
 omits daily counts, so cross-check today's New York date and count in the
 `daily_counts` rows from `sase bead approved-launch status --json` before rollout.
 
-TaskTriage runs every five minutes. The Bob source report is fresh for ten minutes by
-default, so it must continue reporting even on quiet or tripped ticks. A source report
+An admission pass runs on every grant, and at least once a minute. The Bob source report is
+fresh for ten minutes by default, so it must continue reporting even on quiet or tripped
+ticks. A source report
 that expires causes admission to hold grants; it does not change ledger authority.
 The report still carries the number of returns awaiting review, because core's report API
 requires it; whether that holds a grant is core's setting ([above](#what-paces-agents)).

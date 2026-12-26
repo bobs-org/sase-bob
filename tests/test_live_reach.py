@@ -606,6 +606,39 @@ def test_a_task_that_is_done_reminds_the_agent_once(world: ReachWorld) -> None:
     assert world.known.missed == 0 and world.changes == {}
 
 
+def test_what_is_open_when_a_task_is_done_stays_open_on_the_bead(
+    world: ReachWorld,
+) -> None:
+    req = {"n": 1, "path": "1", "depth": 1, "state": "pending", "text": "Use rain"}
+    world.running(reqs=[req])
+    text = world.text
+    assert "1. [ ] Use rain" in text
+    world.task.lane = "done"
+    world.ticks(4)
+    # The done note is all the agent hears, although bob now reads the task as met.
+    assert world.bead.done_notes == [DONE_NOTE]
+    assert world.known_notes() == [f"{BEAD}-d1"]
+    assert world.text == text and world.beads.updates == []
+    assert world.changes == {} and world.known.watch_digest is None
+
+    # Reopened, it asks for things again.
+    world.reopen_task()
+    world.edit(reqs=[req | {"text": "Use tap water"}])
+    world.updated()
+    assert "1. [ ] Use tap water" in world.text and len(world.beads.updates) == 1
+
+
+def test_a_task_that_is_done_before_its_run_returns_missed_nothing(
+    world: ReachWorld,
+) -> None:
+    req = {"n": 1, "path": "1", "depth": 1, "state": "pending", "text": "Use rain"}
+    world.running(reqs=[req])
+    world.task.lane = "done"
+    world.returns()
+    world.ticks(2)
+    assert world.known.missed == 0 and world.changes == {}
+
+
 def test_a_status_key_that_passes_through_done_reminds_nobody(
     world: ReachWorld,
 ) -> None:

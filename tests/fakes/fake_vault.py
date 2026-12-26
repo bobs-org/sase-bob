@@ -171,7 +171,14 @@ def mirror_fields(task: Task) -> dict[str, Any]:
         return result
 
     title = parts(task.title, "title")
-    for role, items in (("req", task.reqs), ("note", task.notes)):
+    # Like bob, which counts what is still open as met once its task is done.
+    reqs = [
+        {**req, "state": "met"}
+        if task.lane == "done" and req.get("state") == "pending"
+        else req
+        for req in task.reqs
+    ]
+    for role, items in (("req", reqs), ("note", task.notes)):
         parents: dict[int, str] = {}
         for n, item in enumerate(items, 1):
             row_id = f"r{len(rows) + 1}"
