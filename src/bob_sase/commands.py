@@ -1244,6 +1244,7 @@ def run_mirror(
         "visibility": visibility,
         "mode": mode,
         "render": render.text,
+        "parts": [part.to_json() for part in render.parts],
         "agent_instructions": instructions,
         "linked_tasks": {
             "text": section.text,

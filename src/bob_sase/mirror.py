@@ -7,10 +7,10 @@ import ipaddress
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from itertools import chain
+from itertools import chain, count
 from pathlib import PurePosixPath
 from typing import Final, Literal
 from urllib.parse import parse_qsl, urlsplit
@@ -32,7 +32,11 @@ class MirrorPolicy(StrEnum):
 
 #: Raise this whenever the same task renders as different text on a bead. Beads then get
 #: the new text without a note, because nobody changed the task.
-RENDERER_VERSION: Final = 1
+RENDERER_VERSION: Final = 2
+
+#: The sections that the renderer names itself, in the order a task shows them. All
+#: other drawers of the task follow, each as a section of its own.
+BUILT_IN_SECTIONS: Final = ("Requirements", "Retired requirements", "Notes")
 
 LinkRenderer = Callable[[InlinePart, MirrorPolicy], str]
 Disposition = Literal["rendered", "placeholdered", "held"]
@@ -72,6 +76,29 @@ class MirrorParity:
 
 
 @dataclass(frozen=True)
+class MirrorPart:
+    """One section of a rendered task. Only the first, which opens it, has no heading.
+
+    sase splits the text on a bead into the same parts, by the rules in
+    ``docs/bob-contracts.md``.
+    """
+
+    heading: str | None = field(repr=False)
+    text: str = field(repr=False)
+
+    @property
+    def rendered(self) -> str:
+        if self.heading is None:
+            return self.text
+        return f"{self.heading}:\n{self.text}" if self.text else f"{self.heading}:"
+
+    def to_json(self) -> dict[str, str]:
+        """The shape that a bead's section gives the same part."""
+        heading = {} if self.heading is None else {"heading": self.heading}
+        return {**heading, "text": self.text}
+
+
+@dataclass(frozen=True)
 class MirrorRender:
     text: str = field(repr=False)
     attachments: tuple[MirrorAttachment, ...] = ()
@@ -82,6 +109,8 @@ class MirrorRender:
     plain_text: str | None = field(default=None, repr=False)
     #: The links to other tasks in ``text``, once each.
     task_links: tuple[TaskLinkText, ...] = field(default=(), repr=False)
+    #: What ``text`` is made of. The digest leaves it out, because it says nothing more.
+    parts: tuple[MirrorPart, ...] = field(default=(), repr=False)
 
 
 _CREDENTIAL_QUERY_KEYS: Final = frozenset(
@@ -270,8 +299,6 @@ def _format_row(row: TaskRow, text: str, policy: MirrorPolicy) -> str:
         return f"{row.path}. [{mark}] {text}{birth}"
     if row.role == "checklist":
         return f"- [{'x' if row.checked else ' '}] {text}"
-    if row.role == "drawer":
-        return f"**{text}**"
     if row.role == "code":
         fence = backtick_fence(row.text)
         return f"{fence}{row.info}\n{row.text}\n{fence}"
@@ -289,10 +316,36 @@ def _format_row(row: TaskRow, text: str, policy: MirrorPolicy) -> str:
     return f"- {stamp} — {text}" if stamp else f"- {text}"
 
 
+def longest_backticks(text: str) -> int:
+    """The length of the longest run of backticks in ``text``."""
+    return max((len(run) for run in re.findall(r"`+", text)), default=0)
+
+
 def backtick_fence(text: str) -> str:
     """One more backtick than any run inside, including nested code fences."""
-    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
-    return "`" * max(3, longest + 1)
+    return "`" * max(3, longest_backticks(text) + 1)
+
+
+def drawer_key(title: str) -> str:
+    """What makes two drawer titles one drawer, as in bob: neither case nor spacing."""
+    return " ".join(title.split()).upper()
+
+
+def _free_heading(title: str, taken: Collection[str]) -> str:
+    """``title``, with a suffix when another section is already called that."""
+    numbered = (f"{title} (drawer {n})" for n in count(2))
+    names = chain((title, f"{title} (drawer)"), numbered)
+    return next(name for name in names if drawer_key(name) not in taken)
+
+
+@dataclass
+class _Section:
+    """A section while its rows are collected."""
+
+    heading: str
+    lines: list[str] = field(default_factory=list)
+    #: A drawer without rows still shows its heading.
+    shown: bool = False
 
 
 def _valid_structure(request: AgentRequest) -> bool:
@@ -470,24 +523,42 @@ class _Renderer:
         metadata = _metadata(snap.metadata)
         if metadata:
             lines.append(self.protect(metadata))
+        parts = (
+            MirrorPart(None, "\n".join(lines)),
+            *(
+                MirrorPart(section.heading, "\n".join(section.lines))
+                for section in self._sections(snap.rows or ())
+                if section.shown
+            ),
+        )
+        return MirrorRender(
+            text="\n\n".join(part.rendered for part in parts),
+            attachments=tuple(self.attachments),
+            holds=tuple(dict.fromkeys(self.holds)),
+            parity=MirrorParity(self.row_states, self.attachment_states),
+            task_links=tuple(self.task_links),
+            parts=parts,
+        )
 
-        # Bob already reports pre-order. Descendants inherit the owner's
-        # section, even when a retired branch sits inside a pending one.
-        sections: dict[str, list[str]] = {
-            "Requirements": [],
-            "Retired requirements": [],
-            "Notes": [],
-        }
-        owners: dict[str, str] = {}
+    def _sections(self, rows: Iterable[TaskRow]) -> list[_Section]:
+        """Every row under its heading, in the order the task shows the sections."""
+        sections = [_Section(heading) for heading in BUILT_IN_SECTIONS]
+        active, retired, notes = sections
+        #: Each drawer by its key, which never leaves this method. The Notes drawer is
+        #: where the loose notes go too.
+        drawers = {drawer_key(notes.heading): notes}
+        taken = {drawer_key(heading) for heading in BUILT_IN_SECTIONS}
+        # Bob already reports pre-order. Descendants inherit the owner's section, even
+        # when a retired branch sits inside a pending one. With it goes how many levels
+        # they move left: a drawer's heading stands outside its rows.
+        places: dict[str | None, tuple[_Section, int]] = {None: (notes, 0)}
         previous: TaskRow | None = None
-        for row in snap.rows or ():
-            section = owners.get(row.parent or "", "Notes")
+        for row in rows:
+            section, shift = places[row.parent]
             if row.role == "req":
-                section = (
-                    "Requirements" if row.state == "pending" else "Retired requirements"
-                )
-            owners[row.id] = section
-            target = sections[section]
+                section, shift = active if row.state == "pending" else retired, 0
+            # Bob reports a drawer only right under the task.
+            is_drawer = row.role == "drawer" and row.parent is None
             text, state = self.inline(row.parts)
             if row.role == "drawer" and not row.parts:
                 text = row.name or ""
@@ -497,16 +568,24 @@ class _Renderer:
                 self.holds.append("media_capability")
                 state = "held"
                 text = "[empty row withheld]"
-            body = _format_row(row, text, self.policy)
+            body = text if is_drawer else _format_row(row, text, self.policy)
             # Structured parts are already protected. Never filter generated
             # labels (a file may itself be named image-1.png) or hook output.
             safe = body if row.parts else self.protect(body)
             if safe != body and state == "rendered":
                 state = "placeholdered"
-            if (
+            if is_drawer:
+                key, shift = drawer_key(row.name or text), 1
+                if key not in drawers:
+                    drawers[key] = _Section(_free_heading(safe, taken))
+                    taken.add(drawer_key(drawers[key].heading))
+                    sections.append(drawers[key])
+                section = drawers[key]
+            elif (
                 row.role == "continuation"
                 and previous is not None
-                and previous.role != "code"
+                # Prose cannot go on with a heading, nor with a closed fence.
+                and previous.role not in ("code", "drawer")
                 and (
                     previous.id == row.parent
                     or (
@@ -515,22 +594,15 @@ class _Renderer:
                     )
                 )
             ):
-                target[-1] += " " + safe
+                section.lines[-1] += " " + safe
             else:
-                indent = "  " * (row.depth - 1)
-                target.extend(indent + line for line in safe.split("\n"))
+                indent = "  " * (row.depth - 1 - shift)
+                section.lines.extend(indent + line for line in safe.split("\n"))
+            section.shown = True
+            places[row.id] = (section, shift)
             self.row_states[row.id] = state
             previous = row
-        for heading, contents in sections.items():
-            if contents:
-                lines.extend(["", f"{heading}:", *contents])
-        return MirrorRender(
-            text="\n".join(lines),
-            attachments=tuple(self.attachments),
-            holds=tuple(dict.fromkeys(self.holds)),
-            parity=MirrorParity(self.row_states, self.attachment_states),
-            task_links=tuple(self.task_links),
-        )
+        return sections
 
 
 def render_task_mirror(

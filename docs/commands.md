@@ -268,6 +268,10 @@ sase bob mirror sase:fix-main-deck-2
 sase bob mirror sase_bob:fix-sase-bob -f json
 ```
 
+JSON has the bead text as `render`, and the same text split into
+[its sections](bob-contracts.md#sections-of-a-task) as `parts[]`: `heading` and `text`, where
+the first part has no `heading`. Held tasks have no text and no parts.
+
 The digest is sha256 over the canonical JSON of the ordered render plus the
 attachment content digests. It reads every link as Bob displays it, so the titles and
 bead IDs of linked tasks never change it. Draft, redo, and

@@ -242,6 +242,17 @@ def test_run_mirror_json_preview_has_no_vault_text(
             "image-2.jpg": hashlib.sha256(b"fixture 2").hexdigest(),
         },
     )
+    # The same text in the shape that a bead's section has.
+    first, *sections = data["parts"]
+    assert set(first) == {"text"}
+    assert [part["heading"] for part in sections] == [
+        "Requirements",
+        "Retired requirements",
+        "Notes",
+        "What to verify",
+    ]
+    shown = [f"{part['heading']}:\n{part['text']}" for part in sections]
+    assert "\n\n".join([first["text"], *shown]) == data["render"]
     assert data["holds"] == []
     assert data["parity"]["rows"], "every row must be accounted for"
     assert data["attachments"], "planned attachments must be listed"

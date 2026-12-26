@@ -585,8 +585,9 @@ starts with `Bob task updated` and lists what changed.
   anyway. New files then sit on a note that reminds nobody.
 - A file that is on the bead already keeps its name, and a new file never takes a used one.
   A picture that is replaced under the same file name is noticed only with the next edit.
-- When sase-bob itself renders tasks differently (`mirror.RENDERER_VERSION`), beads get the
-  new text without a note.
+- When sase-bob itself renders tasks differently (`mirror.RENDERER_VERSION`), every followed
+  task is looked at once more, and beads get the new text without a note. A run that has
+  returned keeps its text.
 - `description`, `agent_instructions`, `linked_tasks`, and the stored recipe stay as they
   were drafted. New links have [their own check](#late-links).
 
@@ -829,7 +830,9 @@ The four fields are **sections**: sase shows them as **Bob Task**, **Feedback**,
 **Instructions**, and **Linked Tasks** above the description on every bead surface. People
 see plain text. `sase bead read` and swarm briefs show agents each one inside a fence
 marked as data, longer than any backtick run in it. Only the instructions are not marked
-as data, because agents must follow them. The pointer also names the JSON path
+as data, because agents must follow them. `bob_task` is also marked `headed`: its text has
+[sections of its own](bob-contracts.md#sections-of-a-task), so sase shows their titles as
+headings, and its JSON has them as `parts`. The pointer also names the JSON path
 (`task_type_fields.bob_task` in `sase bead read <id> -f json`), so a worker on another
 machine with an older sase still finds the task.
 
@@ -843,11 +846,15 @@ literal. Beads drafted that way stay as they are. A retry still adopts or repair
 bead after an update or a vault edit, because the four prose fields and `question` never
 take part in that comparison.
 
+A sase that shows sections but does not know the `headed` mark ignores it, and shows the
+text of `bob_task` as it is.
+
 What those parts contain:
 
 - the cleaned snapshot, in `bob_task`: the title, a locator
   header (`Task: <locator> · in <residence> ‹ <ancestors…>`), metadata, then
-  requirements and notes in source order. Managed Depends-On / Blocks / Links /
+  requirements, notes, and [one section per drawer](bob-contracts.md#sections-of-a-task),
+  each in source order. Managed Depends-On / Blocks / Links /
   Linked-from lines are not part of it: they become [linked tasks](#linked-tasks). The
   header is omitted if the residence or any ancestor is listed in `private_sources`. Inline
   links keep their display text, except that a bare note name gives way to the title of the
@@ -1815,7 +1822,7 @@ exist only when the installed sase supports section fields (see [Draft](#draft))
 | `sase_block`        | string                   | the exact vault block text (only when reserved with one) |
 | `sase_block_digest` | string, `^sha256:[0-9a-f]{64}$` | SHA-256 of the block text (paired with `sase_block`) |
 | `question`          | enum                     | `true` when the task is a [question](#question-beads), else absent |
-| `bob_task`          | string, section, quoted data, mutable | the complete sanitized task mirror; [live updates](#live-updates) replace it |
+| `bob_task`          | string, section, quoted data, mutable, headed | the complete sanitized task mirror; [live updates](#live-updates) replace it |
 | `requested_changes` | string, section, quoted data | the redo's feedback, on one line (redo only)    |
 | `agent_instructions` | string, section         | the [inherited instructions](#inherited-instructions), when a parent note has any |
 | `linked_tasks`      | string, section, quoted data | the [linked tasks](#linked-tasks), when there are any |

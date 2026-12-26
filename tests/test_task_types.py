@@ -90,6 +90,8 @@ def test_section_support_adds_exactly_the_prose_fields() -> None:
     assert [field.get("quoted_data") for field in added] == [True, True, None, True]
     # Only the task itself is kept current after the draft.
     assert [field.get("mutable") for field in added] == [True, None, None, None]
+    # And only the task has headings of its own, which sase reads as sections.
+    assert [field.get("headed") for field in added] == [True, None, None, None]
 
 
 def test_the_spec_follows_the_probe(no_section_fields: None) -> None:

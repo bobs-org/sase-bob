@@ -278,6 +278,7 @@ def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
         _read_remote_attachment,
         _set_allow_public,
         _settle_dispatch,
+        without_part_header,
         without_task_header,
     )
     from e2e.real_sase_research import setup_research_sidecars
@@ -557,6 +558,7 @@ remote_visibility.set_remote_visibility_prober(probe)
             {
                 **flicker_cli,
                 "render": without_task_header(flicker_cli["render"], flicker_req),
+                "parts": without_part_header(flicker_cli["parts"], flicker_req),
             }
         ),
         "ledger": ledger_dump,

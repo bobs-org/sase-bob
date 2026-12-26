@@ -15,12 +15,17 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from itertools import chain
 from typing import Final, Literal
 
-from bob_sase.mirror import TaskLinkText
+from bob_sase.mirror import (
+    BUILT_IN_SECTIONS,
+    TaskLinkText,
+    drawer_key,
+    longest_backticks,
+)
 from bob_sase.prompt import quote
 
 #: How every note about a changed task opens.
@@ -52,7 +57,6 @@ _LABELS: Final[Mapping[Kind, str]] = {
     "drawer": "Section",
     "continuation": "Text",
 }
-_HEADINGS: Final = ("Requirements:", "Retired requirements:", "Notes:")
 #: A subtask in one of these lanes no longer needs doing. The other lanes only plan it.
 _CLOSED_LANES: Final = frozenset({"done", "cancelled"})
 #: Two texts at least this alike, counted in words, are one item that was reworded.
@@ -61,7 +65,6 @@ _ALIKE: Final = 0.5
 _METADATA: Final = re.compile(
     r"(?:Type|Priority|Created|Scheduled|Start|Due|Tags): .*", re.DOTALL
 )
-_FENCE: Final = re.compile(r"(`{3,})(.*)", re.DOTALL)
 _REQUIREMENT: Final = re.compile(r"(\d+(?:\.\d+)*)\. \[([^\]]*)\] (.*)", re.DOTALL)
 _BIRTH: Final = re.compile(r" \+(\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?)(?= |$)")
 _CHECKLIST: Final = re.compile(r"- \[([ x])\] (.*)", re.DOTALL)
@@ -69,7 +72,6 @@ _SUBTASK: Final = re.compile(r"- Subtask(?: \[([^\]]*)\])?: (.*)", re.DOTALL)
 _STAMPED: Final = re.compile(
     r"(\d{4}-\d\d-\d\d(?: \d\d:\d\d)?)(?: · (\S+))? — (.*)", re.DOTALL
 )
-_DRAWER: Final = re.compile(r"\*\*.+?\*\*(?: .*)?", re.DOTALL)
 _KIND: Final = r"(?:image|video|audio|pdf|text|file)-\d+\."
 _FILE: Final = re.compile(rf"{_KIND}[A-Za-z0-9]+?(?={_KIND}|\b)")
 #: Two embeds without a space between them render as one word.
@@ -84,10 +86,11 @@ _BEAD: Final = r"(?: \(bead:([^()\s]+)\))?"
 
 @dataclass(frozen=True)
 class TaskPart:
-    """One row of a rendered task."""
+    """One row of a rendered task, or the heading of one of its drawers."""
 
     kind: Kind
     #: The words alone, without number, state, dates, or signer. Code keeps its lines.
+    #: For a drawer, its title as the bead shows it.
     text: str = field(repr=False)
     depth: int = 1
     #: Index of the row this one sits under, when that row is in the same section.
@@ -101,6 +104,8 @@ class TaskPart:
     signer: str = ""
     #: A code block's language.
     info: str = ""
+    #: The heading it stands under. A drawer names itself.
+    section: str = field(default="", repr=False)
 
     @property
     def files(self) -> tuple[str, ...]:
@@ -146,7 +151,7 @@ def parse_task(text: str) -> ParsedTask | None:
     metadata = above.pop(0) if above and _METADATA.fullmatch(above[0]) else ""
     if not title.strip() or above:
         return None
-    parts = _parse_rows(body.split("\n")) if body else ()
+    parts = _parse_sections(body.split("\n")) if body else ()
     if parts is None:
         return None
     pairs = (item.partition(": ") for item in metadata.split(" · ") if item)
@@ -155,24 +160,43 @@ def parse_task(text: str) -> ParsedTask | None:
     )
 
 
-def _parse_rows(lines: Sequence[str]) -> list[TaskPart] | None:
-    """The rows under each heading, or ``None`` when a line does not fit."""
+def _parse_sections(lines: Sequence[str]) -> list[TaskPart] | None:
+    """The rows under each heading, or ``None`` when a line does not fit.
+
+    sase finds the same headings and code blocks in the text, by the same rules. They
+    are in ``docs/bob-contracts.md``.
+    """
     parts: list[TaskPart] = []
     #: Rows that may own the next one, as ``(depth, index)``, outermost first.
     owners: list[tuple[int, int]] = []
-    headings = list(_HEADINGS)
+    #: The built-in headings that may still come. None does after a drawer.
+    expected = list(BUILT_IN_SECTIONS)
+    taken = {drawer_key(heading) for heading in BUILT_IN_SECTIONS}
+    section = ""
+    after_blank = True
     at = 0
-    in_section = False
     while at < len(lines):
         line = lines[at]
-        # Only a code block holds blank lines, so any other one ends a section.
-        if not in_section or not line:
-            at += in_section
-            if at + 1 >= len(lines) or lines[at] not in headings:
+        if after_blank:
+            # Only a code block holds blank lines, so a heading follows any other one.
+            if not line.endswith(":") or line[0].isspace():
                 return None
-            del headings[: headings.index(lines[at]) + 1]
+            heading = line[:-1]
+            section = _words(heading)
             owners.clear()
-            in_section = True
+            if heading in expected:
+                del expected[: expected.index(heading) + 1]
+            elif drawer_key(heading) in taken:
+                return None
+            else:
+                expected.clear()
+                taken.add(drawer_key(heading))
+                parts.append(TaskPart("drawer", section, section=section))
+            after_blank = False
+            at += 1
+            continue
+        if not line:
+            after_blank = True
             at += 1
             continue
         body = line.lstrip(" ")
@@ -181,40 +205,49 @@ def _parse_rows(lines: Sequence[str]) -> list[TaskPart] | None:
         while owners and owners[-1][0] >= depth:
             owners.pop()
         parent = owners[-1][1] if owners else None
-        end = _code_end(lines, at, indent, body)
-        if end is not None:
-            opened = _FENCE.fullmatch(body)
-            assert opened is not None
+        if found := _code_end(lines, at, indent, body):
+            ticks, end = found
             code = [item.removeprefix(indent) for item in lines[at + 1 : end]]
-            parts.append(
-                TaskPart("code", "\n".join(code), depth, parent, info=opened[2])
-            )
-            at = end + 1
-            continue
-        part = _parse_row(body, depth, parent)
-        if part.kind not in ("continuation", "subtask"):
-            owners.append((depth, len(parts)))
-        parts.append(part)
+            part = TaskPart("code", "\n".join(code), depth, parent, info=body[ticks:])
+            at = end
+        else:
+            part = _parse_row(body, depth, parent)
+            if part.kind not in ("continuation", "subtask"):
+                owners.append((depth, len(parts)))
+        parts.append(replace(part, section=section))
         at += 1
     return parts
 
 
-def _code_end(lines: Sequence[str], at: int, indent: str, body: str) -> int | None:
-    """Where the code block that opens at ``at`` closes, if one opens there.
+def _code_end(
+    lines: Sequence[str], at: int, indent: str, body: str
+) -> tuple[int, int] | None:
+    """The fence of the code block that opens at ``at``, if one does, and its last line.
+
+    The fence is given by its number of backticks. The last line holds nothing else,
+    after the indent of the first one, and has more of them than any line between the
+    two. The first line may have still more, because a language can start with some.
+    That leaves a choice when the code itself has a fence in it, and then the longest
+    one closes the block.
 
     A line of prose can start with a code span in three backticks. It closes on the same
     line, which a fence never does.
     """
-    opened = _FENCE.fullmatch(body)
-    if opened is None:
-        return None
-    fence = opened[1]
-    if any(len(run) == len(fence) for run in re.findall("`+", opened[2])):
-        return None
-    try:
-        return lines.index(indent + fence, at + 1)
-    except ValueError:
-        return None
+    opening = len(body) - len(body.lstrip("`"))
+    found: tuple[int, int] | None = None
+    longest = 2
+    for end in range(at + 1, len(lines)):
+        if longest >= opening:
+            break
+        ticks = longest_backticks(lines[end])
+        if (
+            longest < ticks <= opening
+            and lines[end] == indent + "`" * ticks
+            and all(len(run) != ticks for run in re.findall("`+", body[opening:]))
+        ):
+            found = ticks, end
+        longest = max(longest, ticks)
+    return found
 
 
 def _parse_row(body: str, depth: int, parent: int | None) -> TaskPart:
@@ -244,8 +277,7 @@ def _parse_row(body: str, depth: int, parent: int | None) -> TaskPart:
         if found := _STAMPED.fullmatch(text):
             stamp, signer, text = found[1], found[2] or "", found[3]
         return TaskPart("note", _words(text), depth, parent, born=stamp, signer=signer)
-    kind: Kind = "drawer" if _DRAWER.fullmatch(body) else "continuation"
-    return TaskPart(kind, _words(body), depth, parent)
+    return TaskPart("continuation", _words(body), depth, parent)
 
 
 def _birth(text: str) -> tuple[str, str]:
@@ -271,7 +303,7 @@ class AskChange:
     """One thing that was added, reworded, or removed."""
 
     sign: Sign
-    label: str
+    label: str = field(repr=False)
     was: tuple[str, ...] = field(default=(), repr=False)
     now: tuple[str, ...] = field(default=(), repr=False)
 
@@ -412,11 +444,18 @@ def _pair_all(
     own_agents: Collection[str],
 ) -> list[tuple[int, int]]:
     """Each old row with the new row that it became, by index."""
-    pairs: list[tuple[int, int]] = []
-    for kind in _LABELS:
+
+    def pair(kind: Kind, sections: Mapping[str, str]) -> list[tuple[int, int]]:
         left = [index for index, part in enumerate(old) if part.kind == kind]
         right = [index for index, part in enumerate(new) if part.kind == kind]
-        pairs += _pair_kind(old, new, left, right, same, own_agents)
+        return _pair_kind(old, new, left, right, same, own_agents, sections)
+
+    pairs = pair("drawer", {})
+    # What each drawer is called now, so its rows find each other when it is renamed.
+    sections = {old[o].section: new[n].section for o, n in pairs}
+    for kind in _LABELS:
+        if kind != "drawer":
+            pairs += pair(kind, sections)
     return pairs
 
 
@@ -427,18 +466,31 @@ def _pair_kind(
     right: list[int],
     same: Callable[[str, str], bool],
     own_agents: Collection[str],
+    sections: Mapping[str, str],
 ) -> list[tuple[int, int]]:
     """Pair rows of one kind, by birth minute first and by text second.
 
     Two different birth minutes are two different items, so only a row without one is
-    ever matched by likeness, or by a requirement's number.
+    ever matched by likeness, or by a requirement's number. Of several rows that match
+    equally well, the one in the same section comes first. ``sections`` maps the old
+    title of a drawer to the new one.
     """
     pairs: list[tuple[int, int]] = []
+
+    def moved(was: TaskPart, now: TaskPart) -> bool:
+        return sections.get(was.section, was.section) != now.section
 
     def take(score: Callable[[TaskPart, TaskPart], float]) -> None:
         """Pair the best matches first, and never one with a score of zero."""
         ranked = [
-            (-value, old[o].number != new[n].number, abs(o - n), o, n)
+            (
+                -value,
+                old[o].number != new[n].number,
+                moved(old[o], new[n]),
+                abs(o - n),
+                o,
+                n,
+            )
             for o in left
             for n in right
             if (value := score(old[o], new[n])) > 0
@@ -574,10 +626,15 @@ def _capped(changes: Sequence[AskChange]) -> list[str]:
 
 
 def _label(part: TaskPart) -> str:
+    """What the note calls a row. In a drawer of the task's own, it says which."""
     label = _LABELS[part.kind]
     if part.number:
-        return f"{label} {part.number}"
-    return f"{label} ({part.info})" if part.info else label
+        label = f"{label} {part.number}"
+    elif part.info:
+        label = f"{label} ({part.info})"
+    if part.kind == "drawer" or part.section in ("", *BUILT_IN_SECTIONS):
+        return label
+    return f"{label} in “{part.section}”"
 
 
 def _shown(part: TaskPart) -> tuple[str, ...]:

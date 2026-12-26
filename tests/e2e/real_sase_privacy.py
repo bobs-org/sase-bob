@@ -1251,12 +1251,22 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
             worker_allowances[f"shared.sase_cli[{cli_index}].stdout.issue.title"] = (
                 PRIVATE_TITLE_MARKERS[request.mode],
             )
-            for leaf in worker_task_leaves("bob_task", 0):
+            leaves = worker_task_leaves(
+                read_issue,
+                "bob_task",
+                0,
+                {
+                    None: (PRIVATE_TITLE_MARKERS[request.mode],),
+                    "Requirements": (
+                        PRIVATE_REQUIREMENT_MARKERS[request.mode],
+                        SNAPSHOT_MARKER,
+                    ),
+                    "Notes": (PRIVATE_NOTE_MARKERS[request.mode],),
+                },
+            )
+            for leaf, allowed in leaves.items():
                 worker_allowances[f"shared.sase_cli[{cli_index}].stdout.{leaf}"] = (
-                    PRIVATE_TITLE_MARKERS[request.mode],
-                    PRIVATE_REQUIREMENT_MARKERS[request.mode],
-                    PRIVATE_NOTE_MARKERS[request.mode],
-                    SNAPSHOT_MARKER,
+                    allowed
                 )
 
             outcome = mixed.answer_launch(str(request.gate_request_id))
@@ -1677,16 +1687,24 @@ def run_privacy_proofs(mixed: Any) -> dict[str, Any]:
         worker_allowances[f"shared.sase_cli[{redo_cli_index}].stdout.issue.title"] = (
             PRIVATE_TITLE_MARKERS["direct"],
         )
-        for leaf in worker_task_leaves("bob_task", 0):
+        redo_leaves = worker_task_leaves(
+            redo_read_issue,
+            "bob_task",
+            0,
+            {
+                None: (PRIVATE_TITLE_MARKERS["direct"],),
+                "Requirements": (
+                    PRIVATE_REQUIREMENT_MARKERS["direct"],
+                    SNAPSHOT_MARKER,
+                ),
+                "Notes": (PRIVATE_NOTE_MARKERS["direct"],),
+            },
+        ) | worker_task_leaves(
+            redo_read_issue, "requested_changes", 1, {None: (FEEDBACK_MARKER,)}
+        )
+        for leaf, allowed in redo_leaves.items():
             worker_allowances[f"shared.sase_cli[{redo_cli_index}].stdout.{leaf}"] = (
-                PRIVATE_TITLE_MARKERS["direct"],
-                PRIVATE_REQUIREMENT_MARKERS["direct"],
-                PRIVATE_NOTE_MARKERS["direct"],
-                SNAPSHOT_MARKER,
-            )
-        for leaf in worker_task_leaves("requested_changes", 1):
-            worker_allowances[f"shared.sase_cli[{redo_cli_index}].stdout.{leaf}"] = (
-                FEEDBACK_MARKER,
+                allowed
             )
         redo_links = redo_read_issue.get("links")
         if not isinstance(redo_links, list) or not any(
@@ -2380,12 +2398,47 @@ def _git_show_remote(sidecar: Path, relpath: str) -> bytes:
     return blob.stdout
 
 
-def worker_task_leaves(field: str, section: int) -> tuple[str, str]:
-    """The two JSON leaves a worker read shows one prose field on."""
-    return (
-        f"issue.task_type_fields.{field}",
-        f"issue.task_type_sections[{section}].value",
-    )
+def worker_task_leaves(
+    issue: Mapping[str, Any],
+    field: str,
+    section: int,
+    markers: Mapping[str | None, tuple[str, ...]],
+) -> dict[str, tuple[str, ...]]:
+    """The JSON leaves a worker read shows one prose field on, and what each may hold.
+
+    ``markers`` has the fixture's words by the heading they stand under, with ``None``
+    for the words above the first one. The field and its section hold them all. A sase
+    that splits the text repeats each part, which may hold only its own words.
+    """
+    shown = issue["task_type_sections"][section]
+    if shown["field"] != field:
+        raise AssertionError(f"section {section} of the worker read is not {field}")
+    everything = tuple(marker for group in markers.values() for marker in group)
+    path = f"issue.task_type_sections[{section}]"
+    leaves = {
+        f"issue.task_type_fields.{field}": everything,
+        f"{path}.value": everything,
+    }
+    for n, part in enumerate(shown.get("parts", ())):
+        if allowed := markers.get(part.get("heading")):
+            leaves[f"{path}.parts[{n}].text"] = allowed
+    return leaves
+
+
+def without_part_header(parts: Any, request: Any) -> list[dict[str, str]]:
+    """The parts of a task without the locator line, which only the first one holds."""
+    first, *rest = parts
+    if set(first) != {"text"}:
+        raise AssertionError("the first part of a task has a heading")
+    return [{"text": without_task_header(first["text"], request)}, *rest]
+
+
+def without_section_header(section: Mapping[str, Any], request: Any) -> dict[str, Any]:
+    """A bead's Bob Task section without the locator line, wherever it repeats it."""
+    cleaned = {**section, "value": without_task_header(section["value"], request)}
+    if "parts" in section:
+        cleaned["parts"] = without_part_header(section["parts"], request)
+    return cleaned
 
 
 def without_task_header(text: str, request: Any) -> str:
@@ -2504,12 +2557,7 @@ def run_mirror_acceptance_proofs(mixed: Any) -> dict[str, Any]:
             {
                 **two_issue,
                 "task_type_fields": {**two_fields, "bob_task": two_task},
-                "task_type_sections": [
-                    {
-                        **two_section,
-                        "value": without_task_header(two_section["value"], two_req),
-                    }
-                ],
+                "task_type_sections": [without_section_header(two_section, two_req)],
             }
         )
         if _MIRROR_NOTE_ALPHA not in two_text or _MIRROR_NOTE_BETA not in two_text:

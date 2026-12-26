@@ -113,7 +113,8 @@ research tasks, captures `sase bead work` output with only the final spawn
 intercepted, completes and harvests the direct task, and replays redo feedback.
 Task text may appear on a bead in one field, `bob_task`, and redo feedback in one
 other, `requested_changes`. A worker read may show each once, as that field and its
-quoted section. The bead description must stay free of both.
+quoted section. A sase that splits the task repeats it in the section's `parts`, where each
+marker may stand only under its own heading. The bead description must stay free of both.
 Its strict scan covers public repositories (working trees and reachable
 commits), shared SQLite tables and WAL bytes, gate and notification records,
 raw CLI streams, captured logging, proc/hook logs, submissions, and driver
@@ -142,7 +143,8 @@ PDF, HEIC, SVG and inline labels, refuses a synthetic secret and an oversized
 file, and verifies that changing video bytes changes the preview digest while
 the ledger retains the original. The claim subprocess uses the sandbox's SSH
 transport and visibility map. The privacy checks allow a residence path only
-in the expected task header on worker output. The fake-SASE suite also checks
+in the expected task header on worker output, which the first of the `parts` repeats.
+`test_worker_leaves.py` tests those checks without a real bob. The fake-SASE suite also checks
 that a private ancestor suppresses the header and that a credential-bearing
 URL becomes `[link withheld]`.
 

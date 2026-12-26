@@ -853,6 +853,65 @@ def test_a_new_renderer_refreshes_the_text_and_tells_nobody(
     assert len(world.beads.updates) == 1
 
 
+def _with_goal(*notes: str) -> dict[str, Any]:
+    """The task's record in bob's answer, with these notes in its drawer The Goal."""
+
+    def row(n: int, role: str, said: str, **fields: Any) -> dict[str, Any]:
+        parts = [{"t": "text", "text": said}]
+        return {"id": f"r{n}", "role": role, "parts": parts, **fields}
+
+    title = row(1, "drawer", "The Goal", name="The Goal", parent=None, depth=1)
+    inside = [
+        row(n, "note", said, parent="r1", depth=2) for n, said in enumerate(notes, 2)
+    ]
+    return {**mirror_fields(tagged("Water the plants")), "rows": [title, *inside]}
+
+
+def _as_version_1_left_it(world: LiveWorld) -> str:
+    """Give the bead the text of the first renderer, and say so in the ledger."""
+    old = "\n\nNotes:\n**The Goal**\n  - No dry leaves"
+    text = world.text.replace("\n\nThe Goal:\n- No dry leaves", old)
+    assert old in text
+    world.bead.fields[BOB_TASK_FIELD] = text
+    ledger = world.ledger()
+    known = ledger.live_text(world.request.request_id)
+    ledger.save_live_text(replace(known, renderer_version=1))
+    ledger.close()
+    return text
+
+
+def test_a_bead_of_version_1_gets_its_sections_and_then_one_note_per_edit(
+    world: LiveWorld,
+) -> None:
+    world.running(mirror=_with_goal("No dry leaves"))
+    wanted = world.text
+    _as_version_1_left_it(world)
+    # Nobody edits the task, and still it is looked at again.
+    world.updated()
+    assert world.text == wanted and wanted.endswith("\n\nThe Goal:\n- No dry leaves")
+    assert world.bead.update_notes == [] and len(world.beads.updates) == 1
+    assert world.known.renderer_version == RENDERER_VERSION
+    world.ticks(3)
+    assert len(world.beads.updates) == 1
+
+    world.edit(mirror=_with_goal("No dry leaves", "Green by spring"))
+    world.updated()
+    assert world.text == f"{wanted}\n- Green by spring"
+    (note,) = world.bead.update_notes
+    assert "\n+ Note in “The Goal”: Green by spring\n" in note
+    assert "dry leaves" not in note and len(world.beads.updates) == 2
+
+
+def test_a_returned_run_keeps_the_text_of_version_1(world: LiveWorld) -> None:
+    world.running(mirror=_with_goal("No dry leaves"))
+    old = _as_version_1_left_it(world)
+    world.finish_agent()
+    world.bead.return_record = BeadReturnFacts(outcome="done", summary="Watered")
+    world.edit(mirror=_with_goal("No dry leaves", "Green by spring"))
+    world.ticks(4)
+    assert world.text == old and world.beads.updates == []
+
+
 # --------------------------------------------------------------------------- #
 # Whose notes, and what a person reads
 # --------------------------------------------------------------------------- #

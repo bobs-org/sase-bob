@@ -205,7 +205,8 @@ has a 160-character limit, and an email task whose title is only links gets
 chain is in `private_sources`. Pending requirements retain their paths, birth
 minutes and nested notes. Each met, moot, dropped, carried or excluded
 requirement gets a marked line under **Retired requirements**. Task notes
-retain source order. The direct SASE block stays separate from these rows.
+retain source order, and [each drawer is a section](#sections-of-a-task). The direct
+SASE block stays separate from these rows.
 
 Beads keep inline link display text, with one exception. Bob labels a link that has no
 alias with its note's name, which does not say which task inside that note it means. Such
@@ -226,6 +227,72 @@ Managed lines never enter the mirror text. They become rows of the bead's
 `mirror.RENDERER_VERSION` names the shape of this text. Raise it with any change that
 makes the same task render differently. `tests/test_mirror.py` fails until you do, because
 a bead keeps the old text and the difference would otherwise look like Bryan's edit.
+Version 2 gave each drawer a section of its own. A task without drawers has the same text
+and the same digest in both versions.
+
+#### Sections of a task
+
+Below the title, the text has one section per heading. A drawer stands beside the
+requirements, on beads and in the `#bob` prompt alike:
+
+```text
+Line up the badges
+Task: project.md#^item · in project
+Created: 2026-12-26
+
+Requirements:
+1. [ ] Move the chip
+
+Notes:
+- Think hard about the layout
+
+The Goal:
+- All of the badges have one color
+- They fit on one line
+```
+
+| Case | Result |
+| --- | --- |
+| Order | Requirements, Retired requirements, Notes, then the other drawers in document order |
+| A drawer (`role: "drawer"`) | its title and a colon, with its rows one level further left |
+| A Notes drawer, in any capitalization | joins the loose notes under `Notes:`, in document order |
+| Loose rows after another drawer | stay under `Notes:` |
+| Two drawers whose `name` differs only in case or spacing, which bob counts as one | one section, with the first spelling |
+| A drawer called like one of the first two sections | `Requirements (drawer):` or `Retired requirements (drawer):` |
+| Two drawers whose titles read the same, as two hidden links do | both stay, and the later one gets ` (drawer)`, or ` (drawer 2)` and so on |
+| A drawer without rows | its heading alone |
+| Prose that goes on with the drawer's own line | a line of its own in the section |
+
+A title gets the same protection as any other row. The raw `name` only decides which
+drawers are one, and never leaves the renderer.
+
+`MirrorRender.parts` holds the same sections as data, and `text` is made of them.
+[`sase bob mirror -f json`](commands.md) prints them in the shape that a bead's section has
+in `sase bead read <id> -f json`. The first part has only a `text`, and each later one has a
+`heading` too:
+
+```json
+[
+  { "text": "Line up the badges\nTask: project.md#^item · in project\nCreated: 2026-12-26" },
+  { "heading": "Requirements", "text": "1. [ ] Move the chip" }
+]
+```
+
+**Reading the text back.** A bead stores only the text. Two readers split it: sase, because
+the [`bob_task` field](dispatch.md#the-bob-task-type) is marked `headed`, and
+`bob_sase.asks`. Both follow these rules, so change them together:
+
+- The first line is the title, whatever it looks like.
+- Outside a code block, a line right after a blank one is a heading if it starts in the
+  first column and ends in a colon. Exactly one colon is taken off. A heading may start with
+  backticks.
+- What stands before the first heading is the first part.
+- A code block ends at a line that has the indent of its first line and then only
+  backticks: at least three, and more than any run between the two lines. The first line
+  starts with as many. Any more there belong to the language. When several lines could end
+  the block, the longest one does, because code can hold a fence itself.
+- A line that no other line closes is prose. So is one that starts with a code span, which
+  means that a run of the same length follows on that line.
 
 #### Comparing two versions of a task
 
@@ -254,8 +321,13 @@ is on.
 - **Whose note it is.** Bob signs as `<machine>.<agent>`, and `own_agents` holds the agents'
   names with or without the machine. An unsigned row added later under an agent's note is a
   reply, so it reminds.
-- **Text in another shape,** as from a much older renderer, is compared as a whole. The note
-  then says only that the text was replaced.
+- **Rows in a drawer.** The note says where: `+ Note in “The Goal”: …`. A drawer that comes,
+  goes, or gets another title is a `Section`. Rows under the three headings that the renderer
+  names itself carry no name.
+- **Which of two twins.** When a row matches several others equally well, the one in the same
+  drawer is taken, even if that drawer was renamed.
+- **Text in another shape,** as from a much older renderer or with a heading that comes twice,
+  is compared as a whole. The note then says only that the text was replaced.
 
 `update_note` writes additions, then rewordings, then removals, each in task order:
 

@@ -21,6 +21,7 @@ from bob_sase.asks import (
 )
 from bob_sase.draft import leaks_links
 from bob_sase.mirror import (
+    BUILT_IN_SECTIONS,
     MirrorPolicy,
     MirrorRender,
     TaskLinkText,
@@ -66,6 +67,14 @@ def check(text: str, done: bool = False) -> Any:
     return row("checklist", text, checked=done)
 
 
+def drawer(name: str, *rows: Any, title: Any = None) -> list[Any]:
+    """A drawer and its rows, which stand one level below it."""
+    return [
+        row("drawer", title or name, name=name),
+        *(item | {"depth": item["depth"] + 1} for item in rows),
+    ]
+
+
 def subtask(text: str, lane: str = "ready") -> Any:
     return row("subtask", text, title=text, lane=lane, locator="bob.md#^sub")
 
@@ -74,7 +83,9 @@ def embed(n: int) -> dict[str, Any]:
     return {"t": "embed", "attachment": n}
 
 
-def peer(display: str = "garden", locator: str = PEER) -> dict[str, Any]:
+def peer(
+    display: str = "garden", locator: str = PEER, *, mail: bool = False
+) -> dict[str, Any]:
     return {
         "t": "link",
         "display": display,
@@ -84,7 +95,7 @@ def peer(display: str = "garden", locator: str = PEER) -> dict[str, Any]:
             "locator": locator,
             "chain_stems": ["garden"],
             "agent_stems": [],
-            "mail": False,
+            "mail": mail,
         },
     }
 
@@ -203,6 +214,7 @@ def test_every_part_of_a_rendered_task_is_read_back() -> None:
             number="1",
             state="pending",
             born="2026-12-20 10:18",
+            section="Requirements",
         ),
         TaskPart(
             "note",
@@ -211,6 +223,7 @@ def test_every_part_of_a_rendered_task_is_read_back() -> None:
             parent=0,
             born="2026-12-20 10:19",
             signer="Bryan",
+            section="Requirements",
         ),
         TaskPart(
             "requirement",
@@ -219,17 +232,35 @@ def test_every_part_of_a_rendered_task_is_read_back() -> None:
             parent=0,
             number="1.1",
             state="pending",
+            section="Requirements",
         ),
-        TaskPart("requirement", "Private only", number="2", state="dropped"),
-        TaskPart("drawer", "**What to verify**"),
-        TaskPart("checklist", "First draft image-2.jpg", 2, 4, state="x"),
-        TaskPart("checklist", "Redo image-1.png", 2, 4),
-        TaskPart("code", "  echo '```'\n  echo '$(inert)'", 2, 4, info="sh"),
-        TaskPart("subtask", "Check links", state="next"),
         TaskPart(
-            "note", "See [private link] for details web <https://private.example>"
+            "requirement",
+            "Private only",
+            number="2",
+            state="dropped",
+            section="Retired requirements",
         ),
-        TaskPart("note", "[remote media withheld] [embedded note withheld]"),
+        TaskPart("subtask", "Check links", state="next", section="Notes"),
+        TaskPart(
+            "note",
+            "See [private link] for details web <https://private.example>",
+            section="Notes",
+        ),
+        TaskPart(
+            "note", "[remote media withheld] [embedded note withheld]", section="Notes"
+        ),
+        TaskPart("drawer", "What to verify", section="What to verify"),
+        TaskPart(
+            "checklist", "First draft image-2.jpg", state="x", section="What to verify"
+        ),
+        TaskPart("checklist", "Redo image-1.png", section="What to verify"),
+        TaskPart(
+            "code",
+            "  echo '```'\n  echo '$(inert)'",
+            info="sh",
+            section="What to verify",
+        ),
     )
     assert task.files == ("image-1.png", "image-2.jpg")
     assert [part.number for part in task.of("requirement")] == ["1", "1.1", "2"]
@@ -300,13 +331,28 @@ def test_prose_after_a_code_block_stays_prose(line: str) -> None:
     assert [part.text for part in task.parts] == ["make", line, "Last"]
 
 
-def test_a_fence_info_with_backticks_still_opens_a_block() -> None:
-    task = parse_task(text(code("a\n\nb", info="x`y"), note("Last")))
+@pytest.mark.parametrize("info", ["", "x`y", "`x", "``x", "````x"])
+@pytest.mark.parametrize("body", ["", "a\n\nNotes:", "a\n```\n\nb\n```", "````\n```"])
+def test_a_fence_is_told_from_a_language_and_from_the_code(
+    info: str, body: str
+) -> None:
+    """A language may start with backticks, and the code may hold a fence itself."""
+    rows = [code(body, info=info), code("x"), note("Last")]
+    for task in (parse_task(text(*rows)), parse_task(text(*drawer("The Goal", *rows)))):
+        assert task is not None
+        found = [(p.kind, p.info, p.text) for p in task.parts if p.kind != "drawer"]
+        assert found == [
+            ("code", info, body),
+            ("code", "sh", "x"),
+            ("note", "", "Last"),
+        ]
+
+
+def test_a_code_span_opens_no_block_that_a_later_fence_closes() -> None:
+    line = "```make``` runs it"
+    task = parse_task(text(code("make"), row("continuation", line), code("x", info="")))
     assert task is not None
-    assert [(p.kind, p.info, p.text) for p in task.parts] == [
-        ("code", "x`y", "a\n\nb"),
-        ("note", "", "Last"),
-    ]
+    assert [part.text for part in task.parts] == ["make", line, "x"]
 
 
 @pytest.mark.parametrize(
@@ -316,15 +362,229 @@ def test_a_fence_info_with_backticks_still_opens_a_block() -> None:
         "\n\nNotes:\n- x",
         "Title\nTask: a.md#^x · in a\nType: dev\nOne line too many",
         "Title\nNo metadata",
-        "Title\n\nRelated:\n- depends on Peer",
-        "Title\n\nNotes:",
+        "Title\n\nRelated\n- depends on Peer",
+        "Title\n\n The Goal:\n- starts in the second column",
         "Title\n\nNotes:\n- a\n\nNotes:\n- b",
         "Title\n\nNotes:\n- a\n\nRequirements:\n1. [ ] b",
+        "Title\n\nThe Goal:\n- a\n\nNotes:\n- b",
+        "Title\n\nNOTES:\n- a",
+        "Title\n\nThe Goal:\n- a\n\nLater:\n\nthe  goal:\n- b",
+        "Title\n\nNotes:\n- a\n\n\nThe Goal:\n- b",
         "Title\n\nNotes:\n```sh\nnever closed\n\nstill open",
     ],
 )
 def test_text_of_another_shape_is_not_read(other: str) -> None:
     assert parse_task(other) is None
+
+
+@pytest.mark.parametrize("title", ["Notes:", "```sh", "Ship: ```x```:"])
+def test_the_first_line_is_always_the_title(title: str) -> None:
+    task = parse_task(text(note("A"), title=title))
+    assert task is not None
+    assert (task.title, [part.text for part in task.parts]) == (title, ["A"])
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Requirements:",
+        "Notes:\n\nThe Goal:\n\nLater:",
+        "Retired requirements:\n\nThe Goal:\n- a\n\nLater:",
+    ],
+)
+def test_sections_without_rows_are_read(body: str) -> None:
+    task = parse_task(f"Title\n\n{body}")
+    assert task is not None
+    drawers = [part.text for part in task.of("drawer")]
+    assert drawers == [name for name in ("The Goal", "Later") if name in body]
+
+
+SIGNED = {"stamp": "2026-12-20 10:19", "signer": "athena.x"}
+#: Tasks with drawers: the rows, the sections of the text, and what each line reads as.
+DRAWERS: dict[str, tuple[list[Any], str, list[tuple[str, str, str]]]] = {
+    "built-in sections first, then drawers in task order": (
+        [
+            *drawer("Later", note("L")),
+            req("1", "R"),
+            *drawer("Ideas", note("I")),
+            req("2", "D", state="dropped"),
+            note("N"),
+        ],
+        "Requirements:\n1. [ ] R\n\nRetired requirements:\n2. [dropped] D\n\n"
+        "Notes:\n- N\n\nLater:\n- L\n\nIdeas:\n- I",
+        [
+            ("Requirements", "requirement", "R"),
+            ("Retired requirements", "requirement", "D"),
+            ("Notes", "note", "N"),
+            ("Later", "drawer", "Later"),
+            ("Later", "note", "L"),
+            ("Ideas", "drawer", "Ideas"),
+            ("Ideas", "note", "I"),
+        ],
+    ),
+    "a Notes drawer joins the loose notes": (
+        [
+            note("1"),
+            *drawer("NOTES", note("2")),
+            note("3"),
+            *drawer("Notes", note("4")),
+        ],
+        "Notes:\n- 1\n- 2\n- 3\n- 4",
+        [("Notes", "note", str(n)) for n in range(1, 5)],
+    ),
+    "one drawer spelled in two ways": (
+        [*drawer("The Goal", note("A")), note("N"), *drawer("the  GOAL", note("B"))],
+        "Notes:\n- N\n\nThe Goal:\n- A\n- B",
+        [
+            ("Notes", "note", "N"),
+            ("The Goal", "drawer", "The Goal"),
+            ("The Goal", "note", "A"),
+            ("The Goal", "note", "B"),
+        ],
+    ),
+    "drawers called like a built-in section": (
+        [
+            *drawer("requirements", note("A")),
+            *drawer("Retired requirements", note("B")),
+            *drawer("Requirements (drawer)", note("C")),
+        ],
+        "requirements (drawer):\n- A\n\nRetired requirements (drawer):\n- B\n\n"
+        "Requirements (drawer) (drawer):\n- C",
+        [
+            ("requirements (drawer)", "drawer", "requirements (drawer)"),
+            ("requirements (drawer)", "note", "A"),
+            (
+                "Retired requirements (drawer)",
+                "drawer",
+                "Retired requirements (drawer)",
+            ),
+            ("Retired requirements (drawer)", "note", "B"),
+            (
+                "Requirements (drawer) (drawer)",
+                "drawer",
+                "Requirements (drawer) (drawer)",
+            ),
+            ("Requirements (drawer) (drawer)", "note", "C"),
+        ],
+    ),
+    "drawers that look alike once their links are hidden": (
+        [
+            *drawer("[private link] (drawer)"),
+            *drawer("[[mail/a]]", note("A"), title=[peer(mail=True)]),
+            *drawer("[[mail/b]]", note("B"), title=[peer(mail=True)]),
+            *drawer("[[n|Notes]]", note("C"), title=[peer("Notes")]),
+        ],
+        "[private link] (drawer):\n\n[private link]:\n- A\n\n"
+        "[private link] (drawer 2):\n- B\n\nNotes (drawer):\n- C",
+        [
+            ("[private link] (drawer)", "drawer", "[private link] (drawer)"),
+            ("[private link]", "drawer", "[private link]"),
+            ("[private link]", "note", "A"),
+            ("[private link] (drawer 2)", "drawer", "[private link] (drawer 2)"),
+            ("[private link] (drawer 2)", "note", "B"),
+            ("Notes (drawer)", "drawer", "Notes (drawer)"),
+            ("Notes (drawer)", "note", "C"),
+        ],
+    ),
+    "drawers without rows": (
+        [*drawer("Notes"), *drawer("The Goal"), *drawer("Later")],
+        "Notes:\n\nThe Goal:\n\nLater:",
+        [("The Goal", "drawer", "The Goal"), ("Later", "drawer", "Later")],
+    ),
+    "prose that goes on with the drawer's own line": (
+        [
+            *drawer("The Goal", row("continuation", "one"), row("continuation", "two")),
+            note("N"),
+            *drawer("Notes", row("continuation", "three")),
+            *drawer("the goal", row("continuation", "Notes:"), note("A")),
+        ],
+        "Notes:\n- N\nthree\n\nThe Goal:\none two\nNotes:\n- A",
+        [
+            ("Notes", "note", "N"),
+            ("Notes", "continuation", "three"),
+            ("The Goal", "drawer", "The Goal"),
+            ("The Goal", "continuation", "one two"),
+            ("The Goal", "continuation", "Notes:"),
+            ("The Goal", "note", "A"),
+        ],
+    ),
+    "titles that look like something else": (
+        [
+            *drawer("What's next, and why?", note("A")),
+            *drawer("```x``` first"),
+            *drawer("- [ ] follow-ups"),
+            *drawer("a:", note("B"), title=[peer("a:")]),
+        ],
+        "What's next, and why?:\n- A\n\n```x``` first:\n\n- [ ] follow-ups:\n\n"
+        "a::\n- B",
+        [
+            ("What's next, and why?", "drawer", "What's next, and why?"),
+            ("What's next, and why?", "note", "A"),
+            ("```x``` first", "drawer", "```x``` first"),
+            ("- [ ] follow-ups", "drawer", "- [ ] follow-ups"),
+            ("a:", "drawer", "a:"),
+            ("a:", "note", "B"),
+        ],
+    ),
+    "every kind of row, each one level further left": (
+        drawer(
+            "The Goal",
+            note("Signed", **SIGNED),
+            note("Below", depth=2),
+            note("Deeper", depth=3),
+            check("Look", True),
+            code("a\n\nNotes:\n- b"),
+            subtask("Dig"),
+            note([embed(1)]),
+        ),
+        "The Goal:\n- 2026-12-20 10:19 · athena.x — Signed\n  - Below\n    - Deeper\n"
+        "- [x] Look\n```sh\na\n\nNotes:\n- b\n```\n- Subtask [ready]: Dig\n"
+        "- image-1.png",
+        [
+            ("The Goal", "drawer", "The Goal"),
+            ("The Goal", "note", "Signed"),
+            ("The Goal", "note", "Below"),
+            ("The Goal", "note", "Deeper"),
+            ("The Goal", "checklist", "Look"),
+            ("The Goal", "code", "a\n\nNotes:\n- b"),
+            ("The Goal", "subtask", "Dig"),
+            ("The Goal", "note", "image-1.png"),
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", DRAWERS)
+def test_a_drawer_reads_back_as_a_section(case: str) -> None:
+    rows, sections, read = DRAWERS[case]
+    files = ("a.png",) if "image-1" in sections else ()
+    task = request(*rows, files=files)
+    mirror = render_task_mirror(task, MirrorPolicy.bead)
+    assert mirror.holds == ()
+    head = "Plan the launch\nTask: bob.md#^launch · in bob ‹ dev"  # noqa: RUF001
+    assert mirror.text == f"{head}\n\n{sections}"
+    assert "\n\n".join(part.rendered for part in mirror.parts) == mirror.text
+    # No row is lost: not a merged drawer, and not an empty one.
+    assert set(mirror.parity.rows) == {item.id for item in task.snapshot.rows or ()}
+    parsed = parse_task(mirror.text)
+    assert parsed is not None
+    assert [(part.section, part.kind, part.text) for part in parsed.parts] == read
+
+
+def test_a_row_under_a_heading_has_no_owner() -> None:
+    task = parse_task(
+        text(
+            note("N"), *drawer("The Goal", note("A"), note("B", depth=2)), *drawer("X")
+        )
+    )
+    assert task is not None
+    assert [(part.text, part.depth, part.parent) for part in task.parts] == [
+        ("N", 1, None),
+        ("The Goal", 1, None),
+        ("A", 1, None),
+        ("B", 2, 2),
+        ("X", 1, None),
+    ]
 
 
 #: Words that look like something the renderer writes.
@@ -342,6 +602,19 @@ _WORDS = (
     "“quoted”",
     "[link withheld]",
 )
+#: Drawer titles as Bob sends them. Some are one drawer, or the name of a section.
+_TITLES = (
+    "What to check",
+    "what  to CHECK",
+    "Notes",
+    "NOTES",
+    "Requirements",
+    "retired Requirements",
+    "follow-ups",
+    "What's next?",
+    "```x``` first",
+    "- [ ] later",
+)
 
 
 def _random_rows(rng: random.Random) -> list[Any]:
@@ -349,6 +622,7 @@ def _random_rows(rng: random.Random) -> list[Any]:
         return " ".join(["go", *rng.choices(_WORDS, k=rng.randrange(6))])
 
     made: list[Any] = []
+    in_drawer = False
     for _ in range(rng.randrange(12)):
         owners = [
             item["depth"]
@@ -359,6 +633,12 @@ def _random_rows(rng: random.Random) -> list[Any]:
         role = rng.choice(
             ["req", "note", "drawer", "checklist", "code", "subtask", "continuation"]
         )
+        if depth == 1:
+            in_drawer = role == "drawer"
+        elif role == "drawer":
+            role = "note"
+        elif role == "req" and in_drawer:
+            role = "checklist"
         if role == "req":
             state = rng.choice(["pending", "pending", "met", "dropped"])
             born = rng.choice([{}, {"created_at": "2026-12-20T10:18"}])
@@ -379,7 +659,7 @@ def _random_rows(rng: random.Random) -> list[Any]:
         elif role == "checklist":
             made.append(row(role, say(), depth=depth, checked=rng.random() < 0.5))
         elif role == "drawer":
-            made.append(row(role, "What to check", depth=depth, name="What to check"))
+            made += drawer(rng.choice(_TITLES))
         elif role == "subtask":
             made.append(row(role, say(), depth=depth, title="s", lane="next"))
         else:
@@ -387,34 +667,43 @@ def _random_rows(rng: random.Random) -> list[Any]:
     return made
 
 
-def _expected(task: AgentRequest) -> list[tuple[str, str, str]]:
+def _expected(task: AgentRequest) -> list[dict[str, Any]]:
     """What each row should read as, told from the wire and not from the text."""
-    sections: dict[str, list[tuple[str, str, str]]] = {
-        "active": [],
-        "retired": [],
-        "notes": [],
-    }
-    section_of: dict[str | None, str] = {None: "notes"}
+    sections: dict[str, list[dict[str, Any]]] = {name: [] for name in BUILT_IN_SECTIONS}
+    headings = {"NOTES": "Notes"}
+    made: dict[str | None, dict[str, Any]] = {}
     #: The row whose own words the next continuation goes on with, if any.
     open_row: str | None = ""
     for item in task.snapshot.rows or ():
-        section = section_of[item.parent]
+        above = made.get(item.parent)
+        section = above["section"] if above else "Notes"
+        entry = {"kind": item.role, "born": "", "above": above, "depth": 1}
+        if item.role == "drawer":
+            title = " ".join((item.name or "").split())
+            named = f"{title} (drawer)" if title.capitalize() in sections else title
+            section = headings.setdefault(title.upper(), named)
+            entry |= {"section": section, "text": section}
+            sections.setdefault(section, [entry])
+            made[item.id], open_row = entry, ""
+            continue
         if item.role == "req":
-            section = "active" if item.state == "pending" else "retired"
-        section_of[item.id] = section
+            section = "Requirements"
+            if item.state != "pending":
+                section = "Retired requirements"
+            entry["kind"] = "requirement"
         said = item.text if item.role == "code" else item.parts[0].text
         if item.role == "continuation":
             if open_row == item.parent:
-                kind, start, born = sections[section].pop()
-                sections[section].append((kind, f"{start} {said}", born))
+                sections[section][-1]["text"] += f" {said}"
                 continue
             open_row = item.parent
         else:
             open_row = "" if item.role == "code" else item.id
-        kind = "requirement" if item.role == "req" else item.role
-        said = f"**{said}**" if item.role == "drawer" else said
+        if above and above["kind"] != "drawer":
+            entry["depth"] = above["depth"] + 1
         born = (item.created_at or item.stamp or "").replace("T", " ")
-        sections[section].append((kind, said, born))
+        made[item.id] = entry | {"section": section, "text": said, "born": born}
+        sections[section].append(made[item.id])
     return [entry for rows in sections.values() for entry in rows]
 
 
@@ -425,21 +714,21 @@ def test_whatever_the_renderer_writes_is_read_back() -> None:
         task = request(*rows)
         mirror = render_task_mirror(task, MirrorPolicy.bead)
         assert mirror.holds == ()
+        assert "\n\n".join(part.rendered for part in mirror.parts) == mirror.text
         parsed = parse_task(mirror.text)
         assert parsed is not None, mirror.text
-        # A bare prose line that starts in bold reads as a heading: same words.
-        found = [
-            ("continuation" if part.kind == "drawer" else part.kind, part.text)
-            for part in parsed.parts
-        ]
-        wanted = [
-            ("continuation" if kind == "drawer" else kind, said)
-            for kind, said, _ in _expected(task)
-        ]
-        assert found == wanted, mirror.text
-        assert [part.born for part in parsed.parts] == [
-            born for _, _, born in _expected(task)
-        ], mirror.text
+        wanted = _expected(task)
+        for key in ("section", "kind", "text", "born", "depth"):
+            assert [getattr(part, key) for part in parsed.parts] == [
+                entry[key] for entry in wanted
+            ], mirror.text
+        for part, entry in zip(parsed.parts, wanted, strict=True):
+            above = entry["above"]
+            if above is None or above["kind"] == "drawer":
+                assert part.parent is None, mirror.text
+            elif above["section"] == entry["section"]:
+                assert part.parent is not None, mirror.text
+                assert wanted[part.parent] is above, mirror.text
         assert not compare_asks(mirror.text, mirror.text).update
 
 
@@ -551,10 +840,55 @@ REMINDED: dict[str, tuple[str, str, list[str]]] = {
     ),
     "section added": (
         text(),
-        text(
-            row("drawer", "What to verify", name="What to verify"), note("It", depth=2)
-        ),
-        ["+ Section: **What to verify**", "+ Note: It"],
+        text(*drawer("What to verify", note("It"))),
+        ["+ Section: What to verify", "+ Note in “What to verify”: It"],
+    ),
+    "section renamed": (
+        text(*drawer("The goal", note("It"))),
+        text(*drawer("The real goal", note("It"))),
+        ["~ Section", "    was: The goal", "    now: The real goal"],
+    ),
+    "section removed": (
+        text(note("A"), *drawer("Ideas", note("It"), code("ls"))),
+        text(note("A")),
+        [
+            "- Section: Ideas",
+            "- Note in “Ideas”: It",
+            "- Code block (sh) in “Ideas”: ls",
+        ],
+    ),
+    "note reworded in a section": (
+        text(*drawer("The Goal", note("Badges fit one line"))),
+        text(*drawer("The Goal", note("Badges fit two lines"))),
+        [
+            "~ Note in “The Goal”",
+            "    was: Badges fit one line",
+            "    now: Badges fit two lines",
+        ],
+    ),
+    "note moved and reworded": (
+        text(*drawer("The Goal", note("Badges fit one line")), *drawer("Later")),
+        text(*drawer("The Goal"), *drawer("Later", note("Badges fit two lines"))),
+        [
+            "~ Note in “Later”",
+            "    was: Badges fit one line",
+            "    now: Badges fit two lines",
+        ],
+    ),
+    "note added to the Notes drawer": (
+        text(*drawer("Notes", note("A"))),
+        text(*drawer("Notes", note("A"), note("B"))),
+        ["+ Note: B"],
+    ),
+    "checklist item checked in a section": (
+        text(*drawer("The Goal", check("Draft"))),
+        text(*drawer("The Goal", check("Draft", True))),
+        ["~ Checklist item in “The Goal”", "    was: [ ] Draft", "    now: [x] Draft"],
+    ),
+    "prose under a section's title": (
+        text(*drawer("The Goal")),
+        text(*drawer("The Goal", row("continuation", "in one line"))),
+        ["+ Text in “The Goal”: in one line"],
     ),
     "code changed": (
         text(code("set -e\nmake fast\necho done")),
@@ -633,6 +967,14 @@ QUIET: dict[str, tuple[str, str]] = {
         text(FAST, req("1.1", "On both servers")),
         text(FAST, req("2", "On both servers")),
     ),
+    "a note moved to another section": (
+        text(note("A"), *drawer("The Goal", note("B")), *drawer("Later")),
+        text(*drawer("The Goal", note("A")), *drawer("Later", note("B"))),
+    ),
+    "sections moved": (
+        text(*drawer("The Goal", note("A")), *drawer("Later", note("B"))),
+        text(*drawer("Later", note("B")), *drawer("The Goal", note("A"))),
+    ),
     "a note dated later": (text(note("A")), text(note("A", stamp="2026-12-20 10:19"))),
     "a code block's language": (
         text(code("ls", info="sh")),
@@ -648,6 +990,43 @@ def test_any_other_edit_waits_for_the_next_real_change(edit: str) -> None:
     assert changes == AskChanges()
     assert not changes.remind and not changes.update
     assert update_note(changes) is None
+
+
+def test_filing_loose_notes_into_the_notes_drawer_changes_nothing() -> None:
+    rows = [note("A", **SIGNED), note("B", depth=2), code("ls")]
+    assert text(*rows) == text(*drawer("Notes", *rows))
+
+
+@pytest.mark.parametrize("dated", [{}, {"stamp": "2026-12-20 10:19"}])
+def test_the_twin_that_was_deleted_is_the_one_named(dated: dict[str, Any]) -> None:
+    """Two drawers can hold the same words. The other one's row went nowhere."""
+    twin = note("Retry", **dated)
+
+    def task(*, one: bool, two: bool, name: str = "The first try") -> str:
+        fill = [note(f"Filler {n}") for n in range(3)]
+        return text(
+            *drawer(name, *([twin] if one else []), *fill),
+            *drawer("Second", *([twin] if two else [])),
+        )
+
+    both = task(one=True, two=True)
+    assert told(compare_asks(both, task(one=False, two=True))) == [
+        "- Note in “The first try”: Retry"
+    ]
+    assert told(compare_asks(both, task(one=True, two=False))) == [
+        "- Note in “Second”: Retry"
+    ]
+    assert told(compare_asks(task(one=False, two=True), both)) == [
+        "+ Note in “The first try”: Retry"
+    ]
+    # A drawer that was renamed is still the same place.
+    renamed = task(one=True, two=False, name="The first attempt")
+    assert told(compare_asks(both, renamed)) == [
+        "~ Section",
+        "    was: The first try",
+        "    now: The first attempt",
+        "- Note in “Second”: Retry",
+    ]
 
 
 def test_two_identical_requirements_are_two_requirements() -> None:
@@ -682,7 +1061,7 @@ def test_requirements_born_together_pair_by_their_words() -> None:
 
 
 def test_text_that_cannot_be_read_is_replaced_as_a_whole() -> None:
-    old = "Plan the launch\n\nRelated:\n- depends on “Peer”"
+    old = "Plan the launch\n\nRelated\n- depends on “Peer”"
     changes = compare_asks(old, text(FAST))
     assert changes == AskChanges(replaced=True)
     assert changes.remind and changes.update
@@ -709,12 +1088,15 @@ def test_an_agents_own_note_updates_the_bead_without_a_reminder(signer: str) -> 
         note("A"), _mine("Found it", signer=signer), note("Detail", depth=2)
     )
     without = text(note("A"))
-    for old, new in ((without, with_note), (with_note, without)):
-        changes = compare_asks(old, new, own_agents={MINE})
-        assert changes == AskChanges(own=2)
-        assert changes.update and not changes.remind
-        assert update_note(changes) is None
-        assert compare_asks(old, new).remind
+    mine = [_mine("Found it", signer=signer), note("Detail", depth=2)]
+    in_drawer = text(*drawer("Log", *mine)), text(*drawer("Log"))
+    for one, two in ((without, with_note), in_drawer):
+        for old, new in ((one, two), (two, one)):
+            changes = compare_asks(old, new, own_agents={MINE})
+            assert changes == AskChanges(own=2)
+            assert changes.update and not changes.remind
+            assert update_note(changes) is None
+            assert compare_asks(old, new).remind
 
 
 def test_an_agents_reworded_note_is_its_own_change() -> None:
@@ -789,6 +1171,13 @@ def test_a_link_in_the_title_is_read_the_same_way() -> None:
     old = rendered(title=title)
     new = rendered(title=title, bound_beads={PEER: "k3"})
     assert new.task_links == (TaskLinkText("the beds (bead:k3)", "the beds"),)
+    assert compare_asks(old.text, new.text, task_links=new.task_links) == AskChanges()
+
+
+def test_a_link_in_a_drawers_title_is_read_the_same_way() -> None:
+    rows = drawer("After [[garden]]", note("Rest"), title=[*words("After "), peer()])
+    old, new = rendered(*rows), rendered(*rows, linked_titles={PEER: "Dig"})
+    assert "\n\nAfter “Dig”:\n- Rest" in new.text
     assert compare_asks(old.text, new.text, task_links=new.task_links) == AskChanges()
 
 
@@ -917,9 +1306,10 @@ def test_a_note_holds_no_more_than_the_beads_text_does() -> None:
 
 
 def test_task_text_stays_out_of_every_repr() -> None:
-    old, new = text(note("Hush"), title="Quiet"), text(note("Loud words"))
+    old = text(note("Hush"), *drawer("Whisper", note("Psst")), title="Quiet")
+    new = text(note("Loud words"), *drawer("Shout", note("Hey")))
     parsed = parse_task(old)
     assert isinstance(parsed, ParsedTask)
-    shown = repr(parsed) + repr(compare_asks(old, new))
-    for said in ("Hush", "Quiet", "Loud", "launch"):
+    shown = repr(parsed) + repr(parsed.parts) + repr(compare_asks(old, new))
+    for said in ("Hush", "Quiet", "Loud", "launch", "Whisper", "Psst", "Shout", "Hey"):
         assert said not in shown
