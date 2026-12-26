@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -638,6 +639,7 @@ def _block_preview(
     capabilities: ModeCapabilities = READY_ALL,
     public: tuple[str, ...] = (),
     unknown: tuple[str, ...] = (),
+    changes: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     import bob_sase.config as config_module
     import bob_sase.enforcement as enforcement
@@ -664,7 +666,7 @@ def _block_preview(
         enforcement, "detect_mode_capabilities", lambda **_kwargs: capabilities
     )
     report: dict[str, Any] = commands._preview_request(
-        _block_request(text),
+        replace(_block_request(text), **(changes or {})),
         projects,
         resolver,
         config_module.load_config(),
@@ -956,3 +958,206 @@ def test_preview_block_refused_before_derivation_marks_every_row(
     block_line = next(line for line in body.splitlines() if "sase block" in line)
     assert block_line.startswith("  sase block · ✗ refused · unknown_macro")
     assert "None" not in block_line
+
+
+# --------------------------------------------------------------------------- #
+# arming: may a desktop that does not own dispatch add #agent?
+# --------------------------------------------------------------------------- #
+
+MACHINES = ("athena", "apollo")
+MODES = ("direct", "plan", "research")
+
+
+def _seen_from(
+    host: str, *, name: str | None = "athena", known: bool = True
+) -> dict[str, Any]:
+    """The machine facts Bob reports on ``host`` for a task that names ``name``."""
+    from bob_sase.models import MachineOwnership
+
+    owner = name if known and name else "athena"
+    return {
+        "machine": MachineOwnership(
+            name=name or "athena",
+            source="block" if name else "default",
+            known=known,
+            owner=owner,
+            owned=owner == host,
+        ),
+        "configured_machines": MACHINES,
+    }
+
+
+def _refusals(report: dict[str, Any], *path: str) -> dict[str, Any]:
+    """Each mode's refusal code, under ``arming`` when asked."""
+    codes = {}
+    for mode, row in report["modes"].items():
+        for key in path:
+            row = row[key]
+        assert row["allowed"] is (row["refusal"] is None)
+        codes[mode] = row["refusal"] and row["refusal"]["code"]
+    return codes
+
+
+def test_arming_matches_the_mode_row_on_the_owner(
+    use_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for changes in ({}, {"lane": "blocked", "blocked_reason": "date"}):
+        report = _block_preview(
+            use_config,
+            monkeypatch,
+            PLANNING_SWARM,
+            _swarm_analyzer(),
+            changes=_seen_from("athena") | changes,
+            public=("plans",),
+        )
+        for row in report["modes"].values():
+            assert row["arming"] == {key: row[key] for key in ("allowed", "refusal")}
+    assert _refusals(report) == dict.fromkeys(MODES, "blocked")
+
+
+@pytest.mark.parametrize("name", ["athena", None])
+def test_arming_is_open_on_a_desktop_that_does_not_own_the_task(
+    use_config, monkeypatch: pytest.MonkeyPatch, name: str | None
+) -> None:
+    def preview(host: str) -> dict[str, Any]:
+        return _block_preview(
+            use_config,
+            monkeypatch,
+            PLANNING_SWARM,
+            _swarm_analyzer(),
+            changes=_seen_from(host, name=name),
+        )
+
+    desktop, owner = preview("apollo"), preview("athena")
+    assert _refusals(desktop) == dict.fromkeys(MODES, "wrong_machine")
+    assert _refusals(desktop, "arming") == dict.fromkeys(MODES, None)
+    assert _refusals(owner) == _refusals(desktop, "arming")
+    # The rest of the row, and the text, still speak for this host.
+    assert desktop["machine"]["owned"] is False
+    assert "✗ refused · belongs to athena" in _preview_text(desktop)
+    assert "arming" not in _preview_text(desktop)
+
+
+@pytest.mark.parametrize(
+    ("changes", "options", "codes"),
+    [
+        (
+            {"lane": "blocked", "blocked_reason": "date"},
+            {},
+            dict.fromkeys(MODES, "blocked"),
+        ),
+        (
+            {},
+            {"config": {"private_sources": ["bob"]}, "public": ("plans",)},
+            # Only the stores this recipe or mode writes count.
+            {"direct": None, "plan": "private_source", "research": "private_source"},
+        ),
+        (
+            {},
+            {"public": ("primary",)},
+            dict.fromkeys(MODES, "public_store"),
+        ),
+        ({}, {"unknown": ("beads",)}, dict.fromkeys(MODES, "store_unknown")),
+        (
+            {},
+            {"config": {"modes": {"plan": True, "research": False}}},
+            {"direct": None, "plan": None, "research": "mode_disabled"},
+        ),
+    ],
+    ids=["blocked", "private-source", "public-store", "unknown-store", "mode-off"],
+)
+def test_arming_names_the_refusal_that_wrong_machine_hid(
+    use_config,
+    monkeypatch: pytest.MonkeyPatch,
+    changes: dict[str, Any],
+    options: dict[str, Any],
+    codes: dict[str, str | None],
+) -> None:
+    options = dict(options)
+    block = {
+        "enforcement": {"enabled": True},
+        "modes": {"plan": True, "research": True},
+    } | options.pop("config", {})
+    report = _block_preview(
+        use_config,
+        monkeypatch,
+        PLANNING_SWARM,
+        _swarm_analyzer(),
+        block=block,
+        changes=_seen_from("apollo") | changes,
+        **options,
+    )
+    assert _refusals(report) == dict.fromkeys(MODES, "wrong_machine")
+    assert _refusals(report, "arming") == codes
+
+
+@pytest.mark.parametrize(
+    ("host", "changes", "code"),
+    [
+        # Bob gives an unknown name to the default machine, which refuses it.
+        ("athena", {"name": "mars", "known": False}, "unknown_sase_machine"),
+        ("apollo", {"name": "mars", "known": False}, "wrong_machine"),
+    ],
+)
+def test_arming_never_opens_for_an_unknown_machine(
+    use_config,
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+    changes: dict[str, Any],
+    code: str,
+) -> None:
+    report = _block_preview(
+        use_config,
+        monkeypatch,
+        PLANNING_SWARM,
+        _swarm_analyzer(),
+        changes=_seen_from(host, **changes),
+    )
+    assert report["machine"]["known"] is False
+    assert _refusals(report) == dict.fromkeys(MODES, code)
+    assert _refusals(report, "arming") == dict.fromkeys(MODES, code)
+
+
+@pytest.mark.parametrize("configured", [(), ("athena",)])
+def test_arming_needs_an_owner_bob_has_configured(
+    use_config, monkeypatch: pytest.MonkeyPatch, configured: tuple[str, ...]
+) -> None:
+    report = _block_preview(
+        use_config,
+        monkeypatch,
+        PLANNING_SWARM,
+        _swarm_analyzer(),
+        changes=_seen_from("athena", name="apollo")
+        | {"configured_machines": configured},
+    )
+    assert _refusals(report, "arming") == dict.fromkeys(MODES, "wrong_machine")
+
+
+def test_arming_json_hides_task_text_and_project_keys(
+    fake_bob: FakeBob, fake_sase: FakeCli, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bob.modern()
+    _sase_world(
+        fake_sase,
+        projects=[
+            project_row(PREVIEW_KEY, "bob-cli"),
+            project_row("gh_bobs-org__other", "bob-cli"),
+        ],
+        repos=_repos("bob-cli", PREVIEW_KEY),
+    )
+    reply = v3_envelope(
+        fixture_json("agents_requests_task_migrated.json"),
+        {"current_host": "apollo", "default": "athena", "configured": list(MACHINES)},
+    )
+    reply["request"] |= {"lane": "blocked", "blocked_reason": "date"}
+    reply["request"]["machine"] |= {"owner": "athena", "known": True, "owned": False}
+    fake_bob.respond(["agents", "requests", "--task"], json_data=reply)
+    argv = ["preview", "--task", "bob.md#^gkeep-images", "-f", "json"]
+    assert main(argv, prog="sase bob") == 0
+    output = capsys.readouterr().out
+    report = json.loads(output)
+    assert report["schema_version"] == 1
+    assert _refusals(report) == dict.fromkeys(MODES, "wrong_machine")
+    assert _refusals(report, "arming") == dict.fromkeys(MODES, "blocked")
+    assert reply["request"]["snapshot"]["title"] not in output
+    assert "gh_bobs-org" not in output

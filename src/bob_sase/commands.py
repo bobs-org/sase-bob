@@ -54,7 +54,7 @@ from bob_sase.mirror import (
     render_task_mirror,
     unreadable_instructions,
 )
-from bob_sase.models import AgentRequest
+from bob_sase.models import AgentRequest, owner_of
 from bob_sase.relink import RelinkReport, relink_notes
 from bob_sase.sase_api import Admission
 from bob_sase.sase_client import SaseClient, SaseProject
@@ -769,6 +769,21 @@ _MODE_PREREQUISITE_CODES: Final = frozenset(
 )
 
 
+def _arming_refusals(
+    request: AgentRequest, refusals: Sequence[Refusal]
+) -> list[Refusal]:
+    """The refusals that still stand when another machine will run the task.
+
+    A person may add ``#agent`` on any desktop, and the owner's dispatch picks it
+    up. So ``wrong_machine`` alone stops nobody, as long as Bob lists that owner.
+    It comes first in ``refusals``, so whatever it hid is the reason here.
+    """
+    machine = owner_of(request)
+    if not machine.known or machine.owner not in request.configured_machines:
+        return list(refusals)
+    return [refusal for refusal in refusals if refusal.code != "wrong_machine"]
+
+
 def _preview_request(
     request: AgentRequest,
     projects: Sequence[Any],
@@ -842,12 +857,17 @@ def _preview_request(
             if resolved is not None and mode == derived
             else mode_size(mode)
         )
+        arming = _arming_refusals(request, refusals)
         mode_rows[mode] = {
             "allowed": not refusals,
             "tag": f"#{request_tag_mode(mode)}",
             "size": size,
             "visibility": visibility,
             "refusal": _safe_refusal(refusals[0]) if refusals else None,
+            "arming": {
+                "allowed": not arming,
+                "refusal": _safe_refusal(arming[0]) if arming else None,
+            },
         }
 
     selected_mode = derived or dispatch_mode(request.mode or "direct")

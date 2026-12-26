@@ -533,6 +533,18 @@ plan mode disabled) shows that refusal and is never marked allowed, and an allow
 block's visibility uses its derived output stores. A task without a block keeps the
 per-mode preview.
 
+`allowed` answers for the host that runs the command, so every mode refuses with
+`wrong_machine` when another machine owns the task. Each mode also has `arming`
+(`allowed`, `refusal`), which answers whether a person may add `#agent` here and leave
+the launch to the owner. It drops `wrong_machine` when `machine.known` is true and the
+owner is one of Bob's configured machines, and keeps every other refusal. So a blocked
+task or a public store hidden behind `wrong_machine` is named there. An unknown machine
+stays refused. On the owner both answers match.
+
+`arming` is a check on this host only. The owner may have other SASE projects, stores or
+settings, and its dispatch still decides. Dispatch never reads `arming`, and the text
+output does not show it.
+
 `model` (`source`, `value`) says what picks the worker's model, following
 [the dispatch rule](dispatch.md#which-model-runs). It is absent when the task refused
 before a mode was derived.
