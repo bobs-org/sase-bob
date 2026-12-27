@@ -393,7 +393,7 @@ def compare_asks(
     title and bead, so its words can change when nobody touched this task.
 
     ``own_agents`` names the agents that work on this bead. Bob signs a note with the
-    machine's name in front (``athena.research.4k``), and either form matches.
+    machine's name in front (``athena.dev-7.2.final``), and either form matches.
     """
     if old == new:
         return AskChanges()

@@ -560,7 +560,9 @@ def test_only_requests_that_harvest_follows_are_read(
     (planned,) = [request for request in requests if request.mode == "plan"]
     epic = f"{planned.bead_id}.1"
     assert names == {
-        f"research.{research.bead_id}.final",  # what it is called before it claims
+        # What it can be called before anything records its owner.
+        f"{research.bead_id}.final",
+        f"research.{research.bead_id}.final",
         "research.beds.final",
         str(plain.bead_id),
         str(planned.bead_id),

@@ -2329,8 +2329,12 @@ def _launch_research(
     assignee: str | None = None,
     plan: bool = False,
     question: Any = None,
+    clan: str | None = None,
 ) -> tuple[Request, str, str]:
-    """Launch a swarm; a planning swarm is assigned to its planner."""
+    """Launch a swarm; a planning swarm is assigned to its planner.
+
+    ``clan`` is the swarm's name, by default the older ``research.<id>``.
+    """
     h.block["enforcement"] = {"enabled": True}
     h.block["modes"] = {"research": True, "plan": plan}
     if linker:
@@ -2351,17 +2355,18 @@ def _launch_research(
     req = h.ledger.requests(S.CLAIMED)[0]
     req = h.to_launching(req, acked=True)
     assert req.bead_id is not None
-    slug = req.bead_id.replace(".", "_")
-    clan = f"research.{slug}"
+    clan = clan or f"research.{req.bead_id.replace('.', '_')}"
     lead = assignee or f"{clan}.{'plan' if plan else 'final'}"
     h.beads.set_status(req.bead_id, "in_progress", assignee=lead)
     return req, clan, lead
 
 
+@pytest.mark.parametrize("named", ["research.bob-cli-1", "bob-cli-1", "km"])
 def test_research_harvest_default_path_running_needs_you_and_verified_review(
-    h: Harness,
+    h: Harness, named: str
 ) -> None:
-    req, clan, lead = _launch_research(h)
+    req, clan, lead = _launch_research(h, clan=named)
+    assert (clan, lead) == (named, f"{named}.final")
     assert req.bead_id is not None
 
     # Multiple researchers live; only lead is looked up -> no duplicate trip!
@@ -2459,11 +2464,12 @@ class _PlanningSwarm:
         *,
         linker: bool = False,
         question: Any = None,
+        clan: str | None = None,
     ) -> None:
         self.h = h
         self.runs = tmp_path / "runs"
         self.request, self.clan, self.owner = _launch_research(
-            h, linker=linker, plan=True, question=question
+            h, linker=linker, plan=True, question=question, clan=clan
         )
         assert self.request.bead_id is not None
         self.bead_id = self.request.bead_id
@@ -2526,10 +2532,15 @@ class _PlanningSwarm:
 
 
 @pytest.fixture
-def swarm(h: Harness, tmp_path: Path) -> _PlanningSwarm:
-    return _PlanningSwarm(h, tmp_path)
+def swarm(h: Harness, tmp_path: Path, request: pytest.FixtureRequest) -> _PlanningSwarm:
+    return _PlanningSwarm(h, tmp_path, clan=getattr(request, "param", None))
 
 
+#: A swarm named after its bead, with an auto name, and as older ones are.
+any_name = pytest.mark.parametrize("swarm", ["bob-cli-1", "km", None], indirect=True)
+
+
+@any_name
 def test_planning_swarm_follows_its_research_while_the_planner_waits(
     h: Harness, swarm: _PlanningSwarm
 ) -> None:
@@ -2708,6 +2719,7 @@ def test_planning_swarm_publication_is_neither_failure_nor_review(
     assert h.notifier.posts == []
 
 
+@any_name
 def test_planning_swarm_plan_gate_then_tale_delivery(
     h: Harness, swarm: _PlanningSwarm
 ) -> None:
@@ -3001,11 +3013,11 @@ def test_research_harvest_checking_on_unavailable_index_and_missing_support(
     assert h.vault.note(req.bead_id) == ("running", "")
 
 
-def test_research_harvest_grant_proof_and_declined_via_tick(
-    h: Harness, tmp_path: Path
-) -> None:
+def _granted_research(h: Harness, *, bead_id: str) -> Request:
+    """A swarm that may launch, on a bead and in a ledger that name no owner."""
     h.block["enforcement"] = {"enabled": True}
     h.block["modes"] = {"research": True}
+    h.beads.relocate = bead_id
     h.intake(advance=0)
     h.vault.add(
         "bob.md",
@@ -3018,11 +3030,7 @@ def test_research_harvest_grant_proof_and_declined_via_tick(
     h.intake()
     h.draft_and_claim()
     req = h.ledger.requests(S.CLAIMED)[0]
-    assert req.bead_id is not None
-    clan = f"research.{req.bead_id.replace('.', '_')}"
-    lead = f"{clan}.final"
-
-    # Seed an approved grant and prove launch via the live lead agent!
+    assert req.bead_id == bead_id and req.lead_agent is None
     h.admission.seed_grant(
         project=req.destination.key,
         bead_id=req.bead_id,
@@ -3035,6 +3043,26 @@ def test_research_harvest_grant_proof_and_declined_via_tick(
         grant_state="granted",
         granted_at=h.clock.now,
     )
+    return h.request(bead_id)
+
+
+@pytest.mark.parametrize(
+    ("bead_id", "clan"),
+    [
+        ("bob-cli-1", "bob-cli-1"),
+        ("bob-cli-1", "research.bob-cli-1"),
+        ("bob-cli-7.2", "bob-cli-7.2"),
+        ("bob-cli-7.2", "research.bob-cli-7_2"),
+    ],
+)
+def test_research_harvest_grant_proof_and_declined_via_tick(
+    h: Harness, bead_id: str, clan: str
+) -> None:
+    req = _granted_research(h, bead_id=bead_id)
+    assert req.bead_id is not None
+    lead = f"{clan}.final"
+
+    # Nothing but the live lead agent proves the launch.
     h.agents.seed(lead, is_live=True)
     h.research_clan.seed_clan(
         clan,
@@ -3073,6 +3101,65 @@ def test_research_harvest_grant_proof_and_declined_via_tick(
         admission=h.admission,
     )
     assert result.outcome in {"ok", "no_op"}
+
+
+def test_a_guessed_swarm_owner_is_never_recorded(h: Harness) -> None:
+    req = _granted_research(h, bead_id="bob-cli-7.2")
+    h.harvest()
+    waiting = h.ledger.request(req.request_id)
+    assert waiting is not None and waiting.lead_agent is None
+    assert waiting.state is S.CLAIMED and not waiting.acknowledged
+    assert {"bob-cli-7.2.final", "research.bob-cli-7_2.final"} <= set(h.agents.finds)
+
+
+@pytest.mark.parametrize("clan", ["bob-cli-7.2", "research.bob-cli-7_2"])
+def test_a_launch_proven_by_the_second_look_records_its_owner(
+    h: Harness, clan: str
+) -> None:
+    """The proc ended between two reads, and the lead showed up meanwhile."""
+    req = _granted_research(h, bead_id="bob-cli-7.2")
+    h.admission.seed_reservation(
+        project=req.destination.key,
+        request_id=req.request_id,
+        bead_id="bob-cli-7.2",
+        state="submitted",
+        proc_id="proc-race",
+        reserved_at=int(h.clock.now.timestamp()),
+    )
+    h.research_clan.seed_clan(clan, lead=HostCompletionRecord(verdict="running"))
+
+    def finished(_project: str, _bead_id: str, _proc_id: str) -> str:
+        h.agents.seed(f"{clan}.final", is_live=True)
+        return "finished"
+
+    with patch.object(h.admission, "launch_proc_status", finished):
+        h.harvest()
+    launched = h.ledger.request(req.request_id)
+    assert launched is not None and launched.state is S.LAUNCHED
+    assert launched.lead_agent == f"{clan}.final"
+    assert h.vault.note("bob-cli-7.2") == ("running", "")
+
+
+@pytest.mark.parametrize("clan", ["bob-cli-7.2", "research.bob-cli-7_2"])
+@pytest.mark.parametrize("plan", [False, True])
+def test_an_unrecorded_swarm_shows_its_research_under_either_name(
+    h: Harness, clan: str, plan: bool
+) -> None:
+    h.beads.relocate = "bob-cli-7.2"
+    _launch_research(h, plan=plan, clan=clan)
+    h.beads.get("bob-cli-7.2").assignee = None
+    owner = f"{clan}.{'plan' if plan else 'final'}"
+    h.host_completion.miss("bob-cli-7.2.plan")
+    h.research_clan.seed_clan(
+        clan, researchers={f"{clan}.cdx": HostCompletionRecord(verdict="needs_you")}
+    )
+    h.harvest()
+    assert h.vault.note("bob-cli-7.2") == ("needs_you", "waiting")
+    assert h.request("bob-cli-7.2").lead_agent is None
+
+    h.agents.seed(owner, is_live=True)
+    h.harvest()
+    assert h.request("bob-cli-7.2").lead_agent == owner
 
 
 # --------------------------------------------------------------------------- #

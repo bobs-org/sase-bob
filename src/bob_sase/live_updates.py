@@ -42,7 +42,6 @@ from bob_sase.draft import (
     prepare_projection,
     project_task,
 )
-from bob_sase.enforcement import research_clan_from_lead
 from bob_sase.errors import BobCommandError, BobImageUnavailableError, BobSaseError
 from bob_sase.intake import Directory
 from bob_sase.ledger import Ledger, LedgerState, LiveText, Request
@@ -71,7 +70,7 @@ from bob_sase.sase_api import (
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import chain_of, classify, private_source, qualify_exposure
 from bob_sase.store import StoreError, upload_all
-from bob_sase.swarm_owner import research_owner_name
+from bob_sase.swarm_owner import research_clan_names
 from bob_sase.task_types import BOB_TASK_FIELD
 
 S = LedgerState
@@ -754,8 +753,7 @@ def own_agents(
         if name and name.strip()
     }
     if request.mode == "research":
-        owner = research_owner_name(request, bead)
-        roots.add(research_clan_from_lead(owner, request.bead_id or ""))
+        roots.update(research_clan_names(request, bead))
     signers = {
         part.signer
         for text in texts
@@ -763,7 +761,7 @@ def own_agents(
         for part in task.parts
         if part.signer
     }
-    # Bob puts the machine's name in front: ``athena.research.4k``.
+    # Bob puts the machine's name in front: ``athena.dev-7.2.final``.
     names = signers | {signer.partition(".")[2] for signer in signers}
     below = tuple(f"{root}{mark}" for root in roots for mark in (".", "--"))
     return frozenset(name for name in names if name in roots or name.startswith(below))

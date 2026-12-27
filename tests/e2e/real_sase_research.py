@@ -840,12 +840,6 @@ def _exercise_work_research(
     ensure_research_providers_enabled(mixed)
     assert mixed.sase_root is not None and mixed.sase_op is not None
 
-    # `#research_swarm` declares its clan as `research.<bead_id>` with dots
-    # replaced. State that contract here instead of asking the compiler for it.
-    slug = bead_id.replace(".", "_")
-    clan = f"research.{slug}"
-    lead_name = f"{clan}.final"
-
     prev_cwd = Path.cwd()
     _sync_sase_beads(mixed, "pull")
     proj = open_bead_project_for_beads_dir(mixed.sase_op.beads_dir)
@@ -873,6 +867,13 @@ def _exercise_work_research(
         ["cdx", "cld", "final", "linker"] if linker else ["cdx", "cld", "final"]
     )
     actual_names = [str(seg.get("agent_name") or "") for seg in segments]
+    # `#research_swarm` names its clan after the bead. An older one declares
+    # `research.<bead_id>` with dots replaced. State both contracts here instead
+    # of asking the compiler for the name.
+    slug = bead_id.replace(".", "_")
+    legacy = f"research.{slug}"
+    clan = legacy if actual_names[0].startswith(f"{legacy}.") else bead_id
+    lead_name = f"{clan}.final"
     expected_names = [f"{clan}.{owner}" for owner in expected_owners]
     if actual_names != expected_names:
         raise AssertionError(

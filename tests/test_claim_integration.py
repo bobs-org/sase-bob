@@ -626,8 +626,17 @@ def test_research_swarm_skill_claim_via_cli_and_linker_review_or_fail(
     assert h.vault.note("bob-cli-2") == ("failed", REASON_REPORT_NOT_REGISTERED)
 
 
+@pytest.mark.parametrize(
+    ("clan", "tribe", "members"),
+    [
+        ("research.m1", "research", ()),
+        ("bob-cli-9.2", "research", ()),
+        ("bob-cli-9.2", None, ("cdx", "final", "linker")),
+        ("km", None, ("cdx", "final", "linker")),
+    ],
+)
 def test_research_swarm_macro_early_claim_and_off_writer_bind_fallback(
-    tmp_path: Path,
+    tmp_path: Path, clan: str, tribe: str | None, members: tuple[str, ...]
 ) -> None:
     import io
     from unittest.mock import patch
@@ -649,7 +658,7 @@ def test_research_swarm_macro_early_claim_and_off_writer_bind_fallback(
 
     # .cdx triggers early claim -> ● Running immediately, no bead_id stamped on .cdx.
     cdx_dir = h.setup_swarm(
-        clan="research.m1", agent="research.m1.cdx", tribe="research"
+        clan=clan, agent=f"{clan}.cdx", tribe=tribe, members=members
     )
     cdx_out = bind_step(
         "bob.md#^ms1",
@@ -669,7 +678,7 @@ def test_research_swarm_macro_early_claim_and_off_writer_bind_fallback(
 
     # .final replays -> binds bead_id, gets keep-open instructions.
     final_dir = h.setup_swarm(
-        clan="research.m1", agent="research.m1.final", tribe="research"
+        clan=clan, agent=f"{clan}.final", tribe=tribe, members=members
     )
     final_out = bind_step(
         "bob.md#^ms1",
@@ -691,7 +700,7 @@ def test_research_swarm_macro_early_claim_and_off_writer_bind_fallback(
 
     # .linker replays -> binds bead_id, gets publish instructions, closes bead.
     linker_dir = h.setup_swarm(
-        clan="research.m1", agent="research.m1.linker", tribe="research"
+        clan=clan, agent=f"{clan}.linker", tribe=tribe, members=members
     )
     linker_out = bind_step(
         "bob.md#^ms1",
@@ -714,7 +723,7 @@ def test_research_swarm_macro_early_claim_and_off_writer_bind_fallback(
         artifact_id="mac01",
         ref="file:explicit:mac01",
         label="research:202612/macro/macro.md",
-        agent_name="research.m1.linker",
+        agent_name=f"{clan}.linker",
     )
     h.beads.close_done(
         "bob-cli-1",
@@ -727,14 +736,14 @@ def test_research_swarm_macro_early_claim_and_off_writer_bind_fallback(
     )
     clans = FakeResearchClan()
     clans.seed_clan(
-        "research.m1",
-        lead_name="research.m1.final",
+        clan,
+        lead_name=f"{clan}.final",
         lead=HostCompletionRecord(verdict="settled", outcome="completed"),
-        linker_name="research.m1.linker",
+        linker_name=f"{clan}.linker",
         linker=HostCompletionRecord(verdict="settled", outcome="completed"),
         canonical_report=report,
     )
-    clans.seed_report("research.m1.linker", report)
+    clans.seed_report(f"{clan}.linker", report)
     with open_ledger(h.env, clock=h.clock) as ledger:
         Harvest(
             ledger=ledger,

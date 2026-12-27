@@ -237,7 +237,7 @@ class BeadRecord:
     resolution: str | None = None
     #: The worker's return, when ``sase bead return`` recorded one.
     return_record: BeadReturnFacts | None = None
-    #: Assigned agent name (e.g. ``research.<slug>.final``), when populated.
+    #: Assigned agent name (e.g. ``<bead-id>.final``), when populated.
     assignee: str | None = None
     #: The generated initial note text, when the bead was drafted with one.
     initial_note: str = ""

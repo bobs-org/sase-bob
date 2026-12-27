@@ -107,7 +107,7 @@ it; the return block's `evidence` is the agent's own claim.
 | project | `$SASE_AGENT_PROJECT_FILE`'s stem by its repo part (`gh_owner__repo` → `repo`) |
 | host    | left to bob (its default is this machine's hostname slug)                       |
 | clan    | `agent_clan` in `agent_meta.json` (see fan-out below)                          |
-| tribe   | `clan_tribe` in `agent_meta.json`: the clan's kind (see fan-out below)         |
+| tribe   | `agent_clan_tribe`, else `clan_tribe`, in `agent_meta.json`: the clan's kind   |
 | members | `agent_clan_members` in `agent_meta.json`: every member the swarm launched     |
 
 ## The prompt part
@@ -187,15 +187,20 @@ is added to the event too, for example `2 return blocks; read the last`.
 ## Fan-out: one bind per swarm
 
 One prompt can start several agents. A research swarm renders the request into every
-member (`research.<id>.cdx`, `.cld`, …, `.final`, `.image`, `.plan`), so each member
-expands the same `#bob(...)`.
+member (`<clan>.cdx`, `.cld`, …, `.final`, `.image`, `.plan`), so each member expands
+the same `#bob(...)`. A swarm's clan is named after its bead (`dev-7.2`) or, without a
+bead, gets an auto name (`km`). Older swarms are called `research.<id>`.
 
 Other SASE agent clans are not swarms. An epic's phase agents (`beads-2.land` in clan
 `beads-2`, tribe `epic`) and a chop's agents (tribe `chop`) each got their own prompt,
 so each one binds as a single launch.
 
-- A clan is a fan-out swarm when its `clan_tribe` is `research`. When `agent_meta.json`
-  has no `clan_tribe` (older SASE), a clan named `research.<id>` is a swarm.
+- A clan is a fan-out swarm when its tribe is `research`. `agent_clan_tribe` is the tribe
+  that the launch declared, and SASE records it on every member. It wins over
+  `clan_tribe`, which a launch can inherit from an earlier one.
+- When `agent_meta.json` has neither (older SASE), a clan is a swarm when
+  `agent_clan_members` lists its lead `<clan>.final`, or when it is named
+  `research.<id>`.
 - A launch outside any clan, or in a clan that is not a swarm, binds.
 - In swarm `C`, only the bead owner binds: the planner `C.plan` when the swarm launched
   one, else the lead `C.final`, which synthesizes the others' work. A planning swarm's

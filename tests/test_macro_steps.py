@@ -342,23 +342,41 @@ def test_bind_retry_stops_when_the_task_vanishes(
     assert _entries()[-1].code == "task_not_found"
 
 
-@pytest.mark.parametrize("tribe", ["research", None])
+@pytest.mark.parametrize(
+    ("clan", "tribe", "listed"),
+    [
+        ("research.6t", "research", False),
+        ("research.6t", None, False),
+        ("dev-7.2", "research", False),
+        ("dev-7.2", None, True),
+        ("km", "research", False),
+        ("km", None, True),
+    ],
+)
 def test_a_research_swarm_binds_exactly_once(
-    fake_bob: FakeBob, launch: Launch, tribe: str | None
+    fake_bob: FakeBob, launch: Launch, clan: str, tribe: str | None, listed: bool
 ) -> None:
     fake_bob.modern()
-    clan = "research.6t"
+    members = [
+        f"{clan}.{name}" for name in ("cdx", "cld", "grk", "mus", "final", "linker")
+    ]
     bound = []
-    for index, member in enumerate(["cdx", "cld", "grk", "mus", "final", "linker"]):
-        launch(f"{clan}.{member}", clan=clan, tribe=tribe, run=f"2026121418330{index}")
+    for index, member in enumerate(members):
+        launch(
+            member,
+            clan=clan,
+            tribe=tribe,
+            run=f"2026121418330{index}",
+            members=members if listed else None,
+        )
         payload = _run(bind_step, "bob:gkeep-images")
         if payload["bound"]:
             bound.append(payload["agent"])
         assert "Fix images from Google Keep!" in payload["prompt"]
-    assert bound == ["research.6t.final"]
+    assert bound == [f"{clan}.final"]
     binds = [argv for argv in fake_bob.argvs() if argv[:2] == ["agents", "bind"]]
     assert len(binds) == 1
-    assert binds[0][5] == "research.6t.final"
+    assert binds[0][5] == f"{clan}.final"
     skipped = [entry for entry in _entries() if entry.code == "fanout_member"]
     assert len(skipped) == 5
     assert all(entry.level == "info" for entry in skipped)
@@ -416,6 +434,7 @@ def test_a_legacy_bind_stays_fail_open_when_the_planner_lookup_is_unavailable(
     ("agent", "clan", "tribe"),
     [
         ("beads-2.land", "beads-2", "epic"),
+        ("dev-7.1.2", "dev-7.1", "epic"),  # planned by the swarm dev-7
         ("triage.4", "triage", "chop"),
     ],
 )

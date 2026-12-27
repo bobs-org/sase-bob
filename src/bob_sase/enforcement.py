@@ -194,24 +194,14 @@ def detect_research_swarm_macro() -> bool:
     return _has_research_swarm_macro()
 
 
-def research_clan_slug(bead_id: str) -> str:
-    """Deterministic dot-free research clan suffix matching ``sase``."""
-    return bead_id.strip().replace(".", "_")
-
-
 def research_clan_name(bead_id: str) -> str:
-    """Deterministic clan name ``research.<slug>`` for a research ``bob`` bead."""
-    return f"research.{research_clan_slug(bead_id)}"
+    """The clan of the swarm that works on a ``bob`` bead: the bead's own ID."""
+    return bead_id
 
 
-def research_lead_name(bead_id: str) -> str:
-    """Bound swarm lead agent name ``research.<slug>.final`` for ``bead_id``."""
-    return f"{research_clan_name(bead_id)}.final"
-
-
-def research_planner_name(bead_id: str) -> str:
-    """Bound planner agent name ``research.<slug>.plan`` for a planning swarm."""
-    return f"{research_clan_name(bead_id)}.plan"
+def legacy_research_clan_name(bead_id: str) -> str:
+    """What that clan was called before: ``research.<id>``, dots as underscores."""
+    return f"research.{bead_id.replace('.', '_')}"
 
 
 def is_research_planner(owner_name: str) -> bool:
@@ -223,13 +213,12 @@ def research_clan_from_lead(lead_name: str, bead_id: str) -> str:
     """Derive the clan name from a populated ``bead.assignee``, else ``bead_id``.
 
     The assignee is the swarm's bead owner: its ``.final`` lead or its ``.plan``
-    planner.
+    planner. The clan can have any name: a bead ID, an auto name such as ``km``,
+    or an older ``research.<id>``.
     """
-    cleaned = lead_name.strip()
-    if cleaned.startswith("research."):
-        clan, _, member = cleaned.rpartition(".")
-        if member in {"final", "plan"} and clan != "research":
-            return clan
+    clan, _, member = lead_name.strip().rpartition(".")
+    if clan and member in {"final", "plan"}:
+        return clan
     return research_clan_name(bead_id)
 
 
@@ -569,13 +558,11 @@ __all__ = [
     "is_canonical_research_label",
     "is_explicit_artifact_ref",
     "is_research_planner",
+    "legacy_research_clan_name",
     "map_enforced_note",
     "map_question_note",
     "map_research_note",
     "research_clan_from_lead",
     "research_clan_name",
-    "research_clan_slug",
-    "research_lead_name",
-    "research_planner_name",
     "research_stage_clan",
 ]

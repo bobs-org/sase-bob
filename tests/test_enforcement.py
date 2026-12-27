@@ -27,14 +27,12 @@ from bob_sase.enforcement import (
     is_canonical_research_label,
     is_explicit_artifact_ref,
     is_research_planner,
+    legacy_research_clan_name,
     map_enforced_note,
     map_question_note,
     map_research_note,
     research_clan_from_lead,
     research_clan_name,
-    research_clan_slug,
-    research_lead_name,
-    research_planner_name,
     research_stage_clan,
 )
 from bob_sase.health import _modes_checks
@@ -306,24 +304,16 @@ def _research_report(
 
 
 def test_research_naming_and_canonical_label_helpers() -> None:
-    assert research_clan_slug("sase-1yx.8.1") == "sase-1yx_8_1"
-    assert research_clan_name("sase-1yx.8.1") == "research.sase-1yx_8_1"
-    assert research_lead_name("sase-1yx.8.1") == "research.sase-1yx_8_1.final"
-    assert (
-        research_clan_from_lead("research.custom_slug.final", "sase-1")
-        == "research.custom_slug"
-    )
-    assert research_planner_name("sase-1yx.8.1") == "research.sase-1yx_8_1.plan"
-    assert (
-        research_clan_from_lead("research.custom_slug.plan", "sase-1")
-        == "research.custom_slug"
-    )
+    assert research_clan_name("sase-1yx.8.1") == "sase-1yx.8.1"
+    assert legacy_research_clan_name("sase-1yx.8.1") == "research.sase-1yx_8_1"
+    for clan in ("research.custom_slug", "sase-1yx.8.1", "km", "research"):
+        assert research_clan_from_lead(f"{clan}.final", "sase-1") == clan
+        assert research_clan_from_lead(f" {clan}.plan ", "sase-1") == clan
     assert is_research_planner("research.custom_slug.plan")
     assert not is_research_planner("research.custom_slug.final")
     assert not is_research_planner("sase-1")
-    assert research_clan_from_lead("research.plan", "sase-1") == "research.sase-1"
-    assert research_clan_from_lead("research.final", "sase-1") == "research.sase-1"
-    assert research_clan_from_lead("other", "sase-1") == "research.sase-1"
+    for owner in ("other", "km.cdx", "sase-1.1.land", ".final", "final", ""):
+        assert research_clan_from_lead(owner, "sase-1") == "sase-1"
 
     assert is_canonical_research_label("research:202612/topic/topic.md") is True
     assert is_canonical_research_label("research:202612/topic/topic__final.md") is False

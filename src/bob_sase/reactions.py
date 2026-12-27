@@ -75,7 +75,7 @@ from bob_sase.sase_api import (
 from bob_sase.sase_api import Agents as SaseAgents
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import ScanItem, classify
-from bob_sase.swarm_owner import research_owner_name
+from bob_sase.swarm_owner import is_live, research_owner_names
 from bob_sase.task_types import BOB_TASK_FIELD, BOB_TASK_TYPE
 from bob_sase.visibility import StoreVisibility
 
@@ -328,29 +328,23 @@ class Reactor:
             bead_error = True
         if bead is not None and bead.in_progress:
             return True
-        if request.mode == "research":
-            agent_name = research_owner_name(request, bead)
-        else:
-            agent_name = _worker_agent_for(request)
-        if self.reads is not None:
-            self.reads.forget_agent(agent_name)
-        try:
-            lookup = self.agents.lookup(agent_name)
-        except Exception:
-            return None
-        if lookup.unavailable:
-            return None
-        if not _agent_matches_generation(request, lookup.agent):
-            if bead_error:
+        names = (
+            research_owner_names(request, bead)
+            if request.mode == "research"
+            else (_worker_agent_for(request),)
+        )
+        for name in names:
+            if self.reads is not None:
+                self.reads.forget_agent(name)
+            try:
+                lookup = self.agents.lookup(name)
+            except Exception:
                 return None
-            return False
-        if lookup.live_count > 0:
-            return True
-        if lookup.agent is not None and lookup.agent.is_live:
-            return True
-        if bead_error:
-            return None
-        return False
+            if lookup.unavailable:
+                return None
+            if _agent_matches_generation(request, lookup.agent) and is_live(lookup):
+                return True
+        return None if bead_error else False
 
     def _close_bead(self, request: Request) -> bool:
         if request.bead_id is None:

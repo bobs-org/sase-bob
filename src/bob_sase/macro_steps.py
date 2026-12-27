@@ -252,12 +252,18 @@ def _fanout_decision(facts: LaunchFacts, agents: Any | None) -> fanout.FanoutDec
     """
     assert facts.agent is not None
     planner = False
-    if fanout.is_fanout(facts.clan, facts.clan_tribe):
+    if fanout.is_fanout(facts.clan, facts.clan_tribe, facts.clan_members):
         from bob_sase.sase_api import SaseAgents
         from bob_sase.swarm_owner import swarm_has_planner
 
         planner = swarm_has_planner(facts, agents or SaseAgents()) is True
-    return fanout.decide(facts.agent, facts.clan, facts.clan_tribe, planner=planner)
+    return fanout.decide(
+        facts.agent,
+        facts.clan,
+        facts.clan_tribe,
+        facts.clan_members,
+        planner=planner,
+    )
 
 
 def _enforcement_enabled(config: Any | None = None) -> bool:

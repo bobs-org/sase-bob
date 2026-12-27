@@ -86,6 +86,24 @@ def test_clan_members_are_read_only_as_a_whole_list(
     assert facts.clan_members == tuple(members)
 
 
+@pytest.mark.parametrize(
+    ("stored", "tribe"),
+    [
+        ({"agent_clan_tribe": "research"}, "research"),
+        # The declaration beats a tribe inherited from an earlier generation.
+        ({"agent_clan_tribe": "research", "clan_tribe": "epic"}, "research"),
+        ({"agent_clan_tribe": " ", "clan_tribe": "epic"}, "epic"),
+        ({"agent_clan_tribe": 3}, None),
+    ],
+)
+def test_the_tribe_a_launch_declares_beats_the_one_it_inherits(
+    tmp_path: Path, stored: dict[str, object], tribe: str | None
+) -> None:
+    artifacts = _artifacts(tmp_path, {"name": "a", **stored})
+    facts = resolve_launch({"SASE_ARTIFACTS_DIR": str(artifacts)})
+    assert facts.clan_tribe == tribe
+
+
 def test_agent_name_falls_back_to_agent_meta(tmp_path: Path) -> None:
     artifacts = _artifacts(
         tmp_path, {"name": "bob-cli-k3", "project_file": "/p/home/home.sase"}
@@ -139,20 +157,34 @@ def test_a_single_launch_binds_itself() -> None:
     assert decision.clan is None
 
 
-@pytest.mark.parametrize("tribe", ["research", None])
+@pytest.mark.parametrize(
+    ("clan", "tribe", "listed"),
+    [
+        ("research.6t", "research", False),
+        ("research.6t", None, False),
+        # A swarm named after its bead, or with an auto name.
+        ("dev-7.2", "research", False),
+        ("dev-7.2", None, True),
+        ("km", "research", False),
+        ("km", None, True),
+    ],
+)
 def test_a_research_swarm_binds_exactly_once_through_its_final(
-    tribe: str | None,
+    clan: str, tribe: str | None, listed: bool
 ) -> None:
-    clan = "research.6t"
-    members = ["cdx", "cld", "grk", "mus", "final", "image", "linker"]
-    decisions = [decide(f"{clan}.{member}", clan, tribe) for member in members]
+    members = [
+        f"{clan}.{name}"
+        for name in ("cdx", "cld", "grk", "mus", "final", "image", "linker")
+    ]
+    recorded = members if listed else ()
+    decisions = [decide(member, clan, tribe, recorded) for member in members]
     binders = [d for d in decisions if d.binds]
     assert len(binders) == 1
     assert binders[0].lead == f"{clan}.{LEAD_SUFFIX}" == lead_of(clan)
     assert binders[0].clan == clan
     skipped = [d for d in decisions if not d.binds]
-    assert all(d.lead == "research.6t.final" for d in skipped)
-    assert "fan-out member of swarm research.6t" in skipped[0].reason
+    assert all(d.lead == f"{clan}.final" for d in skipped)
+    assert f"fan-out member of swarm {clan}" in skipped[0].reason
 
 
 def test_a_planning_swarm_binds_exactly_once_through_its_planner() -> None:
@@ -251,6 +283,17 @@ def test_a_clan_that_is_not_a_swarm_binds_each_member(
     )
 
 
+def test_an_epic_that_a_swarm_planned_binds_each_phase() -> None:
+    """The epic of bead ``dev-7`` is ``dev-7.1``, next to its swarm ``dev-7``."""
+    members = ("dev-7.1.1", "dev-7.1.2", "dev-7.1.land")
+    for tribe in ("epic", None):
+        for agent in members:
+            decision = decide(agent, "dev-7.1", tribe, members)
+            assert decision.binds and decision.clan is None
+            assert decision.lead == agent
+            assert role_of(agent, "dev-7.1", tribe, members) == "single"
+
+
 def test_which_clans_are_swarms() -> None:
     assert is_fanout("research.6t", "research")
     assert is_fanout("research.6t")
@@ -260,6 +303,11 @@ def test_which_clans_are_swarms() -> None:
     assert not is_fanout("beads-2", None)
     assert not is_fanout("beads-2", "epic")
     assert not is_fanout(None, "research")
+    # The member list decides only while no tribe is recorded.
+    assert is_fanout("dev-7", None, ("dev-7.cdx", "dev-7.final"))
+    assert not is_fanout("dev-7", None, ("dev-7.cdx", "dev-7.1.final"))
+    assert not is_fanout("dev-7", "epic", ("dev-7.final",))
+    assert not is_fanout(None, None, ("dev-7.final",))
 
 
 def test_a_swarm_without_a_final_never_binds_automatically() -> None:
@@ -290,3 +338,12 @@ def test_role_classifier(
     agent: str, clan: str | None, tribe: str | None, role: str
 ) -> None:
     assert role_of(agent, clan, tribe) == role
+
+
+@pytest.mark.parametrize("clan", ["dev-7.2", "km"])
+def test_roles_come_from_the_member_list_without_a_tribe(clan: str) -> None:
+    roles = {"cdx": "member", "final": "lead", "linker": "linker", "plan": "planner"}
+    members = [f"{clan}.{name}" for name in roles]
+    assert [role_of(name, clan, None, members) for name in members] == list(
+        roles.values()
+    )

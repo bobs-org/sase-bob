@@ -933,7 +933,13 @@ def _signed(*signers: str) -> str:
             ["research.4k.final", "research.4k.image"],
             "research.4z.final",
         ),
-        ("research", None, ["research.bob-cli-1.final"], "research.4z.final"),
+        ("research", "km.plan", ["km.plan", "km.cdx", "bob-cli-1.1.land"], "kmx.cdx"),
+        (
+            "research",
+            None,
+            ["bob-cli-1.final", "bob-cli-1.cdx", "research.bob-cli-1.final"],
+            "research.4z.final",
+        ),
     ],
 )
 def test_who_works_on_a_bead(

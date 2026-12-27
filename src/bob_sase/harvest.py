@@ -68,7 +68,6 @@ from bob_sase.enforcement import (
     map_enforced_note,
     map_question_note,
     map_research_note,
-    research_clan_from_lead,
     research_stage_clan,
 )
 from bob_sase.errors import BobCommandError, BobSaseError
@@ -156,7 +155,12 @@ from bob_sase.sase_api import (
 )
 from bob_sase.sase_client import SaseClient
 from bob_sase.start_times import StartTimes, load_start_times
-from bob_sase.swarm_owner import research_owner_name
+from bob_sase.swarm_owner import (
+    find_research_owner,
+    research_clan_names,
+    research_owner_name,
+    research_owner_names,
+)
 from bob_sase.task_types import BOB_TASK_TYPE, PROSE_FIELDS, is_question_bead
 
 S = LedgerState
@@ -353,7 +357,8 @@ class Harvest:
             request = self.ledger.request(request_id)
             if request is not None:
                 self.reads.forget_beads(request.destination.key)
-                self.reads.forget_agent(_worker_agent_for(request))
+                for name in _worker_names(request):
+                    self.reads.forget_agent(name)
                 if request.lead_agent is not None:
                     self.reads.forget_agent(request.lead_agent)
 
@@ -384,20 +389,9 @@ class Harvest:
 
         if request.mode == "research":
             bead = bead or self.beads.bead(request.destination.key, bead_id)
-            owner = research_owner_name(request, bead)
-            if request.lead_agent != owner:
-                request = self.ledger.annotate(
-                    request.request_id,
-                    expect=request.state,
-                    lead_agent=owner,
-                )
-            lookup = self.agents.lookup(owner)
-            if lookup.unavailable:
-                return
-        else:
-            lookup = self.agents.lookup(_worker_agent_for(request))
-            if lookup.unavailable:
-                return
+        request, lookup = self._look_up_worker(request, bead)
+        if lookup.unavailable:
+            return
 
         if request.state is S.REVOKED:
             self._notify(
@@ -468,6 +462,20 @@ class Harvest:
             request = self._fresh(request)
 
         self._map_note(request, lookup, bead)
+
+    def _look_up_worker(
+        self, request: Request, bead: BeadRecord | None
+    ) -> tuple[Request, AgentLookup]:
+        """The agent that delivers the request, recording a swarm's owner once known."""
+        if request.mode != "research":
+            return request, self.agents.lookup(_worker_agent_for(request))
+        owner = find_research_owner(request, bead, self.agents)
+        # A guessed name that no agent has says nothing about a launch.
+        if owner.proven and request.lead_agent != owner.name:
+            request = self.ledger.annotate(
+                request.request_id, expect=request.state, lead_agent=owner.name
+            )
+        return request, owner.lookup
 
     def _failed_card_correction_due(self, request: Request) -> bool:
         return _correction_due(self.ledger, request)
@@ -593,7 +601,11 @@ class Harvest:
                     skipped.add(project)
                     continue
             # Issue rows omit assignees, so a swarm's owner comes from the ledger.
-            lookup = self.agents.lookup(_worker_agent_for(request))
+            lookup = (
+                find_research_owner(request, None, self.agents).lookup
+                if request.mode == "research"
+                else self.agents.lookup(_worker_agent_for(request))
+            )
             matched = _agent_matches_generation(request, lookup.agent)
             proofs.append(
                 {
@@ -842,7 +854,7 @@ class Harvest:
             ):
                 fresh_res = latest_res
                 res_launched = str(latest_res.get("state") or "") == "launched"
-        fresh_lookup, fresh_bead = self._read_again(request)
+        request, fresh_lookup, fresh_bead = self._read_again(request)
         usable = not fresh_lookup.unavailable and (
             request.mode == "research"
             or _agent_matches_generation(request, fresh_lookup.agent)
@@ -855,7 +867,9 @@ class Harvest:
             )
         return None
 
-    def _read_again(self, request: Request) -> tuple[AgentLookup, BeadRecord | None]:
+    def _read_again(
+        self, request: Request
+    ) -> tuple[Request, AgentLookup, BeadRecord | None]:
         """The request's agent and bead as they are now, not as the run first read them.
 
         The run's one read can be some seconds old. That is fine for a card, which the
@@ -869,17 +883,14 @@ class Harvest:
             bead = self.beads.bead(project, request.bead_id)
         except Exception:
             bead = None
-        name = (
-            research_owner_name(request, bead)
-            if request.mode == "research"
-            else _worker_agent_for(request)
-        )
         if self.reads is not None:
-            self.reads.forget_agent(name)
+            for name in _worker_names(request, bead):
+                self.reads.forget_agent(name)
         try:
-            return self.agents.lookup(name), bead
+            request, lookup = self._look_up_worker(request, bead)
         except Exception:
-            return AgentLookup(unavailable=True), bead
+            lookup = AgentLookup(unavailable=True)
+        return request, lookup, bead
 
     def _recheck_waiting_grant(self, request: Request) -> Request | None:
         """Withdraw on drift or closure. ``None`` means this tick is done."""
@@ -1018,7 +1029,7 @@ class Harvest:
 
         if not proven() and self.reads is not None:
             read_before = bead is not None
-            lookup, bead = self._read_again(request)
+            request, lookup, bead = self._read_again(request)
             if lookup.unavailable or (read_before and bead is None):
                 return  # the next tick decides
             if request.mode != "research" and not _agent_matches_generation(
@@ -1911,11 +1922,11 @@ class Harvest:
         owner = _worker_agent_for(request)
         completion = self._host().lookup(owner)
         if child_plan(rows, request.bead_id) is None and not bead.is_closed:
-            clan_name = research_clan_from_lead(owner, request.bead_id)
+            clan_name = research_clan_names(request, bead)[0]
             awaits = _awaits_research(owner, f"{clan_name}.final", lookup, completion)
             if awaits is not False:
                 clan = (
-                    self._research().lookup_clan(clan_name)
+                    self._look_up_clan(request, bead)[1]
                     if self._research_ready()
                     else None
                 )
@@ -1934,6 +1945,20 @@ class Harvest:
             issue_rows=rows,
             parent_completion=completion,
         )
+
+    def _look_up_clan(
+        self, request: Request, bead: BeadRecord | None
+    ) -> tuple[str, ResearchClanRecord | None]:
+        """The request's swarm: the clan's name, and what the host says of it.
+
+        While nothing records the owner, the clan has the first name that exists.
+        """
+        names = research_clan_names(request, bead)
+        for name in names:
+            clan = self._research().lookup_clan(name)
+            if clan is not None:
+                return name, clan
+        return names[0], None
 
     def _map_research_stage(
         self, request: Request, bead: BeadRecord, clan: ResearchClanRecord | None
@@ -2229,8 +2254,7 @@ class Harvest:
             self._write_checking(request)
             return
         lead_name = research_owner_name(request, bead)
-        clan_name = research_clan_from_lead(lead_name, request.bead_id or "")
-        clan = self._research().lookup_clan(clan_name)
+        clan_name, clan = self._look_up_clan(request, bead)
         linker_expected = bool(
             bead is not None and bead.fields.get("research_linker") == "true"
         )
@@ -3373,6 +3397,13 @@ def _worker_agent_for(request: Request) -> str:
     return request.worker_agent or request.bead_id or ""
 
 
+def _worker_names(request: Request, bead: BeadRecord | None = None) -> tuple[str, ...]:
+    """Every name that agent could have: a swarm's owner may still be a guess."""
+    if request.mode == "research" and request.bead_id is not None:
+        return research_owner_names(request, bead)
+    return (_worker_agent_for(request),)
+
+
 def _reports_plan_handoff(completion: HostCompletionRecord) -> bool:
     """Whether the current direct observation can have published a child plan."""
     if (
@@ -3750,15 +3781,14 @@ def agents_to_follow(
         if _is_interrupted_attach(request):
             continue
         project = request.destination.key
-        names.add(_worker_agent_for(request))
+        names.update(_worker_names(request))
         if request.mode == "research":
             try:
                 bead = beads.bead(project, bead_id)
             except SaseApiError:
                 bead = None
-            owner = research_owner_name(request, bead)
-            names.add(owner)
-            clans.add(research_clan_from_lead(owner, bead_id))
+            names.update(research_owner_names(request, bead))
+            clans.update(research_clan_names(request, bead))
         names.update(_child_plan_agents(read_issue_tree(beads, project), bead_id))
     return names, clans
 

@@ -1,20 +1,23 @@
 """Bind a fan-out launch once: which member of a swarm links the task.
 
 One prompt can start several agents. A research swarm renders Bryan's request
-into every member's prompt (``research.<id>.cdx``, ``.cld``, …, ``.final``,
-``.image``, ``.plan``), so every member expands the same ``#bob(...)``. If each
-one bound, the task line's link would churn from member to member.
+into every member's prompt (``<clan>.cdx``, ``.cld``, …, ``.final``, ``.image``,
+``.plan``), so every member expands the same ``#bob(...)``. If each one bound,
+the task line's link would churn from member to member.
 
 Not every SASE agent clan is such a swarm. An epic's phase agents
 (``beads-2.land`` in clan ``beads-2``) and a chop's agents each got their own
 prompt, so each is a single launch.
 
 **The rule.** The launch's SASE agent clan is ``agent_meta.json``
-``agent_clan``, and its kind is ``clan_tribe``.
+``agent_clan``, and its kind is the tribe that :mod:`bob_sase.launch` reads.
+The clan's name does not say what it is: a swarm is named after its bead
+(``dev-7.2``), like the clan of an epic, or gets a bare auto name (``km``).
 
 1. A clan is a fan-out swarm when its tribe is in :data:`FANOUT_TRIBES`
-   (``research``). Without a tribe (older SASE), a clan named
-   ``research.<id>`` is a swarm.
+   (``research``). Without a tribe (older SASE), a clan is a swarm when the
+   launch's member list has its lead ``<clan>.final``, or when it has the
+   older name ``research.<id>``.
 2. A launch outside any clan, or in a clan that is not a swarm (``epic``,
    ``chop``, …), is its own lead and binds.
 3. In swarm ``C``, one member owns the task and binds: the planner ``C.plan``
@@ -31,6 +34,7 @@ with neither member never binds automatically; bind one by hand afterwards with
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Final, Literal
 
@@ -81,9 +85,14 @@ def owner_of(clan: str, *, planner: bool) -> str:
     return planner_of(clan) if planner else lead_of(clan)
 
 
-def role_of(agent: str, clan: str | None, tribe: str | None = None) -> Role:
+def role_of(
+    agent: str,
+    clan: str | None,
+    tribe: str | None = None,
+    members: Collection[str] = (),
+) -> Role:
     """Classify one launch inside its clan for the claim prompt contract."""
-    if not is_fanout(clan, tribe):
+    if not is_fanout(clan, tribe, members):
         return "single"
     assert clan is not None
     if agent == lead_of(clan):
@@ -95,13 +104,20 @@ def role_of(agent: str, clan: str | None, tribe: str | None = None) -> Role:
     return "member"
 
 
-def is_fanout(clan: str | None, tribe: str | None = None) -> bool:
-    """True when ``clan`` is a fan-out swarm whose members share one prompt."""
+def is_fanout(
+    clan: str | None, tribe: str | None = None, members: Collection[str] = ()
+) -> bool:
+    """True when ``clan`` is a fan-out swarm whose members share one prompt.
+
+    ``members`` are the names SASE recorded for the launch, empty when unknown.
+    """
     if not clan:
         return False
     if tribe:
         return tribe in FANOUT_TRIBES
-    # Older SASE records no clan_tribe: a research swarm's clan is research.<id>.
+    # Older SASE records a tribe only on the member that declares the clan.
+    if lead_of(clan) in members:
+        return True
     prefix, _, swarm_id = clan.partition(".")
     return prefix in FANOUT_TRIBES and bool(swarm_id)
 
@@ -110,6 +126,7 @@ def decide(
     agent: str,
     clan: str | None,
     tribe: str | None = None,
+    members: Collection[str] = (),
     *,
     planner: bool = False,
 ) -> FanoutDecision:
@@ -119,7 +136,7 @@ def decide(
     """
     if not clan:
         return FanoutDecision(True, None, agent, "a single launch binds itself")
-    if not is_fanout(clan, tribe):
+    if not is_fanout(clan, tribe, members):
         kind = f"a {tribe} clan" if tribe else "a clan"
         return FanoutDecision(
             True,

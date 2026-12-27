@@ -13,9 +13,11 @@ run's ``agent_meta.json``:
 - **project:** the SASE project key (``$SASE_AGENT_PROJECT_FILE``'s stem), shown
   by its repo part (``gh_bbugyi200__dev`` reads ``dev``);
 - **clan:** ``agent_meta.json`` ``agent_clan``, the launch's SASE agent clan;
-- **clan tribe:** ``agent_meta.json`` ``clan_tribe``, the clan's kind
-  (``research``, ``epic``, ``chop``, …), which decides whether the clan is a
-  fan-out swarm (:mod:`bob_sase.fanout`);
+- **clan tribe:** the clan's kind (``research``, ``epic``, ``chop``, …), which
+  decides whether the clan is a fan-out swarm (:mod:`bob_sase.fanout`). It is
+  ``agent_meta.json`` ``agent_clan_tribe``, the tribe this launch declared, on
+  every member. Older SASE records only ``clan_tribe``, which a launch may have
+  inherited and which most members lack;
 - **clan members:** ``agent_meta.json`` ``agent_clan_members``, every member the
   swarm launched. Empty when SASE did not record it, which means unknown.
 
@@ -82,7 +84,7 @@ def resolve_launch(env: Mapping[str, str] | None = None) -> LaunchFacts:
         project_key=project_key,
         clan=_text(meta.get("agent_clan")),
         artifacts_dir=artifacts_dir,
-        clan_tribe=_text(meta.get("clan_tribe")),
+        clan_tribe=_text(meta.get("agent_clan_tribe")) or _text(meta.get("clan_tribe")),
         clan_members=_names(meta.get("agent_clan_members")),
         agent_source=agent_source,
         meta=meta,

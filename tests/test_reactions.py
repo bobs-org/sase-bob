@@ -1270,9 +1270,10 @@ def test_research_redo_preserves_mode_size_linker_and_derives_from(
     assert h.vault.claims[nxt.bead_id]["size"] == "medium"
 
 
+@pytest.mark.parametrize("clan", ["bob-cli-1", "research.bob-cli-1", None])
 @pytest.mark.parametrize("plans", [False, True])
 def test_research_drop_checks_the_bead_owners_live_status(
-    h: Harness, monkeypatch: pytest.MonkeyPatch, plans: bool
+    h: Harness, monkeypatch: pytest.MonkeyPatch, plans: bool, clan: str | None
 ) -> None:
     h.block["enforcement"] = {"enabled": True}
     h.block["modes"] = {"research": True, "plan": True}
@@ -1294,20 +1295,24 @@ def test_research_drop_checks_the_bead_owners_live_status(
     h.draft_and_claim()
     req = h.ledger.requests(S.CLAIMED)[0]
     assert req.bead_id is not None
-    # Nothing recorded an owner yet, so the reserved recipe names it.
-    assert req.lead_agent is None
-    owner = f"research.{req.bead_id.replace('.', '_')}.{'plan' if plans else 'final'}"
-    h.agents.seed(owner, is_live=True)
+    # Nothing recorded an owner yet, so it may run under either name.
+    assert req.bead_id == "bob-cli-1" and req.lead_agent is None
+    role = "plan" if plans else "final"
+    names = [f"bob-cli-1.{role}", f"research.bob-cli-1.{role}"]
+    if clan is not None:
+        h.agents.seed(f"{clan}.{role}", is_live=True)
+        names = names[: names.index(f"{clan}.{role}") + 1]
     h.vault.set_note_state(req.bead_id, "dropped")
     counts = h.react()
-    # A live owner leaves the bead open (`left_open`) instead of closing it.
     assert counts["dropped"] == 1
-    assert h.agents.finds == [owner]
+    assert h.agents.finds == names
     updated = h.ledger.request(req.request_id)
     assert updated is not None
     assert updated.state is S.DROPPED
-    assert updated.bead_settled == "left_open"
-    assert h.beads.get(req.bead_id).status == "open"
+    assert updated.lead_agent is None
+    # A live owner leaves the bead open (`left_open`) instead of closing it.
+    assert updated.bead_settled == ("closed" if clan is None else "left_open")
+    assert h.beads.get(req.bead_id).status == ("closed" if clan is None else "open")
 
 
 def test_drop_with_attached_live_worker_never_kills_it(

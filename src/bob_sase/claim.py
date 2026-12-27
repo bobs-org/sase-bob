@@ -551,7 +551,7 @@ def _verify_caller(
                 message=f"agent_meta.json already has a {key} association",
             )
 
-    is_fanout_clan = fanout.is_fanout(facts.clan, facts.clan_tribe)
+    is_fanout_clan = fanout.is_fanout(facts.clan, facts.clan_tribe, facts.clan_members)
     lead_agent: str | None = None
     linker_agent: str | None = None
     planner = False

@@ -1554,8 +1554,8 @@ change to the bead. A closed-done bead with a return instead waits in Queued unt
 settled proof is available.
 
 **Planning swarms.** `#research_swarm(plan=true)` keeps research mode for its output
-stores and per-role models, but its planner, `research.<slug>.plan`, owns the bead: it is
-the assignee and the ledger's `lead_agent`. Its drafted bead tells the lead and linker to
+stores and per-role models, but its planner, `<bead-id>.plan`, owns the bead: it is the
+assignee and the ledger's `lead_agent`. Its drafted bead tells the lead and linker to
 register or publish without returning or closing, and gives the planner the plan-mode
 contract. When the report recommends not building, the planner records a `done` return
 that cites the report, then closes the bead, which maps to Review.
@@ -1572,6 +1572,12 @@ Harvest maps such a request in two stages:
 If the reads cannot tell what the planner is waiting for, harvest writes nothing. A
 planning swarm launched before planners owned beads is still assigned to `.final` and
 keeps the research mapping.
+
+**Swarm names.** A swarm's clan has the name of its bead, and older swarms are called
+`research.<bead-id>` with the dots as underscores. The assignee, then the ledger, says
+who owns the bead, whatever the clan is called. Until one of them does, harvest and a
+drop look for the owner under both names. The ledger records such a name only once an
+agent has it.
 
 ## Approved launch
 

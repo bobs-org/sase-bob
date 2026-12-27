@@ -454,9 +454,11 @@ def _compile_proof(mixed: Any, name: str, request: Any) -> dict[str, Any]:
         if (plan.linker_name is not None) is not linker:
             raise AssertionError(f"{name}: compiled linker {plan.linker_name!r}")
         # The planner owns a planning swarm's bead; otherwise its lead does.
+        # An older `#research_swarm` puts `research.` before the bead's ID.
+        role = "plan" if name == "planning_swarm" else "final"
         slug = str(request.bead_id).replace(".", "_")
-        owner = f"research.{slug}.{'plan' if name == 'planning_swarm' else 'final'}"
-        if plan.lead_name != owner:
+        owners = (f"{request.bead_id}.{role}", f"research.{slug}.{role}")
+        if plan.lead_name not in owners:
             raise AssertionError(f"{name}: compiled bead owner {plan.lead_name!r}")
         return {"segments": len(plan.segments), "linker": plan.linker_name}
     if f"%id(!{request.bead_id}" not in compiled.query:

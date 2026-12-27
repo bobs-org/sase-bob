@@ -346,6 +346,38 @@ def test_refuses_agent_lookup_failures_and_run_mismatch(
     h.assert_zero_mutations()
 
 
+@pytest.mark.parametrize("clan", ["dev-7.2", "km"])
+@pytest.mark.parametrize("tribe", ["research", None])
+def test_skill_knows_a_swarm_whatever_its_name(
+    h: ClaimHarness, clan: str, tribe: str | None
+) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    swarm = {"clan": clan, "tribe": tribe, "members": ("cdx", "final")}
+    h.setup_swarm(agent=f"{clan}.cdx", **swarm)
+    res = h.claim("bob.md#^t1", source="skill")
+    assert res.status == "skipped" and res.reason == "research_swarm_non_lead"
+    assert f"its lead {clan}.final does" in (res.message or "")
+    h.assert_zero_mutations()
+
+    h.setup_swarm(agent=f"{clan}.final", **swarm)
+    claimed = h.claim("bob.md#^t1", source="skill")
+    assert claimed.status == "attached" and claimed.mode == "research"
+    assert claimed.lead_agent == claimed.worker_agent == f"{clan}.final"
+
+
+@pytest.mark.parametrize("tribe", ["epic", None])
+def test_an_epic_phase_next_to_its_swarm_claims_alone(
+    h: ClaimHarness, tribe: str | None
+) -> None:
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    h.setup_swarm(
+        clan="dev-7.1", agent="dev-7.1.2", tribe=tribe, members=("1", "2", "land")
+    )
+    claimed = h.claim("bob.md#^t1", source="skill")
+    assert claimed.status == "attached" and claimed.mode == "direct"
+    assert claimed.worker_agent == "dev-7.1.2" and claimed.lead_agent is None
+
+
 def test_skill_skips_non_lead_research_swarm_member(h: ClaimHarness) -> None:
     h.vault.add("bob.md", tagged("Task", block_id="t1"))
     h.setup_swarm(clan="research.s1", agent="research.s1.cdx")
