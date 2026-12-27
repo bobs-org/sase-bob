@@ -15,6 +15,45 @@ LABELS_MARKER = "mirror-labels-proof"
 SECRET_MARKER = "mirror-secret-proof"
 OVERCAP_MARKER = "mirror-overcap-proof"
 CLAIM_MARKER = "mirror-claim-proof"
+DRAWERS_MARKER = "mirror-drawers-proof"
+
+#: A task with loose notes around its drawers. The last title looks like no heading, and
+#: its code holds a line that does.
+DRAWER_ROWS = """\
+  - [ ] Keep the order of the headings
+  - Loose above the drawers
+  - **The Goal**
+    - All of the badges have one color
+      - Even the small ones
+    - They fit on one line
+  - **Notes**
+    - Filed under Notes
+  - **what's next, and who does it?**
+    - Ask the gardener
+    ```sh
+    echo first
+
+    Notes:
+    ```
+  - Loose below the drawers
+"""
+#: The sections it has on its bead, in order.
+DRAWER_PARTS = (
+    ("Requirements", "1. [ ] Keep the order of the headings"),
+    (
+        "Notes",
+        "- Loose above the drawers\n- Filed under Notes\n- Loose below the drawers",
+    ),
+    (
+        "The Goal",
+        "- All of the badges have one color\n  - Even the small ones\n"
+        "- They fit on one line",
+    ),
+    (
+        "what's next, and who does it?",
+        "- Ask the gardener\n```sh\necho first\n\nNotes:\n```",
+    ),
+)
 
 SECRET_ENV_VAR = "E2E_MIRROR_SECRET"
 SECRET_FALLBACK = "e2e-mirror-secret-7f3a9c"
@@ -144,7 +183,17 @@ def _seed_vault(mixed: Any) -> dict[str, Any]:
             "  - ![[vid/mirror-overcap.mp4]]\n"
         ),
     )
+    drawers_note = _write_area_note(
+        mixed,
+        relative="areas/mirror-drawers.md",
+        project_name=SASE_DISPLAY,
+        body=(
+            "# Mirror drawers\n\n"
+            f"- [ ] #task mirror the drawers {DRAWERS_MARKER} #agent\n{DRAWER_ROWS}"
+        ),
+    )
     return {
+        "drawers": drawers_note,
         "flicker": flicker_note,
         "flicker_bytes": flicker,
         "labels": labels_note,
@@ -262,6 +311,56 @@ def _check_linked_copy(issue: dict[str, Any], sidecar: Path) -> None:
         raise AssertionError("the linked copy missed the public remote")
     if LINKED_TEXT not in copied.decode() or _mirror_secret() in copied.decode():
         raise AssertionError("the linked copy has the wrong text")
+
+
+def _check_drawers(
+    mixed: Any, issue: dict[str, Any], shown: dict[str, Any], request: Any
+) -> None:
+    """Each drawer is a section of its own, in all that sase shows of the bead.
+
+    ``issue`` is the bead as a worker reads it, and ``shown`` is what
+    ``sase bob mirror`` says of the same task.
+    """
+    from e2e.real_sase_privacy import _refresh_page, without_part_header
+    from e2e.real_sase_sandbox import SASE_KEY
+
+    (section,) = [
+        item for item in issue["task_type_sections"] if item["field"] == "bob_task"
+    ]
+    task = str(issue["task_type_fields"]["bob_task"])
+    if section["value"] != task or shown["render"] != task:
+        raise AssertionError("the bead's section and the mirror differ in their text")
+    if section.get("parts") != shown["parts"]:
+        raise AssertionError(f"sase split the task otherwise: {section.get('parts')}")
+    top, *rest = without_part_header(section["parts"], request)
+    if DRAWERS_MARKER not in top["text"]:
+        raise AssertionError("the first part is not the title")
+    if rest != [{"heading": name, "text": text} for name, text in DRAWER_PARTS]:
+        raise AssertionError(f"wrong sections: {rest}")
+
+    read = mixed.cli(
+        *("bead", "read", str(issue["id"]), "-P", SASE_KEY),
+        *("-r", "Verify the drawers of a Bob task"),
+        cwd=mixed.sase_root,
+        check=True,
+    ).stdout
+    # The code block takes three backticks, so the fence around the task takes four.
+    quoted = "\n".join(f"  {line}" if line else "" for line in task.split("\n"))
+    if not re.search(rf"^ *````\w*\n{re.escape(quoted)}\n *````$", read, re.MULTILINE):
+        raise AssertionError("bead read does not quote the task as it is")
+
+    page = _refresh_page(mixed, str(issue["id"]), mixed.sase_root, mixed.sase_beads_dir)
+    _, _, body = page.partition("\n## Bob Task\n")
+    body, _, _ = body.partition("\n## ")
+    headings = [line for line in body.splitlines() if line.startswith("#")]
+    if headings != [f"### {name}" for name, _ in DRAWER_PARTS]:
+        raise AssertionError(f"wrong headings on the bead page: {headings}")
+    for name, text in DRAWER_PARTS:
+        _, _, below = body.partition(f"\n### {name}\n")
+        below, _, _ = below.partition("\n### ")
+        for line in text.split("\n"):
+            if line.strip("`") and line.strip() not in below:
+                raise AssertionError(f"{line!r} is not under {name!r} on the page")
 
 
 def run_mirror_tooling_proofs(mixed: Any) -> dict[str, Any]:
@@ -512,7 +611,18 @@ remote_visibility.set_remote_visibility_prober(probe)
         if name not in labels_task:
             raise AssertionError(f"labels task missed {name}")
 
-    # 6. Privacy sweep: no vault syntax, paths, or secret across surfaces.
+    # 6. A task with drawers shows each one as a section.
+    drawers_req = _row_for(mixed, seeds["drawers"])
+    if drawers_req.bead_id is None:
+        raise AssertionError(
+            f"drawers task was not drafted: {drawers_req.state} {drawers_req.reason}"
+        )
+    drawers_issue = _bead_text(mixed, SASE_KEY, str(drawers_req.bead_id))
+    drawers_cli = _mirror_cli(mixed, drawers_req.anchor)
+    _check_drawers(mixed, drawers_issue, drawers_cli, drawers_req)
+    drawers_task = str(drawers_issue["task_type_fields"]["bob_task"])
+
+    # 7. Privacy sweep: no vault syntax, paths, or secret across surfaces.
     from bob_sase.ledger.rows import ledger_path
 
     ledger = dump_sqlite(ledger_path(mixed.env))
@@ -522,7 +632,7 @@ remote_visibility.set_remote_visibility_prober(probe)
         note.relative_to(mixed.vault).as_posix()
         for note in (
             claim_note,
-            *(seeds[k] for k in ("flicker", "labels", "secret", "overcap")),
+            *(seeds[k] for k in ("flicker", "labels", "secret", "overcap", "drawers")),
         )
     }
     for table, field in (("observations", "locator"), ("requests", "anchor")):
@@ -550,9 +660,10 @@ remote_visibility.set_remote_visibility_prober(probe)
         "flicker task": without_task_header(flicker_task, flicker_req),
         "labels task": without_task_header(labels_task, labels_req),
         "claim task": without_task_header(claim_task, claim_req),
+        "drawers task": without_task_header(drawers_task, drawers_req),
         "descriptions": "\n".join(
             str(issue["description"])
-            for issue in (flicker_issue, labels_issue, claim_issue)
+            for issue in (flicker_issue, labels_issue, claim_issue, drawers_issue)
         ),
         "flicker cli": json.dumps(
             {
@@ -598,5 +709,6 @@ remote_visibility.set_remote_visibility_prober(probe)
         "overcap_holds": True,
         "heic_svg_audio_pdf_labels": True,
         "labels_bytes_identical": True,
+        "drawers_are_sections": True,
         "privacy_sweep": True,
     }

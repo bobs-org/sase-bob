@@ -320,10 +320,13 @@ the [`bob_task` field](dispatch.md#the-bob-task-type) is marked `headed`, and
 - What stands before the first heading is the first part.
 - A code block ends at a line that has the indent of its first line and then only
   backticks: at least three, and more than any run between the two lines. The first line
-  starts with as many. Any more there belong to the language. When several lines could end
-  the block, the longest one does, because code can hold a fence itself.
+  starts with as many. Any more there belong to the language.
 - A line that no other line closes is prose. So is one that starts with a code span, which
   means that a run of the same length follows on that line.
+- Some lines can be read in several ways, because prose can start with backticks and code
+  can hold a fence itself. The reading that leaves the fewest fences without a partner
+  counts, and of two such readings, the one with the longer fence. A line with more
+  backticks after its first run needs no partner.
 
 #### Comparing two versions of a task
 

@@ -356,6 +356,26 @@ def test_a_code_span_opens_no_block_that_a_later_fence_closes() -> None:
 
 
 @pytest.mark.parametrize(
+    ("line", "body"),
+    [("````a``` b", "a\n```\n\nNotes:\n- b"), ("```js `x", "a\n\nNotes:\n- b")],
+)
+def test_prose_that_starts_like_a_fence_leaves_the_code_below_it_alone(
+    line: str, body: str
+) -> None:
+    """Read as a fence, the line would end at the first one of the code."""
+    for info in ("", "sh"):
+        rows = [row("continuation", line), code(body, info=info), note("Last")]
+        task = parse_task(text(*drawer("The Goal", *rows)))
+        assert task is not None
+        assert [(part.section, part.kind, part.text) for part in task.parts] == [
+            ("The Goal", "drawer", "The Goal"),
+            ("The Goal", "continuation", line),
+            ("The Goal", "code", body),
+            ("The Goal", "note", "Last"),
+        ]
+
+
+@pytest.mark.parametrize(
     "other",
     [
         "",

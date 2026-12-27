@@ -60,4 +60,5 @@ def test_real_mirror_tooling_proofs_cover_flicker_claim_edges_and_digest(
     assert report["overcap_holds"] is True
     assert report["heic_svg_audio_pdf_labels"] is True
     assert report["labels_bytes_identical"] is True
+    assert report["drawers_are_sections"] is True
     assert report["privacy_sweep"] is True

@@ -22,6 +22,7 @@ def _report(
         runtime=runtime,
         mode="live",
         extra_env={"E2E_LIVE_SCENARIO": scenario},
+        timeout=420,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
     report: dict[str, Any] = json.loads(proc.stdout)
@@ -91,6 +92,21 @@ def test_an_edited_task_reaches_its_running_agent_once(
     assert quiet["commits"] == 0 and quiet["same_text"]
     assert _changes(quiet["facts"]) == ("read", 1, None, None)
 
+    # A note under a drawer's heading, and an update that names the drawer.
+    drawer = report["drawer"]
+    assert drawer["commits"] == 1
+    assert drawer["text"].endswith("\n\nThe Goal:\n- Green by spring\n- No dry leaves")
+    assert drawer["notes"] == [
+        "Bob task updated\n\n```text\n+ Note in “The Goal”: No dry leaves\n```\n\n"
+        "The Bob Task section is the current version."
+    ]
+    assert drawer["reminder"].startswith(
+        f"◈ BEAD CHANGED · {bead_id} · 1 unread change"
+    )
+    assert "\n  The Goal:\n  - Green by spring\n  - No dry leaves\n" in drawer["read"]
+    assert "+ Note in “The Goal”: No dry leaves" in drawer["read"]
+    assert _changes(drawer["facts_after_read"]) == ("read", 2, None, None)
+
     # The bridge died with a commit that nobody else had.
     stopped = report["stopped"]
     assert stopped["unpushed"] == [f"chore(beads): update the Bob task of {bead_id}"]
@@ -101,16 +117,16 @@ def test_an_edited_task_reaches_its_running_agent_once(
     # A public bead hears nothing from under a private note, and the agent note says so.
     private = report["private"]
     assert private["visibility"] == "public" and private["same"]
-    assert _changes(private["facts"]) == ("blocked", 2, "private_note", None)
+    assert _changes(private["facts"]) == ("blocked", 3, "private_note", None)
     assert private["same_after"]
-    assert _changes(private["facts_after"]) == ("read", 2, None, None)
+    assert _changes(private["facts_after"]) == ("read", 3, None, None)
     assert report["leaks"] == []
 
     done = report["done"]
     assert (done["notes"], done["commits"]) == (1, 1)
     assert done["text"] == done["text_before"]
     assert done["facts"]["state"] == "running"
-    assert _changes(done["facts"]) == ("read", 2, None, None)
+    assert _changes(done["facts"]) == ("read", 3, None, None)
 
     assert report["pending"] == 0
     assert report["final_conflicts"] == {"mac": [], "athena": []}

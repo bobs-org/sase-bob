@@ -14,7 +14,7 @@ do not.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from itertools import chain
@@ -167,6 +167,7 @@ def _parse_sections(lines: Sequence[str]) -> list[TaskPart] | None:
     are in ``docs/bob-contracts.md``.
     """
     parts: list[TaskPart] = []
+    blocks = _code_blocks(lines)
     #: Rows that may own the next one, as ``(depth, index)``, outermost first.
     owners: list[tuple[int, int]] = []
     #: The built-in headings that may still come. None does after a drawer.
@@ -179,7 +180,7 @@ def _parse_sections(lines: Sequence[str]) -> list[TaskPart] | None:
         line = lines[at]
         if after_blank:
             # Only a code block holds blank lines, so a heading follows any other one.
-            if not line.endswith(":") or line[0].isspace():
+            if not _is_heading(lines, at):
                 return None
             heading = line[:-1]
             section = _words(heading)
@@ -205,8 +206,8 @@ def _parse_sections(lines: Sequence[str]) -> list[TaskPart] | None:
         while owners and owners[-1][0] >= depth:
             owners.pop()
         parent = owners[-1][1] if owners else None
-        if found := _code_end(lines, at, indent, body):
-            ticks, end = found
+        if at in blocks:
+            ticks, end = blocks[at]
             code = [item.removeprefix(indent) for item in lines[at + 1 : end]]
             part = TaskPart("code", "\n".join(code), depth, parent, info=body[ticks:])
             at = end
@@ -219,35 +220,61 @@ def _parse_sections(lines: Sequence[str]) -> list[TaskPart] | None:
     return parts
 
 
-def _code_end(
-    lines: Sequence[str], at: int, indent: str, body: str
-) -> tuple[int, int] | None:
-    """The fence of the code block that opens at ``at``, if one does, and its last line.
+def _is_heading(lines: Sequence[str], at: int) -> bool:
+    """True for a heading, if this line is outside a code block."""
+    line = lines[at]
+    after_blank = at == 0 or not lines[at - 1]
+    return after_blank and line[1:].endswith(":") and not line[0].isspace()
 
-    The fence is given by its number of backticks. The last line holds nothing else,
-    after the indent of the first one, and has more of them than any line between the
-    two. The first line may have still more, because a language can start with some.
-    That leaves a choice when the code itself has a fence in it, and then the longest
-    one closes the block.
 
-    A line of prose can start with a code span in three backticks. It closes on the same
-    line, which a fence never does.
+def _code_blocks(lines: Sequence[str]) -> dict[int, tuple[int, int]]:
+    """Each line that opens a code block: its fence's backticks, and its last line.
+
+    Prose can start with backticks, and so can a language, so some lines can be read in
+    several ways. The reading that leaves the fewest fences without a partner is the one
+    the renderer wrote. Of two such readings, the one with the longer fence is.
     """
-    opening = len(body) - len(body.lstrip("`"))
-    found: tuple[int, int] | None = None
+    blocks: dict[int, tuple[int, int]] = {}
+    runs = [longest_backticks(line) for line in lines]
+    #: For each line outside a block, how many fences from there on have no partner.
+    alone = [0] * (len(lines) + 1)
+    for at in range(len(lines) - 1, -1, -1):
+        alone[at] = alone[at + 1]
+        if runs[at] < 3 or _is_heading(lines, at):
+            continue
+        body = lines[at].lstrip(" ")
+        indent = lines[at][: len(lines[at]) - len(body)]
+        info = body.lstrip("`")
+        opening = len(body) - len(info)
+        # A run of the same length further on ends a code span, which is prose.
+        if opening < 3 or any(len(run) == opening for run in re.findall("`+", info)):
+            continue
+        # With other backticks behind it, the line can be prose as it stands.
+        alone[at] += "`" not in info
+        for ticks, end in _fence_ends(lines, runs, at, indent, opening):
+            if alone[end + 1] <= alone[at]:
+                alone[at] = alone[end + 1]
+                blocks[at] = ticks, end
+    return blocks
+
+
+def _fence_ends(
+    lines: Sequence[str], runs: Sequence[int], at: int, indent: str, opening: int
+) -> Iterator[tuple[int, int]]:
+    """Every line that could close a block opened at ``at``, shortest fence first.
+
+    It holds only backticks after the indent of the first line: at least three, and more
+    than any line between the two has in a row. The first line starts with as many, and
+    any more there belong to the language.
+    """
     longest = 2
     for end in range(at + 1, len(lines)):
         if longest >= opening:
-            break
-        ticks = longest_backticks(lines[end])
-        if (
-            longest < ticks <= opening
-            and lines[end] == indent + "`" * ticks
-            and all(len(run) != ticks for run in re.findall("`+", body[opening:]))
-        ):
-            found = ticks, end
+            return
+        ticks = runs[end]
+        if longest < ticks <= opening and lines[end] == indent + "`" * ticks:
+            yield ticks, end
         longest = max(longest, ticks)
-    return found
 
 
 def _parse_row(body: str, depth: int, parent: int | None) -> TaskPart:

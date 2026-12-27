@@ -412,6 +412,8 @@ def run_direct_scenario(mixed: MixedSaseWorld) -> dict[str, Any]:
         f"# {mixed.sase_name}\n\n"
         f"- [ ] #task Water the ferns #agent ^{BLOCK}\n"
         "\t- [ ] Use rain water\n"
+        "\t- **The Goal**\n"
+        "\t\t- Green by spring\n"
         "- [ ] #task Sweep the shed\n"
     )
     marker = Path(mixed.env["XDG_STATE_HOME"]) / "bob-cli" / "agent-tasks-changed"
@@ -480,6 +482,23 @@ def run_direct_scenario(mixed: MixedSaseWorld) -> dict[str, Any]:
         "facts": _facts(mixed, bead_id),
         "note": (fleet.mac / NOTE).read_text(),
     }
+
+    # A note filed in a drawer. The agent hears which one.
+    before = _bead(mixed, bead_id)
+    fleet.edit(
+        "\t\t- Green by spring\n", "\t\t- Green by spring\n\t\t- No dry leaves\n"
+    )
+    fleet.minutes(3)
+    after = _bead(mixed, bead_id)
+    report["drawer"] = {
+        "commits": after["commits"] - before["commits"],
+        "notes": after["notes"][len(before["notes"]) :],
+        "text": after["text"],
+        "reminder": agent.sase("bead", "list", "-h").stderr,
+        "read": agent.read_bead(),
+    }
+    fleet.minutes()
+    report["drawer"]["facts_after_read"] = _facts(mixed, bead_id)
 
     # The bridge is stopped after its commit and before the push.
     before = _bead(mixed, bead_id)

@@ -65,7 +65,8 @@ and a real SASE session as the agent. The Mac tags a task and edits it while the
 claims it, then changes it under the running agent, which SASE reminds and refuses to let
 finish until it has read its bead. The case also covers edits that ask for nothing, a move
 under a private note, a bridge stopped between commit and push, a task marked done, and the
-land agent of a plan's epic. It runs with the other real-SASE cases.
+land agent of a plan's epic. A note filed in a drawer gives an update that names the drawer.
+It runs with the other real-SASE cases.
 
 Each real-SASE case launches a fresh `python -I` process with an explicit
 environment and a pytest-owned sandbox. It registers a local Git fixture with
@@ -145,7 +146,9 @@ The mirror proof (`tests/e2e/test_real_sase_mirror.py`) reads the public Git
 objects back after dispatch and a marked-agent claim. It checks video, audio,
 PDF, HEIC, SVG and inline labels, refuses a synthetic secret and an oversized
 file, and verifies that changing video bytes changes the preview digest while
-the ledger retains the original. The claim subprocess uses the sandbox's SSH
+the ledger retains the original. A task with loose notes and three drawers has to show the
+same sections in `sase bob mirror`, in `sase bead read` as text and as JSON `parts`, and on
+its bead page. The claim subprocess uses the sandbox's SSH
 transport and visibility map. The privacy checks allow a residence path only
 in the expected task header on worker output, which the first of the `parts` repeats.
 `test_worker_leaves.py` tests those checks without a real bob. The fake-SASE suite also checks
