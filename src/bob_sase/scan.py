@@ -30,13 +30,15 @@ name). The dispatch loop persists it, then re-checks it with
 **Refusals**, in the order they are reported: retired tag, derived Blocked, a
 Gmail Task on a bob that cannot read its email, recurring, a ``^prj`` line, parent
 notes whose ``agent_instructions`` bob cannot read, the route's own refusals, then
-the exposure checks of :func:`qualify_exposure`.
+the exposure checks of :func:`qualify_exposure`, and last a link that the task can never
+be done waiting for (:func:`wait_refusal`). A task that only waits is not refused: it is
+listed with what it waits for.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import Any, Final, Literal, cast
 
@@ -52,6 +54,7 @@ from bob_sase.visibility import (
     dispatch_mode,
     resolve_store_visibility,
 )
+from bob_sase.waits import refused_row, unfinished
 
 SCAN_SCHEMA_VERSION: Final = 1
 #: Every dispatch in the coming #agent loop defaults to this bead size.
@@ -137,8 +140,13 @@ class ScanItem:
     research_linker: bool = False
 
     @property
+    def waiting(self) -> bool:
+        """Nothing is wrong with the task, but another one has to land first."""
+        return not self.refusals and bool(unfinished(self.request.waits_for))
+
+    @property
     def launchable(self) -> bool:
-        return not self.refusals
+        return not self.refusals and not self.waiting
 
     def to_json(self) -> dict[str, Any]:
         request = self.request
@@ -158,6 +166,8 @@ class ScanItem:
             "output_stores": list(self.output_stores),
             "requires_cmdsub_gate": self.requires_cmdsub_gate,
             "launchable": self.launchable,
+            "waiting": self.waiting,
+            "waits_for": [wait.to_json() for wait in request.waits_for],
             "machine": request.machine.to_json(),
             "refusal": self.refusals[0].to_json() if self.refusals else None,
             "refusals": [refusal.to_json() for refusal in self.refusals],
@@ -175,6 +185,14 @@ class ScanReport:
     def launchable(self) -> int:
         return sum(1 for item in self.items if item.launchable)
 
+    @property
+    def waiting(self) -> int:
+        return sum(1 for item in self.items if item.waiting)
+
+    @property
+    def refused(self) -> int:
+        return sum(1 for item in self.items if item.refusals)
+
     def to_json(self) -> dict[str, Any]:
         return {
             "schema_version": SCAN_SCHEMA_VERSION,
@@ -184,7 +202,8 @@ class ScanReport:
             "counts": {
                 "tagged": len(self.items),
                 "launchable": self.launchable,
-                "refused": len(self.items) - self.launchable,
+                "waiting": self.waiting,
+                "refused": self.refused,
             },
             "tasks": [item.to_json() for item in self.items],
             "warnings": list(self.warnings),
@@ -432,6 +451,18 @@ def unreadable_mail_refusal(request: AgentRequest) -> Refusal | None:
     if not request.flags.gmail or request.mail_readable:
         return None
     return Refusal("gmail", "this bob cannot read the task's email · update bob-cli")
+
+
+def wait_refusal(request: AgentRequest) -> Refusal | None:
+    """Refuse a task that can never start, because of a link it waits on.
+
+    Only for a tag that has not become a request yet. A link added later does not touch
+    an agent, so :func:`classify`, which also rechecks requests, leaves this out.
+    """
+    first = next(iter(unfinished(request.waits_for)), None)
+    if first is None or first.state != "refused":
+        return None
+    return Refusal(f"wait_{first.reason}", refused_row(first))
 
 
 def retired_tag_refusal(request: AgentRequest) -> Refusal | None:
@@ -701,8 +732,9 @@ def scan(
     """Classify every request; pure apart from ``visibility`` lookups."""
     requests = tuple(requests)
     capabilities = _scan_capabilities(requests, config)
-    items = tuple(
-        classify(
+    items = []
+    for request in requests:
+        item = classify(
             request,
             projects=projects,
             config=config,
@@ -710,9 +742,11 @@ def scan(
             capabilities=capabilities,
             analyzer=analyzer,
         )
-        for request in requests
-    )
-    return ScanReport(items=items, warnings=tuple(warnings))
+        endless = wait_refusal(request)
+        if endless is not None:
+            item = replace(item, refusals=(*item.refusals, endless))
+        items.append(item)
+    return ScanReport(items=tuple(items), warnings=tuple(warnings))
 
 
 __all__ = [
@@ -737,4 +771,5 @@ __all__ = [
     "task_refusals",
     "unreadable_instruction_refusals",
     "unreadable_mail_refusal",
+    "wait_refusal",
 ]

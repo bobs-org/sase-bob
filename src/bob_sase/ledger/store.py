@@ -299,7 +299,7 @@ class Ledger:
 
         ``arrived_at`` is when the news came to this machine, if that is known to be
         earlier than now. An edit does not make the tag any newer, unless it answers a
-        refusal.
+        refusal or comes while the task waits for another one.
         """
         at = iso(self.now())
         arrived = at if arrived_at is None else iso(arrived_at)
@@ -340,7 +340,7 @@ class Ledger:
                         at,
                         at,
                         at,
-                        arrived if row["state"] == S.REFUSED else row["arrived_at"],
+                        arrived if _is_held(row) else row["arrived_at"],
                         row["id"],
                     ),
                 )
@@ -385,7 +385,8 @@ class Ledger:
         """Compare-and-set one observation's state.
 
         Moving to ``anchored`` records the block ID and may re-key the row to
-        its anchored ``locator`` and ``occurrence``. Moving back to
+        its anchored ``locator`` and ``occurrence``. A tag that was refused or that
+        waited for another task arrives anew. Moving back to
         ``observed`` restarts the settle clock. :meth:`reserve` is the only
         way to ``reserved``.
         """
@@ -415,7 +416,7 @@ class Ledger:
                 values["occurrence"] = (
                     row["occurrence"] if occurrence is None else occurrence
                 )
-                if current is S.REFUSED:
+                if _is_held(row):
                     # It could not start before now, however old the tag is.
                     values["arrived_at"] = at
             self._update(conn, "observations", "id", observation_id, current, values)
@@ -1366,6 +1367,12 @@ class Ledger:
 # --------------------------------------------------------------------------- #
 # Opening
 # --------------------------------------------------------------------------- #
+
+
+def _is_held(row: sqlite3.Row) -> bool:
+    """Whether the tag of this observation was refused, or waits for another task."""
+    obs = Observation.from_row(row)
+    return obs.state is S.REFUSED or obs.wait_state is not None
 
 
 @contextmanager

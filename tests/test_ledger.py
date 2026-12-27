@@ -51,7 +51,7 @@ from bob_sase.ledger import (
     schema_version,
     writer_lock,
 )
-from bob_sase.ledger.rows import merged_facts
+from bob_sase.ledger.rows import WAITS, merged_facts
 from bob_sase.ledger.states import HOLDABLE
 from bob_sase.scan import Destination
 
@@ -2006,3 +2006,52 @@ def test_a_refused_tag_came_when_it_was_mended(ledger: Ledger, clock: Clock) -> 
     clock.advance(hours=1)
     mended = ObservedLine(LINE.locator, 0, LINE.residence, "bbbbbbbbbbbb")
     assert ledger.observe(mended).arrived_at == clock.now
+
+
+def _waiting(ledger: Ledger, state: str = "waiting") -> int:
+    obs_id = _anchored(ledger)
+    ledger.transition_observation(
+        obs_id, expect=S.ANCHORED, to=S.ANCHORED, reason=f"{WAITS}{state}"
+    )
+    return obs_id
+
+
+def test_an_anchored_tag_remembers_what_kind_of_wait_holds_it(ledger: Ledger) -> None:
+    obs_id = _waiting(ledger)
+    waiting = ledger.observation(obs_id)
+    assert waiting is not None
+    assert (waiting.state, waiting.wait_state) == (S.ANCHORED, "waiting")
+    assert waiting.block_id == "fix"
+    ledger.transition_observation(
+        obs_id, expect=S.ANCHORED, to=S.ANCHORED, reason=f"{WAITS}needs_you"
+    )
+    # The next sighting of the same text changes nothing about that.
+    line = ObservedLine("bob.md#^fix", 0, "bob.md", LINE.intent_digest)
+    assert ledger.observe(line).wait_state == "needs_you"
+    # Only an anchored tag waits, whatever its reason looks like.
+    refused = ledger.transition_observation(
+        obs_id, expect=S.ANCHORED, to=S.REFUSED, reason=f"{WAITS}waiting"
+    )
+    assert refused.wait_state is None
+
+
+def test_a_waiting_tag_came_when_its_wait_ended(ledger: Ledger, clock: Clock) -> None:
+    obs_id = _waiting(ledger)
+    clock.advance(hours=3)
+    free = ledger.transition_observation(obs_id, expect=S.ANCHORED, to=S.ANCHORED)
+    assert (free.wait_state, free.reason) == (None, None)
+    assert free.arrived_at == clock.now
+    # Once it is free, nothing makes it any newer.
+    clock.advance(hours=1)
+    ledger.transition_observation(obs_id, expect=S.ANCHORED, to=S.ANCHORED)
+    assert _reserve(ledger, obs_id).tag_arrived_at == clock.now - timedelta(hours=1)
+
+
+def test_an_edit_during_the_wait_makes_the_tag_new(
+    ledger: Ledger, clock: Clock
+) -> None:
+    _waiting(ledger)
+    clock.advance(hours=3)
+    edited = ObservedLine("bob.md#^fix", 0, "bob.md", "bbbbbbbbbbbb")
+    obs = ledger.observe(edited)
+    assert (obs.state, obs.wait_state, obs.arrived_at) == (S.OBSERVED, None, clock.now)

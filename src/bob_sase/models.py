@@ -66,6 +66,10 @@ SASE_BLOCK_SCHEMA_VERSION: Final = 2
 #: ``bob agents requests`` first reports ``machine`` / ``machines`` at
 #: ``schema_version: 3``.
 REQUESTS_SCHEMA_VERSION: Final = 3
+#: ``bob agents requests`` reports ``waits_for`` on every request at
+#: ``schema_version: 4``, which it answers while ``relations.agent_wait_labels`` lists
+#: any label.
+WAITS_SCHEMA_VERSION: Final = 4
 #: ``machine.source`` values bob emits on a schema 3 request.
 MACHINE_SOURCES: Final = frozenset({"block", "default"})
 
@@ -1166,6 +1170,63 @@ class QuestionFacts:
         )
 
 
+WaitState = Literal["finished", "waiting", "not_started", "needs_you", "refused"]
+#: Every verdict this release knows. A newer one is a contract error, so that a task
+#: never starts early because nobody here knew what it still waits for.
+WAIT_STATES: Final[frozenset[str]] = frozenset(
+    {"finished", "waiting", "not_started", "needs_you", "refused"}
+)
+
+
+@dataclass(frozen=True)
+class TaskWait:
+    """One link that keeps a task's agent from starting, and bob's verdict on it.
+
+    bob judges the linked task, or what replaced it, and nothing here judges it again.
+    The agent may start only when every ``state`` is ``finished``.
+    """
+
+    label: str
+    state: WaitState
+    #: Why, as a code. A newer bob may add some, and they only change the wording.
+    reason: str
+    #: The judged task; ``None`` when the link finds none.
+    locator: str | None
+    #: Its title, or the link as written when it finds none.
+    title: str
+    #: The locators of the replaced tasks between the link and the judged one.
+    through: tuple[str, ...] = ()
+
+    @classmethod
+    def from_json(cls, value: object, context: str) -> TaskWait:
+        data = require_mapping(value, context)
+        state = _req_str(data, "state", context)
+        if state not in WAIT_STATES:
+            raise BobContractError(
+                f"{_where(context, 'state')}: expected one of {sorted(WAIT_STATES)}, "
+                f"got {state!r}",
+                hint="update sase-bob",
+            )
+        return cls(
+            label=_req_str(data, "label", context),
+            state=cast("WaitState", state),
+            reason=_req_str(data, "reason", context),
+            locator=_opt_str(data, "locator", context),
+            title=_req_str(data, "title", context),
+            through=_str_list(data, "through", context),
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "label": self.label,
+            "state": self.state,
+            "reason": self.reason,
+            "locator": self.locator,
+            "title": self.title,
+            "through": list(self.through),
+        }
+
+
 @dataclass(frozen=True)
 class AgentRequest:
     """One task record from ``bob agents requests``."""
@@ -1208,6 +1269,9 @@ class AgentRequest:
     #: run. bob's answer does not say, so ``BobClient`` sets it on a Gmail Task;
     #: any other source leaves it false, which refuses the task.
     mail_readable: bool = False
+    #: What the task's agent has to wait for, in the order of its links. Empty when
+    #: nothing holds it, and on a bob whose ``relations.agent_wait_labels`` is empty.
+    waits_for: tuple[TaskWait, ...] = ()
 
     @property
     def mirror_capable(self) -> bool:
@@ -1309,6 +1373,7 @@ class AgentRequest:
             question=QuestionFacts.from_json(
                 data.get("question"), f"{context}.question"
             ),
+            waits_for=_request_waits(data, context, schema_version),
         )
 
 
@@ -1342,6 +1407,23 @@ def _request_sase_block(data: Json, context: str, schema_version: int) -> SaseBl
     return SaseBlock.from_json(value, _where(context, "sase_block"))
 
 
+def _request_waits(
+    data: Json, context: str, schema_version: int
+) -> tuple[TaskWait, ...]:
+    """Require ``waits_for`` at schema 4; a missing field is not an empty one."""
+    if schema_version < WAITS_SCHEMA_VERSION:
+        return ()
+    if data.get("waits_for") is None:
+        raise BobContractError(
+            f"{_where(context, 'waits_for')}: schema_version {schema_version} "
+            "requests must report waits_for",
+        )
+    return tuple(
+        TaskWait.from_json(item, f"{_where(context, 'waits_for')}[{i}]")
+        for i, item in enumerate(_list(data, "waits_for", context))
+    )
+
+
 @dataclass(frozen=True)
 class RequestsReport:
     """``bob agents requests -f json``: every live task carrying a family tag."""
@@ -1351,6 +1433,9 @@ class RequestsReport:
     warnings: tuple[str, ...] = ()
     raw: Json = field(default_factory=dict, repr=False, compare=False)
     machines: MachinesRecord = field(default_factory=MachinesRecord.unconfigured)
+    #: The labels that keep an agent waiting. ``None`` on a bob that does not know
+    #: ``relations.agent_wait_labels``, and so would start such an agent at once.
+    agent_wait_labels: tuple[str, ...] | None = None
 
     @classmethod
     def from_json(cls, data: Json, schema_version: int) -> RequestsReport:
@@ -1373,6 +1458,11 @@ class RequestsReport:
             warnings=_str_list(data, "warnings", ""),
             raw=data,
             machines=machines,
+            agent_wait_labels=(
+                None
+                if data.get("agent_wait_labels") is None
+                else _str_list(data, "agent_wait_labels", "")
+            ),
         )
 
 
@@ -1915,6 +2005,8 @@ __all__ = [
     "SASE_BLOCK_SCHEMA_VERSION",
     "SASE_BLOCK_STATES",
     "UNANSWERED",
+    "WAITS_SCHEMA_VERSION",
+    "WAIT_STATES",
     "AgentList",
     "AgentNote",
     "AgentRequest",
@@ -1949,7 +2041,9 @@ __all__ = [
     "TaskReq",
     "TaskRow",
     "TaskSnapshot",
+    "TaskWait",
     "UpdateResult",
+    "WaitState",
     "is_moved_reason",
     "machine_suffix",
     "moved_reason",

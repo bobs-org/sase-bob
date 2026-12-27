@@ -54,7 +54,7 @@ from bob_sase.mirror import (
     render_task_mirror,
     unreadable_instructions,
 )
-from bob_sase.models import AgentRequest, owner_of
+from bob_sase.models import AgentRequest, TaskWait, owner_of
 from bob_sase.relink import RelinkReport, relink_notes
 from bob_sase.sase_api import Admission
 from bob_sase.sase_client import SaseClient, SaseProject
@@ -68,6 +68,7 @@ from bob_sase.scan import (
     route_request,
     scan,
     task_refusals,
+    wait_refusal,
 )
 from bob_sase.start_times import StartTimes
 from bob_sase.task_types import mode_size, request_tag_mode
@@ -76,6 +77,7 @@ from bob_sase.visibility import (
     VisibilityResolver,
     dispatch_mode,
 )
+from bob_sase.waits import early_start_note, unfinished
 
 if TYPE_CHECKING:
     from bob_sase.sase_block import ResolvedSaseBlock
@@ -374,6 +376,7 @@ def _print_claim(result: ClaimResult, *, code: int, out: TextIO, err: TextIO) ->
             f"(mode {result.mode}{dest})\n"
         )
         out.write(f"  note   agents/…/{result.note_stem}.md\n")
+        _print_early_start(result, out)
         if result.delivery_instructions:
             out.write(f"\n{result.delivery_instructions}\n")
         return
@@ -396,6 +399,7 @@ def _print_claim(result: ClaimResult, *, code: int, out: TextIO, err: TextIO) ->
                 f"Dry run: would attach {result.worker_agent} "
                 f"(mode {result.mode}{dest})\n"
             )
+            _print_early_start(result, out)
         return
     if result.status == "skipped":
         target = out if code == 0 else err
@@ -405,6 +409,12 @@ def _print_claim(result: ClaimResult, *, code: int, out: TextIO, err: TextIO) ->
     err.write(f"error ({result.reason}): {result.message or result.reason}\n")
     if result.hint:
         err.write(f"hint: {result.hint}\n")
+
+
+def _print_early_start(result: ClaimResult, out: TextIO) -> None:
+    if result.waits:
+        note = early_start_note(result.waits)
+        out.write(f"  waits  the task {note}; a claim starts it anyway\n")
 
 
 # --------------------------------------------------------------------------- #
@@ -660,6 +670,8 @@ def _route_cell(item: ScanItem) -> str:
 
 
 def _reason_cell(item: ScanItem) -> str:
+    if item.waiting:
+        return _waits_text(item.request.waits_for)
     if not item.refusals:
         if item.requires_cmdsub_gate:
             return "✓ would launch · $(...) gate"
@@ -667,6 +679,15 @@ def _reason_cell(item: ScanItem) -> str:
     first = item.refusals[0].message
     more = len(item.refusals) - 1
     return f"{first} (+{more} more)" if more else first
+
+
+def _waits_text(waits: Sequence[TaskWait]) -> str:
+    """Everything that still holds the task, most urgent first, with bob's codes."""
+    return "⧗ after " + ", ".join(
+        f"“{_truncate(wait.title, TITLE_WIDTH)}” "
+        f"({wait.state.replace('_', ' ')}: {wait.reason})"
+        for wait in unfinished(waits)
+    )
 
 
 def _mode_cell(item: ScanItem) -> str:
@@ -704,10 +725,10 @@ def _print_scan(report: ScanReport, out: TextIO) -> None:
     for warning in report.warnings:
         out.write(f"⚠ {warning}\n")
     tagged = len(report.items)
-    refused = tagged - report.launchable
+    waiting = f"{report.waiting} waiting · " if report.waiting else ""
     out.write(
-        f"\n{tagged} tagged · {report.launchable} would launch · {refused} refused "
-        "· dry run: nothing was written or launched\n"
+        f"\n{tagged} tagged · {report.launchable} would launch · {waiting}"
+        f"{report.refused} refused · dry run: nothing was written or launched\n"
     )
 
 
@@ -749,7 +770,7 @@ def run_preview(
     if fmt == "json":
         _dump(report, out)
     else:
-        _print_preview(report, out)
+        _print_preview(report, request.waits_for, out)
     return 0
 
 
@@ -814,6 +835,7 @@ def _preview_request(
     derived = resolved.mode if resolved is not None else None
     derived_stores = tuple(resolved.output_stores) if resolved is not None else None
     route_refusal = block_refusals[0] if block_refusals and route is None else None
+    endless = wait_refusal(request)
     mode_rows: dict[str, dict[str, Any]] = {}
     for mode in _PREVIEW_MODES:
         refusals = task_refusals(request, config, mode=mode, capabilities=capabilities)
@@ -852,6 +874,8 @@ def _preview_request(
                     if r.code not in seen and r.code not in _MODE_PREREQUISITE_CODES
                 ]
             refusals.extend(extra)
+        if endless is not None:
+            refusals.append(endless)
         size = (
             resolved.size
             if resolved is not None and mode == derived
@@ -909,6 +933,7 @@ def _preview_request(
         "machine": request.machine.to_json(),
         "modes": mode_rows,
         "instructions_from": list(instruction_sources(request)),
+        "waits_for": [wait.to_json() for wait in request.waits_for],
     }
     if resolved is not None:
         report["model"] = _preview_model(resolved, config)
@@ -941,7 +966,9 @@ def _preview_model_line(model: Mapping[str, Any]) -> str:
             return f"model {model['value']} (by size)"
 
 
-def _print_preview(report: Mapping[str, Any], out: TextIO) -> None:
+def _print_preview(
+    report: Mapping[str, Any], waits: Sequence[TaskWait], out: TextIO
+) -> None:
     destination = report.get("destination_label") or "No route"
     out.write(f"{destination}\n")
     route = report.get("route")
@@ -979,6 +1006,8 @@ def _print_preview(report: Mapping[str, Any], out: TextIO) -> None:
         out.write(f"  {_preview_model_line(model)}\n")
     if report["instructions_from"]:
         out.write(f"  instructions from {', '.join(report['instructions_from'])}\n")
+    if unfinished(waits):
+        out.write(f"  {_waits_text(waits)}\n")
     for mode in _PREVIEW_MODES:
         item = report["modes"][mode]
         status = "✓ allowed" if item["allowed"] else "✗ refused"
@@ -1802,10 +1831,20 @@ def _print_dispatch_status(status: DispatchStatus, out: TextIO) -> None:
         f"({status.budget_day})\n"
     )
     out.write(f"  counts  {counts}\n")
+    if status.waits:
+        out.write(f"  waits   {_waits_line(status.waits)}\n")
     out.write(f"  starts  {_start_times_line(status.start_times)}\n")
     out.write(f"  last    {_last_run_line(status.last_tick)}\n")
     if status.last_lane:
         out.write(f"  lane    {_last_run_line(status.last_lane)}\n")
+
+
+def _waits_line(waits: Mapping[str, int]) -> str:
+    """How many tags wait for another task. The scan says which, and for what."""
+    line = str(sum(waits.values()))
+    if waits.get("needs_you"):
+        line += f" · {waits['needs_you']} needs you"
+    return f"{line} · `sase bob scan --dry-run` lists them"
 
 
 def _last_run_line(last: Mapping[str, object] | None) -> str:

@@ -108,6 +108,9 @@ class Task:
     #: Raw ``question`` facts. ``None`` omits them, as a bob older than question
     #: tasks does; ``answered()`` and ``UNANSWERED`` are the usual values.
     question: Any = None
+    #: Raw ``waits_for`` verdicts, which only a vault with ``wait_labels`` reports. Set
+    #: them with ``waits_on``. The links are part of the task's text, the verdicts not.
+    waits_for: list[dict[str, Any]] = field(default_factory=list)
     #: Raise it with an edit that neither digest here reads by itself: bob's cover the
     #: whole task, and these only its first line.
     edits: int = 0
@@ -115,6 +118,8 @@ class Task:
     @property
     def intent(self) -> str:
         edits = f"|{self.edits}" if self.edits else ""
+        for wait in self.waits_for:
+            edits += f"|{wait['label']} {wait['locator'] or wait['title']}"
         return f"{self.title}|{self.mode}|{self.lane}|{self.pickups}{edits}"
 
     @property
@@ -268,6 +273,9 @@ class FakeVault:
         self.synced_at: datetime | None = None
         #: When a sync last brought in a change to an agent's task.
         self.news_at: datetime | None = None
+        #: Like bob's ``relations.agent_wait_labels``: while there are any, every
+        #: request says what it waits for, at schema version 4.
+        self.wait_labels: tuple[str, ...] = ()
         #: Extra ``bob agents list`` rows (bind-refresh tests set origin).
         self.listed: list[dict[str, Any]] = []
 
@@ -422,7 +430,13 @@ class FakeVault:
             wire["todo_count"] = task.todo_count
         if task.question is not None:
             wire["question"] = task.question
+        if self.wait_labels:
+            wire["waits_for"] = task.waits_for
         return wire
+
+    @property
+    def requests_version(self) -> int:
+        return 4 if self.wait_labels else 3
 
     def machines_record(self) -> MachinesRecord:
         return MachinesRecord(
@@ -471,7 +485,12 @@ class FakeVault:
         ]
         machines = self.machines_record()
         report = RequestsReport.from_json(
-            {"requests": records, "machines": machines.to_json()}, 3
+            {
+                "requests": records,
+                "machines": machines.to_json(),
+                "agent_wait_labels": list(self.wait_labels),
+            },
+            self.requests_version,
         )
         return replace(
             report, requests=tuple(map(self._with_mail_capability, report.requests))
@@ -483,7 +502,7 @@ class FakeVault:
         return self._with_mail_capability(
             AgentRequest.from_json(
                 self.record(path, task),
-                schema_version=3,
+                schema_version=self.requests_version,
                 machines=self.machines_record(),
             )
         )
@@ -535,7 +554,7 @@ class FakeVault:
             raise self._error("requests", "task_not_found", f"no task {note}:{line}")
         return AgentRequest.from_json(
             self.record(note, tasks[line - 1]),
-            schema_version=3,
+            schema_version=self.requests_version,
             machines=self.machines_record(),
         )
 
@@ -1201,6 +1220,18 @@ def link_mirror(
 
 def tagged(title: str, **changes: Any) -> Task:
     return Task(title=title, **changes)
+
+
+def waits_on(state: str, reason: str, **changes: Any) -> dict[str, Any]:
+    """bob's verdict on one link: a ``waits_for`` entry of the task that holds it."""
+    return {
+        "label": "starts after",
+        "state": state,
+        "reason": reason,
+        "locator": "work.md#^parser",
+        "title": "Fix the parser",
+        "through": [],
+    } | changes
 
 
 #: The ``question`` facts of a question task nobody has answered.

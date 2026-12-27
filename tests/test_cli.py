@@ -16,7 +16,7 @@ from bob_sase.cli import main
 from bob_sase.commands import _print_dispatch_status
 from bob_sase.harvest import DispatchStatus
 from bob_sase.start_times import StartTimes
-from fakes.fake_bob import FakeBob, fixture_json, v3_envelope
+from fakes.fake_bob import FakeBob, fixture_json, v3_envelope, v4_envelope
 
 pytestmark = pytest.mark.usefixtures("use_config")
 
@@ -72,7 +72,7 @@ def test_status_with_a_modern_bob(
     assert f"{fake_bob.path} · 0.10.0" in out
     assert "`bob agents` is available" in out
     assert (
-        "agents requests v3 (bob: v3) · agents list v1 (bob: v1) · agents show v1"
+        "agents requests v3/v4 (bob: v3) · agents list v1 (bob: v1) · agents show v1"
         in out
     )
     assert f"✓ {vault}" in out
@@ -254,6 +254,54 @@ def test_doctor_all_clear(
     _assert_read_only(fake_bob)
 
 
+@pytest.mark.parametrize(
+    ("labels", "line"),
+    [
+        (
+            None,
+            "⚠ bob.agent_wait_labels this bob ignores relations.agent_wait_labels: a "
+            "tagged task that has to wait for another one would launch at once",
+        ),
+        ([], "✓ bob.agent_wait_labels no link label keeps an agent waiting"),
+        (
+            ["starts after", "blocked by"],
+            "✓ bob.agent_wait_labels links that keep an agent waiting: “starts "
+            "after”, “blocked by”",
+        ),
+    ],
+)
+def test_doctor_says_whether_bob_can_keep_a_task_waiting(
+    fake_bob: FakeBob,
+    capsys: pytest.CaptureFixture[str],
+    labels: list[str] | None,
+    line: str,
+) -> None:
+    data = fixture_json("agents_requests_v2.json")
+    answer = v4_envelope(data, labels=labels) if labels else v3_envelope(data)
+    if labels is None:
+        del answer["agent_wait_labels"]
+    fake_bob.modern().respond(["agents", "requests"], json_data=answer)
+    code, out = _run(capsys, "doctor")
+    assert code == 0
+    assert line in " ".join(out.split())
+    assert ("update bob-cli before you set that key" in out) is (labels is None)
+    assert ("0 errors, 0 warnings" in out) is (labels is not None)
+
+
+def test_doctor_names_a_wrong_wait_label(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """bob answers no request at all until the entry is mended."""
+    fake_bob.modern().respond(
+        ["agents", "requests"], fixture="error_wait_labels_invalid.json", exit=2
+    )
+    code, out = _run(capsys, "doctor")
+    assert code == 1
+    assert "invalid relations.agent_wait_labels entry 2 in /fixture/bob-config.yml" in (
+        " ".join(out.split())
+    )
+
+
 def test_doctor_json_reports_requests(
     fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -393,12 +441,12 @@ def test_doctor_flags_unknown_agent_states(
 def test_doctor_teaches_on_a_newer_contract(
     fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    fake_bob.modern().respond(["agents", "requests"], fixture="agents_requests_v4.json")
+    fake_bob.modern().respond(["agents", "requests"], fixture="agents_requests_v5.json")
     code, out = _run(capsys, "doctor")
     assert code == 1
     assert "✗ contract.agents-requests" in out
-    assert "answered schema_version 4" in out
-    assert "understands only 3" in out
+    assert "answered schema_version 5" in out
+    assert "understands only 3, 4" in out
     assert "hint: update sase-bob" in out
 
 
@@ -460,7 +508,7 @@ def test_doctor_reports_the_sase_block_analyzer(
     assert code == 0
     checks = {check["id"]: check for check in data["checks"]}
     assert checks["sase_block.analyzer"]["status"] == "ok"
-    assert data["contracts"][0]["supported"] == [3]
+    assert data["contracts"][0]["supported"] == [3, 4]
 
 
 def test_doctor_warns_when_sase_lacks_the_sase_block_analyzer(
@@ -695,6 +743,42 @@ def test_dispatch_status_prints_the_days_requests(used: int, line: str) -> None:
     out = io.StringIO()
     _print_dispatch_status(status, out)
     assert line in out.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("waits", "line"),
+    [
+        (
+            {"waiting": 2, "needs_you": 1},
+            "  waits   3 · 1 needs you · `sase bob scan --dry-run` lists them\n",
+        ),
+        ({"not_started": 1}, "  waits   1 · `sase bob scan --dry-run` lists them\n"),
+        ({}, None),
+    ],
+)
+def test_dispatch_status_counts_the_tags_that_wait(
+    waits: dict[str, int], line: str | None
+) -> None:
+    status = DispatchStatus(
+        intake="on",
+        trip_reason=None,
+        trip_at=None,
+        budget_day="2026-12-21",
+        budget_used=0,
+        counts={},
+        last_tick=None,
+        waits=waits,
+    )
+    out = io.StringIO()
+    _print_dispatch_status(status, out)
+    if line is None:
+        assert "waits" not in out.getvalue()
+    else:
+        assert line in out.getvalue()
+    assert status.to_json()["waits"] == {
+        "total": sum(waits.values()),
+        "by_state": waits,
+    }
 
 
 def test_dispatch_status_prints_how_fast_tags_start() -> None:

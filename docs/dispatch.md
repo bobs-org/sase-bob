@@ -360,7 +360,7 @@ next stage still runs. The tick prints one summary line and writes the job resul
 both **counts and times only**:
 
 ```text
-dispatch_tick: outcome=ok intake=on tagged=3 foreign=0 baselined=0 settled=1 anchored=1 rows_written=0 rows_cleared=0 reserved=1 joined=0 held=0 raced=0 deferred=0 forgotten=0 dropped=0 drafted=1 adopted=0 claimed=1 reclaimed=0 unpublished=0 gated=1 restaged=0 launched=0 unacked=0 revoked=0 notes=1 stores_opened=2 stores_failed=0 index_reads=1 report_ms=210 cancels_ms=95 updates_ms=60 intake_ms=640 draft_ms=3100 claim_ms=420 gates_ms=380 reactions_ms=90 harvest_ms=2700 errors=0
+dispatch_tick: outcome=ok intake=on tagged=3 foreign=0 baselined=0 settled=1 anchored=1 rows_written=0 rows_cleared=0 waiting=0 reserved=1 joined=0 held=0 raced=0 deferred=0 forgotten=0 dropped=0 drafted=1 adopted=0 claimed=1 reclaimed=0 unpublished=0 gated=1 restaged=0 launched=0 unacked=0 revoked=0 notes=1 stores_opened=2 stores_failed=0 index_reads=1 report_ms=210 cancels_ms=95 updates_ms=60 intake_ms=640 draft_ms=3100 claim_ms=420 gates_ms=380 reactions_ms=90 harvest_ms=2700 errors=0
 ```
 
 `stores_opened` counts every opening of a bead store, for reads and for writes.
@@ -372,7 +372,7 @@ no time.
 | Outcome   | Job status    | When                                                                |
 | --------- | ------------- | ------------------------------------------------------------------- |
 | `ok`      | `ok`          | the tick changed something                                          |
-| `no_op`   | `no_op`       | nothing to do (`quiet`), intake off (`intake_off`), or `tripped`    |
+| `no_op`   | `no_op`       | nothing to do (`quiet`), also when every tag [waits](#waiting-for-another-task); intake off (`intake_off`), or `tripped` |
 | `busy`    | `no_op`       | another tick is running, or the ledger lock did not come free       |
 | `refused` | `no_op`       | bob answered `not_writer`; intake stops and nothing is posted       |
 | `failed`  | `check_error` | a stage (or the ledger) failed                                      |
@@ -418,7 +418,8 @@ One run of the lane:
    sync, and an edit or a cancel has to settle. So the lane looks every 3 seconds, without
    the lock, and runs another pass once one of them is ready or the vault has more news.
    Something that a pass was free to decide and did not, as when bob was busy with a sync, is
-   tried three times.
+   tried three times. A tag that [waits for another task](#waiting-for-another-task) keeps no
+   lane running.
 3. **Stops** when nothing is left that can be decided in time, and after 45 seconds in any
    case. The tick does the rest.
 
@@ -443,6 +444,8 @@ that the slowest tenth took longer than.
 - **The tag's arrival** is when the last sync brought news about an agent's task, if intake
   has not read the vault since then. If bob cannot say, or intake had not run for 5 minutes,
   it is when the tag was first read. The Mac's own sync comes before that and is not in here.
+  A tag that was refused, or that [waited for another task](#waiting-for-another-task), came
+  when that was over: it could not start before.
 - **The admission** is the first reservation in SASE's journal. Harvest copies it, so a start
   shows up a tick later.
 - **What counts.** Only a launch with all four times: a [redo](#card-reactions) has no tag,
@@ -713,7 +716,8 @@ from the machine that owns the task.
 3. **Qualify.** In order: task refusals (retired tags, derived Blocked, a disabled
    recipe mode, missing enforcement for an enabled mode, an email task on a bob that
    cannot read its email, recurring, a project line), the route and exposure checks
-   above. The day's request count and the returns awaiting
+   above, and last whether the task can ever stop
+   [waiting](#waiting-for-another-task). The day's request count and the returns awaiting
    review never refuse a task.
 4. **Anchor.** `bob agents anchor --expect <intent_digest> --revision <note_revision>
    --occurrence <n>` gives the line a block ID, so every later write names it as
@@ -721,12 +725,14 @@ from the machine that owns the task.
    (`digest_mismatch`): the line drops back to observed and settles again. A refused
    line is anchored too, because its refusal row must be clearable after the tag is
    removed, and an id-less locator stops resolving once the line changes.
-5. **Refuse or reserve.**
+5. **Refuse, wait, or reserve.**
    - A refused line gets one row, `⚠️ AGENT: <reason> · <fix>`, through
      `bob agents refuse`. The row is rewritten only when the reason changes, and
      cleared (`--clear`) once the cause is gone or the tag is removed. A row edit never
      looks like new intent, because settling reads `intent_digest`.
-   - A qualified line is reserved: one ledger transaction draws the request ID,
+   - A line that qualifies but has to [wait for another task](#waiting-for-another-task)
+     keeps its tag.
+   - Any other line is reserved: one ledger transaction draws the request ID,
      records the generation, destination, visibility and fingerprint, and adds one to
      the New York day's request count.
 
@@ -738,6 +744,7 @@ Refusal rows read, for example:
 | a retired tag        | `⚠️ AGENT: #agent_plan is retired · replace it with #agent and add a bare sase block containing #plan` |
 | plan without enforcement | `⚠️ AGENT: plan mode needs enforcement enabled · enable enforcement, or disable plan mode` |
 | a re-tag without its link | `⚠️ AGENT: this request already ran · keep its 🤖 link and tag again, or remove the tag` |
+| a link that can never be satisfied | [see below](#waiting-for-another-task) |
 
 A Done or Cancelled task keeps its row: bob never edits a closed task.
 
@@ -762,6 +769,70 @@ outcome is `refused`, and nothing is posted. Harvest owns notifications. A
 `wrong_machine` refusal means the task moved after intake read it: the line is counted
 as `foreign` and forgotten, and intake goes on. Any other bob refusal (`stale_note`,
 `lock_busy`, a closed task) defers that line to the next tick.
+
+### Waiting for another task
+
+Link task B as `starts after` task A, tag both, and B's agent starts by itself once A's work
+has landed. Until then B **keeps its tag**, and has no request, bead, note, or workspace.
+Its agent then reads the task and the repository as they are at that moment.
+
+| To                        | Do this         |
+| ------------------------- | --------------- |
+| start B now               | remove the link |
+| cancel B's agent          | remove the tag  |
+| say that A is good enough | check A off     |
+
+bob alone decides. Its config lists the labels that hold an agent
+([`relations.agent_wait_labels`](https://github.com/bobs-org/bob-cli/blob/master/docs/task-relations.md#24-agent-wait-labels)),
+and with any label there, every record says what its task
+[waits for](bob-contracts.md#waits). B may start when all of these are `finished`: A is
+checked off, or its agent is done and in Review. A closed bead whose last agent still
+finishes does not count yet, and neither does a partial, failed, or declined run.
+
+- **Hold.** The check comes last, so a mistake in the recipe or the route shows at once and
+  not when the wait is over. The first time, B is anchored and an old refusal row is
+  cleared. From then on, a tick over a waiting tag asks bob nothing more. The observation
+  stays `anchored` with a reason such as `waits:needs_you`, the state of the most urgent
+  link. A line whose block already has a live generation joins it as always, whatever it
+  waits for.
+- **Release.** Once every wait is finished, B is reserved like any other line. An edit to B
+  during the wait settles first.
+- **Refuse.** Some links can never be satisfied. B then gets a refusal row, which names no
+  task and uses the link's own label:
+
+| bob's reason       | Row                                                                                          |
+| ------------------ | -------------------------------------------------------------------------------------------- |
+| `target_canceled`  | `⚠️ AGENT: a task it starts after was canceled · remove that link, or link its replacement`   |
+| `target_missing`   | `⚠️ AGENT: a task it starts after can't be found · fix or remove that link`                   |
+| `target_ambiguous` | `⚠️ AGENT: a task it starts after matches more than one · fix or remove that link`            |
+| `not_a_task`       | `⚠️ AGENT: it starts after something that isn't a task · link a task, or remove that link`    |
+| `loop`             | `⚠️ AGENT: the tasks it starts after lead back to it · remove one of those links`             |
+| one from a newer bob | `⚠️ AGENT: a task it starts after can never land · fix or remove that link`                 |
+
+`sase bob dispatch status` counts the waiting tags. `sase bob scan --dry-run` lists each of
+them with what it waits for, and so does `sase bob preview` for one task. An agent that is
+[attached by hand](commands.md#sase-bob-claim-locator---mode-autodirectplanresearch---source-cliskill---dry-run---if-writer--f-json)
+starts at once, and the claim says that the task still waited.
+
+**How soon.** An agent that lands releases B on the next tick. Checking A off releases it
+within seconds where the [short lane](#the-short-lane) runs, if a sync brought that change
+and A has an agent's tag or link. Otherwise the next tick does it.
+
+**Known limits.**
+
+- The link has to be there before B's agent starts. Adding it later does not stop the agent,
+  and neither does asking for changes on A.
+- Between two machines, the vault sync sets the pace: B's machine has to receive the note
+  that says A is done.
+- In a project that lands work by pull request, "landed" can mean that the pull request is
+  open. Use `Depends On` when B needs the merge, or when you want to review A first.
+- An agent that somebody started by hand often ends as `unknown`. B then waits until you
+  check A off.
+
+**To turn it off**, first remove the tags of the tasks that wait, then empty
+`relations.agent_wait_labels`. The other way round, all of them launch. A list that bob
+cannot read stops every dispatch until it is fixed (`agent_wait_labels_invalid`), because a
+skipped entry would start an agent early.
 
 ## Draft and claim
 
@@ -1686,7 +1757,7 @@ refuses to open rather than be written by code that does not know its shape.
 
 | Table           | One row per                                   | Holds                                                                                 |
 | --------------- | --------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state; since v18 when the tag came to this machine |
+| `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state, and its reason (a refusal's text, or a code such as `waits:waiting`); since v18 when the tag came to this machine |
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
 | `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only`; since v13 `links_recorded` (the draft recorded its linked tasks) and `links_checked_at`; since v14 `cancel_seen_at`; since v17 `note_observed_at` and `note_facts`, what the agent note last got from harvest (times, host, model, and counts); since v18 `tag_arrived_at` and `admitted_at` ([start times](#start-times)) |
 | `linked_targets` | linked task a request's bead has (since v13) | its locator, the bead it is linked to, the name of the file that copies it, when it was recorded; [the late check](#late-links) adds only what is missing here |
@@ -1737,7 +1808,7 @@ legal move._
 | `observed`  | `settled`                                                                     |
 | `settled`   | `observed`, `refused`, `anchored`                                             |
 | `refused`   | `observed`, `refused` (new reason), `anchored`                                |
-| `anchored`  | `observed`, `refused`, `reserved` (only through reserve)                      |
+| `anchored`  | `observed`, `refused`, `anchored` (another wait, or none), `reserved` (only through reserve) |
 | `reserved`  | `drafted`, `held`, `dropped`                                                  |
 | `drafted`   | `claimed`, `held`, `dropped`                                                  |
 | `claimed`   | `gated`, `held`, `dropped`                                                    |

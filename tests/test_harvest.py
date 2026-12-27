@@ -891,6 +891,31 @@ def test_a_bob_that_stops_reporting_questions_keeps_the_ordinary_mapping(
     assert h.notifier.posts == []
 
 
+def test_a_wrong_wait_label_never_reads_as_a_task_that_is_gone(h: Harness) -> None:
+    """bob answers about no task at all until somebody mends its config."""
+    req, _task = _finish_question(h, "direct")
+    ask = h.vault.request_for_task
+
+    def broken(locator: str) -> Any:
+        raise BobCommandError(
+            "no such label",
+            argv=("agents", "requests", "--task", locator),
+            returncode=2,
+            stderr="",
+            payload={"ok": False, "error": {"code": "agent_wait_labels_invalid"}},
+        )
+
+    h.vault.request_for_task = broken  # type: ignore[method-assign]
+    before = h.vault.note(req.bead_id)
+    h.harvest()
+    assert h._req(req.request_id).state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == before and h.notifier.posts == []
+
+    h.vault.request_for_task = ask  # type: ignore[method-assign]
+    h.harvest()
+    assert h.vault.note(req.bead_id) == ("failed", "no answer")
+
+
 def test_an_ordinary_bead_never_asks_bob_about_an_answer(h: Harness) -> None:
     req = _enforced(h)
     _path, task = h.vault.resolve(req.anchor)

@@ -247,6 +247,10 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
    gets `null`.
 5. **`--dry-run`:** read-only preview that never calls `bob agents anchor`, acquires no
    ledger writer lock, and writes nothing.
+6. **A task that [waits for another one](dispatch.md#waiting-for-another-task)** starts at
+   once, because whoever names the agent wants that. The output adds `waits  the task still
+   waits for 1 other task; a claim starts it anyway`, and `waits` in the JSON is that number.
+   It is 0 for every answer but `attached` and a dry run that would attach.
 
 **Exit codes:** `0` on `attached`, `already_attached`, `dry_run`, or `skipped` with
 `--if-writer`; `3` on `digest_mismatch`; `2` on `skipped` (without `--if-writer`),
@@ -364,8 +368,10 @@ stale-expect indexes), `warnings`).
 
 Operate the `#agent` dispatch loop. With no subcommand this prints **status**: counts
 by ledger state, whether a trip is set, how many requests today's New York day has
-(`today   11 requests (2026-12-21)`), how fast tags became launches over the last 7 days, the
-last tick, and the last pass of the [short lane](dispatch.md#the-short-lane) where it runs.
+(`today   11 requests (2026-12-21)`), how many tags
+[wait for another task](dispatch.md#waiting-for-another-task), how fast tags became launches
+over the last 7 days, the last tick, and the last pass of the
+[short lane](dispatch.md#the-short-lane) where it runs.
 Counts and times only; no locators or vault text. JSON `schema_version` is 2 (`command: dispatch.status`): `budget` has `day`
 and `used`, and no longer `left` or `cap`, because there is no daily cap. `late_links` has the
 last [check for links added after dispatch](dispatch.md#late-links): `started_at`,
@@ -374,6 +380,13 @@ and `failed`. `live_updates` has what [live updates](dispatch.md#live-updates) h
 `followed` and `behind` count beads now, `updates` and `notes` count what was ever sent,
 `unread` counts the notes that a followed bead's agents have yet to read, `missed` counts the
 changes that runs returned without, and `blocked` maps each reason code to its beads.
+`waits` counts the waiting tags: `total`, and `by_state` with the most urgent wait of each
+(`needs_you`, `not_started`, `waiting`). In text that is one line, only when a tag waits:
+
+```text
+  waits   3 · 1 needs you · `sase bob scan --dry-run` lists them
+```
+
 `start_times` has the [start times](dispatch.md#start-times): `days`, `starts`,
 `median_seconds`, `slowest_tenth_seconds`, the median of each step in `step_seconds` (`taken`,
 `granted`, `admitted`), and the `slowest_step` of the starts that took too long. `last_lane`
@@ -409,6 +422,11 @@ ROUTE            MODE            SIZE    TASK                          MACHINE  
 
 4 tagged · 1 would launch · 3 refused · dry run: nothing was written or launched
 ```
+
+A task that only [waits for another one](dispatch.md#waiting-for-another-task) is not
+refused, and would not launch yet. Its last column lists what it still waits for, most urgent first, with
+bob's state and reason: `⧗ after “Fix the parser” (needs you: agent_failed), “Mix the soil”
+(waiting: agent_active)`. The last line then has `· 1 waiting`, too.
 
 ### Route
 
@@ -488,6 +506,7 @@ JSON lists them all.
 | `multiple_projects_in_sase_block` | more than one `+project` override in one block |
 | `sase_block_unresolved_controls` / `sase_block_invalid_composition` / `sase_block_competing_workers` / `sase_block_forbidden_directive` / `sase_block_diagnostic` | the block fails Pass 2 semantic checks |
 | `sase_block_analyzer_unavailable` | the installed sase cannot analyze blocks (host readiness hold) |
+| `wait_target_canceled` / `wait_target_missing` / `wait_target_ambiguous` / `wait_not_a_task` / `wait_loop` | a link that this task [can never stop waiting for](dispatch.md#waiting-for-another-task), in the words of its warning row |
 
 The last four rows of the first group are the exposure checks. They run only for a
 routed task, and [docs/dispatch.md](dispatch.md#routing-and-exposure) explains each.
@@ -502,7 +521,7 @@ otherwise. **Mode** for a block task is the derived `direct | plan | research`, 
 the literal tag; a planning swarm stays `research` and needs both plan and research
 modes.
 
-**JSON:** `dry_run: true`, `counts` (`tagged`, `launchable`, `refused`), `warnings[]`
+**JSON:** `dry_run: true`, `counts` (`tagged`, `launchable`, `waiting`, `refused`), `warnings[]`
 (config problems and bob's warnings), and `tasks[]`. Each task has `locator`,
 `block_id`, `digest`, `lane`, `mode`, `size`, `title`, `residence`, `route`
 (`project`, `project_key`, `via`: `sase_block | override | sase_project | stem | alias`,
@@ -510,7 +529,8 @@ modes.
 `source`: `metadata | cache | gh | none`, `detail`, or `null`),
 `sase_block_digest` (or `null`), `requires_cmdsub_gate`, `output_stores[]`,
 `machine` (`name`, `source`, `known`, `owner`, `owned`),
-`launchable`, `refusal` (the first, or `null`), and `refusals[]` (`code`, `message`).
+`launchable`, `waiting`, `waits_for[]` ([as bob sends it](bob-contracts.md#waits), finished
+ones included), `refusal` (the first, or `null`), and `refusals[]` (`code`, `message`).
 
 ## `sase bob preview --task LOCATOR | --note PATH --line N [-f text|json]`
 
@@ -566,6 +586,13 @@ broadest first, and is empty when there are none. In text it is one line,
 `instructions from dev, sase_bob`. Preview never shows the instructions themselves;
 `sase bob mirror` does.
 
+`waits_for[]` has what the task [waits for](dispatch.md#waiting-for-another-task),
+[as bob sends it](bob-contracts.md#waits). It holds the titles and locators of the linked
+tasks, the only text of a task that preview shows. In text it is one line, as in the scan,
+and only while something is unfinished. A task that waits is still `allowed`: its tag is
+welcome, and its agent starts later. A link that can never be satisfied refuses every mode,
+and `arming` with it.
+
 Preview is static, so it cannot see a model set inside a macro's body. A block with
 `#m_opus` launches on Opus even though preview shows `default` or `size`.
 
@@ -584,8 +611,10 @@ answer is a warning. `dispatch.late_links` reports the last
 when they are on but this sase cannot change a bead's task text, and when the text of any bead
 is blocked. `dispatch.start_times` warns when tags take
 [longer than they should](dispatch.md#start-times) to become launches, and names the slowest
-step. `bob.task_changes` warns when they are on but this bob's agent notes cannot say
-what became of an edit.
+step. `bob.agent_wait_labels` names the labels that
+[keep an agent waiting](dispatch.md#waiting-for-another-task). It warns when this bob does not
+know that setting, because it would launch a waiting task at once. `bob.task_changes` warns
+when live updates are on but this bob's agent notes cannot say what became of an edit.
 
 ## `sase bob area-check <area> [<area> ...] [-f text|json]`
 

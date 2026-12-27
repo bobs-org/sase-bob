@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from bob_sase import fanout
 from bob_sase.block_reservation import bead_recipe_matches, live_block_matches
-from bob_sase.bob_client import BobClient
+from bob_sase.bob_client import WAIT_LABELS_INVALID, BobClient
 from bob_sase.config import BobSaseConfig, load_config
 from bob_sase.draft import (
     FENCED_INSTRUCTIONS_LEAD_IN,
@@ -120,6 +120,7 @@ from bob_sase.visibility import (
     StoreVisibility,
     resolve_store_visibility,
 )
+from bob_sase.waits import unfinished
 
 if TYPE_CHECKING:
     from bob_sase.draft import TaskProjection
@@ -174,6 +175,8 @@ _SAFE_BOB_MESSAGES: Final[Mapping[str, str]] = {
     "not_writer": "this host is not a configured Bob dispatch machine",
     "wrong_machine": "this host does not own the task",
     "request_conflict": "task or bead has a conflicting claim",
+    WAIT_LABELS_INVALID: "bob cannot use relations.agent_wait_labels in its config; "
+    "`sase bob doctor` names the entry",
 }
 _PROJECT_KEY_RE: Final = re.compile(r"\bgh_[A-Za-z0-9_.-]+(?:__[A-Za-z0-9_.-]+)+\b")
 
@@ -270,6 +273,8 @@ class ClaimResult:
     worker_agent: str | None = None
     lead_agent: str | None = None
     delivery_instructions: str | None = None
+    #: How many other tasks this one still waits for. A claim starts it all the same.
+    waits: int = 0
     locator: str | None = field(default=None, repr=False)
 
     def to_json(self) -> dict[str, Any]:
@@ -288,6 +293,7 @@ class ClaimResult:
             "worker_agent": self.worker_agent,
             "lead_agent": self.lead_agent,
             "delivery_instructions": self.delivery_instructions,
+            "waits": self.waits,
         }
 
 
@@ -365,7 +371,11 @@ def claim_for_running_agent(
     wait_seconds: float = DEFAULT_LOCK_WAIT_SECONDS,
     analyzer: Any | None = None,
 ) -> ClaimResult:
-    """Validate and attach an already-running root SASE worker to a Bob task."""
+    """Validate and attach an already-running root SASE worker to a Bob task.
+
+    A task that waits for another one starts at once, because whoever named the agent
+    wants that. ``waits`` says so in the result.
+    """
     if source not in CLAIM_SOURCES:
         raise ValueError(f"unknown claim source {source!r}")
     if mode not in CLAIM_MODES:
@@ -401,14 +411,18 @@ def claim_for_running_agent(
     if isinstance(target, ClaimResult):
         return target
 
+    waits = len(unfinished(line.waits_for))
     if dry_run:
-        return _run_dry_run(
+        planned = _run_dry_run(
             env=source_env,
             line=line,
             requested_mode=mode,
             target=target,
             caller=caller,
         )
+        if planned.reason != "would_attach":
+            return planned
+        return replace(planned, waits=waits)
 
     pre_anchored: _AnchorOutcome | None = None
     pre_mirror: tuple[TaskProjection, PreparedMirror, Uploader] | None = None
@@ -461,7 +475,7 @@ def claim_for_running_agent(
         new_request_id=new_request_id,
         wait_seconds=wait_seconds,
     ) as ledger:
-        return _attach_with_lock(
+        attached = _attach_with_lock(
             ledger=ledger,
             line=line,
             requested_mode=mode,
@@ -478,6 +492,9 @@ def claim_for_running_agent(
             pre_anchored=pre_anchored,
             pre_mirror=pre_mirror,
         )
+    if attached.status != "attached":
+        return attached
+    return replace(attached, waits=waits)
 
 
 # --------------------------------------------------------------------------- #

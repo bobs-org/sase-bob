@@ -57,6 +57,9 @@ checks these forms against the installed sase's own parser.
      to the Epic 1 `origin: bind` path (`bob agents bind --task <locator> --agent <name>
      --expect <digest> --run <key> [--model M] [--project P]`, retrying once on
      `digest_mismatch`).
+   - Either way, a task that [waits for another one](dispatch.md#waiting-for-another-task)
+     starts at once. The step's reason and the journal then end with `still waits for 1 other
+     task`.
    - Any other claim refusal or conflict logs to the macro journal and falls back to an
      unbound quoted-task prompt without blocking launch or overwriting foreign links.
 2. **`task` (prompt part).** The macro reference becomes a `### Bob task` section: the

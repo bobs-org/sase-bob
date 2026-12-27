@@ -43,6 +43,7 @@ from fakes.fake_vault import (
     tagged,
     told,
     untellable,
+    waits_on,
 )
 from fakes.mail import MAIL_WORDS, RECIPES, gmail_task, leaked, recipe_analyzer
 from fakes.sase_data import PROJECTS
@@ -313,6 +314,230 @@ def test_missing_plan_capability_defers_without_anchor_or_debit(
     assert calls_of(h.vault, "anchor") == []
     assert h.ledger.requests() == ()
     assert h.ledger.budget_used(new_york_day(h.clock.now)) == 0
+
+
+# --------------------------------------------------------------------------- #
+# Waiting for another task
+# --------------------------------------------------------------------------- #
+
+RUNNING = waits_on("waiting", "agent_active")
+LANDED = waits_on("finished", "landed")
+
+
+@pytest.fixture
+def w(h: Harness) -> Harness:
+    """Intake on a bob whose ``starts after`` links keep an agent waiting."""
+    h.vault.wait_labels = ("starts after",)
+    h.start()
+    return h
+
+
+def _held(h: Harness, *waits: dict[str, Any]) -> Task:
+    """A tag that intake has read twice and found waiting."""
+    (task,) = h.vault.add("bob.md", tagged("Ship it", waits_for=list(waits)))
+    assert h.settle().as_counts()["waiting"] == 1
+    return task
+
+
+def test_a_waiting_tag_is_anchored_once_and_then_left_alone(w: Harness) -> None:
+    task = _held(w, RUNNING)
+    (obs,) = w.obs()
+    assert (obs.state, obs.reason) == (S.ANCHORED, "waits:waiting")
+    assert task.block_id == "ship-it" and task.row is None
+    assert w.ledger.requests() == ()
+    assert w.ledger.budget_used(new_york_day(w.clock.now)) == 0
+    asked = len(w.vault.calls)
+    for _ in range(3):
+        report = w.tick()
+        assert +report.counts == {"tagged": 1, "waiting": 1}
+    # One reading of the vault per tick, and not one question or write more.
+    assert w.vault.calls[asked:] == [("vault-sync", "status"), ("requests",)] * 3
+    (later,) = w.obs()
+    assert (later.reason, later.arrived_at) == (obs.reason, obs.arrived_at)
+
+
+def test_a_waiting_tag_starts_once_when_every_wait_is_finished(w: Harness) -> None:
+    task = _held(w, RUNNING, waits_on("not_started", "no_agent"))
+    task.waits_for[0] = LANDED
+    assert w.tick().as_counts()["waiting"] == 1
+    task.waits_for[1] = waits_on("finished", "done_by_hand")
+    counts = w.tick().as_counts()
+    assert (counts["waiting"], counts["reserved"]) == (0, 1)
+    (request,) = w.ledger.requests()
+    assert request.anchor == "bob.md#^ship-it"
+    # It could not start before now, so the wait does not count as a slow start.
+    assert request.tag_arrived_at == w.clock.now
+    w.tick()
+    assert len(w.ledger.requests()) == 1
+    assert len(calls_of(w.vault, "anchor")) == 1
+
+
+def test_a_tag_whose_waits_are_finished_starts_like_any_other(w: Harness) -> None:
+    w.vault.add("bob.md", tagged("Ship it", waits_for=[LANDED]), tagged("Alone"))
+    counts = w.settle().as_counts()
+    assert (counts["waiting"], counts["reserved"]) == (0, 2)
+    assert {r.tag_arrived_at for r in w.ledger.requests()} == {
+        w.clock.now - timedelta(seconds=60)
+    }
+
+
+def test_a_wait_keeps_the_code_of_its_most_urgent_link(w: Harness) -> None:
+    task = _held(w, RUNNING, RUNNING)
+    writes = len(w.vault.writes())
+    for state, verdict in (
+        ("needs_you", waits_on("needs_you", "partial")),
+        ("not_started", waits_on("not_started", "no_agent")),
+        ("waiting", LANDED),
+    ):
+        task.waits_for[1] = verdict
+        assert w.tick().as_counts()["waiting"] == 1
+        assert [obs.reason for obs in w.obs()] == [f"waits:{state}"]
+    assert len(w.vault.writes()) == writes and task.row is None
+
+
+def test_a_failed_task_that_is_redone_and_lands_lets_the_next_one_start(
+    w: Harness,
+) -> None:
+    task = _held(w, RUNNING)
+    codes = []
+    for verdict in (waits_on("needs_you", "agent_failed"), RUNNING, LANDED):
+        task.waits_for = [verdict]
+        w.tick()
+        codes += [obs.reason or obs.state for obs in w.obs()]
+    assert codes == ["waits:needs_you", "waits:waiting", S.RESERVED]
+
+
+def test_a_wait_survives_a_restart(w: Harness) -> None:
+    task = _held(w, RUNNING)
+    w.restart()
+    assert w.tick().as_counts()["waiting"] == 1
+    task.waits_for = [LANDED]
+    w.restart()
+    w.tick()
+    w.restart()
+    w.tick()
+    assert [r.generation for r in w.ledger.requests()] == [1]
+
+
+@pytest.mark.parametrize("gone", ["tag", "task"])
+def test_a_tag_that_goes_away_during_the_wait_starts_nothing(
+    w: Harness, gone: str
+) -> None:
+    task = _held(w, RUNNING)
+    if gone == "tag":
+        task.mode = None
+    else:
+        task.closed = True
+    assert w.tick().as_counts()["forgotten"] == 1
+    task.waits_for = [LANDED]
+    w.settle()
+    assert w.obs() == [] and w.ledger.requests() == ()
+
+
+def test_a_link_removed_during_the_wait_starts_the_task(w: Harness) -> None:
+    task = _held(w, RUNNING)
+    task.waits_for = []
+    assert w.tick().as_counts()["reserved"] == 0  # an edit settles first
+    edited = w.clock.now
+    assert w.tick().as_counts()["reserved"] == 1
+    assert w.ledger.requests()[0].tag_arrived_at == edited
+
+
+def test_a_verdict_that_changes_after_the_start_stops_nothing(w: Harness) -> None:
+    (task,) = w.vault.add("bob.md", tagged("Ship it", waits_for=[LANDED]))
+    w.settle()
+    # Somebody reopens the other task, or cancels it.
+    for verdict in (RUNNING, waits_on("refused", "target_canceled")):
+        task.waits_for = [verdict]
+        counts = w.tick().as_counts()
+        assert (counts["waiting"], counts["held"], counts["rows_written"]) == (0, 0, 0)
+    assert [r.state for r in w.ledger.requests()] == [S.RESERVED]
+    assert task.row is None
+
+
+def test_a_waiting_tag_with_a_live_agent_joins_it(h: Harness) -> None:
+    h.vault.wait_labels = ("starts after",)
+    task = _reserve_one(h)
+    task.mode = None
+    h.tick()
+    task.mode, task.waits_for = "agent", [RUNNING]
+    counts = h.settle().as_counts()
+    assert (counts["joined"], counts["waiting"]) == (1, 0)
+    assert len(h.ledger.requests()) == 1
+
+
+@pytest.mark.parametrize(
+    ("reason", "row"),
+    [
+        (
+            "target_canceled",
+            "a task it needs first was canceled · remove that link, or link its "
+            "replacement",
+        ),
+        (
+            "loop",
+            "the tasks it needs first lead back to it · remove one of those links",
+        ),
+        (
+            "new_reason",
+            "a task it needs first can never land · fix or remove that link",
+        ),
+    ],
+)
+def test_a_wait_that_can_never_end_writes_one_row(
+    w: Harness, reason: str, row: str
+) -> None:
+    w.vault.wait_labels = ("starts after", "needs first")
+    never = waits_on("refused", reason, label="needs first", title="SECRET errand")
+    (task,) = w.vault.add("bob.md", tagged("Ship it", waits_for=[RUNNING, never]))
+    counts = w.settle().as_counts()
+    assert (counts["rows_written"], counts["waiting"]) == (1, 0)
+    assert task.row == f"⚠️ AGENT: {row}"
+    (obs,) = w.obs()
+    assert obs.state is S.REFUSED and "SECRET" not in str(w.ledger.observations())
+    writes = len(w.vault.writes())
+    assert w.tick().as_counts()["rows_written"] == 0
+    assert len(w.vault.writes()) == writes and w.ledger.requests() == ()
+
+
+def test_a_canceled_task_that_is_reopened_turns_the_row_into_a_wait(
+    w: Harness,
+) -> None:
+    (task,) = w.vault.add(
+        "bob.md", tagged("Ship", waits_for=[waits_on("refused", "target_canceled")])
+    )
+    w.settle()
+    assert task.row is not None
+    task.waits_for = [RUNNING]
+    counts = w.tick().as_counts()
+    assert (counts["rows_cleared"], counts["waiting"]) == (1, 1)
+    assert task.row is None
+    assert [obs.reason for obs in w.obs()] == ["waits:waiting"]
+    task.waits_for = [waits_on("refused", "target_canceled")]
+    assert w.tick().as_counts()["rows_written"] == 1
+    assert [obs.state for obs in w.obs()] == [S.REFUSED]
+
+
+def test_a_mistake_in_the_task_shows_before_its_wait_is_over(w: Harness) -> None:
+    w.directory.stores["bob-cli"] = UNKNOWN
+    never = waits_on("refused", "loop")
+    (task,) = w.vault.add("bob.md", tagged("Ship", waits_for=[RUNNING, never]))
+    w.settle()
+    assert task.row is not None and NOT_OPEN in task.row
+    w.directory.stores.pop("bob-cli")
+    w.tick()
+    assert task.row is not None and "lead back to it" in task.row
+
+
+def test_a_note_that_changes_while_a_waiting_tag_is_anchored_settles_again(
+    w: Harness,
+) -> None:
+    w.vault.add("bob.md", tagged("Ship it", waits_for=[RUNNING]))
+    w.tick()
+    w.vault.fail_next["anchor"] = "digest_mismatch"
+    assert w.tick().as_counts()["waiting"] == 0
+    assert [obs.state for obs in w.obs()] == [S.OBSERVED]
+    assert w.settle().as_counts()["waiting"] == 1
 
 
 # --------------------------------------------------------------------------- #

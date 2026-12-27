@@ -55,6 +55,7 @@ from bob_sase.prompt import email_reading_instructions, render_prompt_part
 from bob_sase.returns import read_return, settle
 from bob_sase.run_end import FAILED_EVENT
 from bob_sase.sase_client import SaseClient
+from bob_sase.waits import early_start_note, unfinished
 
 #: Each ``bob`` call a macro step makes gets this long before it gives up.
 BOB_TIMEOUT_SECONDS: Final = 30.0
@@ -210,11 +211,14 @@ def _bind(
     message = "bound" if result.changed else "already bound (replay)"
     if result.replaced:
         message += f", replacing {result.replaced}"
+    waits = len(unfinished(request.waits_for)) if result.changed else 0
+    early = f" · {early_start_note(waits)}" if waits else ""
     _journal(
         "bind",
         "ok",
         _Problem(
-            "bound", f"{message} as {note.stem}{' · ' + detail if detail else ''}"
+            "bound",
+            f"{message} as {note.stem}{' · ' + detail if detail else ''}{early}",
         ),
         facts,
         result.task,
@@ -229,7 +233,7 @@ def _bind(
         "locator": result.task,
         "bead_id": "",
         "mode": mode,
-        "reason": message,
+        "reason": f"{message}{early}",
         "prompt": render_prompt_part(
             locator=result.task,
             request=request,
@@ -374,10 +378,11 @@ def _dispatch_payload(
         # A swarm member that does not own the bead still has to read the email.
         instructions = "\n".join(email_reading_instructions(bead_id))
     verb = "attached" if result.status == "attached" else "already attached (replay)"
+    early = f" · {early_start_note(result.waits)}" if result.waits else ""
     _journal(
         "bind",
         "ok",
-        _Problem("attached", f"{verb} to {bead_id}"),
+        _Problem("attached", f"{verb} to {bead_id}{early}"),
         facts,
         result.locator or "",
         env=env,
@@ -391,7 +396,7 @@ def _dispatch_payload(
         "locator": result.locator or "",
         "bead_id": bead_id,
         "mode": result.mode or "auto",
-        "reason": verb,
+        "reason": f"{verb}{early}",
         "prompt": render_prompt_part(
             locator=result.locator or "",
             request=snapshot,
@@ -461,11 +466,14 @@ def _bind_epic1(
     message = "bound" if result.changed else "already bound (replay)"
     if result.replaced:
         message += f", replacing {result.replaced}"
+    waits = len(unfinished(request.waits_for)) if result.changed else 0
+    early = f" · {early_start_note(waits)}" if waits else ""
     _journal(
         "bind",
         "ok",
         _Problem(
-            "bound", f"{message} as {note.stem}{' · ' + detail if detail else ''}"
+            "bound",
+            f"{message} as {note.stem}{' · ' + detail if detail else ''}{early}",
         ),
         facts,
         result.task,
@@ -480,7 +488,7 @@ def _bind_epic1(
         "locator": result.task,
         "bead_id": "",
         "mode": mode,
-        "reason": message,
+        "reason": f"{message}{early}",
         "prompt": render_prompt_part(
             locator=result.task,
             request=request,

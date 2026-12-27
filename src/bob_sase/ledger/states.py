@@ -60,15 +60,15 @@ LAUNCH_FAILURES: Final = frozenset({S.GATED, S.REVOKED, S.FAILED})
 
 _HARVESTED: Final = frozenset({S.REVIEW, S.REVIEW_THIN, S.DECLINED, S.FAILED})
 
-#: Legal moves. A self-move (``refused -> refused``, ``held -> held``) rewrites
-#: the reason without changing state.
+#: Legal moves. A self-move (``refused -> refused``, ``anchored -> anchored``,
+#: ``held -> held``) rewrites the reason without changing state.
 OBSERVATION_FLOW: Final[Mapping[LedgerState, frozenset[LedgerState]]] = (
     MappingProxyType(
         {
             S.OBSERVED: frozenset({S.SETTLED}),
             S.SETTLED: frozenset({S.OBSERVED, S.REFUSED, S.ANCHORED}),
             S.REFUSED: frozenset({S.OBSERVED, S.REFUSED, S.ANCHORED}),
-            S.ANCHORED: frozenset({S.OBSERVED, S.REFUSED, S.RESERVED}),
+            S.ANCHORED: frozenset({S.OBSERVED, S.REFUSED, S.ANCHORED, S.RESERVED}),
             S.RESERVED: frozenset(),
         }
     )

@@ -1,0 +1,146 @@
+{
+  "agent_wait_labels": [
+    "starts after"
+  ],
+  "machines": {
+    "configured": [],
+    "current_host": "athena",
+    "default": "athena"
+  },
+  "ok": true,
+  "request": {
+    "agent_links": [],
+    "block_id": "docs",
+    "blocked_reason": null,
+    "digest": "dce57eeda796",
+    "eligible": true,
+    "flags": {
+      "gmail": false,
+      "prj_line": false,
+      "recurring": false
+    },
+    "intent_digest": "b76ed96dea71",
+    "lane": "ready",
+    "line": 12,
+    "locator": "bob.md#^docs",
+    "machine": {
+      "known": true,
+      "name": "athena",
+      "owned": true,
+      "owner": "athena",
+      "source": "default"
+    },
+    "mode": "agent",
+    "note_revision": "375314067b4d5cd2",
+    "occurrence": 0,
+    "parent_chain": [
+      {
+        "kind": "project",
+        "path": "bob.md",
+        "project_name_aliases": [
+          "bob-cli"
+        ],
+        "sase_project": "bob-cli",
+        "stem": "bob"
+      },
+      {
+        "kind": "project",
+        "path": "dev.md",
+        "project_name_aliases": [],
+        "sase_project": null,
+        "stem": "dev"
+      }
+    ],
+    "question": null,
+    "residence": "bob.md",
+    "sase_block": {
+      "diagnostics": [],
+      "line": null,
+      "revision": null,
+      "state": "absent",
+      "text": null
+    },
+    "snapshot": {
+      "attachments": [],
+      "images": [],
+      "metadata": {
+        "tags": []
+      },
+      "notes": [],
+      "relations": [
+        {
+          "kind": "links",
+          "origin": "authored",
+          "targets": [
+            {
+              "agent_stems": [],
+              "chain_stems": [
+                "bob",
+                "dev"
+              ],
+              "display": "bob",
+              "fragment_kind": "block",
+              "kind": "task",
+              "label": "starts after",
+              "lane": "done",
+              "locator": "bob.md#^library",
+              "mail": false,
+              "path": "bob.md",
+              "stem": "bob",
+              "title": "Pick a parser library"
+            },
+            {
+              "agent_stems": [],
+              "chain_stems": [
+                "bob",
+                "dev"
+              ],
+              "display": "bob",
+              "fragment_kind": "block",
+              "kind": "task",
+              "label": "starts after",
+              "lane": "ready",
+              "locator": "bob.md#^parser",
+              "mail": false,
+              "path": "bob.md",
+              "stem": "bob",
+              "title": "Fix the parser"
+            }
+          ]
+        }
+      ],
+      "reqs": [],
+      "rows": [],
+      "title": "Write the docs",
+      "title_parts": [
+        {
+          "t": "text",
+          "text": "Write the docs"
+        }
+      ]
+    },
+    "status_symbol": " ",
+    "todo_count": 0,
+    "todos": [],
+    "waits_for": [
+      {
+        "label": "starts after",
+        "locator": "bob.md#^library",
+        "reason": "task_done",
+        "state": "finished",
+        "through": [],
+        "title": "Pick a parser library"
+      },
+      {
+        "label": "starts after",
+        "locator": "bob.md#^parser",
+        "reason": "no_agent",
+        "state": "not_started",
+        "through": [],
+        "title": "Fix the parser"
+      }
+    ]
+  },
+  "schema_version": 4,
+  "warnings": []
+}

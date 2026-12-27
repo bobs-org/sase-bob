@@ -1,0 +1,13 @@
+{
+  "error": {
+    "code": "agent_wait_labels_invalid",
+    "message": "invalid relations.agent_wait_labels entry 2 in /fixture/bob-config.yml: expected a string or mapping with `label` (got 7); fix it before any agent starts"
+  },
+  "machines": {
+    "configured": [],
+    "current_host": "athena",
+    "default": "athena"
+  },
+  "ok": false,
+  "schema_version": 3
+}

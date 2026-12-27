@@ -38,6 +38,7 @@ from e2e.privacy import (
 )
 from fakes.fake_agents import FakeAgents, FakeNotifier
 from fakes.fake_beads import FakeBeads
+from fakes.fake_cancels import FakeBeadCancels
 from fakes.fake_gates import FakeGates, FakeLauncher
 from fakes.fake_host_completion import FakeHostCompletion
 from fakes.sase_data import project_row, write_done
@@ -202,6 +203,10 @@ class Suite:
         self.allow_public: bool = True
         #: Enforced generations need seeded host verdicts; ``None`` keeps it off.
         self.host_completion: FakeHostCompletion | None = None
+        #: Says who stopped a bead's agents, which harvest asks about a failed run.
+        self.cancels = FakeBeadCancels(self.beads)
+        #: The ``bob_sase.modes`` that are on, such as ``{"research": True}``.
+        self.modes: dict[str, bool] = {}
         #: Extra Bob config, such as a ``questions:`` block.
         self.bob_config: str = ""
         self.private_sources: list[str] = []
@@ -462,6 +467,7 @@ class Suite:
                 "private_sources": list(self.private_sources),
                 "dispatch": dict(self.dispatch),
                 "enforcement": {"enabled": self.host_completion is not None},
+                "modes": dict(self.modes),
                 "live_updates": {"enabled": self.live_updates},
             },
             source="e2e",
@@ -484,6 +490,7 @@ class Suite:
             notifier=self.notifier,
             host_completion=self.host_completion,
             image_uploader=self.image_uploader,
+            cancels=self.cancels,
         )
         self.ticks.append(result)
         return result

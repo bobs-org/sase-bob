@@ -19,10 +19,12 @@ every tagged task bob reports through:
 4. **anchor**: ``bob agents anchor`` gives the line a block ID, guarded by
    its intent digest, note revision, and occurrence (twin-safe). A refusal
    row needs that stable locator too, so a refused line is anchored first.
-5. **refuse** or **reserve**: a refused line gets one self-clearing
+5. **refuse**, **wait** or **reserve**: a refused line gets one self-clearing
    ``⚠️ AGENT: <reason> · <fix>`` row (rewritten only when the reason
-   changes, cleared once the cause or the tag is gone); a qualified line is
-   reserved, which draws its request ID and counts it for the day.
+   changes, cleared once the cause or the tag is gone). A line that qualifies but
+   whose task has to wait for another one (:mod:`bob_sase.waits`) keeps its tag, and
+   nothing more happens to it until bob says that the other task has landed. Any
+   other line is reserved, which draws its request ID and counts it for the day.
 
 Every write goes through bob, which accepts it only from the machine that owns
 the task. A ``not_writer`` refusal (this host is not a configured machine, or
@@ -52,7 +54,7 @@ from bob_sase.ledger import (
     Request,
     request_fingerprint,
 )
-from bob_sase.ledger.rows import iso, when
+from bob_sase.ledger.rows import WAITS, iso, when
 from bob_sase.ledger.states import HOLDABLE
 from bob_sase.models import (
     AgentRequest,
@@ -60,6 +62,7 @@ from bob_sase.models import (
     RefuseResult,
     RequestsReport,
     VaultSync,
+    WaitState,
     moved_reason,
     owner_of,
 )
@@ -70,6 +73,7 @@ from bob_sase.scan import (
     Refusal,
     Route,
     classify,
+    wait_refusal,
 )
 from bob_sase.visibility import (
     StoreVisibility,
@@ -78,6 +82,7 @@ from bob_sase.visibility import (
     dispatch_mode,
     resolve_store_visibility,
 )
+from bob_sase.waits import unfinished
 
 S = LedgerState
 
@@ -294,6 +299,7 @@ COUNT_KEYS: Final = (
     "anchored",
     "rows_written",
     "rows_cleared",
+    "waiting",
     "reserved",
     "joined",
     "held",
@@ -531,6 +537,10 @@ class Intake:
                 self._join(obs, line, current)
             return
         decision = self._qualify(line, current)
+        if isinstance(decision, Qualified):
+            # Checked last, so that a mistake in the recipe shows at once and not
+            # when the wait is over.
+            decision = wait_refusal(line) or decision
         if isinstance(decision, Refusal):
             if decision.code in _CAPABILITY_REFUSALS:
                 # An installed-SASE mismatch is a host readiness hold. Do not
@@ -540,17 +550,43 @@ class Intake:
                 return
             self._write_row(obs, line, decision)
             return
+        holding = unfinished(line.waits_for)
+        if holding:
+            self._wait(obs, line, holding[0].state)
+            return
+        ready = self._make_ready(obs, line)
+        if ready is not None:
+            self._reserve(ready, line, decision)
+
+    def _wait(self, obs: Observation, line: AgentRequest, state: WaitState) -> None:
+        """Leave the tag where it is. bob is asked for nothing after the first time."""
+        if obs.wait_state is None:
+            ready = self._make_ready(obs, line)
+            if ready is None:
+                return
+            obs = ready
+        if obs.wait_state != state:
+            self.ledger.transition_observation(
+                obs.id, expect=S.ANCHORED, to=S.ANCHORED, reason=f"{WAITS}{state}"
+            )
+        self._counts["waiting"] += 1
+
+    def _make_ready(self, obs: Observation, line: AgentRequest) -> Observation | None:
+        """The line anchored, with no refusal row and no wait on record.
+
+        ``None`` when it changed under us and has to settle again.
+        """
         if obs.state is S.SETTLED:
             anchored = self._anchor(obs, line)
             if anchored is None:
-                return
+                return None
             obs = anchored
         self._clear_row(obs.locator)
-        if obs.state is S.REFUSED:
+        if obs.state is S.REFUSED or obs.wait_state is not None:
             obs = self.ledger.transition_observation(
-                obs.id, expect=S.REFUSED, to=S.ANCHORED
+                obs.id, expect=obs.state, to=S.ANCHORED
             )
-        self._reserve(obs, line, decision)
+        return obs
 
     def _qualify(self, line: AgentRequest, current: Request | None) -> Decision:
         """Refusals first, then the route and exposure.

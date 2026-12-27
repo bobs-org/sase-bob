@@ -251,6 +251,8 @@ class _Lane:
             settle = max(settle, UNSYNCED_SETTLE_SECONDS)
         found = []
         for obs in ledger.observations(S.OBSERVED, S.SETTLED, S.ANCHORED):
+            if obs.wait_state is not None:
+                continue  # Its task waits for another one, however often we look.
             if obs.state is S.OBSERVED:
                 found.append(
                     _Open(

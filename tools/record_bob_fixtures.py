@@ -30,11 +30,14 @@ The ``mail_*`` files come from a fourth, whose tasks link made-up saved emails, 
 need a bob whose ``agents requests`` has ``--mail``.
 The ``instructions_*`` files come from a fifth, whose area and project notes set
 ``agent_instructions``, and need a bob that reports it.
+The ``waits_*`` files and ``error_wait_labels_invalid`` come from a sixth, whose Bob
+config sets ``relations.agent_wait_labels``. Only there does bob answer at
+``schema_version: 4``.
 The v1 request files pin the pre-v2
 wire and stay byte-identical as explicit rejection coverage; this sase-bob
-reads only schema 3 for successes.
+reads only schemas 3 and 4 for successes.
 
-``agents_list_unknown_state.json`` and ``agents_requests_v4.json`` are
+``agents_list_unknown_state.json`` and ``agents_requests_v5.json`` are
 hand-derived variants (an unknown state and a future schema_version) and are
 not written here.
 """
@@ -264,6 +267,34 @@ INSTRUCTIONS_FIXTURES = frozenset(
     {"instructions_request", "instructions_request_unreadable"}
 )
 
+#: The waits vault: a task that waits for one of two others, one whose link finds
+#: nothing, and one without links.
+WAITS_NOTE = """---
+type: "[[project]]"
+parent: "[[dev]]"
+project_name_aliases: [bob-cli]
+sase_project: bob-cli
+---
+
+## Tasks
+
+- [ ] #task Fix the parser ^parser
+- [x] #task Pick a parser library ^library
+- [ ] #task Write the docs #agent ^docs
+  - 🪢 **LINKS:** starts after [[#^library]] • starts after [[#^parser]]
+- [ ] #task Announce the release #agent ^announce
+  - 🪢 **LINKS:** starts after [[#^release]]
+- [ ] #task Water the plants #agent ^plants
+"""
+WAITS_CONFIG = """agents:
+  writer: athena
+relations:
+  agent_wait_labels: [{labels}]
+"""
+WAITS_FIXTURES = frozenset(
+    {"waits_requests", "waits_request_task", "error_wait_labels_invalid"}
+)
+
 #: Fixtures recorded from the ``schema_version: 2`` vault (see ``record_v2``).
 V2_FIXTURES = frozenset({"agents_requests_v2"})
 
@@ -346,6 +377,7 @@ class Recorder:
             self.exits[name] = proc.returncode
             if keep:
                 text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+                text = text.replace(str(self.root), "/fixture")
                 (self.out / f"{name}.json").write_text(text, encoding="utf-8")
         return payload
 
@@ -439,6 +471,20 @@ class Recorder:
             dev = answer["request"]["parent_chain"][1]  # type: ignore[index]
             if dev.get("agent_instructions", {}).get("state") != state:
                 sys.exit(f"{name}: bob did not report {state} agent_instructions")
+
+    def record_waits(self) -> None:
+        """What each task waits for, and the refusal of a list with a mistake."""
+        t0 = "2026-12-26 09:00"
+        report = self.run("waits_requests", t0, ["requests"])
+        items = report.get("requests")
+        assert isinstance(items, list)
+        states = [[wait["state"] for wait in item["waits_for"]] for item in items]
+        if states != [["finished", "not_started"], ["refused"], []]:
+            sys.exit(f"waits_requests: unexpected waits_for states {states}")
+        self.run("waits_request_task", t0, ["requests", "-t", "bob:docs"])
+        config = WAITS_CONFIG.format(labels="starts after, 7")
+        (self.root / "bob-config.yml").write_text(config)
+        self.run("error_wait_labels_invalid", t0, ["requests"])
 
     def record(self) -> None:
         t0 = "2026-12-14 18:33"
@@ -623,6 +669,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     exits: dict[str, int] = {}
     apart = V2_FIXTURES | QUESTION_FIXTURES | MAIL_FIXTURES | INSTRUCTIONS_FIXTURES
+    apart |= WAITS_FIXTURES
     if only is None or only - apart:
         with tempfile.TemporaryDirectory(prefix="sase-bob-fixture-vault-") as tmp:
             recorder = Recorder(bob, Path(tmp), args.out, only=only)
@@ -652,6 +699,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             recorder = Recorder(bob, Path(tmp), args.out, only=only)
             recorder.setup(INSTRUCTIONS_NOTE)
             recorder.record_instructions()
+            exits.update(recorder.exits)
+    if only is None or only & WAITS_FIXTURES:
+        with tempfile.TemporaryDirectory(prefix="sase-bob-fixture-vault-w-") as tmp:
+            recorder = Recorder(bob, Path(tmp), args.out, only=only)
+            recorder.setup(WAITS_NOTE, WAITS_CONFIG.format(labels="starts after"))
+            recorder.record_waits()
             exits.update(recorder.exits)
     if only is not None and only - set(exits):
         sys.exit(f"unknown fixture names: {sorted(only - set(exits))}")

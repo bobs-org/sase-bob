@@ -28,12 +28,12 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 
 | Verb                   | Version | Writes | Envelope keys sase-bob reads           | Model            |
 | ---------------------- | ------- | ------ | -------------------------------------- | ---------------- |
-| `bob agents requests`  | 3       | no     | `requests[]`, `machines`, `warnings[]` | `RequestsReport` |
-| `… requests --task L`  | 3       | no     | `request`, `machines`, `warnings[]`    | `AgentRequest`   |
-| `… requests --note N --line L` | 3 | no | `request`, `machines`, `warnings[]` | `AgentRequest` |
-| `… requests --task L --image-index N --expect D` | 3 | no | `request`, `image`, `machines`, `warnings[]` | `RequestImage` |
-| `… requests --task L --attachment-index N --expect D` | 3 | no | `request`, `attachment`, `machines`, `warnings[]` | `RequestAttachment` |
-| `… requests --task L --mail` | 3 | no | `mail[]` | `MailEntry` |
+| `bob agents requests`  | 3 or 4  | no     | `requests[]`, `machines`, `agent_wait_labels[]`, `warnings[]` | `RequestsReport` |
+| `… requests --task L`  | 3 or 4  | no     | `request`, `machines`, `warnings[]`    | `AgentRequest`   |
+| `… requests --note N --line L` | 3 or 4 | no | `request`, `machines`, `warnings[]` | `AgentRequest` |
+| `… requests --task L --image-index N --expect D` | 3 or 4 | no | `request`, `image`, `machines`, `warnings[]` | `RequestImage` |
+| `… requests --task L --attachment-index N --expect D` | 3 or 4 | no | `request`, `attachment`, `machines`, `warnings[]` | `RequestAttachment` |
+| `… requests --task L --mail` | 3 or 4 | no | `mail[]` | `MailEntry` |
 | `bob agents list`      | 1       | no     | `agents[]`, `warnings[]`               | `AgentList`      |
 | `bob agents show`      | 1       | no     | `agent_note`                           | `AgentNote`      |
 | `bob agents bind`      | 1       | yes    | top level + `agent_note`               | `BindResult`     |
@@ -58,11 +58,12 @@ A missing verb, field, or offset means that bob cannot say.
 
 `bob agents requests` answers `schema_version: 3`: every request still carries a
 structured `sase_block` for that task's direct `sase` fence, plus a `machine` object,
-and the envelope carries a top-level `machines` record. sase-bob reads only that
-version (`CONTRACTS["agents requests"].supported == (3,)`) and fails closed before
+and the envelope carries a top-level `machines` record. [Version 4](#waits) has all of
+that and says what each task waits for. sase-bob reads only these two
+(`CONTRACTS["agents requests"].supported == (3, 4)`) and fails closed before
 any write:
 
-- A missing `schema_version`, or any version other than 3 (including 0, 1, 2, and
+- A missing `schema_version`, or any version other than 3 and 4 (including 0, 1, 2, and
   future versions), raises `BobSchemaVersionError` on the collection, `--task`,
   `--note` / `--line`, `--image-index`, and `--attachment-index` paths. A missing or
   `null` `sase_block` raises `BobContractError`; it is never decoded as an absent
@@ -124,6 +125,34 @@ review count in its source report. Its
 draft and claim stages ([dispatch.md](dispatch.md#draft-and-claim)) call
 `requests --task` (to re-check the anchored line before each write) and `bind` in claim
 mode.
+
+### Waits
+
+A link whose label is in bob's `relations.agent_wait_labels` keeps the task's agent
+[waiting](dispatch.md#waiting-for-another-task) until the linked task has landed. While that
+list holds any label, bob answers at `schema_version: 4`, so a sase-bob that does not know
+waits stops and launches nothing early. Every request then has `waits_for[]`, with one entry
+for each such link (`models.TaskWait`):
+
+| Key       | Meaning                                                                        |
+| --------- | ------------------------------------------------------------------------------ |
+| `label`   | the link's label, as in bob's config                                           |
+| `state`   | `finished`, `waiting`, `not_started`, `needs_you`, or `refused`                |
+| `reason`  | why, as a code such as `agent_active`                                          |
+| `locator` | the judged task, or `null` when the link finds none                            |
+| `title`   | its title, or the link as written                                              |
+| `through` | the locators of the replaced tasks between the link and the judged one         |
+
+- bob [judges](https://github.com/bobs-org/bob-cli/blob/master/docs/task-relations.md#24-agent-wait-labels)
+  the linked task, and nothing here does so again. The task may start when every `state` is
+  `finished`.
+- At version 4, a missing or `null` `waits_for` and an unknown `state` raise
+  `BobContractError`. An unknown `reason` is kept: it only changes the wording.
+- The top level of every answer, at 3 or 4, has `agent_wait_labels[]`. A bob without that key
+  ignores the setting and would let a waiting task start at once, which `sase bob doctor`
+  warns about.
+- A list with a mistake makes every `requests` call exit 2 with `agent_wait_labels_invalid`.
+  This says nothing about any one task, so no task is taken for gone.
 
 ## Request records (`requests`)
 

@@ -62,6 +62,10 @@ BOB_AGENTS_RELEASE: Final = "0.10.0"
 
 DEFAULT_TIMEOUT_SECONDS: Final = 60.0
 
+#: bob's refusal of every ``agents requests`` while ``relations.agent_wait_labels`` has
+#: an entry it cannot use. Without that entry, a task could start before its time.
+WAIT_LABELS_INVALID: Final = "agent_wait_labels_invalid"
+
 _UNRECOGNIZED_AGENTS = re.compile(r"unrecognized subcommand '?agents'?")
 _UNRECOGNIZED_QUESTIONS = re.compile(r"unrecognized subcommand '?questions'?")
 _UNRECOGNIZED_IMAGE_INDEX = re.compile(
@@ -97,7 +101,7 @@ class Contract:
 CONTRACTS: Final[Mapping[str, Contract]] = {
     contract.verb: contract
     for contract in (
-        Contract("agents requests", (3,), writes=False),
+        Contract("agents requests", (3, 4), writes=False),
         Contract("agents list", (1,), writes=False),
         Contract("agents show", (1,), writes=False),
         Contract("agents bind", (1,), writes=True),

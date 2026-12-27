@@ -3,15 +3,15 @@
 Both commands are report-only: they run read-only ``bob`` verbs and never
 write anything. Both probe ``bob agents list`` and ``bob agents requests``.
 ``doctor`` (``deep``) adds extra checks: the sase-block analyzer, task-owned
-block reporting, the configured default model, and whether this host is a
-configured machine while intake is on. Write verbs are never probed. Both also
+block reporting, bob's wait labels, the configured default model, and whether this host
+is a configured machine while intake is on. Write verbs are never probed. Both also
 read the ``#bob`` macro journal (:mod:`bob_sase.journal`) and report its recent
 problems.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -295,6 +295,7 @@ def collect(
             )
             if deep:
                 checks.append(_sase_block_requests_check(report.schema_version))
+                checks.append(_wait_labels_check(report.agent_wait_labels))
                 if (
                     config.dispatch.enabled
                     and machines.configured
@@ -356,6 +357,23 @@ def _sase_block_requests_check(schema_version: int) -> Check:
         hint="update bob-cli so `bob agents requests` answers schema_version "
         f"{SASE_BLOCK_SCHEMA_VERSION}",
     )
+
+
+def _wait_labels_check(labels: Sequence[str] | None) -> Check:
+    """Report whether this bob knows which links keep an agent waiting."""
+    name = "bob.agent_wait_labels"
+    if labels is None:
+        return Check(
+            name,
+            "warn",
+            "this bob ignores relations.agent_wait_labels: a tagged task that has to "
+            "wait for another one would launch at once",
+            hint="update bob-cli before you set that key",
+        )
+    if not labels:
+        return Check(name, "ok", "no link label keeps an agent waiting")
+    named = ", ".join(f"“{label}”" for label in labels)
+    return Check(name, "ok", f"links that keep an agent waiting: {named}")
 
 
 def _sase_block_analyzer_check(support: SaseBlockSupport | None) -> Check:

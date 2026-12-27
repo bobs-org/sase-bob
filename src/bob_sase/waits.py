@@ -1,0 +1,62 @@
+"""What keeps a tagged task's agent from starting, from bob's own verdicts.
+
+A link whose label is in bob's ``relations.agent_wait_labels`` keeps the ``#agent`` tag
+of its task waiting until the linked task has landed. bob alone judges that task and
+reports a :class:`~bob_sase.models.TaskWait` for each link. This module only says which
+of them still hold the task, and in which words:
+
+- ``refused``: the task can never start as it is linked. It gets a warning row.
+- Any other state but ``finished``: the tag stays where it is, and nothing else happens.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Final
+
+from bob_sase.models import TaskWait, WaitState
+
+#: The states that hold a task, most urgent first. bob and Obsidian use this order, too.
+URGENCY: Final[tuple[WaitState, ...]] = (
+    "refused",
+    "needs_you",
+    "not_started",
+    "waiting",
+)
+#: The warning row for each reason a link can never be satisfied: what is wrong, and the
+#: fix. ``{label}`` is the link's own label. The ledger keeps this text, so it names no
+#: task.
+_ROWS: Final[Mapping[str, str]] = {
+    "target_canceled": (
+        "a task it {label} was canceled · remove that link, or link its replacement"
+    ),
+    "target_missing": "a task it {label} can't be found · fix or remove that link",
+    "target_ambiguous": (
+        "a task it {label} matches more than one · fix or remove that link"
+    ),
+    "not_a_task": (
+        "it {label} something that isn't a task · link a task, or remove that link"
+    ),
+    "loop": "the tasks it {label} lead back to it · remove one of those links",
+}
+#: For a reason that only a newer bob knows.
+_OTHER_ROW: Final = "a task it {label} can never land · fix or remove that link"
+
+
+def unfinished(waits: Sequence[TaskWait]) -> tuple[TaskWait, ...]:
+    """What still holds the task, most urgent first. Equals keep their links' order."""
+    held = (wait for wait in waits if wait.state != "finished")
+    return tuple(sorted(held, key=lambda wait: URGENCY.index(wait.state)))
+
+
+def refused_row(wait: TaskWait) -> str:
+    """The warning row's text for a ``refused`` wait: reason and fix."""
+    return _ROWS.get(wait.reason, _OTHER_ROW).format(label=wait.label)
+
+
+def early_start_note(count: int) -> str:
+    """What a claim says when it starts a task that ``count`` others still hold."""
+    return f"still waits for {count} other task{'' if count == 1 else 's'}"
+
+
+__all__ = ["URGENCY", "early_start_note", "refused_row", "unfinished"]

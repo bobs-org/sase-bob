@@ -37,7 +37,9 @@ from fakes.fake_bob import (
     fixture_json,
     v2_envelope,
     v3_envelope,
+    v4_envelope,
 )
+from fakes.fake_vault import waits_on
 from fakes.mail import mail_envelope, request_envelope
 
 
@@ -184,7 +186,7 @@ def test_requests_v2_fails_closed(fake_bob: FakeBob) -> None:
     assert (excinfo.value.verb, excinfo.value.got, excinfo.value.supported) == (
         "agents requests",
         2,
-        (3,),
+        (3, 4),
     )
     assert "answers schema_version 3" in (excinfo.value.hint or "")
 
@@ -196,7 +198,7 @@ def test_requests_v1_fails_closed(fake_bob: FakeBob) -> None:
     assert (excinfo.value.verb, excinfo.value.got, excinfo.value.supported) == (
         "agents requests",
         1,
-        (3,),
+        (3, 4),
     )
     assert "answers schema_version 3" in (excinfo.value.hint or "")
 
@@ -683,17 +685,17 @@ def test_update_passes_evidence_through_a_temp_file(fake_bob: FakeBob) -> None:
 
 
 def test_newer_schema_version_teaches_to_update_bob_sase(fake_bob: FakeBob) -> None:
-    fake_bob.respond(["agents", "requests"], fixture="agents_requests_v4.json")
+    fake_bob.respond(["agents", "requests"], fixture="agents_requests_v5.json")
     with pytest.raises(BobSchemaVersionError) as excinfo:
         _client().requests()
     error = excinfo.value
-    assert (error.verb, error.got, error.supported) == ("agents requests", 4, (3,))
-    assert "understands only 3" in error.message
+    assert (error.verb, error.got, error.supported) == ("agents requests", 5, (3, 4))
+    assert "understands only 3, 4" in error.message
     assert "update sase-bob" in (error.hint or "")
-    assert "still emits schema_version 3" in (error.hint or "")
+    assert "still emits schema_version 4" in (error.hint or "")
 
 
-@pytest.mark.parametrize("version", [0, 1, 2, 4])
+@pytest.mark.parametrize("version", [0, 1, 2, 5])
 def test_requests_refuse_unsupported_schema_versions(
     fake_bob: FakeBob, version: int
 ) -> None:
@@ -705,12 +707,91 @@ def test_requests_refuse_unsupported_schema_versions(
     assert excinfo.value.got == version
 
 
-def test_the_requests_contract_accepts_only_v3() -> None:
-    assert CONTRACTS["agents requests"].supported == (3,)
+def test_the_requests_contract_accepts_v3_and_v4() -> None:
+    assert CONTRACTS["agents requests"].supported == (3, 4)
     # Every other verb stays at v1 until bob-cli moves it.
     for verb, contract in CONTRACTS.items():
         if verb != "agents requests":
             assert contract.supported == (1,)
+
+
+FINISHED = waits_on("finished", "landed", locator=None, through=["old.md#^was"])
+
+
+@pytest.mark.parametrize("task", [False, True])
+def test_a_bob_with_wait_labels_says_what_each_task_waits_for(
+    fake_bob: FakeBob, task: bool
+) -> None:
+    waits = [FINISHED, waits_on("needs_you", "from_a_newer_bob")]
+    fake_bob.requests_v4(waits, task=task)
+    if task:
+        requests = (_client().request_for_task("bob.md#^gkeep-images"),)
+    else:
+        report = _client().requests()
+        requests = report.requests
+        assert (report.schema_version, report.agent_wait_labels) == (
+            4,
+            ("starts after",),
+        )
+    for request in requests:
+        # A reason that this release does not know is kept as it is.
+        assert [wait.to_json() for wait in request.waits_for] == waits
+        assert request.waits_for[0].through == ("old.md#^was",)
+
+
+def test_the_waits_of_a_real_bob(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "requests"], fixture="waits_requests.json")
+    fake_bob.respond(
+        ["agents", "requests", "--task"], fixture="waits_request_task.json"
+    )
+    report = _client().requests()
+    docs, announce, plants = report.requests
+    assert [(wait.state, wait.locator) for wait in docs.waits_for] == [
+        ("finished", "bob.md#^library"),
+        ("not_started", "bob.md#^parser"),
+    ]
+    (missing,) = announce.waits_for
+    assert (missing.state, missing.reason) == ("refused", "target_missing")
+    # Nothing was found, so the title is the link as somebody wrote it.
+    assert (missing.locator, missing.title) == (None, "#^release")
+    assert plants.waits_for == ()
+    assert _client().request_for_task("bob:docs").waits_for == docs.waits_for
+
+
+def test_a_bob_without_wait_labels_holds_nothing(fake_bob: FakeBob) -> None:
+    data = v3_envelope(fixture_json("agents_requests_v2.json"))
+    fake_bob.respond(["agents", "requests"], json_data=data)
+    report = _client().requests()
+    assert report.agent_wait_labels == ()
+    assert {request.waits_for for request in report.requests} == {()}
+    # A bob from before the setting does not name it at all.
+    del data["agent_wait_labels"]
+    fake_bob.respond(["agents", "requests"], json_data=data)
+    assert _client().requests().agent_wait_labels is None
+
+
+@pytest.mark.parametrize(
+    ("waits", "message"),
+    [
+        (None, "must report waits_for"),
+        ("absent", "must report waits_for"),
+        ("text", "waits_for"),
+        ([FINISHED | {"state": "paused"}], r"waits_for\[0\]\.state: .*'paused'"),
+        ([{k: v for k, v in FINISHED.items() if k != "state"}], "state"),
+        ([{k: v for k, v in FINISHED.items() if k != "reason"}], "reason"),
+    ],
+)
+def test_a_wait_that_cannot_be_read_never_counts_as_none(
+    fake_bob: FakeBob, waits: Any, message: str
+) -> None:
+    data = v4_envelope(fixture_json("agents_requests_v2.json"))
+    if waits == "absent":
+        del data["requests"][0]["waits_for"]
+    else:
+        data["requests"][0]["waits_for"] = waits
+    fake_bob.respond(["agents", "requests"], json_data=data)
+    with pytest.raises(BobContractError, match=message):
+        _client().requests()
 
 
 def _requests_call(verb: str) -> object:

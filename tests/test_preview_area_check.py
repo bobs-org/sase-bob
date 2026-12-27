@@ -20,7 +20,7 @@ from bob_sase.enforcement import (
 from bob_sase.sase_api import SaseNotifier
 from bob_sase.scan import Refusal
 from fakes.fake_bob import FakeBob, FakeCli, fixture_json, v2_envelope, v3_envelope
-from fakes.fake_vault import told
+from fakes.fake_vault import told, waits_on
 from fakes.sase_data import project_row, repo_row
 
 pytestmark = pytest.mark.usefixtures("use_config")
@@ -163,6 +163,54 @@ def test_preview_names_the_notes_that_give_instructions_and_quotes_none(
     assert data["schema_version"] == 1
     assert {**data, "instructions_from": []} == plain
     assert text.replace("  instructions from dev, sase_bob\n", "") == plain_text
+
+
+def test_preview_says_what_the_task_waits_for(
+    fake_bob: FakeBob,
+    fake_sase: FakeCli,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    key = "gh_bobs-org__bob-cli"
+    _sase_world(
+        fake_sase,
+        projects=[project_row(key, "bob-cli")],
+        repos=_repos("bob-cli", key),
+    )
+
+    def preview(*waits: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        fake_bob.modern().requests_v4(waits, task=True)
+        argv = ["preview", "--task", "bob.md#^gkeep-images"]
+        assert main([*argv, "-f", "json"], prog="sase bob") == 0
+        data = json.loads(capsys.readouterr().out)
+        assert main(argv, prog="sase bob") == 0
+        return data, capsys.readouterr().out
+
+    done = waits_on("finished", "landed")
+    data, plain = preview(done)
+    assert data["waits_for"] == [done]
+    assert data["modes"]["direct"]["allowed"] is True and "⧗" not in plain
+
+    # A task that waits can still be tagged: its agent starts later.
+    waiting = waits_on("waiting", "agent_active")
+    data, text = preview(done, waiting)
+    assert data["waits_for"] == [done, waiting]
+    assert data["modes"]["direct"]["allowed"] is True
+    assert data["modes"]["direct"]["arming"]["allowed"] is True
+    line = "  ⧗ after “Fix the parser” (waiting: agent_active)\n"
+    assert line in text and text.replace(line, "") == plain
+
+    # A tag on a task that can never start would only get a warning row.
+    data, text = preview(waits_on("refused", "loop"))
+    refusal = {
+        "code": "wait_loop",
+        "message": "the tasks it starts after lead back to it · remove one of those "
+        "links",
+    }
+    row = data["modes"]["direct"]
+    assert (row["allowed"], row["refusal"]) == (False, refusal)
+    assert row["arming"] == {"allowed": False, "refusal": refusal}
+    assert not any(row["allowed"] for row in data["modes"].values())
+    assert "✗ refused" in text and refusal["message"] in text
 
 
 def test_preview_text_reports_a_missing_route_without_leaking_task_text(
@@ -533,7 +581,7 @@ def test_preview_derived_plan_reports_block_and_gate(
     assert report["visibility"] == "private"
     assert report["modes"]["plan"]["allowed"] is True
     out = io.StringIO()
-    commands._print_preview(report, out)
+    commands._print_preview(report, (), out)
     body = out.getvalue()
     assert "sase block · plan · large" in body
     assert "stores beads,plans,agents,primary" in body
@@ -679,7 +727,7 @@ def _preview_text(report: dict[str, Any]) -> str:
     import io
 
     out = io.StringIO()
-    commands._print_preview(report, out)
+    commands._print_preview(report, (), out)
     return out.getvalue()
 
 

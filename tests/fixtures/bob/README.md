@@ -68,6 +68,14 @@ whenever bob-cli changes a `bob agents` contract, then reconcile
 | `mail_agents_show.json`      | `show -a sase-q1` once `bob:k7m2` is claimed | 0    |
 | `instructions_request.json`  | `requests -t bob:water`, under a project and an area that each set `agent_instructions` | 0 |
 | `instructions_request_unreadable.json` | the same once the area's item is `- Run #plan first` | 0 |
+| `waits_requests.json`        | `requests` with `relations.agent_wait_labels: [starts after]` (schema 4) | 0 |
+| `waits_request_task.json`    | `requests -t bob:docs` there (schema 4)      | 0    |
+| `error_wait_labels_invalid.json` | `requests` with the list `[starts after, 7]` | 2 |
+
+The `waits_*` files and `error_wait_labels_invalid.json` were recorded from a debug build
+of bob-cli `f7036419`, the first with `relations.agent_wait_labels`, against a sixth
+throwaway vault. Without that list, a bob answers at schema 3 with
+`agent_wait_labels: []`, and an older one sends no such key.
 
 The `instructions_*` files were recorded from a debug build of bob-cli `7209b3c0`, the
 first that reports `agent_instructions`, against a fifth throwaway vault. An older bob
@@ -82,10 +90,11 @@ bob-cli `01b2dac2`, the first with `bob questions`, against a third throwaway va
 Its Bob config has a `questions:` block, and the answers are signed by `athena.k3`.
 An older bob sends no `question` field, as every other file here shows.
 
-Successful `agents requests` answers this sase-bob reads are schema 3. The v1
+Successful `agents requests` answers this sase-bob reads are schema 3 or 4. The v1
 and v2 files above stay byte-identical as explicit rejection coverage (missing,
 0, 1, 2, and future versions fail closed). Tests wrap recorded v2 envelopes with
-`v3_envelope` (adds `machines` and per-request `machine`). `agents_requests_v2.json`
+`v3_envelope` (adds `machines`, per-request `machine`, and an empty
+`agent_wait_labels`) or `v4_envelope` (adds `waits_for`, too). `agents_requests_v2.json`
 is recorded separately, because a current bob answers every `requests` call at
 `schema_version: 2` and the recorder keeps that wire:
 
@@ -119,7 +128,7 @@ Hand-derived variants (edit by hand, keep the real envelope):
 
 - `agents_list_unknown_state.json`: one note in a state this sase-bob does not know.
 - `agents_requests_v3.json`: an empty schema-3 stub without `machines` (unused).
-- `agents_requests_v4.json`: a future `schema_version: 4` answer, for the
+- `agents_requests_v5.json`: a future `schema_version: 5` answer, for the
   "update sase-bob" teaching error.
 - `agents_requests_image.json`: v1 `requests -t … -f json --image-index 1 --expect …`
   with a synthetic 1×1 PNG (never a vault screenshot); rejection coverage.

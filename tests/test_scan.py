@@ -46,8 +46,15 @@ from bob_sase.visibility import (
     github_slug,
     resolve_store_visibility,
 )
-from fakes.fake_bob import FakeBob, FakeCli, fixture_json, v2_envelope, v3_envelope
-from fakes.fake_vault import invalid_block, present_block, told, untellable
+from fakes.fake_bob import (
+    FakeBob,
+    FakeCli,
+    fixture_json,
+    v2_envelope,
+    v3_envelope,
+    v4_envelope,
+)
+from fakes.fake_vault import invalid_block, present_block, told, untellable, waits_on
 from fakes.mail import RECIPES, recipe_analyzer
 from fakes.sase_data import PROJECTS, REPOS, project_row, repo_row
 
@@ -808,7 +815,12 @@ def test_scan_json(
     data = json.loads(out)
     assert data["schema_version"] == 1
     assert data["dry_run"] is True
-    assert data["counts"] == {"tagged": 4, "launchable": 2, "refused": 2}
+    assert data["counts"] == {
+        "tagged": 4,
+        "launchable": 2,
+        "waiting": 0,
+        "refused": 2,
+    }
     first = data["tasks"][0]
     assert first == {
         "locator": "bob.md#^gkeep-images",
@@ -837,6 +849,8 @@ def test_scan_json(
         "output_stores": ["beads", "agents", "primary"],
         "requires_cmdsub_gate": False,
         "launchable": True,
+        "waiting": False,
+        "waits_for": [],
         "machine": {
             "name": "athena",
             "source": "default",
@@ -901,7 +915,12 @@ def test_scan_reports_the_dispatch_refusals_by_default(
     assert code == 0
     data = json.loads(out)
     assert data["schema_version"] == 1
-    assert data["counts"] == {"tagged": 4, "launchable": 2, "refused": 2}
+    assert data["counts"] == {
+        "tagged": 4,
+        "launchable": 2,
+        "waiting": 0,
+        "refused": 2,
+    }
     first = data["tasks"][0]
     assert first["refusal"] is None
     assert first["route"]["project_key"] == "gh_bobs-org__bob-cli"
@@ -1893,3 +1912,73 @@ def test_unreadable_instructions_come_after_the_tasks_own_refusals() -> None:
         "invalid_agent_instructions",
         "public_store",
     ]
+
+
+def _waiting_scan(
+    scan: Callable[..., tuple[int, str, str]],
+    fake_bob: FakeBob,
+    capsys: pytest.CaptureFixture[str],
+    *waits: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    """The scan of one task as JSON and as text."""
+    data = fixture_json("agents_requests_migrated.json")
+    data["requests"] = data["requests"][:1]
+    fake_bob.respond(["agents", "requests"], json_data=v4_envelope(data, waits))
+    answers = [scan(capsys, "--dry-run", *more)[1] for more in (["-f", "json"], [])]
+    return json.loads(answers[0]), answers[1]
+
+
+def test_scan_lists_a_waiting_task_and_what_it_waits_for(
+    scan_world: Callable[..., tuple[int, str, str]],
+    fake_bob: FakeBob,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    waits = (
+        waits_on("waiting", "agent_active", title="Mix the soil"),
+        waits_on("finished", "landed", title="Buy the soil"),
+        waits_on("needs_you", "agent_failed"),
+    )
+    data, text = _waiting_scan(scan_world, fake_bob, capsys, *waits)
+    assert data["counts"] == {
+        "tagged": 1,
+        "launchable": 0,
+        "waiting": 1,
+        "refused": 0,
+    }
+    (task,) = data["tasks"]
+    assert (task["waiting"], task["launchable"], task["refusal"]) == (True, False, None)
+    assert task["waits_for"] == list(waits)
+    assert text.splitlines()[1].endswith(
+        "⧗ after “Fix the parser” (needs you: agent_failed), “Mix the soil” "
+        "(waiting: agent_active)"
+    )
+    assert "1 tagged · 0 would launch · 1 waiting · 0 refused · dry run" in text
+
+
+def test_scan_refuses_a_wait_that_can_never_end(
+    scan_world: Callable[..., tuple[int, str, str]],
+    fake_bob: FakeBob,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    waits = (waits_on("waiting", "agent_active"), waits_on("refused", "target_missing"))
+    data, text = _waiting_scan(scan_world, fake_bob, capsys, *waits)
+    assert (data["counts"]["waiting"], data["counts"]["refused"]) == (0, 1)
+    (task,) = data["tasks"]
+    assert (task["waiting"], task["launchable"]) == (False, False)
+    assert task["refusal"] == {
+        "code": "wait_target_missing",
+        "message": "a task it starts after can't be found · fix or remove that link",
+    }
+    assert "a task it starts after can't be found" in text and "waiting" not in text
+
+
+def test_a_task_with_finished_waits_would_launch(
+    scan_world: Callable[..., tuple[int, str, str]],
+    fake_bob: FakeBob,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    data, text = _waiting_scan(
+        scan_world, fake_bob, capsys, waits_on("finished", "landed")
+    )
+    assert data["counts"]["launchable"] == 1
+    assert "✓ would launch" in text and "waiting" not in text

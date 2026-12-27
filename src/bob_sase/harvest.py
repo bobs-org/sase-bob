@@ -44,6 +44,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, Protocol
 
+from bob_sase.bob_client import WAIT_LABELS_INVALID
 from bob_sase.bridge import refresh
 from bob_sase.cancel import BEAD_CANCELED, CancelDesk
 from bob_sase.config import BobSaseConfig
@@ -3308,8 +3309,12 @@ def _return_write(recorded: BeadReturnFacts | None, *, write: bool) -> _ReturnWr
 
 
 def _require_refusal(exc: BobCommandError) -> None:
-    """Re-raise ``exc`` unless bob read the vault and refused the locator."""
-    if exc.error_code is None or exc.returncode != 2:
+    """Re-raise ``exc`` unless bob read the vault and refused the locator.
+
+    A mistake in bob's list of wait labels stops every answer about a task, so it says
+    nothing about this one.
+    """
+    if exc.error_code in (None, WAIT_LABELS_INVALID) or exc.returncode != 2:
         raise exc
 
 
@@ -3866,6 +3871,8 @@ class DispatchStatus:
     last_lane: Mapping[str, object] | None = None
     #: How fast tags became launches.
     start_times: StartTimes = field(default_factory=StartTimes)
+    #: The tags whose tasks wait for another one, by the state of the most urgent wait.
+    waits: Mapping[str, int] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -3888,6 +3895,10 @@ class DispatchStatus:
             "live_updates": self.live_updates.to_json(),
             "last_lane": dict(self.last_lane) if self.last_lane else None,
             "start_times": self.start_times.to_json(),
+            "waits": {
+                "total": sum(self.waits.values()),
+                "by_state": dict(self.waits),
+            },
         }
 
 
@@ -3929,6 +3940,11 @@ def dispatch_status(
             live_updates=load_live_status(ledger),
             last_lane=load_last_tick(ledger, key=LAST_LANE_KEY),
             start_times=load_start_times(ledger),
+            waits=Counter(
+                obs.wait_state
+                for obs in ledger.observations(S.ANCHORED)
+                if obs.wait_state is not None
+            ),
         )
     finally:
         ledger.close()

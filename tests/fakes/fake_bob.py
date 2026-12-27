@@ -217,6 +217,7 @@ def v3_envelope(
     """A successful ``agents requests`` envelope at ``schema_version: 3``."""
     payload = v2_envelope(data)
     payload["schema_version"] = 3
+    payload.setdefault("agent_wait_labels", [])
     payload["machines"] = dict(machines or payload.get("machines") or DEFAULT_MACHINES)
     machine = default_machine_field(payload["machines"])
 
@@ -233,6 +234,23 @@ def v3_envelope(
     requests = payload.get("requests")
     if isinstance(requests, list):
         payload["requests"] = [stamp(item) for item in requests]
+    return payload
+
+
+def v4_envelope(
+    data: Mapping[str, Any],
+    waits_for: Sequence[Mapping[str, Any]] = (),
+    labels: Sequence[str] = ("starts after",),
+) -> dict[str, Any]:
+    """The answer of a bob with wait labels, where every request has ``waits_for``."""
+    payload = v3_envelope(data)
+    payload["schema_version"] = 4
+    payload["agent_wait_labels"] = list(labels)
+    requests = list(payload.get("requests") or ())
+    if isinstance(payload.get("request"), dict):
+        requests.append(payload["request"])
+    for request in requests:
+        request["waits_for"] = [dict(wait) for wait in waits_for]
     return payload
 
 
@@ -424,9 +442,16 @@ class FakeBob(FakeCli):
             json_data=v3_envelope(fixture_json("agents_requests_v2.json")),
         )
 
-    def requests_v4(self) -> FakeBob:
-        """Answer ``agents requests`` at a future ``schema_version: 4`` wire."""
-        return self.respond(["agents", "requests"], fixture="agents_requests_v4.json")
+    def requests_v4(
+        self, waits_for: Sequence[Mapping[str, Any]] = (), *, task: bool = False
+    ) -> FakeBob:
+        """Answer at ``schema_version: 4``, with ``waits_for`` on every request.
+
+        ``task`` answers ``--task`` instead, for one tagged task.
+        """
+        name = "agents_requests_task_v2.json" if task else "agents_requests_v2.json"
+        argv = ["agents", "requests", *(["--task"] if task else [])]
+        return self.respond(argv, json_data=v4_envelope(fixture_json(name), waits_for))
 
     def dev_build(self, *, missing: Sequence[str] = ()) -> FakeBob:
         """A pre-0.10.0 dev build whose ``bob agents --help`` lacks ``missing``."""

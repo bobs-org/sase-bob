@@ -46,7 +46,7 @@ from bob_sase.models import RequestsReport, VaultSync
 from bob_sase.sase_api import BeadRecord, RunReads
 from bob_sase.task_types import BOB_TASK_FIELD
 from bob_sase.tick import HARVEST, REACTIONS, Clients, TickResult, default_stages
-from fakes.fake_vault import FakeVault, Task, tagged
+from fakes.fake_vault import FakeVault, Task, tagged, waits_on
 from fakes.tick_world import BEAD, BOB_CLI, NOON, World
 
 S = LedgerState
@@ -300,6 +300,67 @@ def test_a_pass_that_cannot_decide_is_tried_a_few_times(world: LaneWorld) -> Non
     assert world.now - NOON <= timedelta(seconds=60 + FOLLOW_SECONDS)
     world.vault.fail_next.clear()
     assert world.tick().counts["reserved"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# A tag that waits for another task
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def waiting(world: LaneWorld) -> Task:
+    """A tag that the lane found waiting."""
+    world.vault.wait_labels = ("starts after",)
+    task = world.tag(waits_for=[waits_on("waiting", "agent_active")])
+    assert world.lane().counts["waiting"] == 1
+    assert world.requests == []
+    return task
+
+
+def test_the_lane_does_not_stay_for_a_waiting_tag(
+    world: LaneWorld, waiting: Task
+) -> None:
+    sleeps = world.sleeps
+    result = world.lane()
+    assert (result.outcome, result.passes, world.sleeps) == ("no_op", 1, sleeps)
+    assert waiting.row is None
+    status = dispatch_status(world.config)
+    assert status.waits == {"waiting": 1}
+
+
+def test_the_lane_takes_a_new_tag_beside_a_waiting_one(
+    world: LaneWorld, waiting: Task
+) -> None:
+    world.tag("Feed the cat")
+    result = world.lane()
+    assert (result.outcome, result.counts["reserved"]) == ("ok", 1)
+    assert world.request.anchor != f"bob.md#^{waiting.block_id}"
+
+
+def test_checking_the_other_task_off_starts_this_one_in_the_first_pass(
+    world: LaneWorld, waiting: Task
+) -> None:
+    """The change wakes the lane, and nothing about this tag has to settle."""
+    waiting.waits_for = [waits_on("finished", "done_by_hand")]
+    asked = world.now
+    result = world.lane()
+    assert result.counts["reserved"] == result.counts["granted"] == 1
+    assert (result.passes, world.now) == (1, asked)
+    assert world.request.grant_state == "granted"
+
+
+def test_a_tick_starts_the_task_once_the_other_agent_has_landed(
+    world: LaneWorld, waiting: Task
+) -> None:
+    world.now += timedelta(hours=2)
+    waiting.waits_for = [waits_on("finished", "landed")]
+    assert world.tick().counts["granted"] == 1
+    start = world.request
+    # Two hours of waiting are not a slow start.
+    assert start.tag_arrived_at == start.created_at == world.now
+    world.lane()
+    world.tick()
+    assert len(world.requests) == 1 and len(world.admission.grants) == 1
 
 
 # --------------------------------------------------------------------------- #

@@ -26,7 +26,7 @@ from bob_sase.visibility import StoreVisibility
 from fakes.fake_agents import FakeAgents
 from fakes.fake_beads import FakeBeads
 from fakes.fake_bob import FakeBob, fixture_json, v3_envelope
-from fakes.fake_vault import FakeVault, calls_of, tagged
+from fakes.fake_vault import FakeVault, calls_of, tagged, waits_on
 from fakes.mail import MAIL_WORDS, gmail_task, leaked, request_envelope
 from fakes.sase_data import PROJECTS
 
@@ -156,6 +156,25 @@ def test_only_a_bound_agent_hears_about_the_todos(
     assert "Fix images from Google Keep!" in payload["prompt"]
     rule = "This task still has 2 TODOs. Treat each as an open question"
     assert payload["prompt"].count(rule) == int(bound)
+
+
+def test_bind_notes_that_the_task_still_waits_for_another(
+    fake_bob: FakeBob, launch: Launch
+) -> None:
+    waits = [waits_on("waiting", "agent_active"), waits_on("finished", "landed")]
+    fake_bob.modern().requests_v4(waits, task=True)
+    launch()
+
+    payload = _run(bind_step, "bob:gkeep-images")
+
+    assert payload["bound"] is True
+    assert payload["reason"] == "bound · still waits for 1 other task"
+    assert _entries()[-1].message == (
+        "bound as bob-cli-k3 · lane ready -> in_progress · still waits for 1 other task"
+    )
+
+    fake_bob.respond(["agents", "bind"], fixture="agents_bind_replay.json")
+    assert _run(bind_step, "bob:gkeep-images")["reason"] == "already bound (replay)"
 
 
 def test_bind_replay_is_reported(fake_bob: FakeBob, launch: Launch) -> None:
@@ -763,6 +782,26 @@ def test_bind_claims_through_the_engine_on_the_writer_host(
     assert claim_harness.read_meta("bob-cli-k3")["bead_id"] == "bob-cli-1"
     assert calls_of(claim_harness.vault, "bind") == []
     assert _entries()[-1].code == "attached"
+
+
+def test_a_claimed_task_that_still_waits_is_noted_once(
+    claim_harness: _MacroClaimHarness,
+) -> None:
+    claim_harness.vault.wait_labels = ("starts after",)
+    waits = [waits_on("not_started", "no_agent")]
+    claim_harness.vault.add(
+        "bob.md", tagged("Pictures copy", block_id="t1", waits_for=waits)
+    )
+
+    reasons = [claim_harness.bind_step("bob.md#^t1")["reason"] for _ in range(2)]
+
+    assert reasons == [
+        "attached · still waits for 1 other task",
+        "already attached (replay)",
+    ]
+    assert _entries()[0].message == (
+        "attached to bob-cli-1 · still waits for 1 other task"
+    )
 
 
 TWO_TODOS = "This task still has 2 TODOs. Treat each as an open question"

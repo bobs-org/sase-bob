@@ -176,6 +176,11 @@ class ObservedLine:
     intent_digest: str
 
 
+#: How the ``reason`` of an anchored line starts while its task waits for another one.
+#: The state of the most urgent wait follows, as in ``waits:needs_you``.
+WAITS: Final = "waits:"
+
+
 @dataclass(frozen=True)
 class Observation:
     """A tagged line intake is working on."""
@@ -195,6 +200,14 @@ class Observation:
     state_since: datetime
     #: When the tag came to this machine, whatever was edited since (schema v18).
     arrived_at: datetime | None = None
+
+    @property
+    def wait_state(self) -> str | None:
+        """Why intake leaves this tag alone for now; ``None`` when it does not."""
+        if self.state is not LedgerState.ANCHORED or self.reason is None:
+            return None
+        code = self.reason.removeprefix(WAITS)
+        return None if code == self.reason else code
 
     def is_confirmed(self, settle_seconds: int, synced_at: datetime | None) -> bool:
         """Whether the last sighting shows that the tag is meant.

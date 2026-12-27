@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,7 @@ from typing import Any
 import pytest
 
 from bob_sase.claim import ClaimResult, claim_for_running_agent
+from bob_sase.commands import _print_claim
 from bob_sase.config import BobSaseConfig, parse_config
 from bob_sase.errors import BobCommandError, BobContractError, BobNotFoundError
 from bob_sase.ledger import (
@@ -43,6 +45,7 @@ from fakes.fake_vault import (
     tagged,
     told,
     untellable,
+    waits_on,
 )
 from fakes.mail import MAIL_WORDS, RECIPES, gmail_task, leaked, recipe_analyzer
 from fakes.sase_data import PROJECTS
@@ -643,6 +646,55 @@ def test_dry_run_inspects_without_creating_lock_or_mutating(
     assert preview.visibility == "private"
     assert not ledger_path(h.env).exists()
     assert not (h.sase_home / "bob_sase" / "dispatch.lock").exists()
+    h.assert_zero_mutations()
+
+
+def test_a_claim_starts_a_waiting_task_and_says_so(h: ClaimHarness) -> None:
+    h.vault.wait_labels = ("starts after",)
+    waits = [
+        waits_on("waiting", "agent_active", title="SECRET errand"),
+        waits_on("finished", "landed"),
+        waits_on("refused", "loop"),
+    ]
+    h.vault.add("bob.md", tagged("Task 1", block_id="t1", waits_for=waits))
+
+    def printed(result: ClaimResult) -> str:
+        out = io.StringIO()
+        _print_claim(result, code=0, out=out, err=out)
+        return out.getvalue()
+
+    line = "  waits  the task still waits for 2 other tasks; a claim starts it anyway\n"
+    preview = h.claim("bob.md#^t1", dry_run=True)
+    assert (preview.reason, preview.waits) == ("would_attach", 2)
+    assert line in printed(preview)
+
+    attached = h.claim("bob.md#^t1")
+    assert (attached.status, attached.waits) == ("attached", 2)
+    assert attached.to_json()["waits"] == 2
+    assert line in printed(attached)
+    assert "SECRET" not in json.dumps(attached.to_json()) + printed(attached)
+
+    # The agent is at work now, so a replay has nothing to say about a wait.
+    for replay in (h.claim("bob.md#^t1"), h.claim("bob.md#^t1", dry_run=True)):
+        assert (replay.reason, replay.waits) == ("already_attached", 0)
+        assert "waits" not in printed(replay)
+
+
+def test_a_wrong_wait_label_refuses_a_claim_in_plain_words(h: ClaimHarness) -> None:
+    def broken(locator: str) -> Any:
+        raise BobCommandError(
+            "“SECRET label” is no label",
+            argv=("agents", "requests", "--task", locator),
+            returncode=2,
+            stderr="",
+            payload={"ok": False, "error": {"code": "agent_wait_labels_invalid"}},
+        )
+
+    h.vault.request_for_task = broken  # type: ignore[method-assign]
+    refused = h.claim("bob.md#^t1")
+    assert (refused.status, refused.reason) == ("refused", "agent_wait_labels_invalid")
+    assert "`sase bob doctor` names the entry" in json.dumps(refused.to_json())
+    assert "SECRET" not in json.dumps(refused.to_json())
     h.assert_zero_mutations()
 
 
