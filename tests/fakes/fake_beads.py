@@ -21,7 +21,7 @@ lets one of the three that write a note reach the store and then fails.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -44,6 +44,7 @@ from bob_sase.sase_api import (
     TaskUpdate,
     TaskUpdated,
     WorksOn,
+    redo_changes,
 )
 from bob_sase.scan import Refusal
 from bob_sase.task_types import BOB_TASK_FIELD
@@ -261,7 +262,13 @@ class FakeBeads:
         return run.id
 
     def attach(
-        self, project: str, run_id: str, named: WorksOn, external_ref: str
+        self,
+        project: str,
+        run_id: str,
+        named: WorksOn | None,
+        external_ref: str,
+        *,
+        redo: Mapping[str, str] | None = None,
     ) -> Refusal | None:
         run = self._op("attach", project, run_id)
         if (
@@ -271,15 +278,32 @@ class FakeBeads:
             or run.external_ref != external_ref
         ):
             raise SaseApiError("bead_attach")
-        found = self.named_bead(project, named.bead_id)
-        refusal = attach_refusal(found, named, run_id)
-        if found:
+        found = self.named_bead(project, named.bead_id) if named else None
+        superseding, reopening = redo_changes(
+            found, redo, lambda key: self.bead(project, key)
+        )
+        refusal = (
+            attach_refusal(
+                found, named, run_id, superseding=superseding, reopening=reopening
+            )
+            if named
+            else None
+        )
+        if found and named:
             deps = self.get(named.bead_id).dependencies
             edge = (named.bead_id, run_id)
             if refusal and edge in deps:
                 deps.remove(edge)
             elif not refusal and edge not in deps:
                 deps.append(edge)
+        if not refusal:
+            for key in superseding:
+                old = self.get(key)
+                old.status, old.resolution = "closed", "superseded"
+            if reopening and named:
+                target = self.get(named.bead_id)
+                target.status, target.resolution = "ready", ""
+                target.close_reason = ""
         if not self.published:
             raise SaseApiError("bead_attach_publish")
         return refusal

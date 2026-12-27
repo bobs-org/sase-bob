@@ -38,6 +38,8 @@ from typing import Final, Protocol
 
 from bob_sase.draft import GONE_CODES
 from bob_sase.errors import BobCommandError, BobSaseError, TaskCancelPendingError
+from bob_sase.for_bead import bead_note_facts
+from bob_sase.gateway import bob_supports_for_bead
 from bob_sase.intake import NotWriterError
 from bob_sase.launch_gate import (
     DROPPED_NOTE,
@@ -54,7 +56,7 @@ from bob_sase.models import (
     UpdateResult,
     owner_of,
 )
-from bob_sase.sase_api import Admission, BeadCancels, CanceledWork, SaseApiError
+from bob_sase.sase_api import Admission, BeadCancels, Beads, CanceledWork, SaseApiError
 
 S = LedgerState
 
@@ -96,6 +98,8 @@ class CancelBob(Protocol):
         reason: str | None = None,
         progress: str | None = None,
         gate_id: str | None = None,
+        for_bead: str | None = None,
+        for_bead_state: str | None = None,
     ) -> UpdateResult: ...
 
 
@@ -158,6 +162,7 @@ class CancelDesk:
     bob: CancelBob
     sase: BeadCancels
     admission: Admission | None = None
+    beads: Beads | None = None
     monotonic: Callable[[], float] = time.monotonic
     counts: Counter[str] = field(default_factory=Counter)
     #: Whether the update stage needs to know about the last sync, too.
@@ -235,27 +240,41 @@ class CancelDesk:
             synced=any(request.cancel_seen_at for request in requests)
             or self.ask_sync()
         )
+        tasks_available = True
         try:
             self.tasks.note(requests[0])
         except BobSaseError:
             self.counts["deferred"] += 1
-            return dict(self.counts)
+            # SASE can still stop a run even if Bob cannot list the notes.
+            tasks_available = False
         ends_at = self.monotonic() + STAGE_SECONDS
         # Cancels under way come last: a slow one never keeps a new one waiting.
         for request in sorted(requests, key=self.finishing):
             if self.monotonic() >= ends_at:
                 break
             try:
-                self._one(request)
+                self._one(request, tasks_available=tasks_available)
             except NotWriterError:
                 raise
             except (BobSaseError, LedgerError):
                 self.counts["deferred"] += 1
         return dict(self.counts)
 
-    def _one(self, request: Request) -> None:
+    def _one(self, request: Request, *, tasks_available: bool) -> None:
+        named = self._named_cancel(request)
+        if named is not None:
+            # SASE's close is already settled. Persist the stop before doing
+            # anything that might fail, just as for a confirmed task cancel.
+            if not self.finishing(request):
+                request = self._annotate(
+                    request, cancel_seen_at=self.ledger.now(), bead_settled=CANCELING
+                )
+            self._finish(request, named)
+            return
         if self.finishing(request):
             self._finish(request)
+            return
+        if not tasks_available:
             return
         canceled = self._reads_canceled(request)
         if canceled is None:
@@ -280,6 +299,30 @@ class CancelDesk:
             return
         self._withdraw_grant(request)
 
+    def _named_cancel(self, request: Request) -> str | None:
+        """A person's stop order on the bead this run works on, including keep."""
+        if self.beads is None or request.bead_id is None:
+            return None
+        project = request.destination.key
+        run = self.beads.bead(project, request.bead_id)
+        if (
+            run is None
+            or run.works_on is None
+            or run.external_ref != request.external_ref
+        ):
+            return None
+        target = run.works_on.bead_id
+        reason = f"{target} was canceled"
+        if run.is_closed:
+            # A previous attempt may have closed the run but not stopped
+            # all its agents yet. A completed run still goes to review.
+            return (
+                reason
+                if self.finishing(request) and run.close_reason == reason
+                else None
+            )
+        return reason if self.sase.target_canceled(project, target) else None
+
     def _reads_canceled(self, request: Request) -> bool | None:
         """Whether the task reads canceled now; ``None`` when bob cannot say."""
         try:
@@ -295,14 +338,14 @@ class CancelDesk:
     # The cancel
     # ------------------------------------------------------------------ #
 
-    def _finish(self, request: Request) -> None:
+    def _finish(self, request: Request, named_reason: str | None = None) -> None:
         """Cancel the bead, stop its agents, and drop the request once all is done."""
         work: CanceledWork | None = None
         if request.bead_id is not None:
             work = self.sase.cancel(
                 request.destination.key,
                 request.bead_id,
-                reason=BEAD_REASON,
+                reason=named_reason or BEAD_REASON,
                 seconds=STOP_SECONDS,
             )
             if work is None:
@@ -312,7 +355,9 @@ class CancelDesk:
             if work.remaining:
                 self.counts["canceling"] += 1
                 return
-        self._drop(self._withdraw_grant(request), _reason(work, TASK_CANCELED))
+        self._drop(
+            self._withdraw_grant(request), _reason(work, named_reason or TASK_CANCELED)
+        )
 
     def _drop(self, request: Request, reason: str) -> None:
         """Write the note first: until it is written, the request stays open."""
@@ -327,18 +372,23 @@ class CancelDesk:
 
     def _write_dropped(self, request: Request, reason: str) -> bool:
         assert request.bead_id is not None
-        stale: dict[str, str] = {}
+        fields: dict[str, str] = {}
         if request.note_progress:
-            stale["progress"] = ""
+            fields["progress"] = ""
         if request.note_gate_id:
-            stale["gate_id"] = ""
+            fields["gate_id"] = ""
+        if self.beads is not None:
+            project = request.destination.key
+            run = self.beads.bead(project, request.bead_id)
+            if run and run.works_on and bob_supports_for_bead(self.bob):
+                fields.update(bead_note_facts(self.beads, project, run, ended=True))
         try:
             result = self.bob.dispatch_update(
                 agent=request.bead_id,
                 request=request.request_id,
                 state=DROPPED_NOTE,
                 reason=reason,
-                **stale,
+                **fields,
             )
         except BobCommandError as exc:
             if exc.error_code == "not_writer":

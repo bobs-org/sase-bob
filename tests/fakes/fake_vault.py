@@ -740,6 +740,8 @@ class FakeVault:
                 "progress",
                 "report_artifact",
                 "gate_id",
+                "for_bead",
+                "for_bead_state",
                 "mode",
                 "state_since",
             ):
@@ -751,8 +753,8 @@ class FakeVault:
         return AgentList.from_json({"agents": agents}, 1)
 
     def agents_update_help(self) -> str | None:
-        """Capability probe: tests inject GatewaySupport instead of probing."""
-        return None
+        """Supports bead outcomes. Tests inject GatewaySupport for gate IDs."""
+        return "--for-bead <ID>\n--for-bead-state <STATE>"
 
     def set_note_state(self, agent: str, state: str, reason: str = "") -> None:
         """Move a claimed note to ``state`` (accept, drop, review, ...)."""
@@ -982,6 +984,8 @@ class FakeVault:
         progress: str | None = None,
         report_artifact: str | None = None,
         gate_id: str | None = None,
+        for_bead: str | None = None,
+        for_bead_state: str | None = None,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch`` on a claimed note."""
         facts = {
@@ -1021,6 +1025,10 @@ class FakeVault:
             sparse["report_artifact"] = report_artifact or None
         if gate_id is not None:
             sparse["gate_id"] = gate_id or None
+        if for_bead is not None:
+            sparse["for_bead"] = for_bead or None
+        if for_bead_state is not None:
+            sparse["for_bead_state"] = for_bead_state or None
         changed = not older and (
             before != (state, reason or "")
             or bool(recorded)

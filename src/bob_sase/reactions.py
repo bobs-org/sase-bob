@@ -886,17 +886,28 @@ class Reactor:
             # Never bind a bead whose stored recipe left the reservation.
             self._hold_redo(made, CHANGED)
             return False
-        if bead.works_on:
-            try:
+        try:
+            # Removing #for in the live block must also release an earlier
+            # failed run's dependency. Plain tasks keep their old claim path.
+            previous = (
+                self.beads.bead(made.destination.key, prior.bead_id)
+                if bead.works_on is None and prior.sase_block_digest
+                else None
+            )
+            if bead.works_on or (previous and previous.works_on):
                 refusal = self.beads.attach(
-                    made.destination.key, made.bead_id, bead.works_on, made.external_ref
+                    made.destination.key,
+                    made.bead_id,
+                    bead.works_on,
+                    made.external_ref,
+                    redo=self.ledger.redo_chain(made),
                 )
-            except SaseApiError:
-                self.counts["deferred"] += 1
-                return False
-            if refusal:
-                self._hold_redo(made, refusal.message.partition(" · ")[0])
-                return False
+                if refusal:
+                    self._hold_redo(made, refusal.message.partition(" · ")[0])
+                    return False
+        except SaseApiError:
+            self.counts["deferred"] += 1
+            return False
         try:
             self.bob.claim(
                 task=prior.anchor,

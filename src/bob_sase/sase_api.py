@@ -713,7 +713,13 @@ class Beads(Protocol):
     def confirm_run(self, project: str, run: BeadRecord) -> str: ...
 
     def attach(
-        self, project: str, run_id: str, named: WorksOn, external_ref: str
+        self,
+        project: str,
+        run_id: str,
+        named: WorksOn | None,
+        external_ref: str,
+        *,
+        redo: Mapping[str, str] | None = None,
     ) -> Refusal | None: ...
 
     def issues(self, project: str) -> list[dict[str, Any]]: ...
@@ -1445,13 +1451,49 @@ def _named_bead(find: Callable[[str], Any | None], bead_id: str) -> NamedBead | 
     return NamedBead(record, tuple(item for item in blockers if not item.is_closed))
 
 
+def redo_changes(
+    found: NamedBead | None,
+    redo: Mapping[str, str] | None,
+    find: Callable[[str], BeadRecord | None],
+) -> tuple[list[str], bool]:
+    """Which runs this redo replaces, and whether one delivered the target.
+
+    The ledger identifies the chain. Check the store's identity too, since a
+    stale ID alone must never let us close someone else's run.
+    """
+    if not redo:
+        return [], False
+    prior = {
+        bead_id: run
+        for bead_id, ref in redo.items()
+        if (run := find(bead_id)) is not None
+        and run.task_type == BOB_TASK_TYPE
+        and run.external_ref == ref
+    }
+    superseding = [key for key, run in prior.items() if not run.is_closed]
+    if found is not None and found.record.closed_done:
+        target = found.record
+        from sase.core.bead_read_facade import delivered_by
+
+        delivered = prior.get(delivered_by(target.close_reason) or "")
+        if (
+            delivered is not None
+            and delivered.closed_done
+            and delivered.works_on is not None
+            and delivered.works_on.bead_id == target.id
+        ):
+            return superseding, True
+    return superseding, False
+
+
 def attach_in_store(
     checkout: Path,
     beads_dir: Path,
     run_id: str,
-    named: WorksOn,
+    named: WorksOn | None,
     external_ref: str,
     *,
+    redo: Mapping[str, str] | None = None,
     operation_context: Any | None = None,
 ) -> Refusal | None:
     """Publish our dependency, then decide from the store *as published*.
@@ -1466,7 +1508,9 @@ def attach_in_store(
     from bob_sase.for_bead import attach_refusal
 
     refresh_bead_store(beads_dir)
-    target = named.bead_id
+    # Removing #for on a redo only retires old runs. Publish against the
+    # replacement run in that case, leaving its old target untouched.
+    target = named.bead_id if named else run_id
     for after_push in (False, True):
         with bead_store_mutation(
             cwd=checkout,
@@ -1485,9 +1529,29 @@ def attach_in_store(
                 or run.works_on != named
             ):
                 raise SaseApiError("bead_attach")
-            found = _named_bead(partial(_show_or_none, store), target)
-            refusal = attach_refusal(found, named, run_id)
-            attached = found is not None and run_id in found.record.dependencies
+            found = (
+                _named_bead(partial(_show_or_none, store), target) if named else None
+            )
+
+            def earlier(bead_id: str, store: Any = store) -> BeadRecord | None:
+                issue = _show_or_none(store, bead_id)
+                return BeadRecord.of(issue) if issue is not None else None
+
+            # After publication the old runs must really be closed and the
+            # target open. Never excuse a new close or a competing dependency.
+            superseding, reopening = redo_changes(
+                found, None if after_push else redo, earlier
+            )
+            refusal = (
+                attach_refusal(
+                    found, named, run_id, superseding=superseding, reopening=reopening
+                )
+                if named
+                else None
+            )
+            attached = named is None or (
+                found is not None and run_id in found.record.dependencies
+            )
             if refusal is not None:
                 if attached:
                     store.remove_dependencies(target, [run_id])
@@ -1499,9 +1563,27 @@ def attach_in_store(
                 if not attached:
                     raise SaseApiError("bead_attach")
                 return None
-            elif not attached:
-                store.add_dependency(target, run_id)
-                mutation.commit(f"chore(beads): attach {run_id} to {target}")
+            elif not attached or superseding or reopening:
+                # Block first, even when the last blocker is about to close.
+                # Triage must never see the reopened task free between runs.
+                if not attached:
+                    store.add_dependency(target, run_id)
+                if superseding:
+                    store.close(
+                        superseding,
+                        resolution="superseded",
+                        reason=f"superseded by {run_id}",
+                        author=DRAFT_AUTHOR,
+                        force=True,
+                    )
+                if reopening:
+                    store.open(target, author=DRAFT_AUTHOR)
+                    store.update(target, status=READY_STATUS)
+                mutation.commit(
+                    f"chore(beads): attach {run_id} to {target}"
+                    if named
+                    else f"chore(beads): supersede earlier runs with {run_id}"
+                )
         published, current_id = _publish(beads_dir, target)
         if (
             not published
@@ -2042,6 +2124,33 @@ AgentsToRead = Callable[[], tuple[Iterable[str], Iterable[str]]]
 NotesToRead = Callable[[str], NotesByBead]
 
 
+def _target_cancels(issues: Sequence[Any], beads_dir: Path) -> set[str]:
+    """Ask core once about canceled targets while the project's lease is held.
+
+    A canceled resolution alone says nothing about who canceled it or whether
+    they chose to keep the agents. Only live runs can need this check.
+    """
+    targets = {
+        named.bead_id
+        for issue in issues
+        if (named := _works_on(getattr(issue, "works_on", None))) is not None
+        and _enum_text(issue.status) != "closed"
+    }
+    if not targets:
+        return set()
+    candidates = [
+        issue.id
+        for issue in issues
+        if issue.id in targets
+        and _enum_text(getattr(issue, "resolution", None)) == CANCELED_RESOLUTION
+    ]
+    if not candidates:
+        return set()
+    from sase.agent.bead_cancel import covering_close_events
+
+    return set(covering_close_events(beads_dir, candidates))
+
+
 class RunReads:
     """What one run has read from sase, shared by every stage of that run.
 
@@ -2058,6 +2167,7 @@ class RunReads:
     def __init__(self) -> None:
         self.counts: Counter[str] = Counter()
         self._issues: dict[str, list[Any] | Exception] = {}
+        self._target_cancels: dict[str, set[str]] = {}
         self._agents: dict[str, SeenAgent] = {}
         self._clans: dict[str, ResearchClanRecord | None] = {}
         self._to_read: AgentsToRead | None = None
@@ -2085,6 +2195,7 @@ class RunReads:
                 with open_store(project) as (checkout, beads_dir, _context):
                     held = all_issues_in_store(checkout)
                     self._note_reads[project] = self._read_notes(project, beads_dir)
+                    self._target_cancels[project] = _target_cancels(held, beads_dir)
             except Exception as exc:
                 self.counts[STORES_FAILED] += 1
                 held = exc
@@ -2096,7 +2207,12 @@ class RunReads:
     def forget_beads(self, project: str) -> None:
         """Read ``project`` again the next time: its store changed, or may have."""
         self._issues.pop(project, None)
+        self._target_cancels.pop(project, None)
         self._note_reads.pop(project, None)
+
+    def target_canceled(self, project: str, bead_id: str) -> bool:
+        """Whether a person's cancel covers the target of a run we just read."""
+        return bead_id in self._target_cancels.get(project, ())
 
     def read_notes_along(self, notes_to_read: NotesToRead) -> None:
         """Set the notes whose readers are looked up whenever a store is open anyway.
@@ -2315,7 +2431,13 @@ class SaseBeads:
         raise SaseApiError("bead_confirm")
 
     def attach(
-        self, project: str, run_id: str, named: WorksOn, external_ref: str
+        self,
+        project: str,
+        run_id: str,
+        named: WorksOn | None,
+        external_ref: str,
+        *,
+        redo: Mapping[str, str] | None = None,
     ) -> Refusal | None:
         try:
             with (
@@ -2328,6 +2450,7 @@ class SaseBeads:
                     run_id,
                     named,
                     external_ref,
+                    redo=redo,
                     operation_context=context,
                 )
         except SaseApiError:
@@ -2630,6 +2753,8 @@ class BeadCancels(Protocol):
 
     def ready(self) -> bool: ...
 
+    def target_canceled(self, project: str, bead_id: str) -> bool: ...
+
     def cancel(
         self, project: str, bead_id: str, *, reason: str, seconds: float
     ) -> CanceledWork | None: ...
@@ -2744,6 +2869,11 @@ class SaseBeadCancels:
         if self._ready is None:
             self._ready = bead_cancel_available()
         return self._ready
+
+    def target_canceled(self, project: str, bead_id: str) -> bool:
+        if self._reads is not None:
+            return self._reads.target_canceled(project, bead_id)
+        return self.inspect(project, bead_id) is not None
 
     def cancel(
         self, project: str, bead_id: str, *, reason: str, seconds: float

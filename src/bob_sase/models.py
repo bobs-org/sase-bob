@@ -1649,6 +1649,9 @@ class AgentNote:
     report_artifact: str | None = None
     #: Sparse pending SASE notification ID on ``needs_you`` notes.
     gate_id: str | None = None
+    #: The existing bead a dispatch run works on and its observed outcome.
+    for_bead: str | None = None
+    for_bead_state: str | None = None
     #: ``None`` when this bob does not know the keys.
     task_changes: TaskChanges | None = None
 
@@ -1709,6 +1712,8 @@ class AgentNote:
             progress=_opt_str(data, "progress", context),
             report_artifact=_opt_str(data, "report_artifact", context),
             gate_id=_opt_str(data, "gate_id", context),
+            for_bead=_opt_str(data, "for_bead", context),
+            for_bead_state=_opt_str(data, "for_bead_state", context),
             task_changes=TaskChanges.from_json(data, context),
         )
 

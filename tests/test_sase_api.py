@@ -792,6 +792,77 @@ def _attach(machine: _Machine, run: BeadRecord) -> Any:
 
 
 @pytest.mark.contract
+@pytest.mark.parametrize("end", ["delivered", "failed", "by hand", "other run"])
+def test_redo_publishes_one_blocked_target_in_one_commit(
+    machines: tuple[_Machine, _Machine], end: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sase.bead.cli_common import bead_store_mutation
+    from sase.bead.project import BeadProject
+
+    ours, peer = machines
+    target = _sase_task(ours.root, "Fix the timer", context=ours.context)
+    ours.push()
+    named = WorksOn(target, "when_done")
+    old = _run_on(ours, 1, named)
+    assert _attach(ours, old) is None
+    if end != "failed":
+        with bead_store_mutation(
+            cwd=ours.root, no_push=True, operation_context=ours.context
+        ) as mutation:
+            if end == "by hand":
+                mutation.project.close([target], reason="fixed separately")
+            else:
+                mutation.project.record_return(
+                    old.id,
+                    outcome="done",
+                    summary="Fixed",
+                    verify="Checked",
+                    no_evidence="Local test",
+                )
+                mutation.project.close([old.id])
+                assert (
+                    mutation.project.show(target).close_reason
+                    == f"delivered by {old.id}"
+                )
+            mutation.commit("finish first run")
+        ours.push()
+    new = _run_on(ours, 2, named)
+    original = BeadProject.open
+
+    def reopen(store: Any, bead_id: str, **kw: Any) -> Any:
+        assert new.id in BeadRecord.of(store.show(bead_id)).dependencies
+        return original(store, bead_id, **kw)
+
+    monkeypatch.setattr(BeadProject, "open", reopen)
+    before = ours.commits()
+    for _ in range(2):
+        result = ours.beads().attach(
+            "demo",
+            new.id,
+            named,
+            new.external_ref,
+            redo={old.id: old.external_ref if end != "other run" else "bob:req:stale"},
+        )
+        if end in ("by hand", "other run"):
+            assert result and result.code == "for_closed"
+        else:
+            assert result is None
+    peer.pull()
+    found = peer.beads().named_bead("demo", target)
+    assert found is not None
+    if end in ("by hand", "other run"):
+        assert found.record.is_closed and new.id not in found.record.dependencies
+        assert peer.commits() == before
+    else:
+        assert peer.commits() == before + 1
+        assert found.record.status == ("ready" if end == "delivered" else "open")
+        assert [b.id for b in found.blockers] == [new.id]
+        prior = peer.beads().bead("demo", old.id)
+        assert prior is not None and prior.is_closed
+        assert prior.resolution == ("done" if end == "delivered" else "superseded")
+
+
+@pytest.mark.contract
 @pytest.mark.parametrize("older_first", [False, True])
 def test_first_dependency_to_reach_the_remote_wins(
     machines: tuple[_Machine, _Machine],
@@ -3800,6 +3871,43 @@ def test_a_bead_its_agent_closed_was_not_canceled_by_a_person(
     assert cancels.cancel(PROJECT, bead, reason="x", seconds=30.0) is None
     assert cancels.inspect(PROJECT, bead) is None
     assert bead_in_store(store, bead) == before
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(
+    ("origin", "keep", "stops"),
+    [
+        ("agent", False, False),
+        ("human", True, False),
+        ("human", False, True),
+        ("bridge", False, True),
+    ],
+)
+def test_target_cancels_use_core_and_the_same_store_read(
+    store: Path, origin: str, keep: bool, stops: bool
+) -> None:
+    from sase.bead.changes.origin import bead_event_origin
+    from sase.bead.cli_common import bead_store_mutation
+
+    target = _sase_task(store, "Replace the timer")
+    named = WorksOn(target, "never")
+    run = draft_in_store(store, REF, _draft(works_on=named)).created
+    assert run is not None
+    with (
+        bead_event_origin(origin),
+        bead_store_mutation(cwd=store, no_push=True) as mutation,
+    ):
+        mutation.project.add_dependency(target, run.id)
+        mutation.project.close([target], resolution="canceled", keep_agents=keep)
+        mutation.commit("cancel target")
+    with _opener_for(store) as (opener, calls):
+        reads = sase_api.RunReads()
+        beads = SaseBeads(open_store=opener).for_run(reads)
+        cancels = sase_api.SaseBeadCancels(open_store=opener).for_run(reads)
+        assert beads.bead(PROJECT, run.id) == run
+        assert cancels.target_canceled(PROJECT, target) is stops
+        assert beads.bead(PROJECT, target).is_closed
+        assert calls == [PROJECT]
 
 
 @pytest.mark.contract

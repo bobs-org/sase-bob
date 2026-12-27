@@ -1329,6 +1329,23 @@ def test_dispatch_update_can_clear_progress_and_report_artifact(
     assert argv[argv.index("--report-artifact") + 1] == ""
 
 
+def test_dispatch_update_writes_sparse_bead_outcome(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
+    client = _client()
+    client.dispatch_update(agent="sase-q1", request=CLAIM_REQUEST, state="running")
+    client.dispatch_update(
+        agent="sase-q1",
+        request=CLAIM_REQUEST,
+        state="review",
+        for_bead="sase-lk",
+        for_bead_state="closed",
+    )
+    plain, linked = fake_bob.argvs()
+    assert "--for-bead" not in plain and "--for-bead-state" not in plain
+    assert linked[linked.index("--for-bead") + 1] == "sase-lk"
+    assert linked[linked.index("--for-bead-state") + 1] == "closed"
+
+
 def test_dispatch_update_passes_gate_id(fake_bob: FakeBob) -> None:
     fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
     _client().dispatch_update(

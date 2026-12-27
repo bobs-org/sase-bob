@@ -37,7 +37,11 @@ from bob_sase.enforcement import (
     detect_research_swarm_macro,
 )
 from bob_sase.errors import BobSaseError
-from bob_sase.gateway import GatewaySupport, detect_gateway_support
+from bob_sase.gateway import (
+    GatewaySupport,
+    bob_supports_for_bead,
+    detect_gateway_support,
+)
 from bob_sase.late_links import LateCheck
 from bob_sase.live_updates import LiveStatus
 from bob_sase.models import (
@@ -258,6 +262,8 @@ def collect(
         checks.append(agents_check)
 
     if agents_available:
+        if deep:
+            checks.append(_bead_note_check(client))
         try:
             agents = client.list_agents()
         except BobSaseError as exc:
@@ -407,6 +413,18 @@ def _bead_attach_check(attaches: bool | None) -> Check:
         "warn",
         "this sase can't attach beads: tasks with #for in their sase block are refused",
         hint="update sase",
+    )
+
+
+def _bead_note_check(client: BobClient) -> Check:
+    if bob_supports_for_bead(client):
+        return Check("bob.for_bead", "ok", "agent notes report the outcome of #for")
+    return Check(
+        "bob.for_bead",
+        "warn",
+        "bob agents update lacks --for-bead or --for-bead-state. "
+        "Agent notes omit the outcome of #for.",
+        hint="update bob-cli",
     )
 
 

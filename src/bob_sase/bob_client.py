@@ -697,6 +697,8 @@ class BobClient:
         progress: str | None = None,
         report_artifact: str | None = None,
         gate_id: str | None = None,
+        for_bead: str | None = None,
+        for_bead_state: str | None = None,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch``: one dispatch-state write.
 
@@ -728,6 +730,8 @@ class BobClient:
             ("--progress", progress),
             ("--report-artifact", report_artifact),
             ("--gate-id", gate_id),
+            ("--for-bead", for_bead),
+            ("--for-bead-state", for_bead_state),
         )
         if evidence is None:
             data, version = self._run_json("agents update", args)

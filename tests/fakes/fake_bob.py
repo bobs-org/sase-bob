@@ -418,6 +418,10 @@ class FakeBob(FakeCli):
         self.respond(["agents", "show"], fixture="agents_show.json")
         self.respond(["agents", "bind"], fixture="agents_bind.json")
         self.respond(["agents", "update"], fixture="agents_update.json")
+        self.respond(
+            ["agents", "update", "--help"],
+            stdout="--for-bead <ID>\n--for-bead-state <STATE>\n",
+        )
         return self
 
     def with_relink(self) -> FakeBob:

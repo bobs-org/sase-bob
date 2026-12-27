@@ -485,12 +485,13 @@ def run_pass(
     reads = RunReads()
     try:
         with open_ledger(env, clock=clock, wait_seconds=wait_seconds) as ledger:
+            beads = _for_run(clients.beads or SaseBeads(), reads)
             ctx = TickContext(
                 ledger=ledger,
                 bob=bob,
                 directory=clients.directory or default_directory(env),
                 config=config,
-                beads=_for_run(clients.beads or SaseBeads(), reads),
+                beads=beads,
                 gates=clients.gates or SaseGates(),
                 launcher=_for_run(clients.launcher or SaseLauncher(), reads),
                 agents=_for_run(clients.agents or SaseAgents(), reads),
@@ -509,6 +510,7 @@ def run_pass(
                     ledger=ledger,
                     bob=cast(CancelBob, bob),
                     sase=_for_run(clients.cancels or SaseBeadCancels(), reads),
+                    beads=beads,
                     admission=admission,
                 ),
                 reads=reads,

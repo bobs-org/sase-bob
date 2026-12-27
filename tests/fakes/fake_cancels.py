@@ -38,6 +38,12 @@ class FakeBeadCancels:
     def ready(self) -> bool:
         return self.available
 
+    def target_canceled(self, project: str, bead_id: str) -> bool:
+        return (
+            bead_id in self.by_person
+            and self._bead(project, bead_id).status == "closed"
+        )
+
     def cancel(
         self, project: str, bead_id: str, *, reason: str, seconds: float
     ) -> CanceledWork | None:

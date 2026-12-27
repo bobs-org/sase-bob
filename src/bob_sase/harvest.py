@@ -41,6 +41,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Final, Protocol
 
@@ -79,8 +80,10 @@ from bob_sase.evidence_links import (
     mark_downgraded,
     prepare_evidence,
 )
+from bob_sase.for_bead import bead_note_facts
 from bob_sase.gateway import (
     GatewaySupport,
+    bob_supports_for_bead,
     detect_gateway_support,
     resolve_pending_gate_id,
 )
@@ -266,6 +269,8 @@ class HarvestBob(GateBob, Protocol):
         progress: str | None = None,
         report_artifact: str | None = None,
         gate_id: str | None = None,
+        for_bead: str | None = None,
+        for_bead_state: str | None = None,
     ) -> UpdateResult: ...
 
 
@@ -302,6 +307,11 @@ class Harvest:
     _tripped: bool = False
     _grant_decisions: dict[tuple[str, str], dict[str, object]] | None = None
     _enrichment_budget: EnrichmentBudget | None = field(default=None, repr=False)
+    _linked_runs: dict[str, BeadRecord] = field(default_factory=dict, init=False)
+
+    @cached_property
+    def _reports_bead(self) -> bool:
+        return bob_supports_for_bead(self.bob)
 
     def run(self) -> Mapping[str, int]:
         self._enrichment_budget = EnrichmentBudget(
@@ -430,6 +440,9 @@ class Harvest:
             self._trip(TRIP_PRIVACY)
             return
 
+        if bead and bead.works_on and request.has_note and self._reports_bead:
+            self._linked_runs[request.request_id] = bead
+
         if request.grant_state in GRANT_JOURNAL:
             reconciled = self._reconcile_grant(request, lookup, bead)
             if reconciled is None:
@@ -462,6 +475,14 @@ class Harvest:
             request = self._fresh(request)
 
         self._map_note(request, lookup, bead)
+        # A queued or gated run may have no worker observation to write yet.
+        # Add the link without changing its state, gate or heartbeat.
+        if request.request_id in self._linked_runs and lookup.agent is None:
+            current = self._fresh(request)
+            if current.note_state and not current.is_terminal:
+                self._write_note(
+                    current, current.note_state, current.note_reason, publish_gate=False
+                )
 
     def _look_up_worker(
         self, request: Request, bead: BeadRecord | None
@@ -2785,6 +2806,16 @@ class Harvest:
         payload = {
             key: value for key, value in (facts or {}).items() if value is not None
         }
+        run = self._linked_runs.get(request.request_id)
+        if run is not None:
+            linked = bead_note_facts(
+                self.beads,
+                request.destination.key,
+                run,
+                ended=_ledger_state(state) in TERMINAL_FROM,
+            )
+            if merged_facts(request.note_facts, linked) != request.note_facts:
+                payload.update(linked)
         returning = any(
             value is not None for value in (outcome, summary, verify, evidence)
         )

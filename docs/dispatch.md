@@ -323,6 +323,20 @@ bead's project, `private_sources` included.
   SASE closes the named bead on a successful close with a `done` return, subject to
   that bead's own close requirements.
 
+**Review.** The agent note names the bead in `for_bead`. Its `for_bead_state` reads
+`working` during the run, then `closed` or `open` according to the bead itself. Accept
+leaves the bead alone. On an older Bob the note omits both fields, and `sase bob doctor`
+warns under `bob.for_bead`.
+
+**Request changes** reads the task's current block. If a run in this chain delivered
+the named bead, dispatch blocks it on the new run before reopening it as `ready`.
+Any other close holds the redo. A failed run that left its bead open is superseded
+when the redo takes over. A fresh tag starts a new chain.
+
+**Canceling the named bead** stops the run, even with `keep=true`. SASE honors
+`--keep-agents`. An agent's cancel or a manual close as `done` or `superseded`
+lets the run continue.
+
 A bead that is `open`, `ready` or `snoozed` is fine. Otherwise the task gets a warning row,
 which clears once its cause is gone:
 

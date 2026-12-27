@@ -74,6 +74,15 @@ def resolve_pending_gate_id(
 
 def bob_supports_gate_id(bob: object | None) -> bool:
     """True when ``bob agents update --help`` lists ``--gate-id``."""
+    return _update_supports(bob, "--gate-id")
+
+
+def bob_supports_for_bead(bob: object | None) -> bool:
+    """Publish the target and its state only when Bob can store both."""
+    return _update_supports(bob, "--for-bead", "--for-bead-state")
+
+
+def _update_supports(bob: object | None, *flags: str) -> bool:
     if bob is None:
         return False
     help_fn = getattr(bob, "agents_update_help", None)
@@ -83,7 +92,7 @@ def bob_supports_gate_id(bob: object | None) -> bool:
         text = help_fn()
     except Exception:
         return False
-    return isinstance(text, str) and "--gate-id" in text
+    return isinstance(text, str) and all(flag in text.split() for flag in flags)
 
 
 def sase_supports_pending_gate() -> bool:
@@ -111,6 +120,7 @@ def detect_gateway_support(
 
 __all__ = [
     "GatewaySupport",
+    "bob_supports_for_bead",
     "bob_supports_gate_id",
     "detect_gateway_support",
     "opaque_notification_id",

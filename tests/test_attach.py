@@ -14,7 +14,9 @@ from bob_sase.draft import run_claim, run_draft
 from bob_sase.intake import run_intake
 from bob_sase.ledger import LedgerState as S
 from bob_sase.macro_steps import bind_step
+from bob_sase.reactions import run_reactions
 from bob_sase.sase_api import WorksOn
+from fakes.fake_agents import FakeAgents
 from fakes.fake_vault import present_block, tagged
 from tests.test_claim import ClaimHarness
 from tests.test_claim import Clock as AgentClock
@@ -119,6 +121,118 @@ def test_two_hosts_can_draft_but_only_one_claims(
         ]
     finally:
         second.ledger.close()
+
+
+def _request_changes(h: Harness, run: str, *, failed: bool = False) -> None:
+    request = h.request(run)
+    h.ledger.transition(request.request_id, expect=S.CLAIMED, to=S.LAUNCHED)
+    end = S.FAILED if failed else S.REVIEW
+    h.ledger.transition(request.request_id, expect=S.LAUNCHED, to=end)
+    h.vault.set_note_state(run, end.value)
+    h.vault.set_change_request(run, f"change-{run}", "Try again")
+
+
+def _react(h: Harness) -> dict[str, int]:
+    return run_reactions(
+        **_world(h), gates=h.gates, agents=FakeAgents(), admission=h.admission
+    )
+
+
+def test_redo_reads_the_live_block_and_follows_the_whole_chain(h: Harness) -> None:
+    _reserve(h)
+    h.draft_and_claim()
+    old = h.beads.get(RUN)
+    old.status, old.resolution = "closed", "done"
+    target = h.beads.get(TARGET)
+    target.status, target.resolution = "closed", "done"
+    target.close_reason = f"delivered by {RUN}"
+    _request_changes(h, RUN)
+    # A redo can leave this target alone and a later redo come back to it.
+    h.task().sase_block = None
+    assert _react(h)["redo_claimed"] == 1
+    (middle,) = h.ledger.requests(S.CLAIMED)
+    assert middle.bead_id and h.beads.get(middle.bead_id).works_on is None
+    assert target.status == "closed"
+    _request_changes(h, middle.bead_id, failed=True)
+    h.task().sase_block = present_block(f"#for({TARGET}, keep=true)\n")
+    h.analyzer = _analyzer(_call(TARGET, keep="true"))
+    assert _react(h)["redo_claimed"] == 1
+    (latest,) = h.ledger.requests(S.CLAIMED)
+    assert latest.bead_id and latest.generation == 3
+    assert h.beads.get(latest.bead_id).works_on == WorksOn(TARGET, "never")
+    assert target.status == "ready" and target.dependencies[-1] == (
+        TARGET,
+        latest.bead_id,
+    )
+    assert old.resolution == "done"
+    assert h.beads.get(middle.bead_id).resolution == "superseded"
+
+
+def test_redo_holds_for_a_different_close_then_retries_after_reopen(h: Harness) -> None:
+    _reserve(h)
+    h.draft_and_claim()
+    _request_changes(h, RUN, failed=True)
+    target = h.beads.get(TARGET)
+    target.status, target.close_reason = "closed", "handled by hand"
+    assert _react(h)["held"] == 1
+    (redo,) = h.ledger.requests(S.HELD)
+    assert redo.reason == f"{TARGET} is already closed"
+    assert redo.bead_id not in h.vault.claims and h.beads.get(RUN).status == "open"
+    target.status = "open"
+    assert _react(h)["redo_claimed"] == 1
+    assert h.beads.get(RUN).resolution == "superseded"
+    assert target.dependencies == [(TARGET, RUN), (TARGET, redo.bead_id)]
+
+
+def test_removing_for_on_redo_releases_the_previous_failed_run(h: Harness) -> None:
+    _reserve(h)
+    h.draft_and_claim()
+    _request_changes(h, RUN, failed=True)
+    h.task().sase_block = None
+    assert _react(h)["redo_claimed"] == 1
+    (redo,) = h.ledger.requests(S.CLAIMED)
+    assert redo.bead_id and h.beads.get(redo.bead_id).works_on is None
+    assert h.beads.get(RUN).resolution == "superseded"
+    target = h.beads.named_bead(BOB_CLI, TARGET)
+    assert target and not target.blockers and not target.record.is_closed
+
+
+def test_a_fresh_tag_on_the_same_anchor_starts_a_new_chain(h: Harness) -> None:
+    _reserve(h)
+    h.draft_and_claim()
+    first = h.request(RUN)
+    h.ledger.transition(first.request_id, expect=S.CLAIMED, to=S.LAUNCHED)
+    h.ledger.transition(first.request_id, expect=S.LAUNCHED, to=S.REVIEW)
+    h.beads.get(RUN).status = "closed"
+    h.vault.set_note_state(RUN, "review")
+    run_intake(**_world(h))
+    h.task().mode = "agent"
+    for _ in range(2):
+        h.clock.advance(seconds=65)
+        run_intake(**_world(h))
+    h.draft_and_claim()
+    (second,) = h.ledger.requests(S.CLAIMED)
+    assert second.bead_id and second.generation == 2
+    _request_changes(h, second.bead_id, failed=True)
+    target = h.beads.get(TARGET)
+    target.status, target.close_reason = "closed", f"delivered by {RUN}"
+    assert _react(h)["held"] == 1
+    (third,) = h.ledger.requests(S.HELD)
+    assert h.ledger.redo_chain(third) == {second.bead_id: second.external_ref}
+    assert third.reason == f"{TARGET} is already closed"
+
+
+def test_redo_waits_for_a_run_outside_its_chain(h: Harness) -> None:
+    _reserve(h)
+    h.draft_and_claim()
+    _request_changes(h, RUN, failed=True)
+    other = _bead("bob-cli-other", task_type="bob", works_on=WORK)
+    h.beads.stores[BOB_CLI].append(other)
+    h.beads.get(TARGET).dependencies.append((TARGET, other.id))
+    assert _react(h)["held"] == 1
+    (redo,) = h.ledger.requests(S.HELD)
+    assert redo.reason == f"{other.id} is already working on {TARGET}"
+    assert h.beads.get(RUN).status == other.status == "open"
 
 
 def test_an_unpublished_draft_then_an_unpublished_dependency(h: Harness) -> None:

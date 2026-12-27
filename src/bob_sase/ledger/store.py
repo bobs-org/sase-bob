@@ -1177,6 +1177,29 @@ class Ledger:
         row = self._one("SELECT * FROM requests WHERE bead_id = ?", bead_id)
         return None if row is None else Request.from_row(row)
 
+    def redo_chain(self, request: Request) -> dict[str, str]:
+        """Earlier bead IDs and their request refs, back to the last fresh tag.
+
+        A tag can reuse the same anchor and increment the generation too. Only
+        Request changes (a redo_change_id) joins a row to its predecessor.
+        """
+        chain: dict[str, str] = {}
+        if request.redo_change_id is None:
+            return chain
+        rows = self._conn.execute(
+            "SELECT * FROM requests WHERE anchor = ? AND generation < ? "
+            "ORDER BY generation DESC",
+            (request.anchor, request.generation),
+        )
+        for row in rows:
+            prior = Request.from_row(row)
+            if prior.destination.key != request.destination.key or not prior.bead_id:
+                break
+            chain[prior.bead_id] = prior.external_ref
+            if prior.redo_change_id is None:
+                break
+        return chain
+
     def current_request(self, anchor: str) -> Request | None:
         """The newest generation reserved for an anchored block."""
         row = self._one(

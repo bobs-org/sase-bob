@@ -223,13 +223,21 @@ def check_bead(beads: NamedBeads, project: SaseProject, named: ForBead) -> Check
 
 
 def attach_refusal(
-    found: NamedBead | None, named: WorksOn, run_id: str
+    found: NamedBead | None,
+    named: WorksOn,
+    run_id: str,
+    *,
+    superseding: Sequence[str] = (),
+    reopening: bool = False,
 ) -> Refusal | None:
-    """Check the live target at claim, ignoring our own edge on a retry."""
+    """Check the target as it will stand after replacing our own earlier runs."""
     if found is None:
         return no_bead(named.bead_id)
-    others = tuple(b for b in found.blockers if b.id != run_id)
-    return _bead_refusal(replace(found, blockers=others))
+    others = tuple(
+        b for b in found.blockers if b.id != run_id and b.id not in superseding
+    )
+    record = replace(found.record, status="ready") if reopening else found.record
+    return _bead_refusal(NamedBead(record, others))
 
 
 def lost_attachment(
@@ -244,6 +252,22 @@ def lost_attachment(
     if run_id not in target.dependencies:
         return f"{target.id} no longer depends on {run_id}"
     return None
+
+
+def bead_note_facts(
+    beads: Beads, project: str, run: BeadRecord, *, ended: bool
+) -> dict[str, str]:
+    """Report what happened to the target, even if someone else closed it."""
+    if run.works_on is None:
+        return {}
+    target = run.works_on.bead_id
+    state = "working"
+    if ended or run.is_closed:
+        found = beads.bead(project, target)
+        if found is None:
+            return {}
+        state = "closed" if found.is_closed else "open"
+    return {"for_bead": target, "for_bead_state": state}
 
 
 def work_instructions(named: WorksOn) -> str:
@@ -358,6 +382,7 @@ __all__ = [
     "ForBead",
     "NamedBeads",
     "attach_refusal",
+    "bead_note_facts",
     "cannot_attach",
     "check_bead",
     "for_line",

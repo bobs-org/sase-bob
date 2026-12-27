@@ -57,6 +57,8 @@ def _json(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, Any]:
 
 def _assert_read_only(fake_bob: FakeBob) -> None:
     for argv in fake_bob.argvs():
+        if argv == ["agents", "update", "--help"]:
+            continue
         assert argv[:2] not in WRITE_VERBS, argv
 
 
@@ -530,6 +532,20 @@ def test_doctor_says_whether_a_task_can_work_on_an_existing_bead(
     (check,) = [item for item in data["checks"] if item["id"] == "sase_block.for"]
     assert check["status"] == ("ok" if attaches else "warn")
     assert check["hint"] == (None if attaches else "update sase")
+
+
+@pytest.mark.parametrize("flags", ["--for-bead", "--for-bead-state", "both"])
+def test_doctor_checks_both_bead_note_flags(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str], flags: str
+) -> None:
+    fake_bob.modern()
+    if flags != "both":
+        fake_bob.respond(["agents", "update", "--help"], stdout=f"{flags} <VALUE>")
+    code, data = _json(capsys, "doctor")
+    assert code == 0
+    (check,) = [c for c in data["checks"] if c["id"] == "bob.for_bead"]
+    assert check["status"] == ("ok" if flags == "both" else "warn")
+    _assert_read_only(fake_bob)
 
 
 def test_doctor_warns_when_sase_lacks_the_sase_block_analyzer(

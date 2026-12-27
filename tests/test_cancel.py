@@ -29,6 +29,7 @@ from bob_sase.ledger import Ledger, LedgerState, Request
 from bob_sase.sase_api import (
     BeadReturnFacts,
     HostCompletionRecord,
+    WorksOn,
 )
 from bob_sase.tick import (
     CLAIM,
@@ -41,6 +42,7 @@ from fakes.fake_beads import StoredBead
 from fakes.fake_cancels import Crash
 from fakes.fake_vault import present_block, tagged
 from fakes.tick_world import BEAD, BOB_CLI, GATE, NOON, World
+from tests.test_for_bead import _bead
 
 S = LedgerState
 
@@ -58,6 +60,97 @@ def world(tmp_path: Path) -> World:
 # --------------------------------------------------------------------------- #
 # Waiting for the cancel to settle
 # --------------------------------------------------------------------------- #
+
+
+TARGET = "bob-cli-bug"
+
+
+def _link(world: World, close: str = "when_done") -> StoredBead:
+    target = _bead(TARGET, dependencies=[(TARGET, BEAD)])
+    world.beads.stores[BOB_CLI].append(target)
+    world.bead.works_on = WorksOn(TARGET, close)
+    return target
+
+
+@pytest.mark.parametrize("close", ["when_done", "never"])
+def test_cancel_on_the_target_stops_the_run_even_with_keep(
+    world: World, close: str
+) -> None:
+    world.running()
+    _link(world, close)
+    world.sase.close(BOB_CLI, TARGET)
+    world.sase.rounds[BEAD] = 2
+    world.tick()
+    assert world.request.bead_settled == CANCELING
+    assert world.note == ("running", "")
+    world.tick()
+    reason = f"{TARGET} was canceled"
+    world.assert_dropped(reason)
+    assert world.sase.cancels == [(BEAD, reason)] * 2
+    assert world.bead.close_reason == reason
+    assert world.vault.claims[BEAD]["for_bead_state"] == "closed"
+    assert world.task.lane != "cancelled"
+
+
+def test_cancel_on_the_target_before_launch_withdraws_the_gate(world: World) -> None:
+    world.gated()
+    _link(world)
+    world.sase.close(BOB_CLI, TARGET)
+    world.tick()
+    world.assert_dropped(f"{TARGET} was canceled")
+    assert not world.gates.pending() and not world.launcher.submits
+
+
+@pytest.mark.parametrize("resolution", ["done", "superseded", "canceled"])
+def test_other_closes_including_an_agent_cancel_do_not_stop_a_run(
+    world: World, resolution: str
+) -> None:
+    world.running()
+    target = _link(world)
+    target.status, target.resolution = "closed", resolution
+    world.tick()
+    assert not world.sase.cancels and world.request.state is S.LAUNCHED
+    assert world.vault.claims[BEAD]["for_bead_state"] == "working"
+    world.finish_agent()
+    world.bead.status, world.bead.resolution = "closed", "done"
+    world.tick()
+    assert world.vault.claims[BEAD]["for_bead_state"] == "closed"
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_harvest_reports_the_actual_target_at_review(
+    world: World, closed: bool
+) -> None:
+    world.gated()
+    target = _link(world, "never" if closed else "when_done")
+    world.tick()
+    note = world.vault.claims[BEAD]
+    assert (note["for_bead"], note["for_bead_state"]) == (TARGET, "working")
+    world.run_agent()
+    world.tick()
+    assert world.note == ("running", "")
+    world.finish_agent()
+    world.bead.status, world.bead.resolution = "closed", "done"
+    if closed:
+        target.status, target.resolution = "closed", "done"
+    world.tick()
+    (review,) = world.vault.list_agents().agents
+    assert review.state in ("review", "review_thin")
+    assert review.for_bead == TARGET
+    assert review.for_bead_state == ("closed" if closed else "open")
+
+
+def test_an_older_bob_still_gets_the_review(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.running()
+    _link(world)
+    monkeypatch.setattr(world.vault, "agents_update_help", lambda: "--gate-id")
+    world.finish_agent()
+    world.tick()
+    assert world.note[0] in ("review", "review_thin")
+    assert "for_bead" not in world.vault.claims[BEAD]
+    assert "for_bead_state" not in world.vault.claims[BEAD]
 
 
 def test_a_canceled_task_stops_its_agent_and_drops_its_card(world: World) -> None:
