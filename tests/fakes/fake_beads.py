@@ -27,6 +27,7 @@ from datetime import datetime
 from typing import Any
 
 from bob_sase.asks import note_for_epic
+from bob_sase.for_bead import attach_refusal
 from bob_sase.sase_api import (
     BeadDraft,
     BeadDraftLink,
@@ -44,6 +45,7 @@ from bob_sase.sase_api import (
     TaskUpdated,
     WorksOn,
 )
+from bob_sase.scan import Refusal
 from bob_sase.task_types import BOB_TASK_FIELD
 
 
@@ -150,6 +152,7 @@ class StoredBead:
             tier=self.tier,
             dependencies=tuple(needed for _issue, needed in self.dependencies),
             works_on=self.works_on,
+            close_reason=self.close_reason,
         )
 
     def evaluator_dict(self) -> dict[str, Any]:
@@ -230,6 +233,7 @@ class FakeBeads:
             fields=dict(draft.fields),
             size=draft.size,
             model=draft.model,
+            works_on=draft.works_on,
             creation_reason=draft.creation_reason,
             derives_from=draft.derives_from,
             links=(
@@ -251,7 +255,38 @@ class FakeBeads:
             bead.id, self.relocate = self.relocate, None
         return DraftResult(created=bead.record(), published=self.published)
 
-    def bead(self, project: str, bead_id: str) -> BeadRecord | None:
+    def confirm_run(self, project: str, run: BeadRecord) -> str:
+        if not self.published:
+            raise SaseApiError("bead_confirm")
+        return run.id
+
+    def attach(
+        self, project: str, run_id: str, named: WorksOn, external_ref: str
+    ) -> Refusal | None:
+        run = self._op("attach", project, run_id)
+        if (
+            not run
+            or run.status == "closed"
+            or run.works_on != named
+            or run.external_ref != external_ref
+        ):
+            raise SaseApiError("bead_attach")
+        found = self.named_bead(project, named.bead_id)
+        refusal = attach_refusal(found, named, run_id)
+        if found:
+            deps = self.get(named.bead_id).dependencies
+            edge = (named.bead_id, run_id)
+            if refusal and edge in deps:
+                deps.remove(edge)
+            elif not refusal and edge not in deps:
+                deps.append(edge)
+        if not self.published:
+            raise SaseApiError("bead_attach_publish")
+        return refusal
+
+    def bead(
+        self, project: str, bead_id: str, *, fresh: bool = False
+    ) -> BeadRecord | None:
         found = self._op("bead", project, bead_id)
         return None if found is None else found.record()
 

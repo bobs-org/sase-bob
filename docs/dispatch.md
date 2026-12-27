@@ -293,9 +293,8 @@ bead in the block:
 	```
 ````
 
-> **Not in use yet.** This version reads `#for`, checks it, and shows it in the preview. It
-> cannot attach a bead to a run, so it refuses every such task with `this sase can't attach
-> beads · update sase`. `sase bob doctor` reports the same as `sase_block.for`.
+Run `sase bob doctor` on each dispatch machine to check `sase_block.for`. A machine
+whose core cannot store the link refuses the task and asks you to update sase.
 
 **Forms.** `#for:sase-lk` closes the bead when the run is done. `#for(sase-lk, keep=true)`
 leaves it open, which suits a bug that outlives any one task. A research swarm that does not
@@ -314,8 +313,15 @@ bead's project, `private_sources` included.
 - The form, the project and any conflict come from the block alone. Every step repeats them,
   up to the launch.
 - Whether the bead is free is checked once, when intake first qualifies the task.
-  `sase bob preview` and `sase bob scan` show the same answer. Later steps skip it, because by
-  then the run itself blocks the bead.
+  `sase bob preview` and `sase bob scan` show the same answer.
+- The run has its own Bob bead. Before binding the task, dispatch publishes a dependency
+  from the named bead to that run. If two machines race, the first to publish wins.
+  The other removes its dependency and waits with the tag and a warning on the task.
+  The wait has no timeout. `sase bob claim` and `#bob` refuse a busy bead immediately.
+- At launch, the named bead must still be open and depend on this run. An agent reads
+  both beads, follows the Bob Task if they disagree, and closes only its own run.
+  SASE closes the named bead on a successful close with a `done` return, subject to
+  that bead's own close requirements.
 
 A bead that is `open`, `ready` or `snoozed` is fine. Otherwise the task gets a warning row,
 which clears once its cause is gone:

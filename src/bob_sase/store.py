@@ -450,7 +450,7 @@ def recovered_draft_matches(draft: BeadDraft, record: BeadRecord) -> bool:
     changed under the same path. Callers hold anything else without
     rewriting another generation.
     """
-    return draft_manifest_matches(draft, record)
+    return draft.works_on == record.works_on and draft_manifest_matches(draft, record)
 
 
 def verify_recovered(record: BeadRecord, *, uploader: Uploader) -> bool:

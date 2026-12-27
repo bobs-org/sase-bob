@@ -82,7 +82,7 @@ def _prefixes(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def attaches(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A bridge that can attach beads, as it will once attaching is built."""
+    """A bridge with the works_on capability."""
     monkeypatch.setattr(sase_api, "bead_attach_available", lambda: True)
 
 
@@ -393,6 +393,16 @@ def test_only_a_run_that_can_settle_the_bead_closes_it(
     assert (named.close, named.ending) == (close, ending)
 
 
+@pytest.fixture
+def old_sase(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sase.core import bead_mutation_facade
+
+    monkeypatch.delattr(
+        bead_mutation_facade, "bead_create_supports_works_on", raising=False
+    )
+
+
+@pytest.mark.usefixtures("old_sase")
 def test_nothing_launches_while_no_bead_can_be_attached() -> None:
     assert sase_api.bead_attach_available() is False
     decision = _decide(_analyzer(_call("sase-lk")))
@@ -602,12 +612,14 @@ def test_the_bead_is_not_looked_at_after_the_reservation(h: Harness) -> None:
     assert _looks(h) == 1 and task.row is None
 
 
+@pytest.mark.usefixtures("old_sase")
 def test_a_fine_task_still_waits_for_a_sase_that_can_attach(h: Harness) -> None:
     task = _tag(h)
     assert h.settle().as_counts()["reserved"] == 0
     assert task.row == f"⚠️ AGENT: {OLD_SASE}"
 
 
+@pytest.mark.usefixtures("old_sase")
 def test_a_mistake_shows_before_the_missing_support(h: Harness) -> None:
     h.beads = _beads()
     task = _tag(h)
@@ -707,6 +719,7 @@ def test_preview_refuses_what_intake_would(monkeypatch: pytest.MonkeyPatch) -> N
         assert row["refusal"]["message"] == "no bead sase-lk · check the ID after #for"
 
 
+@pytest.mark.usefixtures("old_sase")
 def test_preview_puts_the_bead_before_the_missing_support(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

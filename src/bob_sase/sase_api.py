@@ -42,7 +42,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import lru_cache, partial
 from pathlib import Path
-from typing import Any, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from uuid import uuid4
 
 from bob_sase.asks import DONE_LEAD, UPDATE_LEAD, note_for_epic
@@ -57,6 +57,10 @@ from bob_sase.task_types import (
     is_question_bead,
     task_type_spec,
 )
+
+if TYPE_CHECKING:
+    from bob_sase.scan import Refusal
+
 
 #: The lease workflow and publication author the bridge's bead writes carry.
 DRAFT_WORKFLOW: Final = "bob_dispatch:draft"
@@ -266,6 +270,7 @@ class BeadRecord:
     tier: str = ""
     #: The beads this one waits for, finished ones included.
     dependencies: tuple[str, ...] = ()
+    close_reason: str = ""
     #: The bead this one's run works on. An older sase never sets it.
     works_on: WorksOn | None = None
 
@@ -337,6 +342,7 @@ class BeadRecord:
             dependencies=tuple(
                 str(item.depends_on_id) for item in getattr(issue, "dependencies", ())
             ),
+            close_reason=str(getattr(issue, "close_reason", "") or ""),
             works_on=_works_on(getattr(issue, "works_on", None)),
         )
 
@@ -569,6 +575,7 @@ class BeadDraft:
     #: none. A model the ``sase`` block sets still wins at launch.
     model: str = ""
     creation_reason: str = CREATION_REASON
+    works_on: WorksOn | None = None
     #: A prior generation's bead ID this generation derives from (a redo).
     #: When set, the draft writes a ``derives-from`` bead link to it after
     #: verifying the relation accepts a bead target.
@@ -697,9 +704,17 @@ class Beads(Protocol):
         self, project: str, external_ref: str, draft: BeadDraft | None
     ) -> DraftResult: ...
 
-    def bead(self, project: str, bead_id: str) -> BeadRecord | None: ...
+    def bead(
+        self, project: str, bead_id: str, *, fresh: bool = False
+    ) -> BeadRecord | None: ...
 
     def named_bead(self, project: str, bead_id: str) -> NamedBead | None: ...
+
+    def confirm_run(self, project: str, run: BeadRecord) -> str: ...
+
+    def attach(
+        self, project: str, run_id: str, named: WorksOn, external_ref: str
+    ) -> Refusal | None: ...
 
     def issues(self, project: str) -> list[dict[str, Any]]: ...
 
@@ -1200,6 +1215,7 @@ def draft_in_store(
                 and draft.derives_from
                 and len(matches) == 1
                 and matches[0].task_type == BOB_TASK_TYPE
+                and matches[0].works_on == draft.works_on
                 and _bridge_facts(matches[0].fields) == _bridge_facts(draft.fields)
             ):
                 repair_target_id = _verify_derives_from_target(
@@ -1243,6 +1259,7 @@ def draft_in_store(
                 task_type_fields=dict(draft.fields),
                 creation_reason=draft.creation_reason,
                 **_answer_requirement(draft.fields),
+                **_works_on_requirement(draft.works_on),
             )
             if target_id is not None:
                 _ensure_derives_from_link(
@@ -1426,6 +1443,75 @@ def _named_bead(find: Callable[[str], Any | None], bead_id: str) -> NamedBead | 
     waits_for = [found for item in record.dependencies if (found := find(item))]
     blockers = [BeadRecord.of(found) for found in waits_for]
     return NamedBead(record, tuple(item for item in blockers if not item.is_closed))
+
+
+def attach_in_store(
+    checkout: Path,
+    beads_dir: Path,
+    run_id: str,
+    named: WorksOn,
+    external_ref: str,
+    *,
+    operation_context: Any | None = None,
+) -> Refusal | None:
+    """Publish our dependency, then decide from the store *as published*.
+
+    The lease spans both reads. Even an existing edge needs a push, since we
+    may have crashed just after committing it. On either read, finding our
+    edge alongside a competitor means we must withdraw ours before waiting.
+    """
+    from sase.bead.cli_common import bead_store_mutation
+    from sase.bead.sync import refresh_bead_store, verify_bead_store_published
+
+    from bob_sase.for_bead import attach_refusal
+
+    refresh_bead_store(beads_dir)
+    target = named.bead_id
+    for after_push in (False, True):
+        with bead_store_mutation(
+            cwd=checkout,
+            no_push=True,
+            mutation_origin="machine",
+            operation_context=operation_context,
+        ) as mutation:
+            store = mutation.project
+            if Path(store.beads_dir).resolve() != beads_dir.resolve():
+                raise SaseApiError("bead_store")
+            run = BeadRecord.of(store.show(run_id))
+            if (
+                run.is_closed
+                or run.task_type != BOB_TASK_TYPE
+                or run.external_ref != external_ref
+                or run.works_on != named
+            ):
+                raise SaseApiError("bead_attach")
+            found = _named_bead(partial(_show_or_none, store), target)
+            refusal = attach_refusal(found, named, run_id)
+            attached = found is not None and run_id in found.record.dependencies
+            if refusal is not None:
+                if attached:
+                    store.remove_dependencies(target, [run_id])
+                    mutation.commit(f"chore(beads): withdraw {run_id} from {target}")
+                elif verify_bead_store_published(beads_dir).published:
+                    return refusal
+                # A crash may have committed the withdrawal without pushing.
+            elif after_push:
+                if not attached:
+                    raise SaseApiError("bead_attach")
+                return None
+            elif not attached:
+                store.add_dependency(target, run_id)
+                mutation.commit(f"chore(beads): attach {run_id} to {target}")
+        published, current_id = _publish(beads_dir, target)
+        if (
+            not published
+            or current_id(run_id) != run_id
+            or current_id(target) != target
+        ):
+            raise SaseApiError("bead_attach_publish")
+        if refusal is not None:
+            return refusal
+    raise AssertionError("attachment must settle on the second read")
 
 
 def issues_in_store(checkout: Path) -> list[dict[str, Any]]:
@@ -2166,7 +2252,20 @@ class SaseBeads:
         with self._writing(project):
             return draft_bead(project, external_ref, draft, open_store=self._open_store)
 
-    def bead(self, project: str, bead_id: str) -> BeadRecord | None:
+    def bead(
+        self, project: str, bead_id: str, *, fresh: bool = False
+    ) -> BeadRecord | None:
+        if fresh:
+            # Launch must see intervening closes and removed dependencies, even
+            # if other stages already read this project earlier in the tick.
+            try:
+                from sase.bead.sync import refresh_bead_store
+
+                with self._open_store(project) as (checkout, directory, _):
+                    refresh_bead_store(directory)
+                    return bead_in_store(checkout, bead_id)
+            except Exception as exc:
+                raise SaseApiError("bead_show", exc) from exc
         issues = self._run_issues("bead_show", project)
         if issues is not None:
             return next(
@@ -2191,6 +2290,52 @@ class SaseBeads:
             open_store=self._open_store,
         )
         return found
+
+    def confirm_run(self, project: str, run: BeadRecord) -> str:
+        """Recover a draft committed just before a crash, possibly still local.
+
+        Publish *before* freezing its ID in the ledger. Publication can rename it.
+        """
+        try:
+            with (
+                self._writing(project),
+                self._open_store(project) as (checkout, directory, _),
+            ):
+                published, current_id = _publish(directory, run.id)
+                if published:
+                    stored = bead_in_store(checkout, current_id(run.id))
+                    if (
+                        stored is not None
+                        and stored.external_ref == run.external_ref
+                        and stored.works_on == run.works_on
+                    ):
+                        return stored.id
+        except Exception as exc:
+            raise SaseApiError("bead_confirm", exc) from exc
+        raise SaseApiError("bead_confirm")
+
+    def attach(
+        self, project: str, run_id: str, named: WorksOn, external_ref: str
+    ) -> Refusal | None:
+        try:
+            with (
+                self._writing(project),
+                self._open_store(project) as (checkout, directory, context),
+            ):
+                refusal = attach_in_store(
+                    checkout,
+                    directory,
+                    run_id,
+                    named,
+                    external_ref,
+                    operation_context=context,
+                )
+        except SaseApiError:
+            raise
+        except Exception as exc:
+            raise SaseApiError("bead_attach", exc) from exc
+        _schedule_convergence(project)
+        return refusal
 
     def issues(self, project: str) -> list[dict[str, Any]]:
         issues = self._run_issues("bead_list", project)
@@ -2407,12 +2552,21 @@ class LocalBeads:
 
 
 def bead_attach_available() -> bool:
-    """Whether a run can be attached to the bead that its task names with ``#for``.
+    """Older cores silently ignore an unknown create key. Ask before drafting."""
+    try:
+        from sase.core.bead_mutation_facade import bead_create_supports_works_on
 
-    Nothing attaches one yet, so every such task is refused. Launched now, its agent
-    would work on a bead that still looks free to everyone else.
-    """
-    return False
+        return bool(bead_create_supports_works_on())
+    except Exception:
+        return False
+
+
+def _works_on_requirement(named: WorksOn | None) -> dict[str, Any]:
+    if named is None:
+        return {}
+    from sase.bead.model import BeadWorksOn
+
+    return {"works_on": BeadWorksOn(bead_id=named.bead_id, close=named.close)}
 
 
 def bead_prefix(bead_id: str) -> str | None:
@@ -4535,6 +4689,7 @@ __all__ = [
     "agent_task_image_import_available",
     "all_issues_in_store",
     "assign_in_progress_in_store",
+    "attach_in_store",
     "bead_attach_available",
     "bead_cancel_available",
     "bead_in_store",

@@ -59,6 +59,7 @@ from bob_sase.waits import refused_row, unfinished
 
 if TYPE_CHECKING:
     from bob_sase.for_bead import ForBead, NamedBeads
+    from bob_sase.sase_api import WorksOn
 
 SCAN_SCHEMA_VERSION: Final = 1
 #: Every dispatch in the coming #agent loop defaults to this bead size.
@@ -144,6 +145,10 @@ class ScanItem:
     research_linker: bool = False
     #: The bead its ``sase`` block names. What that bead is now is checked apart.
     for_bead: ForBead | None = None
+
+    @property
+    def works_on(self) -> WorksOn | None:
+        return self.for_bead.works_on if self.for_bead else None
 
     @property
     def waiting(self) -> bool:

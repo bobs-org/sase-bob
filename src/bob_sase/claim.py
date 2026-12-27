@@ -59,6 +59,7 @@ from bob_sase.errors import (
     BobContractError,
     BobImageUnavailableError,
 )
+from bob_sase.for_bead import ForBead, check_bead, lost_attachment, work_instructions
 from bob_sase.intake import DIRECT_MODE, Directory
 from bob_sase.launch import AGENT_META, LaunchFacts, host_slug, resolve_launch
 from bob_sase.launch_gate import CLOSED_LANES
@@ -87,6 +88,7 @@ from bob_sase.models import (
 from bob_sase.prompt import (
     answer_instructions,
     email_instructions,
+    email_reading_instructions,
     return_instructions,
     todo_instructions,
 )
@@ -99,6 +101,7 @@ from bob_sase.sase_api import (
     SaseApiError,
     SaseBeads,
     TurnBeadConflictError,
+    WorksOn,
     bind_turn_bead,
 )
 from bob_sase.scan import (
@@ -334,6 +337,11 @@ class _ResolvedTarget:
     requires_cmdsub_gate: bool = False
     bead_size: str | None = None
     research_linker: bool = False
+    for_bead: ForBead | None = None
+
+    @property
+    def works_on(self) -> WorksOn | None:
+        return self.for_bead.works_on if self.for_bead else None
 
 
 @dataclass(frozen=True)
@@ -411,6 +419,7 @@ def claim_for_running_agent(
     if isinstance(target, ClaimResult):
         return target
 
+    beads_client = beads or SaseBeads()
     waits = len(unfinished(line.waits_for))
     if dry_run:
         planned = _run_dry_run(
@@ -422,6 +431,10 @@ def claim_for_running_agent(
         )
         if planned.reason != "would_attach":
             return planned
+        if planned.request_id is None and (
+            refused := _unavailable(target, beads_client)
+        ):
+            return refused
         return replace(planned, waits=waits)
 
     pre_anchored: _AnchorOutcome | None = None
@@ -436,6 +449,8 @@ def claim_for_running_agent(
         )
         if isinstance(precheck, ClaimResult):
             return precheck
+        if refused := _unavailable(target, beads_client):
+            return refused
         anchored_probe = _anchor_and_verify(
             bob=bob_client,
             ledger=None,
@@ -467,7 +482,6 @@ def claim_for_running_agent(
         pre_anchored = anchored_probe
         pre_mirror = mirror_probe
 
-    beads_client = beads or SaseBeads()
     binder = bind_bead or bind_turn_bead
     with open_ledger(
         source_env,
@@ -933,6 +947,7 @@ def _resolve_route_and_privacy(
         requires_cmdsub_gate=resolved.has_command_substitution,
         bead_size=resolved.size if resolved.present else None,
         research_linker=resolved.linker_requested,
+        for_bead=resolved.for_bead,
     )
 
 
@@ -1169,6 +1184,16 @@ def _check_foreign_links(
     return None
 
 
+def _unavailable(target: _ResolvedTarget, beads: Beads) -> ClaimResult | None:
+    """Qualify a new claim before it reserves anything. Resumes own their edge."""
+    if target.for_bead is None:
+        return None
+    refusal = check_bead(beads, target.route.project, target.for_bead).refusal
+    if refusal is None:
+        return None
+    return ClaimResult(status="refused", reason=refusal.code, message=refusal.message)
+
+
 def _attach_with_lock(
     *,
     ledger: Ledger,
@@ -1251,6 +1276,8 @@ def _attach_with_lock(
             prepared_mirror=pre_mirror if anchored is pre_anchored else None,
         )
 
+    if pre_anchored is None and (refused := _unavailable(target, beads)):
+        return refused
     anchored = pre_anchored or _anchor_and_verify(
         bob=bob,
         ledger=ledger,
@@ -1651,6 +1678,8 @@ def _draft_or_recover_claim_bead(
                     "unpublished_bytes",
                     "existing bead attachment bytes are missing from destination store",
                 )
+            if adopted.works_on is not None:
+                return beads.confirm_run(req.destination.key, adopted)
             return str(adopted.id)
 
         if prepared.wires:
@@ -1667,6 +1696,10 @@ def _draft_or_recover_claim_bead(
             found=found,
             config=config,
         )
+        if draft.works_on and not found.published:
+            return _refuse(
+                "unpublished", "the run has not been published yet · retry the claim"
+            )
         bead_id = _drafted_bead_id(req, found)
         if found.matches:
             match = next((item for item in found.matches if item.id == bead_id), None)
@@ -1682,6 +1715,8 @@ def _draft_or_recover_claim_bead(
                     "unpublished_bytes",
                     "recovered bead attachment bytes are missing from the store",
                 )
+            if match.works_on is not None:
+                return beads.confirm_run(req.destination.key, match)
         return bead_id
     except StoreError as exc:
         allowed = PERMANENT_REASONS | TRANSIENT_REASONS
@@ -1734,6 +1769,7 @@ def _drive_attach_pipeline(
             base_draft = bead_draft(
                 req,
                 claim_line,
+                works_on=target.works_on,
                 enforced=enforced,
                 research_linker=use_linker,
                 research_planner=caller.planner_owns,
@@ -1782,8 +1818,32 @@ def _drive_attach_pipeline(
             # An interrupted claim binds only a bead that still carries
             # exactly the reserved recipe.
             stored = beads.bead(req.destination.key, bead_id)
-            if stored is None or not bead_recipe_matches(req, stored):
+            if (
+                stored is None
+                or stored.works_on != target.works_on
+                or not bead_recipe_matches(req, stored)
+            ):
                 return _reservation_changed(req=req, target=target, caller=caller)
+        if target.works_on:
+            blocked = beads.attach(
+                req.destination.key, bead_id, target.works_on, req.external_ref
+            )
+            if blocked:
+                # There is no dispatch tick to retry a manual claim that lost
+                # the race after qualification. Retire its unbound draft.
+                if bead_id not in claim_line.link_stems:
+                    reason = blocked.message.partition(" · ")[0]
+                    beads.close(req.destination.key, bead_id, reason=reason)
+                    ledger.transition(
+                        req.request_id, expect=S.DRAFTED, to=S.DROPPED, reason=reason
+                    )
+                return ClaimResult(
+                    status="refused",
+                    reason=blocked.code,
+                    message=blocked.message,
+                    request_id=req.request_id,
+                    bead_id=bead_id,
+                )
         beads.assign_in_progress(req.destination.key, bead_id, assignee=target.assignee)
         try:
             bob.claim(
@@ -1815,6 +1875,12 @@ def _drive_attach_pipeline(
     if req.state is S.CLAIMED:
         assert req.bead_id is not None
         bead_id = req.bead_id
+        if target.works_on:
+            lost = lost_attachment(beads, req.destination.key, bead_id, target.works_on)
+            if lost:
+                return ClaimResult(
+                    status="conflict", reason="for_detached", message=lost
+                )
         bind_conflict = _bind_turn_or_conflict(
             req=req,
             target=target,
@@ -1880,6 +1946,7 @@ def _drive_attach_pipeline(
         lead_agent=caller.lead_agent,
         delivery_instructions=_delivery_instructions(
             req.bead_id,
+            works_on=target.works_on,
             mode=req.mode,
             enforced=req.enforced,
             research_linker=_reserved_linker(req, config),
@@ -1941,6 +2008,13 @@ def _replay_launched(
     beads: Beads,
 ) -> ClaimResult:
     assert req.bead_id is not None
+    # A task edit after launch cannot retarget an existing run.
+    works_on = None
+    if req.sase_block_digest:
+        stored = beads.bead(req.destination.key, req.bead_id)
+        if stored is None:
+            return _reservation_changed(req=req, target=target, caller=caller)
+        works_on = stored.works_on
     bind_conflict = _bind_turn_or_conflict(
         req=req,
         target=target,
@@ -1964,6 +2038,7 @@ def _replay_launched(
         lead_agent=caller.lead_agent,
         delivery_instructions=_delivery_instructions(
             req.bead_id,
+            works_on=works_on,
             mode=req.mode,
             enforced=req.enforced,
             research_linker=_reserved_linker(req, config),
@@ -2129,6 +2204,7 @@ def _delivery_instructions(
     todo_count: int,
     instructions: bool,
     unreadable: int,
+    works_on: WorksOn | None = None,
 ) -> str | None:
     """What the bead's owner does to deliver it; nothing for any other agent.
 
@@ -2137,10 +2213,17 @@ def _delivery_instructions(
     right before the return contract.
     """
     if not is_owner:
-        return None
+        if works_on is None:
+            return None
+        shared = [work_instructions(works_on)]
+        if email:
+            shared += ["", *email_reading_instructions(bead_id)]
+        return "\n".join(shared)
     pointers = _instruction_pointers(
         bead_id, instructions=instructions, unreadable=unreadable
     )
+    if works_on:
+        pointers = ["", work_instructions(works_on), "", *pointers]
     # A paragraph of its own, below the line that names the bead.
     email_rules = ["", *email_instructions(bead_id)] if email else []
     planning_swarm = mode == "research" and planner_owns

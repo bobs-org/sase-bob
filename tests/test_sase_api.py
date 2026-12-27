@@ -59,6 +59,7 @@ from bob_sase.sase_api import (
     SaseNotifier,
     TaskUpdate,
     TaskUpdated,
+    WorksOn,
     add_late_links_in_store,
     bead_in_store,
     close_in_store,
@@ -139,12 +140,14 @@ def _beads_dir(store: Path) -> Path:
         return Path(mutation.project.beads_dir)
 
 
-def _sase_task(store: Path, title: str) -> str:
+def _sase_task(store: Path, title: str, *, context: Any = None) -> str:
     """An ordinary task bead, which the bridge itself never makes."""
     from sase.bead.cli_common import bead_store_mutation
     from sase.bead.model import IssueType
 
-    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+    with bead_store_mutation(
+        cwd=store, no_push=True, operation_context=context
+    ) as mutation:
         issue = mutation.project.create(
             title=title, issue_type=IssueType.TASK, task_type="bug", size="small"
         )
@@ -681,6 +684,13 @@ class _Machine:
         assert created is not None
         return created.id
 
+    def beads(self) -> SaseBeads:
+        @contextmanager
+        def opener(project: str) -> Iterator[tuple[Path, Path, Any]]:
+            yield self.root, self.clone / "beads", self.context
+
+        return SaseBeads(open_store=opener)
+
     def update(self, bead_id: str, update: TaskUpdate) -> TaskUpdated:
         return sase_api.update_task_in_store(
             self.root, bead_id, update, operation_context=self.context
@@ -767,6 +777,121 @@ def machines(store: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[_Machine, _M
         return _Machine(root, context)
 
     return machine("ours"), machine("theirs")
+
+
+def _run_on(machine: _Machine, number: int, named: WorksOn) -> BeadRecord:
+    result = machine.draft(number, works_on=named)
+    assert result.published and result.created is not None
+    assert result.created.works_on == named
+    return result.created
+
+
+def _attach(machine: _Machine, run: BeadRecord) -> Any:
+    assert run.works_on is not None
+    return machine.beads().attach("demo", run.id, run.works_on, run.external_ref)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("older_first", [False, True])
+def test_first_dependency_to_reach_the_remote_wins(
+    machines: tuple[_Machine, _Machine],
+    monkeypatch: pytest.MonkeyPatch,
+    older_first: bool,
+) -> None:
+    """Both see a free bead and commit locally before either push lands."""
+    older, newer = machines
+    target = _sase_task(older.root, "Fix the timer", context=older.context)
+    older.push()
+    named = WorksOn(target, "when_done")
+    first = _run_on(older, 1, named)
+    newer.pull()
+    second = _run_on(newer, 2, named)
+    older.pull()
+    winner, loser = (older, first), (newer, second)
+    if not older_first:
+        winner, loser = loser, winner
+    publish = sase_api._publish
+    raced = False
+
+    def interleave(directory: Path, bead_id: str) -> Any:
+        nonlocal raced
+        if not raced:
+            raced = True
+            assert _attach(*winner) is None
+        return publish(directory, bead_id)
+
+    monkeypatch.setattr(sase_api, "_publish", interleave)
+    refused = _attach(*loser)
+    assert raced and refused.code == "for_taken"
+    assert winner[1].id in refused.message
+    for machine in machines:
+        bead = machine.beads().bead("demo", target, fresh=True)
+        assert bead and bead.dependencies == (winner[1].id,)
+    assert _attach(*loser).code == "for_taken"
+    assert _attach(*winner) is None
+
+
+@pytest.mark.contract
+def test_renumbered_run_attaches_only_its_published_id(
+    machines: tuple[_Machine, _Machine],
+) -> None:
+    ours, theirs = machines
+    assert sase_api.bead_attach_available()
+    target = _sase_task(ours.root, "Fix the timer", context=ours.context)
+    ours.push()
+    theirs.pull()
+    taken = theirs.drafted(1)
+    run = _run_on(ours, 2, WorksOn(target, "never"))
+    assert run.id != taken
+    before = ours.commits()
+    assert _attach(ours, run) is None
+    assert _attach(ours, run) is None
+    assert ours.commits() == before + 1
+    theirs.pull()
+    bead = theirs.beads().bead("demo", target)
+    assert bead and bead.dependencies == (run.id,)
+    assert theirs.beads().confirm_run("demo", run) == run.id
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("step", [1, 2, 3, 4])
+def test_retry_after_an_interrupted_attachment(
+    machines: tuple[_Machine, _Machine],
+    monkeypatch: pytest.MonkeyPatch,
+    step: int,
+) -> None:
+    from sase.bead.project import BeadProject
+
+    ours, theirs = machines
+    target = _sase_task(ours.root, "Fix the timer", context=ours.context)
+    ours.push()
+    run = _run_on(ours, 1, WorksOn(target, "when_done"))
+    before = ours.commits()
+    publish = sase_api._publish
+
+    def crash(*args: Any) -> None:
+        raise RuntimeError("interrupted")
+
+    def pushed(*args: Any) -> None:
+        publish(*args)
+        crash()
+
+    with monkeypatch.context() as faults, pytest.raises(SaseApiError):
+        if step == 1:  # after refresh
+            faults.setattr(BeadProject, "add_dependency", crash)
+        elif step == 2:  # after commit, no push
+            faults.setattr(sase_api, "_publish", lambda *_: (False, str))
+        elif step == 3:  # after push, before checking the resulting store
+            faults.setattr(sase_api, "_publish", pushed)
+        else:  # checked the published store, but did not bind
+            assert _attach(ours, run) is None
+            raise SaseApiError("interrupted")
+        _attach(ours, run)
+    assert _attach(ours, run) is None
+    assert ours.commits() == before + 1
+    theirs.pull()
+    bead = theirs.beads().bead("demo", target)
+    assert bead and bead.dependencies == (run.id,)
 
 
 def _expected(

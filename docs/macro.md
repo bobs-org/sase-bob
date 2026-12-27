@@ -19,7 +19,10 @@ sase-bob ships one more macro, `#for:<bead-id>`. It goes in a task's `sase` bloc
 the bead that the task works on. See [Working on an existing
 bead](dispatch.md#working-on-an-existing-bead). It expands to nothing
 (`src/bob_sase/macros/for.md`), so the dispatch loop reads it before the launch, and in any
-other prompt it has no effect.
+other prompt it has no effect. A `#bob` task that names a bead always uses the claim engine,
+even with enforcement off. If the claim fails, the macro leaves the task unbound and tells
+the agent to stop work on the bead. Every swarm member gets the same instruction to read the
+named bead when the claim succeeds.
 
 The workflow ships as `src/bob_sase/macros/bob.yml` through the `sase_macros` entry
 point. Each step is a thin call into `bob_sase.macro_steps`. Every vault write is a

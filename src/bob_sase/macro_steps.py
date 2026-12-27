@@ -164,7 +164,17 @@ def _bind(
         _journal("bind", "error", problem, facts, raw_locator, env=env)
         return _bind_payload(facts, raw_locator, None, problem, vault)
 
-    if _enforcement_enabled(config):
+    request: AgentRequest | None = None
+    if not _enforcement_enabled(config):
+        client = client or _client(env)
+        probe = _read_request(client, locator)
+        if isinstance(probe, _Problem):
+            _journal("bind", "error", probe, facts, locator, env=env)
+            return _bind_payload(facts, locator, None, probe, vault, unread=probe)
+
+        request = probe
+
+    if request is None or _needs_claim(request):
         return _bind_via_claim(
             locator,
             mode,
@@ -180,12 +190,7 @@ def _bind(
             image_uploader=image_uploader,
         )
 
-    client = client or _client(env)
-    request = _read_request(client, locator)
-    if isinstance(request, _Problem):
-        _journal("bind", "error", request, facts, locator, env=env)
-        return _bind_payload(facts, locator, None, request, vault, unread=request)
-
+    assert client is not None
     if facts.agent is None:
         nameless = _Problem(
             "no_agent_name",
@@ -264,6 +269,23 @@ def _fanout_decision(facts: LaunchFacts, agents: Any | None) -> fanout.FanoutDec
         facts.clan_members,
         planner=planner,
     )
+
+
+def _needs_claim(request: AgentRequest) -> bool:
+    """A plain bind cannot attach a run to a named bead, even off the writer."""
+    from bob_sase.for_bead import read_for
+    from bob_sase.sase_api import SaseApiError, SaseBlockAnalyzerImpl
+
+    text = request.sase_block.text or ""
+    if "#for" not in text:
+        return False
+    try:
+        facts = SaseBlockAnalyzerImpl().analyze(
+            text, include_macros=False, project_targets=[]
+        )
+        return read_for(facts, text) is not None
+    except SaseApiError:
+        return True
 
 
 def _enforcement_enabled(config: Any | None = None) -> bool:
@@ -518,6 +540,10 @@ def _bind_with_retry(
     """Bind under ``--expect``; re-read and retry once if the block just moved."""
     current = request
     for attempt in range(2):
+        if _needs_claim(current):
+            return _Problem(
+                "for_unbound", "claim this task on its writer before working on it"
+            )
         try:
             return client.bind(
                 task=current.locator,
@@ -548,6 +574,7 @@ def _bind_payload(
     *,
     unread: _Problem | None = None,
 ) -> dict[str, Any]:
+    named = request is not None and _needs_claim(request)
     return {
         "bound": False,
         "origin": "bind",
@@ -558,13 +585,17 @@ def _bind_payload(
         "bead_id": "",
         "mode": "auto",
         "reason": problem.message,
-        "prompt": render_prompt_part(
-            locator=locator,
-            request=request,
-            vault=vault,
-            bound_as=None,
-            ask_return=False,
-            unread_reason=unread.message if unread is not None else None,
+        "prompt": (
+            "The Bob task was not claimed. Do not start work on its bead."
+            if named
+            else render_prompt_part(
+                locator=locator,
+                request=request,
+                vault=vault,
+                bound_as=None,
+                ask_return=False,
+                unread_reason=unread.message if unread is not None else None,
+            )
         ),
     }
 

@@ -72,6 +72,7 @@ from bob_sase.block_reservation import (
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import GONE_CODES, DispatchBob
 from bob_sase.errors import BobCommandError, TaskCancelPendingError
+from bob_sase.for_bead import lost_attachment
 from bob_sase.gateway import (
     GatewaySupport,
     detect_gateway_support,
@@ -119,6 +120,7 @@ from bob_sase.task_types import BOB_TASK_TYPE
 
 if TYPE_CHECKING:
     from bob_sase.cancel import CancelDesk
+    from bob_sase.scan import ScanItem
 
 S = LedgerState
 
@@ -990,17 +992,41 @@ class LaunchDesk:
     def _follow_through(self, requests: Iterable[Request]) -> None:
         """Close dropped requests' beads; hand revoked requests' to triage."""
         for request in requests:
-            if request.bead_id is None or request.bead_settled is not None:
+            bead_id = request.bead_id
+            if bead_id is None or request.bead_settled is not None:
                 continue
             project = request.destination.key
             try:
                 if request.state is S.DROPPED:
                     reason = request.reason or DROP_CLOSE_REASON
-                    self.beads.close(project, request.bead_id, reason=reason)
+                    self.beads.close(project, bead_id, reason=reason)
                     settled = "closed"
                 elif request.state is S.REVOKED:
-                    self.beads.hand_to_triage(project, request.bead_id)
-                    settled = "ready"
+                    bead = self.beads.bead(project, bead_id)
+                    if (
+                        bead
+                        and bead.works_on
+                        and (
+                            not request.has_note
+                            or lost_attachment(
+                                self.beads, project, bead_id, bead.works_on
+                            )
+                        )
+                    ):
+                        # Triage would bypass the claim that protects this target.
+                        self.beads.close(
+                            project, bead_id, reason="run no longer attached"
+                        )
+                        request = self.ledger.transition(
+                            request.request_id,
+                            expect=S.REVOKED,
+                            to=S.DROPPED,
+                            reason="run no longer attached",
+                        )
+                        settled = "closed"
+                    else:
+                        self.beads.hand_to_triage(project, bead_id)
+                        settled = "ready"
                 else:  # pragma: no cover - callers pass dropped or revoked
                     continue
             except SaseApiError:
@@ -1228,19 +1254,30 @@ class LaunchDesk:
             return moved_reason(owner_of(line))
         if request.bead_id not in line.link_stems:
             return CHANGED
-        route_reason = self._route_drift_reason(request, line)
+        item = self._classify(request, line)
+        route_reason = reservation_drift(request, item)
         if route_reason is not None:
             return route_reason
         writer = self._writer_check(request, line)
         if writer is not None:
             return writer
         bead = self.beads.bead(request.destination.key, request.bead_id)
-        return None if self._bead_matches(request, bead) else BEAD_CHANGED
+        if (
+            not self._bead_matches(request, bead)
+            or bead is None
+            or bead.works_on != item.works_on
+        ):
+            return BEAD_CHANGED
+        if bead.works_on is not None:
+            return lost_attachment(
+                self.beads, request.destination.key, bead.id, bead.works_on
+            )
+        return None
 
-    def _route_drift_reason(self, request: Request, line: AgentRequest) -> str | None:
+    def _classify(self, request: Request, line: AgentRequest) -> ScanItem:
         from bob_sase.scan import classify
 
-        item = classify(
+        return classify(
             line,
             projects=self.directory.projects(),
             config=self.config,
@@ -1249,7 +1286,6 @@ class LaunchDesk:
             capabilities=getattr(self, "_mode_capabilities", None),
             analyzer=self.analyzer,
         )
-        return reservation_drift(request, item)
 
     def _writer_check(self, request: Request, line: AgentRequest) -> str | None:
         """bob's writer pin, probed by replaying the anchor (a no-op write)."""

@@ -20,11 +20,12 @@ its persisted destination project, through :mod:`bob_sase.sase_api`:
   ``requested_changes``, what the task's parent notes tell every agent into
   ``agent_instructions``, and the tasks it links to into ``linked_tasks``. An installed
   sase without section fields gets them quoted in the description instead.
-- The ledger records the bead ID and moves to ``drafted``. A bead whose
-  commit did not reach its store's remote is recorded as ``unpublished``,
-  and claim waits until a lookup sees it under that ID.
+- The ledger records the bead ID and moves to ``drafted``. A run with a
+  ``#for`` publishes first, including after a crash, so it records the final ID.
+  Other unpublished drafts are marked ``unpublished`` until a lookup sees them.
 
-**Claim.** Each ``drafted`` request is claimed through
+**Claim.** A ``#for`` run first publishes its blocking dependency, waiting
+in ``drafted`` if another run got there first. Each winner is claimed through
 ``bob agents bind --state claimed --origin dispatch`` with the bead ID as the
 agent name and the request ID as the run, guarded by the line's current
 digest. On success the ledger moves to ``claimed``. A stale digest (exit 3)
@@ -68,12 +69,14 @@ from bob_sase.errors import (
     BobImageUnavailableError,
     TaskCancelPendingError,
 )
+from bob_sase.for_bead import work_instructions
 from bob_sase.intake import (
     CHANGED,
     DIRECT_MODE,
     Directory,
     IntakeBob,
     NotWriterError,
+    refusal_row,
 )
 from bob_sase.ledger import Ledger, LedgerState, LinkedTarget, Request
 from bob_sase.ledger.states import HOLDABLE
@@ -117,6 +120,7 @@ from bob_sase.sase_api import (
     Beads,
     DraftResult,
     SaseApiError,
+    WorksOn,
     live_updates_on,
 )
 from bob_sase.task_types import (
@@ -128,6 +132,7 @@ from bob_sase.task_types import (
 if TYPE_CHECKING:
     from bob_sase.cancel import CancelDesk
     from bob_sase.sase_client import SaseProject
+    from bob_sase.scan import ScanItem
     from bob_sase.store import PreparedMirror, Uploader
 
 S = LedgerState
@@ -943,6 +948,7 @@ def answer_runner(
 def bead_description(
     snapshot: MirrorRender,
     *,
+    works_on: WorksOn | None = None,
     enforced: bool = False,
     mode: str = DIRECT_MODE,
     research_linker: bool = False,
@@ -966,6 +972,7 @@ def bead_description(
     if linked_tasks is not None:
         lines += [FENCED_LINKED_LEAD_IN, "", *quote(linked_tasks), ""]
     lines += _worker_contract(
+        works_on=works_on,
         enforced=enforced,
         mode=mode,
         research_linker=research_linker,
@@ -979,6 +986,7 @@ def bead_description(
 
 def bead_rules_description(
     *,
+    works_on: WorksOn | None = None,
     enforced: bool = False,
     mode: str = DIRECT_MODE,
     research_linker: bool = False,
@@ -1001,6 +1009,7 @@ def bead_rules_description(
     if linked_tasks:
         lines += [LINKED_LEAD_IN, ""]
     lines += _worker_contract(
+        works_on=works_on,
         enforced=enforced,
         mode=mode,
         research_linker=research_linker,
@@ -1014,6 +1023,7 @@ def bead_rules_description(
 
 def _worker_contract(
     *,
+    works_on: WorksOn | None = None,
     enforced: bool,
     mode: str,
     research_linker: bool,
@@ -1027,7 +1037,9 @@ def _worker_contract(
     A question's contract is ``sase bob answer``, which records the return too. A
     Gmail Task's (``email``) starts with how to read the email.
     """
-    lines: list[str] = email_instructions() if email else []
+    lines = [work_instructions(works_on), ""] if works_on else []
+    if email:
+        lines += email_instructions()
     if mode == "research":
         lines += _research_delivery_instructions(
             research_linker=research_linker,
@@ -1073,6 +1085,7 @@ def bead_draft(
     request: Request,
     line: AgentRequest,
     *,
+    works_on: WorksOn | None = None,
     enforced: bool = False,
     research_linker: bool = False,
     research_planner: bool = False,
@@ -1091,6 +1104,7 @@ def bead_draft(
         request,
         line,
         feedback=None,
+        works_on=works_on,
         enforced=enforced,
         research_linker=research_linker,
         research_planner=research_planner,
@@ -1109,6 +1123,7 @@ def bead_redo_description(
     snapshot: MirrorRender,
     feedback: str,
     *,
+    works_on: WorksOn | None = None,
     enforced: bool = False,
     mode: str = DIRECT_MODE,
     research_linker: bool = False,
@@ -1127,6 +1142,7 @@ def bead_redo_description(
     """
     base = bead_description(
         snapshot,
+        works_on=works_on,
         enforced=enforced,
         mode=mode,
         research_linker=research_linker,
@@ -1154,6 +1170,7 @@ def bead_redo_draft(
     prior_bead_id: str,
     feedback: str,
     *,
+    works_on: WorksOn | None = None,
     enforced: bool = False,
     research_linker: bool = False,
     projection: TaskProjection | None = None,
@@ -1164,6 +1181,7 @@ def bead_redo_draft(
         request,
         line,
         feedback=feedback,
+        works_on=works_on,
         enforced=enforced,
         research_linker=research_linker,
         research_planner=False,
@@ -1177,6 +1195,7 @@ def _bead_draft(
     request: Request,
     line: AgentRequest,
     *,
+    works_on: WorksOn | None = None,
     feedback: str | None,
     enforced: bool,
     research_linker: bool,
@@ -1222,6 +1241,7 @@ def _bead_draft(
         if feedback is not None:
             requested_changes = _clean_feedback(feedback)
         description = bead_rules_description(
+            works_on=works_on,
             enforced=enforced,
             mode=mode,
             research_linker=use_linker,
@@ -1235,6 +1255,7 @@ def _bead_draft(
     elif feedback is None:
         description = bead_description(
             snapshot,
+            works_on=works_on,
             enforced=enforced,
             mode=mode,
             research_linker=use_linker,
@@ -1249,6 +1270,7 @@ def _bead_draft(
         description = bead_redo_description(
             snapshot,
             feedback,
+            works_on=works_on,
             enforced=enforced,
             mode=mode,
             research_linker=use_linker,
@@ -1261,6 +1283,7 @@ def _bead_draft(
         )
     return BeadDraft(
         title=short_title(line, snapshot, request.block_id),
+        works_on=works_on,
         description=description,
         external_ref=request.external_ref,
         fields=bob_task_fields(
@@ -1355,7 +1378,9 @@ class Drafter:
             return self._hold(request, ID_COLLISION)
         if recipe_required(request):
             return self._hold(request, recipe_recovery_reason(request))
-        line, drifted = self._check(request)
+        line, item = self._check(request)
+        drifted = item is None
+        works_on = item.works_on if item else None
         if self._moved(request, line):
             return False
         enforced = self.config.enforcement.enabled
@@ -1374,7 +1399,7 @@ class Drafter:
             )
             if matches:
                 adopted = self._adoptable(request, matches)
-                if adopted is None:
+                if adopted is None or (not drifted and adopted.works_on != works_on):
                     return self._hold(request, ID_COLLISION)
                 bead = adopted.id
                 reason = None
@@ -1385,37 +1410,43 @@ class Drafter:
                     and line.intent_digest == request.intent_digest
                 ):
                     draft, prepared, uploader, projection = (
-                        self._prepare_dispatch_draft(request, line, enforced=enforced)
+                        self._prepare_dispatch_draft(
+                            request, line, enforced=enforced, works_on=works_on
+                        )
                     )
                     if prepared.wires:
-                        current, changed = self._check(request)
+                        current, checked = self._check(request)
                         if self._moved(request, current):
                             return False
                         self._check_image_destination(
                             request, current, prepared.store_visibility
                         )
+                        changed = checked is None or checked.works_on != works_on
                         if changed or current is None or current.digest != line.digest:
                             return self._raced(request, changed, current)
                     if not recovered_draft_matches(draft, adopted):
                         return self._hold(request, "manifest_mismatch")
                     if not verify_recovered(adopted, uploader=uploader):
                         return self._hold(request, "unpublished_bytes")
+                if adopted.works_on is not None:
+                    bead = self.beads.confirm_run(request.destination.key, adopted)
                 self.counts["adopted"] += 1
             elif drifted or line is None:
                 bead, reason = None, CHANGED
             else:
                 draft, prepared, uploader, projection = self._prepare_dispatch_draft(
-                    request, line, enforced=enforced
+                    request, line, enforced=enforced, works_on=works_on
                 )
                 # Prepare and validate the whole attachment set first. Re-read the
                 # anchored task and destination before publishing any bytes.
-                current, changed = self._check(request)
+                current, checked = self._check(request)
                 if self._moved(request, current):
                     return False
                 if prepared.wires:
                     self._check_image_destination(
                         request, current, prepared.store_visibility
                     )
+                changed = checked is None or checked.works_on != works_on
                 if changed or current is None or current.digest != line.digest:
                     return self._raced(request, changed, current)
                 from bob_sase.store import upload_all, with_linked_copies
@@ -1434,6 +1465,10 @@ class Drafter:
                     found=found,
                     config=self.config,
                 )
+                if works_on and not found.published:
+                    # Keep the reservation until the draft has its final ID.
+                    self.counts["unpublished"] += 1
+                    return False
                 bead, reason = self._bead_of(request, found)
                 if bead is not None and found.matches:
                     match = next(
@@ -1445,6 +1480,8 @@ class Drafter:
                         or not verify_recovered(match, uploader=uploader)
                     ):
                         return self._hold(request, "manifest_mismatch")
+                    if match.works_on:
+                        bead = self.beads.confirm_run(request.destination.key, match)
         except BobImageUnavailableError:
             return self._hold(request, "attachment_capability")
         except StoreError as exc:
@@ -1474,7 +1511,12 @@ class Drafter:
         return True
 
     def _prepare_dispatch_draft(
-        self, request: Request, line: AgentRequest, *, enforced: bool
+        self,
+        request: Request,
+        line: AgentRequest,
+        *,
+        enforced: bool,
+        works_on: WorksOn | None,
     ) -> tuple[BeadDraft, PreparedMirror, Uploader, TaskProjection]:
         """Build the notes projection and validated image manifest."""
         projection, prepared, uploader = prepare_dispatch_mirror(
@@ -1489,6 +1531,7 @@ class Drafter:
         base = bead_draft(
             request,
             line,
+            works_on=works_on,
             enforced=enforced,
             research_linker=self.config.research.linker,
             projection=projection,
@@ -1608,11 +1651,49 @@ class Drafter:
             return self._hold(request, recipe_recovery_reason(request))
         if request.reason == UNPUBLISHED and not self._published(request):
             return False
-        line, drifted = self._check(request)
+        line, item = self._check(request)
         if self._moved(request, line):
             return False
-        if drifted or line is None:
+        if item is None or line is None:
+            if request.sase_block_digest and (
+                line is None
+                or (not line.mode and request.bead_id not in line.link_stems)
+            ):
+                run = self.beads.bead(request.destination.key, request.bead_id)
+                if run and run.works_on and run.external_ref == request.external_ref:
+                    if line is not None and line.lane not in CLOSED_LANES:
+                        self.bob.refuse(task=request.anchor, clear=True)
+                    # No claim, no agent note, and no tag left to wait on.
+                    # LaunchDesk retries the close even after a crash here.
+                    self.ledger.transition(
+                        request.request_id,
+                        expect=S.DRAFTED,
+                        to=S.DROPPED,
+                        reason=CHANGED,
+                    )
+                    self.counts["dropped"] += 1
+                    return False
             return self._hold(request, CHANGED)
+        if item.works_on is not None:
+            refusal = self.beads.attach(
+                request.destination.key,
+                request.bead_id,
+                item.works_on,
+                request.external_ref,
+            )
+            if refusal is not None:
+                reason, fix = refusal_row(refusal, line)
+                self.bob.refuse(task=request.anchor, reason=reason, fix=fix)
+                self.counts["deferred"] += 1
+                return False
+            if (
+                request.bead_id not in line.link_stems
+                and self.bob.refuse(task=request.anchor, clear=True).changed
+            ):
+                # A managed row is part of the digest that protects the bind.
+                line, checked = self._check(request)
+                if line is None or checked is None or checked.works_on != item.works_on:
+                    return self._hold(request, CHANGED)
         try:
             self._bind(request, line)
         except BobCommandError as exc:
@@ -1696,7 +1777,7 @@ class Drafter:
             or not live_block_matches(request, line)
         ):
             return False
-        if self._drifted(request, line):
+        if self._matching_item(request, line) is None:
             return False
         result = self._bind(request, line)
         if result.changed:
@@ -1707,19 +1788,19 @@ class Drafter:
     # Drift and holds
     # ------------------------------------------------------------------ #
 
-    def _check(self, request: Request) -> tuple[AgentRequest | None, bool]:
-        """The anchored line now, and whether the request drifted from it."""
+    def _check(self, request: Request) -> tuple[AgentRequest | None, ScanItem | None]:
+        """The anchored line and its classification if it still matches."""
         try:
             line = self.bob.request_for_task(request.anchor)
         except BobCommandError as exc:
             if exc.error_code in GONE_CODES:
-                return None, True
+                return None, None
             raise
         if self.cancels is not None:
             self.cancels.check(request, line)
-        return line, self._drifted(request, line)
+        return line, self._matching_item(request, line)
 
-    def _drifted(self, request: Request, line: AgentRequest) -> bool:
+    def _matching_item(self, request: Request, line: AgentRequest) -> ScanItem | None:
         claimed = request.bead_id is not None and request.bead_id in line.link_stems
         if not claimed and (
             line.mode
@@ -1730,9 +1811,9 @@ class Drafter:
             )
             or self._reworded(request, line)
         ):
-            return True
+            return None
         if not live_block_matches(request, line):
-            return True
+            return None
         from bob_sase.scan import classify
 
         item = classify(
@@ -1744,7 +1825,7 @@ class Drafter:
             capabilities=getattr(self, "_mode_capabilities", None),
             analyzer=self.analyzer,
         )
-        return reservation_drift(request, item) is not None
+        return item if reservation_drift(request, item) is None else None
 
     def _reworded(self, request: Request, line: AgentRequest) -> bool:
         """Whether the task no longer reads as it was reserved, and that matters.

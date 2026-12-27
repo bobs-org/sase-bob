@@ -566,25 +566,25 @@ class Reactor:
             return line, item, VISIBILITY_CHANGED
         return line, item, None
 
-    def _reserved_check(self, made: Request) -> tuple[AgentRequest | None, str | None]:
+    def _reserved_check(self, made: Request) -> tuple[ScanItem | None, str | None]:
         """The live task re-checked against the reserved generation ``made``.
 
         Beyond the route and exposure, the live recipe must be exactly the
         reserved one (or still absent) with the same derived mode, size,
         linker, and ``$(...)`` gate flag; task drift holds as ``task changed``.
         """
-        line, item, reason = self._redo_check(made)
+        _line, item, reason = self._redo_check(made)
         if item is not None:
             # A drifted recipe reads as ``task changed`` ahead of any route reason.
             reason = reservation_drift(made, item)
-        return (line if reason is None else None), reason
+        return (item if reason is None else None), reason
 
-    def _checked_redo_line(self, made: Request, prior: Request) -> AgentRequest | None:
-        line, reason = self._reserved_check(made)
+    def _checked_redo(self, made: Request) -> ScanItem | None:
+        item, reason = self._reserved_check(made)
         if reason is not None:
             self._hold_redo(made, reason)
             return None
-        return line
+        return item
 
     def _hold_redo(self, made: Request, reason: str) -> None:
         try:
@@ -607,7 +607,7 @@ class Reactor:
             return
         feedback = change.feedback
         if made.state is S.HELD and made.held_from in (S.RESERVED, S.DRAFTED):
-            _line, reason = self._reserved_check(made)
+            _item, reason = self._reserved_check(made)
             if reason is not None:
                 self._hold_redo(made, reason)
                 return
@@ -642,9 +642,10 @@ class Reactor:
     def _draft_redo(self, made: Request, prior: Request, feedback: str) -> bool:
         if prior.bead_id is None:
             return False
-        line = self._checked_redo_line(made, prior)
-        if line is None:
+        item = self._checked_redo(made)
+        if item is None:
             return False
+        line = item.request
         directory = self.directory
         if directory is None:
             self.counts["deferred"] += 1
@@ -679,7 +680,10 @@ class Reactor:
             ):
                 self._hold_redo(made, "conflicting_generation")
                 return False
-            if matches and not bead_recipe_matches(made, matches[0]):
+            if matches and (
+                matches[0].works_on != item.works_on
+                or not bead_recipe_matches(made, matches[0])
+            ):
                 # A recovered bead whose stored recipe drifted never binds.
                 self._hold_redo(made, CHANGED)
                 return False
@@ -698,6 +702,7 @@ class Reactor:
                     line,
                     prior.bead_id,
                     feedback,
+                    works_on=item.works_on,
                     enforced=enforced,
                     research_linker=use_linker,
                     projection=projection,
@@ -713,10 +718,13 @@ class Reactor:
                 attachments=prepared.draft.attachments,
             )
             if prepared.wires:
-                current = self._checked_redo_line(made, prior)
+                current = self._checked_redo(made)
                 if current is None:
                     return False
-                if current.digest != line.digest:
+                if (
+                    current.request.digest != line.digest
+                    or current.works_on != item.works_on
+                ):
                     if live_updates_on(self.config):
                         # Edited in this very moment. The next tick drafts it.
                         self.counts["deferred"] += 1
@@ -792,7 +800,7 @@ class Reactor:
             if owner is not None and owner.request_id != made.request_id:
                 self.counts["deferred"] += 1
                 return False
-            if not bead_recipe_matches(made, match):
+            if match.works_on != draft.works_on or not bead_recipe_matches(made, match):
                 self._hold_redo(made, CHANGED)
                 return False
             # An edit since the crash: the update stage replaces the bead's older text.
@@ -805,18 +813,27 @@ class Reactor:
             ):
                 self._hold_redo(made, "manifest_mismatch")
                 return False
+            try:
+                bead_id = (
+                    self.beads.confirm_run(made.destination.key, match)
+                    if match.works_on
+                    else match.id
+                )
+            except SaseApiError:
+                self.counts["deferred"] += 1
+                return False
             self.ledger.transition(
                 made.request_id,
                 expect=S.RESERVED,
                 to=S.DRAFTED,
-                bead_id=match.id,
+                bead_id=bead_id,
                 enforced=self.config.enforcement.enabled,
             )
             if not reworded:
                 persist_mirror_digest(self.ledger, made.request_id, projection)
             self.counts["redo_drafted"] += 1
             return True
-        if found.created is None:
+        if found.created is None or (draft.works_on and not found.published):
             self.counts["deferred"] += 1
             return False
         if not recovered_draft_matches(draft, found.created) or not verify_recovered(
@@ -852,18 +869,34 @@ class Reactor:
                 else:
                     self.counts["deferred"] += 1
                 return False
-        line = self._checked_redo_line(made, prior)
-        if line is None:
+        item = self._checked_redo(made)
+        if item is None:
             return False
+        line = item.request
         try:
             bead = self.beads.bead(made.destination.key, made.bead_id)
         except SaseApiError:
             self.counts["deferred"] += 1
             return False
-        if bead is None or not bead_recipe_matches(made, bead):
+        if (
+            bead is None
+            or bead.works_on != item.works_on
+            or not bead_recipe_matches(made, bead)
+        ):
             # Never bind a bead whose stored recipe left the reservation.
             self._hold_redo(made, CHANGED)
             return False
+        if bead.works_on:
+            try:
+                refusal = self.beads.attach(
+                    made.destination.key, made.bead_id, bead.works_on, made.external_ref
+                )
+            except SaseApiError:
+                self.counts["deferred"] += 1
+                return False
+            if refusal:
+                self._hold_redo(made, refusal.message.partition(" · ")[0])
+                return False
         try:
             self.bob.claim(
                 task=prior.anchor,
