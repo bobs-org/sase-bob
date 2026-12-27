@@ -186,6 +186,12 @@ def told(changes: AskChanges) -> list[str]:
 # Reading a rendered task
 # --------------------------------------------------------------------------- #
 
+#: Languages Bob reads behind a tilde fence. With the three backticks of the renderer in
+#: front of it, the last one looks like prose that starts with a code span.
+LANGUAGES = ("sh", "`x", "x`y", "foo```bar")
+#: Code with what looks like a heading, behind a line that is really blank.
+DECOY = "bar a\n\nNotes: b\n\nNotes:\n- c\n"
+
 
 def test_every_part_of_a_rendered_task_is_read_back() -> None:
     task = parse_task(
@@ -346,6 +352,40 @@ def test_a_fence_is_told_from_a_language_and_from_the_code(
             ("code", "sh", "x"),
             ("note", "", "Last"),
         ]
+
+
+@pytest.mark.parametrize("info", LANGUAGES)
+def test_code_never_leaves_its_drawer(info: str) -> None:
+    for between in ([], [code("x", info=info)], [row("continuation", "```a``` b")]):
+        rows = [
+            *drawer("Notes", code(DECOY, info=info), *between),
+            *drawer("Empty"),
+            *drawer("The Goal", note("One line", depth=1), code(DECOY, info=info)),
+        ]
+        task = parse_task(text(*rows))
+        assert task is not None
+        assert [part.text for part in task.of("drawer")] == ["Empty", "The Goal"]
+        found = [(p.section, p.info, p.text) for p in task.of("code")]
+        assert (found[0], found[-1]) == (
+            ("Notes", info, DECOY),
+            ("The Goal", info, DECOY),
+        )
+        assert [(p.section, p.text) for p in task.of("note")] == [
+            ("The Goal", "One line")
+        ]
+
+
+def test_a_line_that_no_fence_closes_is_prose_and_not_a_language() -> None:
+    body = "Title\n\nNotes:\n```foo```bar\n- a\n  ```\n\nThe Goal:\n- b"
+    task = parse_task(body)
+    assert task is not None
+    assert [(part.section, part.kind) for part in task.parts] == [
+        ("Notes", "continuation"),
+        ("Notes", "note"),
+        ("Notes", "continuation"),
+        ("The Goal", "drawer"),
+        ("The Goal", "note"),
+    ]
 
 
 def test_a_code_span_opens_no_block_that_a_later_fence_closes() -> None:
@@ -1010,6 +1050,16 @@ def test_any_other_edit_waits_for_the_next_real_change(edit: str) -> None:
     assert changes == AskChanges()
     assert not changes.remind and not changes.update
     assert update_note(changes) is None
+
+
+@pytest.mark.parametrize("info", LANGUAGES)
+def test_an_edit_below_code_in_another_drawer_names_its_own(info: str) -> None:
+    above = drawer("Notes", code(DECOY, info=info))
+    old = text(*above, *drawer("The Goal", note("One line")))
+    new = text(*above, *drawer("The Goal", note("One line"), note("No wrapping")))
+    changes = compare_asks(old, new)
+    assert (changes.update, changes.remind) == (True, True)
+    assert told(changes) == ["+ Note in “The Goal”: No wrapping"]
 
 
 def test_filing_loose_notes_into_the_notes_drawer_changes_nothing() -> None:

@@ -17,8 +17,8 @@ OVERCAP_MARKER = "mirror-overcap-proof"
 CLAIM_MARKER = "mirror-claim-proof"
 DRAWERS_MARKER = "mirror-drawers-proof"
 
-#: A task with loose notes around its drawers. The last title looks like no heading, and
-#: its code holds a line that does.
+#: A task with loose notes around its drawers. The last title looks like no heading. Two
+#: drawers have code with a line that does, once in a language that looks like prose.
 DRAWER_ROWS = """\
   - [ ] Keep the order of the headings
   - Loose above the drawers
@@ -26,6 +26,11 @@ DRAWER_ROWS = """\
     - All of the badges have one color
       - Even the small ones
     - They fit on one line
+    ~~~foo```bar
+    echo again
+
+    Notes:
+    ~~~
   - **Notes**
     - Filed under Notes
   - **what's next, and who does it?**
@@ -47,7 +52,7 @@ DRAWER_PARTS = (
     (
         "The Goal",
         "- All of the badges have one color\n  - Even the small ones\n"
-        "- They fit on one line",
+        "- They fit on one line\n```foo```bar\necho again\n\nNotes:\n```",
     ),
     (
         "what's next, and who does it?",
@@ -344,7 +349,7 @@ def _check_drawers(
         cwd=mixed.sase_root,
         check=True,
     ).stdout
-    # The code block takes three backticks, so the fence around the task takes four.
+    # The code blocks take three backticks, so the fence around the task takes four.
     quoted = "\n".join(f"  {line}" if line else "" for line in task.split("\n"))
     if not re.search(rf"^ *````\w*\n{re.escape(quoted)}\n *````$", read, re.MULTILINE):
         raise AssertionError("bead read does not quote the task as it is")

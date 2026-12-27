@@ -321,12 +321,15 @@ the [`bob_task` field](dispatch.md#the-bob-task-type) is marked `headed`, and
 - A code block ends at a line that has the indent of its first line and then only
   backticks: at least three, and more than any run between the two lines. The first line
   starts with as many. Any more there belong to the language.
-- A line that no other line closes is prose. So is one that starts with a code span, which
-  means that a run of the same length follows on that line.
-- Some lines can be read in several ways, because prose can start with backticks and code
-  can hold a fence itself. The reading that leaves the fewest fences without a partner
-  counts, and of two such readings, the one with the longer fence. A line with more
-  backticks after its first run needs no partner.
+- A line that no other line closes is prose.
+- Some lines can be read in several ways, because prose can start with backticks, a language
+  can hold them, and code can hold a fence itself. The reading that leaves the fewest fences
+  without a partner counts, and of two such readings, the one with the longer fence. A line
+  with more backticks after its first run needs no partner.
+- A line on which a run as long as the first one follows may start with a code span, as in
+  `` ```make``` runs it ``. It may also open a block with such a language, as in
+  `` ```foo```bar ``. It opens one only when that leaves fewer fences without a partner. If
+  both readings leave as many, it is prose.
 
 #### Comparing two versions of a task
 

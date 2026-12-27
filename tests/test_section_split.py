@@ -23,7 +23,9 @@ from bob_sase.sase_api import _SECTION_PROBE_SPEC
 from bob_sase.task_types import BOB_TASK_FIELD, BOB_TASK_TYPE
 from test_asks import (
     _TITLES,
+    DECOY,
     DRAWERS,
+    LANGUAGES,
     _random_rows,
     code,
     drawer,
@@ -111,9 +113,28 @@ _CODE = (
     "  ```\n\nNotes:\n  ```",
 )
 #: Languages. Some start with backticks, which makes the fence look longer.
-_INFO = ("", "sh", "sh:", "x`y", "`x", "`", "```", "~~~")
+_INFO = (
+    "",
+    "sh",
+    "sh:",
+    "x`y",
+    "`x",
+    "`",
+    "```",
+    "~~~",
+    "foo```bar",
+    "foo```bar```",
+    "`x````y",
+    "a````b`````c",
+)
 #: Prose that starts with backticks and opens no block, as Bob tells it from code.
-_TICKED = ("```make``` runs it", "````a``` b", "```js `x", "``````a`````: b:")
+_TICKED = (
+    "```make``` runs it",
+    "````a``` b",
+    "```js `x",
+    "``````a`````: b:",
+    "````a```` and ```b```",
+)
 
 
 @pytest.mark.parametrize("info", _INFO)
@@ -134,6 +155,20 @@ def test_no_heading_is_found_in_code_and_none_is_lost_after_it(
                 split, rendered(*drawer("The Goal", *rows), *drawer("Later", *rows))
             )
             assert_same_split(split, rendered(*rows, *drawer("```js", *rows)))
+
+
+@pytest.mark.parametrize("info", LANGUAGES)
+@pytest.mark.parametrize("depth", [1, 2])
+def test_code_stays_in_its_drawer_whatever_its_language(
+    split: Split, info: str, depth: int
+) -> None:
+    rows = [
+        *drawer("Notes", note("Look"), code(DECOY, info=info, depth=depth)),
+        *drawer("The Goal", note("One line")),
+    ]
+    mirror = rendered(*rows)
+    assert [part.heading for part in mirror.parts] == [None, "Notes", "The Goal"]
+    assert_same_split(split, mirror)
 
 
 #: Lines of prose, titles of tasks, and names of drawers that look like something else.

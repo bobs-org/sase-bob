@@ -232,7 +232,8 @@ def _code_blocks(lines: Sequence[str]) -> dict[int, tuple[int, int]]:
 
     Prose can start with backticks, and so can a language, so some lines can be read in
     several ways. The reading that leaves the fewest fences without a partner is the one
-    the renderer wrote. Of two such readings, the one with the longer fence is.
+    the renderer wrote. Of two such readings, the one with the longer fence is, unless
+    the line starts with what may be a code span. That line is prose then.
     """
     blocks: dict[int, tuple[int, int]] = {}
     runs = [longest_backticks(line) for line in lines]
@@ -246,15 +247,20 @@ def _code_blocks(lines: Sequence[str]) -> dict[int, tuple[int, int]]:
         indent = lines[at][: len(lines[at]) - len(body)]
         info = body.lstrip("`")
         opening = len(body) - len(info)
-        # A run of the same length further on ends a code span, which is prose.
-        if opening < 3 or any(len(run) == opening for run in re.findall("`+", info)):
+        if opening < 3:
             continue
         # With other backticks behind it, the line can be prose as it stands.
         alone[at] += "`" not in info
-        for ticks, end in _fence_ends(lines, runs, at, indent, opening):
-            if alone[end + 1] <= alone[at]:
-                alone[at] = alone[end + 1]
-                blocks[at] = ticks, end
+        # A run of the same length further on may end a code span. The language can hold
+        # one too, so the line opens a block only when prose leaves more fences alone.
+        span = any(len(run) == opening for run in re.findall("`+", info))
+        ends = list(_fence_ends(lines, runs, at, indent, opening))
+        if not ends:
+            continue
+        ticks, end = min(ends, key=lambda fit: (alone[fit[1] + 1], -fit[0]))
+        if alone[end + 1] + span <= alone[at]:
+            alone[at] = alone[end + 1]
+            blocks[at] = ticks, end
     return blocks
 
 
