@@ -95,6 +95,7 @@ class Harness:
             "dispatch": {"enabled": True, "settle_seconds": 60},
         }
         self.analyzer: Any | None = None
+        self.beads: Any | None = None
         self.ledger = self.open()
         self.baselined = False
 
@@ -118,6 +119,7 @@ class Harness:
             directory=self.directory,
             config=self.config,
             analyzer=self.analyzer,
+            beads=self.beads,
         )
 
     def start(self) -> IntakeReport:

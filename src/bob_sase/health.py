@@ -50,6 +50,7 @@ from bob_sase.models import (
 from bob_sase.paths import vault_dir
 from bob_sase.sase_api import (
     SaseBlockSupport,
+    bead_attach_available,
     check_model,
     detect_sase_block_support,
     live_updates_on,
@@ -185,6 +186,7 @@ def collect(
     research_swarm_macro: bool | None = None,
     gateway_support: GatewaySupport | None = None,
     sase_block_support: SaseBlockSupport | None = None,
+    bead_attach: bool | None = None,
 ) -> HealthReport:
     """Run every check. ``deep`` adds doctor-only analyzer and host checks."""
     client = client or BobClient(config.bob_bin, env=env)
@@ -231,6 +233,7 @@ def collect(
     checks.append(_gateway_check(config, support=gateway_found))
     if deep:
         checks.append(_sase_block_analyzer_check(sase_block_support))
+        checks.append(_bead_attach_check(bead_attach))
         if config.dispatch.default_model:
             checks.append(_default_model_check(config.dispatch.default_model))
 
@@ -391,6 +394,19 @@ def _sase_block_analyzer_check(support: SaseBlockSupport | None) -> Check:
         "this sase lacks `sase.macro.sase_block.analyze_sase_block`: tasks "
         "with a sase block cannot be dispatched",
         hint="upgrade sase (and sase-core)",
+    )
+
+
+def _bead_attach_check(attaches: bool | None) -> Check:
+    """Report whether a task on this machine can work on a bead that it names."""
+    name = "sase_block.for"
+    if bead_attach_available() if attaches is None else attaches:
+        return Check(name, "ok", "a task can work on an existing bead with #for")
+    return Check(
+        name,
+        "warn",
+        "this sase can't attach beads: tasks with #for in their sase block are refused",
+        hint="update sase",
     )
 
 

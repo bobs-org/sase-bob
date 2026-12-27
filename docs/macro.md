@@ -15,6 +15,12 @@ can fall back to the bundled `/bob_claim` skill (`src/bob_sase/skills/bob_claim.
 #bob(bob:gkeep-images, mode=plan) Plan this carefully.
 ```
 
+sase-bob ships one more macro, `#for:<bead-id>`. It goes in a task's `sase` block and names
+the bead that the task works on. See [Working on an existing
+bead](dispatch.md#working-on-an-existing-bead). It expands to nothing
+(`src/bob_sase/macros/for.md`), so the dispatch loop reads it before the launch, and in any
+other prompt it has no effect.
+
 The workflow ships as `src/bob_sase/macros/bob.yml` through the `sase_macros` entry
 point. Each step is a thin call into `bob_sase.macro_steps`. Every vault write is a
 `bob agents …` call: neither sase-bob nor the agent touches a vault file.

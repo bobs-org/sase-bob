@@ -506,14 +506,19 @@ JSON lists them all.
 | `multiple_projects_in_sase_block` | more than one `+project` override in one block |
 | `sase_block_unresolved_controls` / `sase_block_invalid_composition` / `sase_block_competing_workers` / `sase_block_forbidden_directive` / `sase_block_diagnostic` | the block fails Pass 2 semantic checks |
 | `sase_block_analyzer_unavailable` | the installed sase cannot analyze blocks (host readiness hold) |
+| `for_unreadable` / `for_no_bead` / `for_wrong_project` / `for_ambiguous_project` | the block's `#for` names no single bead of one project |
+| `for_not_a_task` / `for_bob_bead` / `for_closed` / `for_taken` / `for_in_progress` / `for_blocked` | no run may start on the bead that `#for` names, in the words of [its warning row](dispatch.md#working-on-an-existing-bead) |
+| `for_lookup_failed` | sase could not say which project or state the bead has (host readiness hold) |
+| `for_cannot_attach` | `this sase can't attach beads · update sase` |
 | `wait_target_canceled` / `wait_target_missing` / `wait_target_ambiguous` / `wait_not_a_task` / `wait_loop` | a link that this task [can never stop waiting for](dispatch.md#waiting-for-another-task), in the words of its warning row |
 
 The last four rows of the first group are the exposure checks. They run only for a
 routed task, and [docs/dispatch.md](dispatch.md#routing-and-exposure) explains each.
 `sase_block` refusals run before exposure; see
-[docs/dispatch.md](dispatch.md#sase_block-dispatch). A `$(...)` block never refuses
-at scan time — it dispatches with a `requires_cmdsub_gate` indicator and a
-confirmation gate later.
+[docs/dispatch.md](dispatch.md#sase_block-dispatch). The state of a `#for` bead comes after
+exposure, and `for_cannot_attach` after everything else that is wrong with the task. A
+`$(...)` block never refuses at scan time — it dispatches with a `requires_cmdsub_gate`
+indicator and a confirmation gate later.
 
 **Size** is `large` for any block requesting planning, including a planning
 swarm `#research_swarm(plan=true)`, and `medium`
@@ -580,6 +585,23 @@ before a mode was derived.
 | `default` | `dispatch.default_model` is set    | that value       | `default model @xlarge`   |
 | `size`    | `dispatch.default_model` is empty  | `@<size>`        | `model @medium (by size)` |
 
+`for` is there when the block names [an existing bead](dispatch.md#working-on-an-existing-bead)
+with `#for`:
+
+| Field    | Value                                                                       |
+| -------- | --------------------------------------------------------------------------- |
+| `bead`   | the ID in the block                                                         |
+| `title`  | the bead's title, or `null` when it could not be read                       |
+| `status` | the bead's status, or `null` as above                                       |
+| `close`  | `when_done` or `never`                                                      |
+| `line`   | the finished sentence, such as `For sase-lk · Flaky under load · closes when done` |
+
+Show `line` as it is. It says `stays open` with `keep=true`, `stays open · research only` for
+a swarm that does not plan, and only `For sase-lk` when the bead could not be read. The text
+output has the same line. A bead that no run may start on refuses every mode, and `arming`
+with it. The preview and the scan read this machine's copy of the bead store, so a bead that
+another machine just made can still be missing there. Dispatch fetches first.
+
 `instructions_from[]` names the notes whose
 [inherited instructions](dispatch.md#inherited-instructions) the bead would carry,
 broadest first, and is empty when there are none. In text it is one line,
@@ -602,7 +624,9 @@ Project labels use display names; project keys are omitted. A failure returns a 
 `sase bob doctor` errors while bob still answers `agents requests` schema 1 (it
 cannot report blocks) and reports whether the installed sase provides
 `sase.macro.sase_block.analyze_sase_block`, since block tasks hold as
-`sase_block_analyzer_unavailable` without it. When `dispatch.default_model` is set,
+`sase_block_analyzer_unavailable` without it. `sase_block.for` says whether a task on this
+machine can [work on an existing bead](dispatch.md#working-on-an-existing-bead), and warns
+when it cannot. When `dispatch.default_model` is set,
 doctor's `dispatch.default_model` check asks the installed sase whether it knows that
 model: an unknown one is an error with sase's own message, and a sase that cannot
 answer is a warning. `dispatch.late_links` reports the last

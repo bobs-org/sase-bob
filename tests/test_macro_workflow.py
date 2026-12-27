@@ -260,3 +260,37 @@ def test_a_hostile_snapshot_stays_quoted(executor: Any, fake_bob: FakeBob) -> No
     binds = [a for a in fake_bob.argvs() if a[:2] == ["agents", "bind"]]
     assert len(binds) == 1
     assert binds[0][binds[0].index("--task") + 1] == "bob.md#^gkeep-images"
+
+
+# --------------------------------------------------------------------------- #
+# #for
+# --------------------------------------------------------------------------- #
+
+
+def test_the_for_macro_adds_nothing_to_a_prompt() -> None:
+    from sase.macro.loader_sources_plugins import load_macros_from_plugins
+
+    macro = load_macros_from_plugins()["for"]
+    assert macro.source_path == "plugin:bob_sase/for.md"
+    assert macro.content.strip() == ""
+    assert [(item.name, item.type.value) for item in macro.inputs] == [
+        ("bead", "word"),
+        ("keep", "bool"),
+    ]
+    assert macro.inputs[1].default is False
+
+
+def test_sase_knows_the_for_macro_and_lets_it_join_a_plan() -> None:
+    from sase.macro.loader_sources_plugins import load_macros_from_plugins
+
+    from bob_sase.for_bead import ForBead, read_for
+    from bob_sase.sase_api import SaseBlockAnalyzerImpl
+
+    text = "#for(sase-lk, keep=true)\nFix the flaky monitor tests.\n"
+    facts = SaseBlockAnalyzerImpl().analyze(
+        text, project_targets=[], macros=[load_macros_from_plugins()["for"]]
+    )
+    assert facts.diagnostics == ()
+    assert [macro.resolved_name for macro in facts.macros] == ["for"]
+    assert not facts.worker_macros and not facts.planning_markers
+    assert read_for(facts, text) == ForBead("sase-lk", keep=True)

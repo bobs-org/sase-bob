@@ -14,8 +14,9 @@ every tagged task bob reports through:
    present and fires none of them; a baselined tag fires only after it
    disappears for one tick and returns.
 3. **qualify**: epic 1's task refusals, then routing and exposure
-   (:mod:`bob_sase.scan`). Neither the day's request count nor the returns
-   awaiting review ever refuse a task.
+   (:mod:`bob_sase.scan`), then the bead that a ``#for`` names
+   (:mod:`bob_sase.for_bead`): it has to be free here, and is not looked at again.
+   Neither the day's request count nor the returns awaiting review ever refuse a task.
 4. **anchor**: ``bob agents anchor`` gives the line a block ID, guarded by
    its intent digest, note revision, and occurrence (twin-safe). A refusal
    row needs that stable locator too, so a refused line is anchored first.
@@ -45,6 +46,12 @@ from typing import Any, Final, Literal, Protocol
 
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobCommandError, BobContractError, BobSaseError
+from bob_sase.for_bead import (
+    CANNOT_ATTACH,
+    LOOKUP_FAILED,
+    NamedBeads,
+    check_bead,
+)
 from bob_sase.ledger import (
     DigestCollisionError,
     Ledger,
@@ -66,7 +73,7 @@ from bob_sase.models import (
     moved_reason,
     owner_of,
 )
-from bob_sase.sase_api import live_updates_on
+from bob_sase.sase_api import SaseBeads, live_updates_on
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import (
     Destination,
@@ -228,6 +235,7 @@ _CAPABILITY_REFUSALS: Final = frozenset(
         "research_lookup_unavailable",
         "research_swarm_unavailable",
         "sase_block_analyzer_unavailable",
+        LOOKUP_FAILED,
     }
 )
 
@@ -392,12 +400,14 @@ class Intake:
         directory: Directory,
         config: BobSaseConfig,
         analyzer: Any | None = None,
+        beads: NamedBeads | None = None,
     ) -> None:
         self.ledger = ledger
         self.bob = bob
         self.directory = directory
         self.config = config
         self.analyzer = analyzer
+        self.beads: NamedBeads = beads or SaseBeads()
         self.report = IntakeReport()
         self._counts = self.report.counts
         self._tick_locators: frozenset[str] = frozenset()
@@ -604,6 +614,15 @@ class Intake:
             capabilities=self._capabilities,
             analyzer=self.analyzer,
         )
+        if (
+            item.for_bead is not None
+            and item.route is not None
+            # A task that only sase holds up still shows what is wrong with its bead.
+            and all(refusal.code == CANNOT_ATTACH for refusal in item.refusals)
+        ):
+            named = check_bead(self.beads, item.route.project, item.for_bead)
+            if named.refusal is not None:
+                return named.refusal
         if item.refusals:
             return item.refusals[0]
         assert item.route is not None
@@ -957,10 +976,16 @@ def run_intake(
     directory: Directory,
     config: BobSaseConfig,
     analyzer: Any | None = None,
+    beads: NamedBeads | None = None,
 ) -> IntakeReport:
     """One intake pass; raises :class:`NotWriterError` on bob's writer pin."""
     return Intake(
-        ledger=ledger, bob=bob, directory=directory, config=config, analyzer=analyzer
+        ledger=ledger,
+        bob=bob,
+        directory=directory,
+        config=config,
+        analyzer=analyzer,
+        beads=beads,
     ).run()
 
 

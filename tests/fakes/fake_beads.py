@@ -12,11 +12,11 @@ bead and then fails (a crash between the bead commit and the ledger write),
 renames the bead at publication, and ``fail_next`` fails the next call.
 Every draft call is appended to :attr:`FakeBeads.calls`.
 
-The other calls (``bead``, ``close``, ``hand_to_triage``, ``add_late_links``,
-``update_task``, ``remind_done``, ``copy_notes``, ``note_reads``) act on the same stores
-and are appended to :attr:`FakeBeads.ops`; ``fail_ops`` fails every one of them while
-set, ``fail_op`` fails one of them, and ``crash_after_update`` lets one of the three
-that write a note reach the store and then fails.
+The other calls (``bead``, ``named_bead``, ``close``, ``hand_to_triage``,
+``add_late_links``, ``update_task``, ``remind_done``, ``copy_notes``, ``note_reads``)
+act on the same stores and are appended to :attr:`FakeBeads.ops`; ``fail_ops`` fails
+every one of them while set, ``fail_op`` fails one of them, and ``crash_after_update``
+lets one of the three that write a note reach the store and then fails.
 """
 
 from __future__ import annotations
@@ -35,12 +35,14 @@ from bob_sase.sase_api import (
     DraftResult,
     LateLinks,
     LateResult,
+    NamedBead,
     NoteRead,
     NotesByBead,
     NotesCopied,
     SaseApiError,
     TaskUpdate,
     TaskUpdated,
+    WorksOn,
 )
 from bob_sase.task_types import BOB_TASK_FIELD
 
@@ -58,6 +60,8 @@ class StoredBead:
     model: str = ""
     task_type: str = "bob"
     issue_type: str = "task"
+    tier: str = ""
+    works_on: WorksOn | None = None
     parent_id: str | None = None
     status: str = "open"
     creation_reason: str = ""
@@ -142,6 +146,10 @@ class StoredBead:
             },
             initial_attachments=_to_records(list(initial_source)),
             requires_answer=self.requires_answer,
+            issue_type=self.issue_type,
+            tier=self.tier,
+            dependencies=tuple(needed for _issue, needed in self.dependencies),
+            works_on=self.works_on,
         )
 
     def evaluator_dict(self) -> dict[str, Any]:
@@ -246,6 +254,22 @@ class FakeBeads:
     def bead(self, project: str, bead_id: str) -> BeadRecord | None:
         found = self._op("bead", project, bead_id)
         return None if found is None else found.record()
+
+    def named_bead(self, project: str, bead_id: str) -> NamedBead | None:
+        found = self._op("named", project, bead_id)
+        if found is None:
+            return None
+        record = found.record()
+        needed = [bead.record() for bead in self.stores[project]]
+        return NamedBead(
+            record,
+            tuple(
+                bead
+                for blocker in record.dependencies
+                for bead in needed
+                if bead.id == blocker and not bead.is_closed
+            ),
+        )
 
     def issues(self, project: str) -> list[dict[str, Any]]:
         self.ops.append(("list", project, ""))

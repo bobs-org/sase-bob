@@ -6,7 +6,8 @@ and ``claim``: retired-tag refusal, fail-closed invalid blocks, Pass 1
 execution metadata (mode, size, output stores, ``$(...)`` gate flag).
 
 Pass 1 (``include_macros=False``) resolves strictly against the enabled
-project catalog so unit tests never read ``~/.sase/projects/``. Pass 2
+project catalog so unit tests never read ``~/.sase/projects/``. It also reads
+``#for`` (:mod:`bob_sase.for_bead`), because the bead it names picks the project. Pass 2
 (``project=route.project.key``, ``include_macros=True``) resolves macros,
 diagnostics, and derived stores. Everything goes through
 ``sase.macro.sase_block.analyze_sase_block`` (never Python regex re-parsing),
@@ -17,10 +18,19 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final, Literal
 
+from bob_sase import sase_api
 from bob_sase.config import BobSaseConfig
+from bob_sase.for_bead import (
+    FOR_MACRO,
+    ForBead,
+    cannot_attach,
+    read_for,
+    route_for,
+    unreadable_for,
+)
 from bob_sase.models import AgentRequest, machine_suffix, sase_block_digest
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import (
@@ -71,6 +81,8 @@ class ResolvedSaseBlock:
     explicit_project_raw: str | None
     #: The recipe sets a model itself (a directive, or a macro sase knows does).
     sets_model: bool = False
+    #: The bead the recipe names with ``#for``.
+    for_bead: ForBead | None = None
 
 
 @dataclass(frozen=True)
@@ -385,6 +397,10 @@ def decide_sase_block(
         return _refused(None, _analyzer_unavailable_refusal())
     except SaseApiError:
         return _refused(None, _diagnostic_refusal("sase_block_diagnostic"))
+    # Before sase's own errors: most bad forms of ``#for`` are one of those, too.
+    named = read_for(discovery, text)
+    if isinstance(named, Refusal):
+        return _refused(None, named)
     if discovery.has_errors:
         first = discovery.errors[0]
         return _refused(None, _diagnostic_refusal(first.code))
@@ -426,7 +442,12 @@ def decide_sase_block(
         explicit_project = found[0]
         explicit_raw = token
         route = Route(explicit_project, "sase_block", residence_stem(request), token)
-    else:
+    if named is not None:
+        owner = route_for(named, projects, explicit=explicit_project, refs=top)
+        if isinstance(owner, Refusal):
+            return _refused(None, owner)
+        route = Route(owner, "sase_block", residence_stem(request), named.bead_id)
+    elif route is None:
         routed = route_request(request, projects, config.routes)
         if isinstance(routed, Refusal):
             return _refused(None, routed)
@@ -446,6 +467,11 @@ def decide_sase_block(
     if analysis.has_errors:
         first = analysis.errors[0]
         return _refused(route, _diagnostic_refusal(first.code))
+    if named is None and any(
+        macro.resolved_name == FOR_MACRO for macro in analysis.macros
+    ):
+        # An alias of ``#for``, which only this pass can tell.
+        return _refused(route, unreadable_for())
     if analysis.has_unresolved_controls:
         return _refused(route, _diagnostic_refusal("sase_block_unresolved_controls"))
     dispatch_macros = analysis.dispatch_macros
@@ -490,6 +516,11 @@ def decide_sase_block(
         explicit_project=explicit_project,
         explicit_project_raw=explicit_raw,
         sets_model=analysis.sets_model,
+        for_bead=(
+            None
+            if named is None
+            else replace(named, research_only=is_research_swarm and not plan_requested)
+        ),
     )
     dispatch_resolved = bool(dispatch_macros) and all(
         macro.resolved_name is not None for macro in dispatch_macros
@@ -502,6 +533,8 @@ def decide_sase_block(
         config=config,
         capabilities=capabilities,
     )
+    if named is not None and not sase_api.bead_attach_available():
+        mode_refusals.append(cannot_attach())
     if mode_refusals:
         return SaseBlockDecision(route, None, tuple(mode_refusals), derived)
     return SaseBlockDecision(route, derived, (), derived)

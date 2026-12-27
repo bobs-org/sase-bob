@@ -40,7 +40,7 @@ from contextlib import AbstractContextManager, contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol
 from uuid import uuid4
@@ -95,6 +95,9 @@ LOST_COPIES: Final = (
 #: The resolution a dropped or cancelled ``bob`` bead closes with. sase's
 #: resolutions are ``done``, ``canceled``, and ``superseded``.
 CANCELED_RESOLUTION: Final = "canceled"
+#: When a bead closes that a run works on, as sase stores it with the run's own bead.
+CLOSE_WHEN_DONE: Final = "when_done"
+CLOSE_NEVER: Final = "never"
 #: The bead status that hands a bead to TaskTriage.
 READY_STATUS: Final = "ready"
 #: Who a launch gate says created it, and who cancels it.
@@ -215,6 +218,14 @@ class StoredAttachment:
 
 
 @dataclass(frozen=True)
+class WorksOn:
+    """The bead that another bead's run works on, and when the run closes it."""
+
+    bead_id: str
+    close: str
+
+
+@dataclass(frozen=True)
 class BeadRecord:
     """The facts of one bead the bridge acts on."""
 
@@ -250,6 +261,13 @@ class BeadRecord:
     initial_attachments: tuple[StoredAttachment, ...] = ()
     #: sase refuses a ``done`` close until the return has an answer receipt.
     requires_answer: bool = False
+    #: ``task``, ``plan`` or ``phase``; a plan also has a tier, such as ``epic``.
+    issue_type: str = "task"
+    tier: str = ""
+    #: The beads this one waits for, finished ones included.
+    dependencies: tuple[str, ...] = ()
+    #: The bead this one's run works on. An older sase never sets it.
+    works_on: WorksOn | None = None
 
     @property
     def is_closed(self) -> bool:
@@ -314,7 +332,37 @@ class BeadRecord:
             files=_every_file(issue),
             initial_attachments=_initial_attachments(issue),
             requires_answer=bool(getattr(issue, "close_requires_answer", False)),
+            issue_type=_enum_text(getattr(issue, "issue_type", None)) or "task",
+            tier=_enum_text(getattr(issue, "tier", None)),
+            dependencies=tuple(
+                str(item.depends_on_id) for item in getattr(issue, "dependencies", ())
+            ),
+            works_on=_works_on(getattr(issue, "works_on", None)),
         )
+
+
+@dataclass(frozen=True)
+class NamedBead:
+    """A bead that a Bob task names, with the open beads it waits for."""
+
+    record: BeadRecord
+    blockers: tuple[BeadRecord, ...] = ()
+
+
+def _enum_text(value: Any) -> str:
+    return str(getattr(value, "value", value) or "")
+
+
+def _works_on(value: Any) -> WorksOn | None:
+    """Copy sase's record. A ``close`` that is not known here counts as ``never``."""
+    if value is None:
+        return None
+    read = value.get if isinstance(value, Mapping) else partial(getattr, value)
+    bead_id = str(read("bead_id", "") or "")
+    close = _enum_text(read("close", ""))
+    if not bead_id:
+        return None
+    return WorksOn(bead_id, close if close == CLOSE_WHEN_DONE else CLOSE_NEVER)
 
 
 def _note_text(note: Any) -> str:
@@ -650,6 +698,8 @@ class Beads(Protocol):
     ) -> DraftResult: ...
 
     def bead(self, project: str, bead_id: str) -> BeadRecord | None: ...
+
+    def named_bead(self, project: str, bead_id: str) -> NamedBead | None: ...
 
     def issues(self, project: str) -> list[dict[str, Any]]: ...
 
@@ -1355,6 +1405,27 @@ def bead_in_store(checkout: Path, bead_id: str) -> BeadRecord | None:
         except KeyError:
             return None
         return BeadRecord.of(issue)
+
+
+def named_bead_in_store(checkout: Path, bead_id: str) -> NamedBead | None:
+    """One bead and its open blockers in the store ``checkout`` resolves to."""
+    from sase.bead.cli_common import bead_store_mutation
+
+    with bead_store_mutation(
+        cwd=checkout, no_push=True, mutation_origin="machine"
+    ) as mutation:
+        return _named_bead(partial(_show_or_none, mutation.project), bead_id)
+
+
+def _named_bead(find: Callable[[str], Any | None], bead_id: str) -> NamedBead | None:
+    issue = find(bead_id)
+    if issue is None:
+        return None
+    record = BeadRecord.of(issue)
+    # A blocker that is not in the store holds nothing up: sase says the same.
+    waits_for = [found for item in record.dependencies if (found := find(item))]
+    blockers = [BeadRecord.of(found) for found in waits_for]
+    return NamedBead(record, tuple(item for item in blockers if not item.is_closed))
 
 
 def issues_in_store(checkout: Path) -> list[dict[str, Any]]:
@@ -2109,6 +2180,18 @@ class SaseBeads:
         )
         return found
 
+    def named_bead(self, project: str, bead_id: str) -> NamedBead | None:
+        issues = self._run_issues("bead_named", project)
+        if issues is not None:
+            return _named_bead({str(item.id): item for item in issues}.get, bead_id)
+        found: NamedBead | None = _in_project_store(
+            "bead_named",
+            project,
+            lambda checkout: named_bead_in_store(checkout, bead_id),
+            open_store=self._open_store,
+        )
+        return found
+
     def issues(self, project: str) -> list[dict[str, Any]]:
         issues = self._run_issues("bead_list", project)
         if issues is not None:
@@ -2293,6 +2376,85 @@ class SaseBeads:
 # --------------------------------------------------------------------------- #
 # Canceled beads
 # --------------------------------------------------------------------------- #
+
+
+class LocalBeads:
+    """Beads as this machine's own copy of each store has them.
+
+    The previews read these. That leases no workspace and fetches nothing, so a bead
+    that another machine just made can still be missing.
+    """
+
+    def named_bead(self, project: str, bead_id: str) -> NamedBead | None:
+        try:
+            from sase.bead.store_locator import (
+                canonical_beads_dir_for_project,
+                open_bead_project_for_beads_dir,
+            )
+
+            beads_dir = canonical_beads_dir_for_project(project)
+            if beads_dir is None:
+                raise FileNotFoundError("no local bead store")
+            with open_bead_project_for_beads_dir(beads_dir) as store:
+                return _named_bead(partial(_show_or_none, store), bead_id)
+        except Exception as exc:
+            raise SaseApiError("bead_named", exc) from exc
+
+
+# --------------------------------------------------------------------------- #
+# The bead that a ``sase`` block names
+# --------------------------------------------------------------------------- #
+
+
+def bead_attach_available() -> bool:
+    """Whether a run can be attached to the bead that its task names with ``#for``.
+
+    Nothing attaches one yet, so every such task is refused. Launched now, its agent
+    would work on a bead that still looks free to everyone else.
+    """
+    return False
+
+
+def bead_prefix(bead_id: str) -> str | None:
+    """The prefix of a full bead ID, or ``None`` when it is not a full one."""
+    try:
+        from sase.bead.cross_project import bead_id_prefix
+
+        return bead_id_prefix(bead_id)
+    except Exception as exc:
+        raise SaseApiError("bead_id_prefix", exc) from exc
+
+
+def bead_project_keys(bead_id: str) -> frozenset[str]:
+    """The keys of the enabled projects whose beads can have this ID.
+
+    The prefix decides, whether or not the bead exists. It is a store's own prefix or
+    one of its project's names. When several projects claim it, the stores that have the
+    bead win.
+    """
+    try:
+        from sase.bead.cross_project import (
+            bead_id_prefix,
+            enabled_project_store_snapshots,
+            route_full_id_with_snapshots,
+        )
+
+        prefix = bead_id_prefix(bead_id)
+        if prefix is None:
+            return frozenset()
+        claims = [
+            snapshot
+            for snapshot in enabled_project_store_snapshots()
+            if snapshot.claims_prefix(prefix)
+        ]
+        if len(claims) > 1:
+            route = route_full_id_with_snapshots(bead_id, claims)
+            store = None if route is None else route.store
+            if store is not None:
+                return frozenset({str(store.project_key)})
+        return frozenset(str(snapshot.origin.project_key) for snapshot in claims)
+    except Exception as exc:
+        raise SaseApiError("bead_project_keys", exc) from exc
 
 
 @dataclass(frozen=True)
@@ -3908,6 +4070,16 @@ class SaseBlockTaskDispatchFacts:
 
 
 @dataclass(frozen=True)
+class SaseBlockArgFacts:
+    """One argument of a call. ``value`` is block text: never log it."""
+
+    name: str | None
+    value: str = field(repr=False)
+    #: It holds a template placeholder, so its value is not known yet.
+    unresolved: bool = False
+
+
+@dataclass(frozen=True)
 class SaseBlockMacroFacts:
     """One macro call in a block, with the dispatch facts the bridge acts on."""
 
@@ -3924,6 +4096,9 @@ class SaseBlockMacroFacts:
     resolved_name: str | None = None
     tags: tuple[str, ...] = ()
     task_dispatch: SaseBlockTaskDispatchFacts | None = None
+    args: tuple[SaseBlockArgFacts, ...] = ()
+    #: The text a call takes from the rest of its paragraph, as in ``#name: text``.
+    framing: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -3936,6 +4111,7 @@ class SaseBlockDirectiveFacts:
     is_open: bool = False
     is_identity: bool = False
     sets_model: bool = False
+    args: tuple[SaseBlockArgFacts, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -4030,6 +4206,17 @@ def _copy_project_ref(ref: Any) -> SaseBlockProjectRefFacts:
     )
 
 
+def _copy_args(args: Iterable[Any]) -> tuple[SaseBlockArgFacts, ...]:
+    return tuple(
+        SaseBlockArgFacts(
+            name=_optional_text(arg.name),
+            value=str(arg.value),
+            unresolved=bool(arg.unresolved),
+        )
+        for arg in args
+    )
+
+
 def _copy_macro(macro: Any) -> SaseBlockMacroFacts:
     dispatch = macro.task_dispatch
     return SaseBlockMacroFacts(
@@ -4053,6 +4240,8 @@ def _copy_macro(macro: Any) -> SaseBlockMacroFacts:
             if dispatch is not None
             else None
         ),
+        args=_copy_args(macro.args),
+        framing=None if macro.framing is None else str(macro.framing.text),
     )
 
 
@@ -4064,6 +4253,7 @@ def _copy_directive(item: Any) -> SaseBlockDirectiveFacts:
         is_open=bool(item.is_open),
         is_identity=bool(item.is_identity),
         sets_model=bool(item.sets_model),
+        args=_copy_args(item.args),
     )
 
 
@@ -4251,6 +4441,8 @@ __all__ = [
     "ADMISSION_VIA",
     "BRIDGE_BY",
     "CANCELED_RESOLUTION",
+    "CLOSE_NEVER",
+    "CLOSE_WHEN_DONE",
     "CREATION_REASON",
     "DRAFT_AUTHOR",
     "DRAFT_WORKFLOW",
@@ -4295,9 +4487,11 @@ __all__ = [
     "LateResult",
     "LaunchAck",
     "Launcher",
+    "LocalBeads",
     "LookupUnavailable",
     "ModelCheck",
     "NamedAgentRecord",
+    "NamedBead",
     "NoteRead",
     "NotesByBead",
     "NotesCopied",
@@ -4316,6 +4510,7 @@ __all__ = [
     "SaseBlockAnalyzer",
     "SaseBlockAnalyzerImpl",
     "SaseBlockAnalyzerUnavailableError",
+    "SaseBlockArgFacts",
     "SaseBlockCall",
     "SaseBlockDirectiveFacts",
     "SaseBlockMacroFacts",
@@ -4334,13 +4529,17 @@ __all__ = [
     "TaskUpdate",
     "TaskUpdated",
     "TurnBeadConflictError",
+    "WorksOn",
     "add_late_links_in_store",
     "agent_task_attachment_import_available",
     "agent_task_image_import_available",
     "all_issues_in_store",
     "assign_in_progress_in_store",
+    "bead_attach_available",
     "bead_cancel_available",
     "bead_in_store",
+    "bead_prefix",
+    "bead_project_keys",
     "bind_turn_bead",
     "bob_field_problems",
     "cancel_in_store",
@@ -4361,6 +4560,7 @@ __all__ = [
     "live_updates_on",
     "machine_name",
     "machine_store",
+    "named_bead_in_store",
     "note_reads_in_store",
     "prepare_agent_task_attachment_import",
     "prepare_agent_task_image_import",

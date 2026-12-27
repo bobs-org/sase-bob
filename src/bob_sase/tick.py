@@ -231,7 +231,11 @@ def _updates_stage(ctx: TickContext) -> Mapping[str, int]:
 
 def _intake_stage(ctx: TickContext) -> Mapping[str, int]:
     report = run_intake(
-        ledger=ctx.ledger, bob=ctx.bob, directory=ctx.directory, config=ctx.config
+        ledger=ctx.ledger,
+        bob=ctx.bob,
+        directory=ctx.directory,
+        config=ctx.config,
+        beads=ctx.beads,
     )
     return report.as_counts()
 

@@ -56,7 +56,7 @@ from bob_sase.mirror import (
 )
 from bob_sase.models import AgentRequest, TaskWait, owner_of
 from bob_sase.relink import RelinkReport, relink_notes
-from bob_sase.sase_api import Admission
+from bob_sase.sase_api import Admission, LocalBeads
 from bob_sase.sase_client import SaseClient, SaseProject
 from bob_sase.scan import (
     Refusal,
@@ -80,6 +80,7 @@ from bob_sase.visibility import (
 from bob_sase.waits import early_start_note, unfinished
 
 if TYPE_CHECKING:
+    from bob_sase.for_bead import CheckedBead, ForBead, NamedBeads
     from bob_sase.sase_block import ResolvedSaseBlock
 
 COMMANDS_SCHEMA_VERSION: Final = 1
@@ -654,6 +655,7 @@ def run_scan(
         config=config,
         visibility=resolver,
         warnings=(*config.issues, *requests.warnings),
+        beads=LocalBeads(),
     )
     if fmt == "json":
         _dump(report.to_json(), out)
@@ -766,7 +768,7 @@ def run_preview(
         return _preview_failure(fmt, out, err)
 
     resolver = VisibilityResolver(repos, env=env)
-    report = _preview_request(request, projects, resolver, config)
+    report = _preview_request(request, projects, resolver, config, beads=LocalBeads())
     if fmt == "json":
         _dump(report, out)
     else:
@@ -811,8 +813,10 @@ def _preview_request(
     resolver: VisibilityResolver,
     config: BobSaseConfig,
     analyzer: Any | None = None,
+    beads: NamedBeads | None = None,
 ) -> dict[str, Any]:
     from bob_sase.enforcement import detect_mode_capabilities
+    from bob_sase.for_bead import check_bead, in_order
     from bob_sase.sase_block import decide_sase_block
 
     capabilities = detect_mode_capabilities(
@@ -836,6 +840,10 @@ def _preview_request(
     derived_stores = tuple(resolved.output_stores) if resolved is not None else None
     route_refusal = block_refusals[0] if block_refusals and route is None else None
     endless = wait_refusal(request)
+    named = resolved.for_bead if resolved is not None else None
+    checked: CheckedBead | None = None
+    if named is not None and route is not None and beads is not None:
+        checked = check_bead(beads, route.project, named)
     mode_rows: dict[str, dict[str, Any]] = {}
     for mode in _PREVIEW_MODES:
         refusals = task_refusals(request, config, mode=mode, capabilities=capabilities)
@@ -874,6 +882,7 @@ def _preview_request(
                     if r.code not in seen and r.code not in _MODE_PREREQUISITE_CODES
                 ]
             refusals.extend(extra)
+        refusals = list(in_order(refusals, checked.refusal if checked else None))
         if endless is not None:
             refusals.append(endless)
         size = (
@@ -937,7 +946,23 @@ def _preview_request(
     }
     if resolved is not None:
         report["model"] = _preview_model(resolved, config)
+    if named is not None and checked is not None:
+        report["for"] = _preview_for(named, checked)
     return report
+
+
+def _preview_for(named: ForBead, checked: CheckedBead) -> dict[str, Any]:
+    """The bead that the task works on. ``title`` and ``status`` need its record."""
+    from bob_sase.for_bead import for_line
+
+    bead = checked.record
+    return {
+        "bead": named.bead_id,
+        "title": None if bead is None else bead.title,
+        "status": None if bead is None else bead.status,
+        "close": named.close,
+        "line": for_line(named, bead),
+    }
 
 
 def _preview_model(facts: ResolvedSaseBlock, config: BobSaseConfig) -> dict[str, Any]:
@@ -1001,6 +1026,9 @@ def _print_preview(
             if refusal:
                 line += f" · {refusal['message']}"
         out.write(line + "\n")
+    named = report.get("for")
+    if isinstance(named, Mapping):
+        out.write(f"  {named['line']}\n")
     model = report.get("model")
     if isinstance(model, Mapping):
         out.write(f"  {_preview_model_line(model)}\n")

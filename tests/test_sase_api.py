@@ -139,6 +139,19 @@ def _beads_dir(store: Path) -> Path:
         return Path(mutation.project.beads_dir)
 
 
+def _sase_task(store: Path, title: str) -> str:
+    """An ordinary task bead, which the bridge itself never makes."""
+    from sase.bead.cli_common import bead_store_mutation
+    from sase.bead.model import IssueType
+
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        issue = mutation.project.create(
+            title=title, issue_type=IssueType.TASK, task_type="bug", size="small"
+        )
+        mutation.commit(f"create {issue.id}")
+    return str(issue.id)
+
+
 @contextmanager
 def _opener_for(store: Path) -> Iterator[Any]:
     calls: list[str] = []
@@ -1890,6 +1903,111 @@ def test_bead_lookup_close_and_ready_in_a_real_store(store: Path) -> None:
 
 
 @pytest.mark.contract
+def test_a_named_bead_comes_with_its_open_blockers(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sase.bead.store_locator as store_locator
+
+    bug, first, second = (_sase_task(store, name) for name in ("bug", "one", "two"))
+    for blocker in (first, second):
+        _run([str(SASE_BIN), "bead", "dep", "add", bug, blocker], store)
+    close_in_store(store, first, reason="done with it")
+    monkeypatch.setattr(
+        store_locator, "canonical_beads_dir_for_project", lambda _key: _beads_dir(store)
+    )
+    with _opener_for(store) as (opener, _calls):
+        in_run = SaseBeads(open_store=opener).for_run(sase_api.RunReads())
+        for beads in (SaseBeads(open_store=opener), in_run, sase_api.LocalBeads()):
+            found = beads.named_bead("gh_o__p", bug)
+            assert found is not None
+            assert (found.record.id, found.record.issue_type) == (bug, "task")
+            assert found.record.task_type == "bug" and found.record.works_on is None
+            assert set(found.record.dependencies) == {first, second}
+            assert [blocker.id for blocker in found.blockers] == [second]
+            assert beads.named_bead("gh_o__p", "nope-404") is None
+
+
+def test_a_missing_local_store_is_an_error_and_not_a_missing_bead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sase.bead.store_locator as store_locator
+
+    monkeypatch.setattr(
+        store_locator, "canonical_beads_dir_for_project", lambda _key: None
+    )
+    with pytest.raises(SaseApiError):
+        sase_api.LocalBeads().named_bead("gh_o__p", "p-1")
+
+
+@pytest.mark.parametrize(
+    ("stored", "copied"),
+    [
+        (None, None),
+        ({"bead_id": "p-1", "close": "when_done"}, ("p-1", "when_done")),
+        (SimpleNamespace(bead_id="p-1", close="never"), ("p-1", "never")),
+        # A later sase may know more ways to close. This one leaves the bead open.
+        (SimpleNamespace(bead_id="p-1", close="on_accept"), ("p-1", "never")),
+        ({"close": "when_done"}, None),
+    ],
+)
+def test_what_a_run_works_on_reads_from_either_shape(
+    stored: Any, copied: tuple[str, str] | None
+) -> None:
+    expected = None if copied is None else sase_api.WorksOn(*copied)
+    assert sase_api._works_on(stored) == expected
+
+
+@pytest.mark.contract
+def test_only_a_full_bead_id_has_a_prefix() -> None:
+    assert sase_api.bead_prefix("bob-cli-7") == "bob-cli"
+    assert sase_api.bead_prefix("sase-25r.1.3") == "sase"
+    assert sase_api.bead_prefix("lk") is None
+
+
+@pytest.mark.contract
+def test_the_prefix_of_a_bead_finds_its_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sase.bead.cross_project as cross_project
+
+    def snapshot(key: str, prefix: str | None, *refs: str) -> Any:
+        beads = tmp_path / key
+        (beads / "events" / "streams").mkdir(parents=True)
+        return cross_project.BeadStoreSnapshot(
+            origin=cross_project.BeadStoreOrigin(key, refs[0], tmp_path, beads),
+            store_key=key,
+            issue_ids=frozenset(),
+            issue_prefix=prefix,
+            project_refs=frozenset((key, *refs)),
+        )
+
+    stores = [
+        snapshot("gh_o__one", "one", "one"),
+        snapshot("gh_o__two", "tw", "two", "second"),
+        snapshot("gh_o__three", "two", "three"),
+    ]
+    monkeypatch.setattr(
+        cross_project, "enabled_project_store_snapshots", lambda: tuple(stores)
+    )
+    keys = sase_api.bead_project_keys
+    assert keys("one-a") == {"gh_o__one"}
+    # A store's own prefix, a project's alias, and a prefix nobody has.
+    assert keys("tw-a") == {"gh_o__two"} and keys("second-a") == {"gh_o__two"}
+    assert keys("nobody-a") == keys("a") == frozenset()
+    # Two projects claim this one, so the store that has the bead wins.
+    assert keys("two-a") == {"gh_o__two", "gh_o__three"}
+    (tmp_path / "gh_o__three/events/streams/two-a.jsonl").write_text("")
+    assert keys("two-a") == {"gh_o__three"}
+
+    def broken() -> Any:
+        raise OSError("no projects")
+
+    monkeypatch.setattr(cross_project, "enabled_project_store_snapshots", broken)
+    with pytest.raises(SaseApiError):
+        keys("one-a")
+
+
+@pytest.mark.contract
 def test_sase_beads_follow_through_goes_through_its_store(
     store: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2911,6 +3029,8 @@ def _fake_sase_analysis(**changes: Any) -> SimpleNamespace:
                 resolved_name="research_swarm",
                 tags=("research",),
                 task_dispatch=dispatch,
+                args=(SimpleNamespace(name="plan", value="v1", unresolved=True),),
+                framing=SimpleNamespace(text="v2"),
             ),
             SimpleNamespace(
                 name="plan",
@@ -2926,6 +3046,8 @@ def _fake_sase_analysis(**changes: Any) -> SimpleNamespace:
                 resolved_name=None,
                 tags=(),
                 task_dispatch=None,
+                args=(),
+                framing=None,
             ),
         ),
         "directives": (
@@ -2936,6 +3058,7 @@ def _fake_sase_analysis(**changes: Any) -> SimpleNamespace:
                 is_open=False,
                 is_identity=False,
                 sets_model=True,
+                args=(SimpleNamespace(name=None, value="v3", unresolved=False),),
             ),
             SimpleNamespace(
                 raw_name="id",
@@ -2944,6 +3067,7 @@ def _fake_sase_analysis(**changes: Any) -> SimpleNamespace:
                 is_open=False,
                 is_identity=True,
                 sets_model=False,
+                args=(),
             ),
         ),
         "has_command_substitution": True,
@@ -2990,10 +3114,13 @@ def test_copy_analysis_flattens_every_sase_type() -> None:
     assert swarm.tags == ("research",) and swarm.resolved_name == "research_swarm"
     assert plan.is_planning_marker and plan.nested and plan.is_open
     assert plan.prompt_omitted and plan.task_dispatch is None
+    assert swarm.args == (sase_api.SaseBlockArgFacts("plan", "v1", True),)
+    assert swarm.framing == "v2" and plan.args == () and plan.framing is None
     assert facts.dispatch_macros == (swarm,)
     assert facts.planning_markers == (plan,)
     assert facts.worker_macros == ()
     model, ident = facts.directives
+    assert model.args == (sase_api.SaseBlockArgFacts(None, "v3"),) and ident.args == ()
     assert model.sets_model and not model.is_identity
     assert facts.identity_directives == (ident,)
     warning, error = facts.diagnostics
@@ -3009,6 +3136,8 @@ def test_facts_never_repr_keys_or_diagnostic_text() -> None:
     shown = repr(facts)
     assert "gh_acme__widget" not in shown
     assert "m1" not in shown and "m2" not in shown
+    # What a call was given is block text, too.
+    assert not any(value in shown for value in ("v1", "v2", "v3"))
     assert "gh_acme__widget" not in repr(facts.project_refs[0])
 
 

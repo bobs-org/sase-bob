@@ -30,9 +30,10 @@ name). The dispatch loop persists it, then re-checks it with
 **Refusals**, in the order they are reported: retired tag, derived Blocked, a
 Gmail Task on a bob that cannot read its email, recurring, a ``^prj`` line, parent
 notes whose ``agent_instructions`` bob cannot read, the route's own refusals, then
-the exposure checks of :func:`qualify_exposure`, and last a link that the task can never
-be done waiting for (:func:`wait_refusal`). A task that only waits is not refused: it is
-listed with what it waits for.
+the exposure checks of :func:`qualify_exposure`, then the bead that a ``#for`` names
+(:mod:`bob_sase.for_bead`), and last a link that the task can never be done waiting for
+(:func:`wait_refusal`). A task that only waits is not refused: it is listed with what it
+waits for.
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
-from typing import Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from bob_sase.config import BobSaseConfig
 from bob_sase.mirror import unreadable_instructions
@@ -55,6 +56,9 @@ from bob_sase.visibility import (
     resolve_store_visibility,
 )
 from bob_sase.waits import refused_row, unfinished
+
+if TYPE_CHECKING:
+    from bob_sase.for_bead import ForBead, NamedBeads
 
 SCAN_SCHEMA_VERSION: Final = 1
 #: Every dispatch in the coming #agent loop defaults to this bead size.
@@ -138,6 +142,8 @@ class ScanItem:
     output_stores: tuple[str, ...] = ()
     requires_cmdsub_gate: bool = False
     research_linker: bool = False
+    #: The bead its ``sase`` block names. What that bead is now is checked apart.
+    for_bead: ForBead | None = None
 
     @property
     def waiting(self) -> bool:
@@ -598,10 +604,12 @@ def classify(
     capabilities: Any | None = None,
     analyzer: Any | None = None,
 ) -> ScanItem:
+    """What the task and its block say. A bead they name is not read (:func:`scan`)."""
     effective_mode = request.mode if mode is None else mode
     refusals = task_refusals(
         request, config, mode=effective_mode, capabilities=capabilities
     )
+    from bob_sase.for_bead import in_order
     from bob_sase.sase_block import decide_sase_block
 
     decision = decide_sase_block(
@@ -636,13 +644,14 @@ def classify(
             request,
             route,
             store,
-            tuple(refusals),
+            in_order(refusals),
             size=resolved.size,
             effective_mode=derived,
             sase_block_digest=resolved.digest,
             output_stores=derived_stores,
             requires_cmdsub_gate=resolved.has_command_substitution,
             research_linker=resolved.linker_requested,
+            for_bead=resolved.for_bead,
         )
     if route is not None:
         store = resolve_store_visibility(visibility, route.project, effective_mode)
@@ -728,8 +737,14 @@ def scan(
     visibility: VisibilityLookup,
     warnings: Iterable[str] = (),
     analyzer: Any | None = None,
+    beads: NamedBeads | None = None,
 ) -> ScanReport:
-    """Classify every request; pure apart from ``visibility`` lookups."""
+    """Classify every request; pure apart from ``visibility`` and ``beads`` lookups.
+
+    ``beads`` reads the bead that a task names with ``#for``, as intake would.
+    """
+    from bob_sase.for_bead import check_bead, in_order
+
     requests = tuple(requests)
     capabilities = _scan_capabilities(requests, config)
     items = []
@@ -742,6 +757,9 @@ def scan(
             capabilities=capabilities,
             analyzer=analyzer,
         )
+        if beads is not None and item.for_bead is not None and item.route is not None:
+            named = check_bead(beads, item.route.project, item.for_bead)
+            item = replace(item, refusals=in_order(item.refusals, named.refusal))
         endless = wait_refusal(request)
         if endless is not None:
             item = replace(item, refusals=(*item.refusals, endless))

@@ -27,11 +27,14 @@ WRITE_VERBS = (["agents", "bind"], ["agents", "update"])
 def _analyzer_ready(
     monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
-    """Doctor is green when the installed sase analyzes blocks.
+    """Doctor is green when the installed sase analyzes blocks and attaches beads.
 
     The sandbox sase here lacks the analyzer, so pretend it is ready except
     for the test that proves the warning.
     """
+    from bob_sase import health as doctor
+
+    monkeypatch.setattr(doctor, "bead_attach_available", lambda: True)
     if "lacks_the_sase_block_analyzer" in request.node.name:
         return
     from bob_sase import health
@@ -509,6 +512,24 @@ def test_doctor_reports_the_sase_block_analyzer(
     checks = {check["id"]: check for check in data["checks"]}
     assert checks["sase_block.analyzer"]["status"] == "ok"
     assert data["contracts"][0]["supported"] == [3, 4]
+
+
+@pytest.mark.parametrize("attaches", [True, False])
+def test_doctor_says_whether_a_task_can_work_on_an_existing_bead(
+    fake_bob: FakeBob,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    attaches: bool,
+) -> None:
+    from bob_sase import health
+
+    monkeypatch.setattr(health, "bead_attach_available", lambda: attaches)
+    fake_bob.modern()
+    code, data = _json(capsys, "doctor")
+    assert code == 0
+    (check,) = [item for item in data["checks"] if item["id"] == "sase_block.for"]
+    assert check["status"] == ("ok" if attaches else "warn")
+    assert check["hint"] == (None if attaches else "update sase")
 
 
 def test_doctor_warns_when_sase_lacks_the_sase_block_analyzer(

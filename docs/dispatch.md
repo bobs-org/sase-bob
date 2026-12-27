@@ -194,8 +194,9 @@ sase-bob reads it fail-closed and never stores its text in the ledger.
 4. **Pass 1 (`include_macros=False`).** Resolves `+project` overrides against
    the enabled project catalog (never `~/.sase/projects/`). Unknown, disabled,
    ambiguous, misplaced, or multi-project overrides refuse fail-closed
-   (`sase_block_unknown_project`, `multiple_projects_in_sase_block`, …). With no
-   override, routing falls back to the normal scan route.
+   (`sase_block_unknown_project`, `multiple_projects_in_sase_block`, …). A
+   [`#for`](#working-on-an-existing-bead) is read here too, because its bead picks the
+   project. With neither, routing falls back to the normal scan route.
 5. **Pass 2 (`include_macros=True`, effective project).** Refuses syntax errors,
    unresolved controls, competing workers/swarms, forbidden directives
    (`%id`, `%clan`, `%repeat`), and unmet mode prerequisites. Planning and
@@ -278,6 +279,63 @@ drafts on refusal and retick; unknown, disabled, and multi-project overrides;
 malformed blocks; `$(...)` gate confirmation with both digests; digest race
 holds; retired tags with and without blocks plus a healthy `#agent` control; and a
 planning swarm refused while plan mode is disabled.
+
+### Working on an existing bead
+
+A task can work on a bead that is already there, such as a bug that an agent filed. Name the
+bead in the block:
+
+````text
+- [ ] #task Fix the flaky monitor tests #agent ^fix-monitor-flake
+	```sase
+	#for:sase-lk
+	#plan
+	```
+````
+
+> **Not in use yet.** This version reads `#for`, checks it, and shows it in the preview. It
+> cannot attach a bead to a run, so it refuses every such task with `this sase can't attach
+> beads · update sase`. `sase bob doctor` reports the same as `sase_block.for`.
+
+**Forms.** `#for:sase-lk` closes the bead when the run is done. `#for(sase-lk, keep=true)`
+leaves it open, which suits a bug that outlives any one task. A research swarm that does not
+plan always leaves it open, because a report rarely fixes a bug. Write `#for` once, with a full
+ID, and not inside another macro, a directive, or a template. Any other form is refused,
+because sase would expand it to nothing and the agent would launch without the bead.
+
+**The bead picks the project.** Its prefix decides (`sase` in `sase-lk`), including a custom
+prefix, and it beats every signal on the task's notes. A `+project` is not needed, and one that
+names another project is refused. When two projects share a prefix, the store that has the bead
+wins, or a `+project` picks one. All [exposure checks](#routing-and-exposure) then judge the
+bead's project, `private_sources` included.
+
+**The checks run at different times** (`bob_sase.for_bead`):
+
+- The form, the project and any conflict come from the block alone. Every step repeats them,
+  up to the launch.
+- Whether the bead is free is checked once, when intake first qualifies the task.
+  `sase bob preview` and `sase bob scan` show the same answer. Later steps skip it, because by
+  then the run itself blocks the bead.
+
+A bead that is `open`, `ready` or `snoozed` is fine. Otherwise the task gets a warning row,
+which clears once its cause is gone:
+
+| Cause | Row |
+| --- | --- |
+| An unknown ID | `no bead sase-lkk · check the ID after #for` |
+| A form that cannot be read, or two of them | `can't read #for · write one #for:<bead-id>` |
+| The bead is closed | `sase-lk is already closed · reopen it, or remove #for` |
+| It is an epic, plan, phase or flag | `sase-lk is an epic · #for takes a task bead` |
+| It is the `bob` bead of a task | `sase-lk belongs to another Bob task · link the tasks instead` |
+| A run is on it | `sase-26a is already working on sase-lk · wait, or remove the tag` |
+| Someone else is on it | `sase-lk is in progress · wait, or remove the tag` |
+| It waits for other work | `sase-lk waits for sase-zz · finish that first, or remove the dependency` |
+| `+project` names another project | `sase-lk is in sase, not bob-cli · remove +bob-cli` |
+| Two projects share its prefix, and neither has it | `x-lk could be in one, two · add +project to pick one` |
+| This sase cannot attach beads | `this sase can't attach beads · update sase` |
+
+The last row shows only when nothing else is wrong. When sase cannot read its own projects or
+the bead store, there is no row, and intake tries again on the next tick.
 
 ## The tick
 
@@ -716,9 +774,9 @@ from the machine that owns the task.
 3. **Qualify.** In order: task refusals (retired tags, derived Blocked, a disabled
    recipe mode, missing enforcement for an enabled mode, an email task on a bob that
    cannot read its email, recurring, a project line), the route and exposure checks
-   above, and last whether the task can ever stop
-   [waiting](#waiting-for-another-task). The day's request count and the returns awaiting
-   review never refuse a task.
+   above, whether the bead of a [`#for`](#working-on-an-existing-bead) is free, and last
+   whether the task can ever stop [waiting](#waiting-for-another-task). The day's request
+   count and the returns awaiting review never refuse a task.
 4. **Anchor.** `bob agents anchor --expect <intent_digest> --revision <note_revision>
    --occurrence <n>` gives the line a block ID, so every later write names it as
    `path#^id`. Identical twins are told apart by occurrence. A changed line exits 3
@@ -744,6 +802,7 @@ Refusal rows read, for example:
 | a retired tag        | `⚠️ AGENT: #agent_plan is retired · replace it with #agent and add a bare sase block containing #plan` |
 | plan without enforcement | `⚠️ AGENT: plan mode needs enforcement enabled · enable enforcement, or disable plan mode` |
 | a re-tag without its link | `⚠️ AGENT: this request already ran · keep its 🤖 link and tag again, or remove the tag` |
+| a `#for` that no run may start on | [see above](#working-on-an-existing-bead) |
 | a link that can never be satisfied | [see below](#waiting-for-another-task) |
 
 A Done or Cancelled task keeps its row: bob never edits a closed task.
