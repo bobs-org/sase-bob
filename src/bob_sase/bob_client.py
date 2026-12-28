@@ -1,7 +1,7 @@
 """``BobClient``: the only way sase-bob talks to the Bob vault.
 
-bob owns every vault byte. This client runs ``bob agents … -f json`` as a
-subprocess, checks the ``schema_version`` of every answer against the
+bob owns every vault byte. This client runs ``bob … -f json`` as a
+subprocess, checks each versioned answer against the
 versions this sase-bob understands, and parses it into the typed models in
 :mod:`bob_sase.models`. An unsupported version raises a teaching
 :class:`~bob_sase.errors.BobSchemaVersionError` that names the bob release
@@ -219,7 +219,7 @@ def parse_release(text: str) -> tuple[int, int, int] | None:
 
 
 class BobClient:
-    """A typed wrapper around the ``bob`` CLI's ``agents`` and ``questions`` verbs."""
+    """A typed wrapper around the Bob CLI."""
 
     def __init__(
         self,
@@ -347,6 +347,35 @@ class BobClient:
             report,
             requests=tuple(map(self._with_mail_capability, report.requests)),
         )
+
+    def requests_with_blocks(self) -> RequestsReport:
+        """Open requests and untagged drafts, including tasks awaiting review."""
+        data, version = self._run_json("agents requests", ("--sase-blocks",))
+        rows = data.get("requests")
+        if not isinstance(rows, list) or data.get("count", len(rows)) != len(rows):
+            raise BobContractError("bob did not list all open tasks")
+        return RequestsReport.from_json(data, version)
+
+    def capture_targets(self) -> list[Mapping[str, Any]]:
+        """Routable notes. Like capture itself, this answer has no schema version."""
+        data = self._json_object("capture-targets")
+        rows = data.get("targets")
+        if not isinstance(rows, list) or data.get("count", len(rows)) != len(rows):
+            raise BobContractError("bob did not list all capture targets")
+        return [require_mapping(row, "capture target") for row in rows]
+
+    def capture_parse(self, title: str) -> Mapping[str, Any]:
+        """Ask Bob which bytes it would take as capture syntax."""
+        data = self._json_object("capture-parse", payload=title)
+        check_schema_version(Contract("capture-parse", (1,), writes=False), data)
+        return data
+
+    def capture(self, draft: str, *, dry_run: bool) -> Mapping[str, Any]:
+        """Plan or commit one draft. Keep task text off the command line."""
+        flags = ["--no-clip"]
+        if dry_run:
+            flags.append("--dry-run")
+        return self._json_object("capture", flags, payload=draft)
 
     def request_for_task(self, locator: str) -> AgentRequest:
         """``bob agents requests --task <locator>``: one task, tagged or not."""
@@ -621,7 +650,7 @@ class BobClient:
             ]
         )
         args = ["--agent", agent, "-L", "-"]
-        data, version = self._run_json_stdin("agents relink", args, payload)
+        data, version = self._run_json("agents relink", args, payload=payload)
         return RelinkResult.from_json(data, version)
 
     def answer_question(
@@ -811,7 +840,9 @@ class BobClient:
     # Plumbing
     # ------------------------------------------------------------------ #
 
-    def _run(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    def _run(
+        self, args: Sequence[str], *, payload: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
         argv = [self.executable(), *args]
         try:
             return subprocess.run(
@@ -820,7 +851,8 @@ class BobClient:
                 text=True,
                 timeout=self.timeout,
                 env=self.env,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL if payload is None else None,
+                input=payload,
                 check=False,
             )
         except FileNotFoundError as exc:
@@ -836,12 +868,16 @@ class BobClient:
                 hint="rerun it by hand to see where bob stalls",
             ) from exc
 
-    def _run_json(
-        self, verb: str, extra: Sequence[str], *, operands: Sequence[str] = ()
-    ) -> tuple[Mapping[str, Any], int]:
-        contract = _ALL_CONTRACTS[verb]
-        args = (*contract.args, *extra, "-f", "json", *operands)
-        proc = self._run(args)
+    def _json_object(
+        self,
+        verb: str,
+        extra: Sequence[str] = (),
+        *,
+        operands: Sequence[str] = (),
+        payload: str | None = None,
+    ) -> Mapping[str, Any]:
+        args = (*verb.split(), *extra, "-f", "json", *operands)
+        proc = self._run(args, payload=payload)
         if proc.returncode != 0:
             raise self._command_error(args, proc, _try_json(proc.stdout))
         if not proc.stdout.strip():
@@ -852,47 +888,18 @@ class BobClient:
         data = require_mapping(_parse_json(proc.stdout), f"`bob {verb} -f json`")
         if data.get("ok") is False:
             raise self._command_error(args, proc, data)
-        return data, check_schema_version(contract, data)
+        return data
 
-    def _run_json_stdin(
-        self, verb: str, extra: Sequence[str], payload: str
+    def _run_json(
+        self,
+        verb: str,
+        extra: Sequence[str],
+        *,
+        operands: Sequence[str] = (),
+        payload: str | None = None,
     ) -> tuple[Mapping[str, Any], int]:
-        """Like :meth:`_run_json`, but the JSON ``payload`` rides on stdin."""
         contract = _ALL_CONTRACTS[verb]
-        args = (*contract.args, *extra, "-f", "json")
-        argv = [self.executable(), *args]
-        try:
-            proc = subprocess.run(
-                argv,
-                input=payload,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-                env=self.env,
-                check=False,
-            )
-        except FileNotFoundError as exc:
-            raise BobNotFoundError(
-                f"could not run `{argv[0]}`: {exc}",
-                hint="check bob_sase.bob_bin in your sase.yml",
-            ) from exc
-        except subprocess.TimeoutExpired as exc:
-            raise BobCommandError(
-                f"`bob {' '.join(args)}` timed out after {self.timeout:g}s",
-                argv=list(args),
-                returncode=None,
-                hint="rerun it by hand to see where bob stalls",
-            ) from exc
-        if proc.returncode != 0:
-            raise self._command_error(args, proc, _try_json(proc.stdout))
-        if not proc.stdout.strip():
-            raise BobContractError(
-                f"`bob {verb} -f json` printed no JSON object",
-                hint="run it by hand; bob may be too old for this contract",
-            )
-        data = require_mapping(_parse_json(proc.stdout), f"`bob {verb} -f json`")
-        if data.get("ok") is False:
-            raise self._command_error(args, proc, data)
+        data = self._json_object(verb, extra, operands=operands, payload=payload)
         return data, check_schema_version(contract, data)
 
     def _command_error(

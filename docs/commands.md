@@ -1,10 +1,11 @@
-# `sase bob answer`, `mail`, `bind`, `claim`, `refresh`, `preview`, `area-check`, `scan`, `dispatch`, and `evidence`
+# `sase bob add`, `answer`, `mail`, `bind`, `claim`, `refresh`, `preview`, `area-check`, `scan`, `dispatch`, and `evidence`
 
 Commands that work alongside the [`#bob` macro](macro.md) and the
 [`#agent` dispatch loop](dispatch.md):
 
 | Command                        | What it does                                                         | Writes (through bob)        |
 | ------------------------------ | -------------------------------------------------------------------- | --------------------------- |
+| `sase bob add <bead> [title]`   | Finds the open task for a bead or creates one with `#for`              | one new task at most        |
 | `sase bob answer <bead> <text>` | Answers a question task, then records its bead's return             | the answer + the bead's return |
 | `sase bob mail <bead>`         | Prints the saved emails a bead's task links                          | nothing                     |
 | `sase bob bind <loc> <agent>`  | Binds an agent that already launched to a Bob task                   | the task line + agent note  |
@@ -25,13 +26,56 @@ errors are deliberately generic so a failing `bob` command cannot echo task text
 - `0`: done.
 - `1`: a problem on this host: bob or sase missing, a timeout, an unreadable answer, or
   a per-agent error during `refresh`.
-- `2`: a refusal. Either no such agent exists, or bob refused the bind (for example a
-  closed task). `scan` without `--dry-run` also exits 2.
+- `2`: a refusal, such as a missing agent, a closed task, or an ambiguous note
+  for `add`. `scan` without `--dry-run` also exits 2.
 - `answer` exits with bob's own code when bob refuses, so it can also exit 3.
 
 A failure prints `error:` and `hint:` lines on stderr. With `-f json`, it prints
 `{"schema_version": 1, "command", "ok": false, "error": {"code", "message", "hint"}}`
 on stdout instead.
+
+## `sase bob add`
+
+Run this from your shell or a scheduler. Agents cannot create a task with a
+`sase` block, even without the tag.
+
+```bash
+sase bob add sase-lk --dry-run
+sase bob add sase-lk
+sase bob add sase-m2 "Fix the monitor flakes" --agent
+sase bob add sase-sb1 "Split foo.py" --note dev --keep --agent
+sase bob add sase-w3 --recipe '#plan' -f json
+```
+
+Pass the full ID of a task bead. The command first checks the run working on
+that bead, then asks `bob agents requests --sase-blocks` for open tasks. A
+tagged task, an untagged draft and a task awaiting review all count. When it
+finds one, it prints the task locator and exits 0. Options such as `--agent`
+and `--keep` only affect new tasks. You can run the same daily check again.
+Overlapping calls on one host take turns.
+
+By default the new task takes the bead's title and waits for you to tag it.
+If `bob capture-parse` would interpret part of the title, the command shows
+that part and asks for a plain title. The note must be the only non-inbox area
+or project whose own `sase_project`, name or `project_name_aliases` matches the
+bead's project. If the choice is unclear, use `--note` to select a home.
+
+| Option | Effect on a new task |
+| --- | --- |
+| `-a`, `--agent` | Add `#agent` so dispatch picks it up. Bob handles the link to today. |
+| `-d`, `--dry-run` | Show the proposed task and block without writing. The preview ID is provisional. |
+| `-f`, `--format text\|json` | Print text (default) or one JSON object. |
+| `-k`, `--keep` | Write `#for(sase-lk, keep=true)` to leave the bead open after delivery. |
+| `-n`, `--note NOTE` | Choose an area or project by route, note filename or alias. |
+| `-r`, `--recipe TEXT` | Set the text following `#for`. The default is `#plan` for large and xlarge beads and empty otherwise. Pass `--recipe ''` to omit the default plan. |
+
+The [dispatch checks](dispatch.md) apply before creation, including whether
+the bead is free and whether the output stores can take a task from this
+note. The command gives the task a fresh block ID, previews the full draft
+with `bob capture --dry-run`, and submits the same draft only on success.
+With `-f json`, a success includes `bead`, `locator`, `action` (`existing`,
+`would_create` or `created`) and `preview` (text for `would_create`, otherwise
+`null`).
 
 ## What sase-bob reads from SASE
 
@@ -41,8 +85,8 @@ this host:
 | SASE command                 | Used by          | Fields read                                                               |
 | ---------------------------- | ---------------- | ------------------------------------------------------------------------- |
 | `sase agent list -j -a`      | `bind`, `refresh` | `name`, `status`, `status_bucket`, `project`, `model`, `started_at`, `artifacts_dir` |
-| `sase project list --json`   | `scan`, `preview`, `area-check` | `project_name`, `display_name`, `effective_project_name`, `aliases` |
-| `sase repo list --all --json`| `scan`, `preview`, `area-check` | `repos[]`: `project_key`, `name`, `kind`, `remote_url`, visibility |
+| `sase project list --json`   | `add`, `scan`, `preview`, `area-check` | `project_name`, `display_name`, `effective_project_name`, `aliases` |
+| `sase repo list --all --json`| `add`, `scan`, `preview`, `area-check` | `repos[]`: `project_key`, `name`, `kind`, `remote_url`, visibility |
 
 `sase bob answer` is the one command here that writes to SASE: it runs
 `sase bead return`.

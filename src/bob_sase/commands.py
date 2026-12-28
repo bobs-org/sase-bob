@@ -90,6 +90,61 @@ TITLE_WIDTH: Final = 44
 _AREA_SENTINEL: Final = "SASE_PRIVATE_SENTINEL_SYNTHETIC"
 
 
+def run_add(
+    bead: str,
+    title: str | None,
+    *,
+    agent: bool,
+    dry_run: bool,
+    keep: bool,
+    note: str | None,
+    recipe: str | None,
+    fmt: str,
+    config: BobSaseConfig,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    """Find or create a task for a bead, printing the task's locator either way."""
+    from bob_sase.add import add_task
+
+    try:
+        result = add_task(
+            bead,
+            title,
+            agent=agent,
+            dry_run=dry_run,
+            keep=keep,
+            note=note,
+            recipe=recipe,
+            config=config,
+        )
+    except BobSaseError as exc:
+        return _fail("add", exc, fmt, out, err)
+    if fmt == "json":
+        _dump(
+            {
+                "schema_version": COMMANDS_SCHEMA_VERSION,
+                "command": "add",
+                "ok": True,
+                "bead": bead,
+                "action": result.action,
+                "locator": result.locator,
+                "preview": result.preview,
+            },
+            out,
+        )
+    else:
+        action = {
+            "created": "Created",
+            "would_create": "Would create",
+            "existing": "Existing",
+        }
+        out.write(f"{action[result.action]} {result.locator} for {bead}\n")
+        if result.preview is not None:
+            out.write(f"{result.preview}\n")
+    return 0
+
+
 # --------------------------------------------------------------------------- #
 # answer
 # --------------------------------------------------------------------------- #

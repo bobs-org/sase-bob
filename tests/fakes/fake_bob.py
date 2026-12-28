@@ -98,6 +98,8 @@ import time
 
 argv = sys.argv[1:]
 entry = {{"argv": argv, "bob_dir": os.environ.get("BOB_DIR")}}
+if argv and argv[0] in ("capture-parse", "capture"):
+    entry["draft"] = sys.stdin.read()
 if "--evidence-json" in argv:
     ref = argv[argv.index("--evidence-json") + 1]
     if ref.startswith("@"):

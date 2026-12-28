@@ -95,6 +95,8 @@ class CheckedBead:
     #: ``None`` when it does not exist, or when sase could not say.
     record: BeadRecord | None
     refusal: Refusal | None
+    #: The run whose task ``sase bob add`` should return, even after a move.
+    run_id: str | None = None
 
 
 class NamedBeads(Protocol):
@@ -137,6 +139,14 @@ def _has_hidden_call(facts: SaseBlockAnalysisFacts, text: str) -> bool:
     return any(_INNER_CALL.search(value) for value in inner)
 
 
+def is_bead_id(value: str) -> bool:
+    """Whether the full ID is safe to put in a #for call."""
+    return (
+        _PLAIN_ID.fullmatch(value) is not None
+        and sase_api.bead_prefix(value) is not None
+    )
+
+
 def _read_call(call: SaseBlockMacroFacts) -> ForBead | None:
     if call.nested or call.is_open or call.framing is not None:
         return None
@@ -144,7 +154,7 @@ def _read_call(call: SaseBlockMacroFacts) -> ForBead | None:
     if values is None or "bead" not in values:
         return None
     bead_id = values["bead"]
-    if _PLAIN_ID.fullmatch(bead_id) is None or sase_api.bead_prefix(bead_id) is None:
+    if not is_bead_id(bead_id):
         return None
     keep = _BOOLS.get(values.get("keep", "false").lower())
     return None if keep is None else ForBead(bead_id, keep)
@@ -219,7 +229,14 @@ def check_bead(beads: NamedBeads, project: SaseProject, named: ForBead) -> Check
         return CheckedBead(None, lookup_failed(named.bead_id))
     if found is None:
         return CheckedBead(None, no_bead(named.bead_id))
-    return CheckedBead(found.record, _bead_refusal(found))
+    return CheckedBead(found.record, _bead_refusal(found), _run_on(found))
+
+
+def _run_on(found: NamedBead) -> str | None:
+    for blocker in found.blockers:
+        if blocker.works_on is not None and blocker.works_on.bead_id == found.record.id:
+            return blocker.id
+    return None
 
 
 def attach_refusal(
@@ -304,13 +321,12 @@ def _bead_refusal(found: NamedBead) -> Refusal | None:
         return Refusal(
             "for_closed", f"{bead.id} is already closed · reopen it, or remove #for"
         )
-    for blocker in found.blockers:
-        if blocker.works_on is not None and blocker.works_on.bead_id == bead.id:
-            return Refusal(
-                "for_taken",
-                f"{blocker.id} is already working on {bead.id} · "
-                "wait, or remove the tag",
-            )
+    run = _run_on(found)
+    if run is not None:
+        return Refusal(
+            "for_taken",
+            f"{run} is already working on {bead.id} · wait, or remove the tag",
+        )
     if bead.status not in _FREE_STATUSES:
         return Refusal(
             "for_in_progress", f"{bead.id} is in progress · wait, or remove the tag"
@@ -387,6 +403,7 @@ __all__ = [
     "check_bead",
     "for_line",
     "in_order",
+    "is_bead_id",
     "lookup_failed",
     "lost_attachment",
     "no_bead",

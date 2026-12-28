@@ -34,6 +34,46 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="command", metavar="<command>")
 
+    add = commands.add_parser(
+        "add",
+        help="Find the open Bob task for a bead or create one",
+        description=(
+            "Create a Bob task with #for in its sase block. By default it waits "
+            "for you to add #agent. If a task already exists, print its locator "
+            "and leave it unchanged. Run from a shell or scheduler outside an agent."
+        ),
+        epilog=(
+            "examples:\n"
+            "  sase bob add sase-lk --dry-run\n"
+            '  sase bob add sase-lk "Fix the monitor flakes" --agent\n'
+            '  sase bob add sase-sb1 "Split foo.py" --note dev --keep --recipe "#plan"'
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    add.add_argument("bead", metavar="bead-id", help="full ID of a task bead")
+    add.add_argument(
+        "title", nargs="?", metavar="TITLE", help="plain text (default: bead title)"
+    )
+    add.add_argument(
+        "-a", "--agent", action="store_true", help="tag a new task with #agent"
+    )
+    add.add_argument(
+        "-d", "--dry-run", action="store_true", help="preview without writing a task"
+    )
+    _add_format(add)
+    add.add_argument(
+        "-k", "--keep", action="store_true", help="leave the bead open after delivery"
+    )
+    add.add_argument(
+        "-n", "--note", metavar="NOTE", help="Bob note (default: match the project)"
+    )
+    add.add_argument(
+        "-r",
+        "--recipe",
+        metavar="TEXT",
+        help="text after #for (default: #plan for large and xlarge beads only)",
+    )
+
     status = commands.add_parser(
         "status",
         help="Show bob, its contract versions, the vault, config, and bound agents",
@@ -441,7 +481,16 @@ def main(argv: Sequence[str] | None = None, prog: str = "sase bob") -> int:
             else (_run_area_check(args, fmt, load_config()))
         )
 
-    if command in ("answer", "bind", "claim", "mail", "mirror", "refresh", "scan"):
+    if command in (
+        "add",
+        "answer",
+        "bind",
+        "claim",
+        "mail",
+        "mirror",
+        "refresh",
+        "scan",
+    ):
         return _run_bridge(parser, args, command, fmt, load_config())
 
     if command == "evidence":
@@ -513,6 +562,20 @@ def _run_bridge(
     from bob_sase import commands
 
     out, err = sys.stdout, sys.stderr
+    if command == "add":
+        return commands.run_add(
+            args.bead,
+            args.title,
+            agent=args.agent,
+            dry_run=args.dry_run,
+            keep=args.keep,
+            note=args.note,
+            recipe=args.recipe,
+            fmt=fmt,
+            config=config,
+            out=out,
+            err=err,
+        )
     if command == "answer":
         return commands.run_answer(
             args.bead,
