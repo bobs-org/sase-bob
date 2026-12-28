@@ -840,3 +840,61 @@ def test_the_ledger_keeps_no_title(world: LateWorld) -> None:
     assert LinkedTarget("peers.md#^two").block_id in dump
     for secret in ("The one task", "The two task", "Hush", "Quiet"):
         assert secret not in dump
+
+
+def test_a_task_inside_a_late_copy_can_still_become_a_direct_link(
+    world: LateWorld,
+) -> None:
+    from fakes.fake_vault import link_mirror
+
+    bead = world.dispatch()
+    first = world.peer("plant")
+    further = world.peer("dig", **_said())
+    bound = world.peer("soil", bead="design-9")
+    link_mirror(
+        first,
+        ("depends-on", world.vault.target(further)),
+        ("links", world.vault.target(bound)),
+    )
+    _links(world, first)
+    assert world.check() == NOTE
+    (copy,) = world.copies()
+    assert "§1 · The dig task" in copy.data.decode()
+    assert "bead:design-9" in copy.data.decode()
+    assert bead.late_files[0]["sha256"] == copy.sha256
+    assert world.linked() == []
+    assert world.known() == {"peers.md#^plant": (None, "linked-plant.md")}
+    _links(world, first, further)
+    assert world.check() == NOTE
+    assert [file["name"] for file in bead.late_files] == [
+        "linked-plant.md",
+        "linked-dig.md",
+    ]
+    assert world.known()["peers.md#^dig"] == (None, "linked-dig.md")
+
+
+def test_a_stale_bead_link_cannot_interrupt_a_running_agent(world: LateWorld) -> None:
+    bead = world.dispatch("running")
+    peer = world.peer("changed", bead="sase-9", **_said())
+    _links(world, peer, world.peer("other", bead="sase-8"))
+    peer.links.clear()  # The task changed after Bob read the referring task.
+    assert world.check() == LINK
+    assert world.linked() == ["sase-8"]
+    assert not bead.late_notes and not bead.late_files
+    world.end()
+    assert world.check() == NOTE
+    assert world.known()["peers.md#^changed"] == (None, "linked-changed.md")
+    assert world.check() == {} and len(bead.late_notes) == 1
+
+
+def test_a_stale_bead_link_cannot_duplicate_a_copy(world: LateWorld) -> None:
+    peer = world.peer("changed", **_said())
+    _links(world, peer)
+    bead = world.dispatch()
+    world.vault.claimed_elsewhere("sase-9", "private")
+    peer.links.append("agents/2026/sase-9")
+    _links(world, peer, world.peer("new", **_said()))
+    peer.links.clear()
+    assert world.check() == NOTE
+    assert [wire["name"] for wire in bead.late_files] == ["linked-new.md"]
+    assert "changed" not in bead.late_notes[0]

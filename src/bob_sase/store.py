@@ -431,16 +431,33 @@ def upload_copies(plan: CopyPlan, visibility: str) -> dict[str, Mapping[str, Any
         if plan.budget.spent:
             break
         with suppress(Exception), plan.budget.step():
-            wire = uploader.prepare(
-                data=copy.data,
-                candidate_name=copy.name,
-                visibility=visibility,
-                expected_kind="text",
-            )
+            try:
+                wire = _prepare_copy(uploader, copy, visibility)
+            except StoreError as error:
+                if (
+                    copy.fallback is None
+                    or error.transient
+                    or error.reason not in {"image_refused", "attachment_too_large"}
+                ):
+                    continue
+                # Re-run the same validation and secret scan on the plain copy.
+                copy = replace(copy, data=copy.fallback, fallback=None)
+                wire = _prepare_copy(uploader, copy, visibility)
             _check_wire(copy, wire, visibility)
             _upload_confirmed(wire, uploader)
             wires[copy.locator] = wire
     return wires
+
+
+def _prepare_copy(
+    uploader: Uploader, copy: LinkedCopy, visibility: str
+) -> Mapping[str, Any]:
+    return uploader.prepare(
+        data=copy.data,
+        candidate_name=copy.name,
+        visibility=visibility,
+        expected_kind="text",
+    )
 
 
 def recovered_draft_matches(draft: BeadDraft, record: BeadRecord) -> bool:

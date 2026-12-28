@@ -10,7 +10,9 @@ from typing import Any
 
 from bob_sase.config import parse_config
 from bob_sase.draft import _draft_links
+from bob_sase.linked_copies import LinkedCopy
 from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
+from bob_sase.linked_walk import walk_copies
 from bob_sase.models import AgentRequest
 from bob_sase.sase_api import BeadDraftLink
 from bob_sase.sase_client import SaseProject
@@ -78,6 +80,17 @@ class LinkWorld:
         project = next(p for p in self.projects_list if p.name == self.project)
         return (finder or self.finder()).find(
             self.request(),
+            project=project,
+            visibility=self.visibility(project).visibility,
+        )
+
+    def copies(self, finder: LinkedTaskFinder | None = None) -> tuple[LinkedCopy, ...]:
+        finder = finder or self.finder()
+        project = next(p for p in self.projects_list if p.name == self.project)
+        return walk_copies(
+            self.find(finder),
+            finder=finder,
+            owner="work.md#^ship",
             project=project,
             visibility=self.visibility(project).visibility,
         )

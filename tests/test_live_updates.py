@@ -1153,3 +1153,28 @@ def test_orphan_note_is_retired_even_if_the_note_write_fails_once(
     world.tick()
     assert world.note == ("dropped", CHANGED)
     assert world.task.pickups == 1
+
+
+def test_live_edits_read_direct_tasks_but_plan_no_copies(
+    world: LiveWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bob_sase import draft
+    from fakes.fake_vault import link_mirror
+
+    world.running()
+    first = tagged("Plan the beds", mode=None, block_id="beds")
+    far = tagged("Check the soil", mode=None, block_id="soil")
+    world.vault.add("garden.md", first, far)
+    link_mirror(first, ("links", world.vault.target(far)))
+    world.edit("Water the roses")
+    link_mirror(world.task, ("links", world.vault.target(first)))
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("an edit must not plan copies")
+
+    monkeypatch.setattr(draft, "walk_copies", unexpected)
+    world.vault.calls.clear()
+    world.ticks(2, stages=(UPDATES,))
+    assert "Water the roses" in world.text
+    assert ("requests", "--task", "garden.md#^beds") in world.vault.calls
+    assert ("requests", "--task", "garden.md#^soil") not in world.vault.calls

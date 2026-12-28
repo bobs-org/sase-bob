@@ -442,3 +442,38 @@ def test_a_withdrawn_draft_is_never_a_link_target(
         ledger.withdraw(req.request_id, expect=S.DRAFTED, reason="gone")
         found = world.find(world.finder(ledger=ledger))
         assert [task.bead_id for task in found.tasks] == [None]
+
+
+def test_public_routing_uses_discovery_only(world: LinkWorld) -> None:
+    from bob_sase.sase_api import FakeSaseBlockAnalyzer
+
+    _public(world)
+    analyzer = FakeSaseBlockAnalyzer()
+    peer = world.peer(sase_block=present_block("%model:small"))
+    world.link(("links", world.vault.target(peer)))
+    assert len(world.find(world.finder(analyzer=analyzer)).tasks) == 1
+    assert [call.include_macros for call in analyzer.calls] == [False]
+
+
+def test_the_record_is_cached_but_a_beads_permission_is_not(world: LinkWorld) -> None:
+    peer = world.peer(bead="design-1")
+    world.link(("links", world.vault.target(peer)))
+    finder = world.finder()
+    assert world.find(finder).bound_beads == {"peers.md#^peer": "design-1"}
+    _public(world)
+    assert world.find(finder) == LinkedTasks(private=1)
+    assert _reads(world) == 1
+
+
+def test_agent_links_are_taken_from_the_newer_task_record(
+    world: LinkWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    peer = world.peer()
+    world.link(("links", world.vault.target(peer)))
+    peer.links.append("agents/2026/design-1")
+    world.vault.claimed_elsewhere("design-1", "private")
+    assert world.find().bound_beads == {"peers.md#^peer": "design-1"}
+    _public(world)
+    assert world.find() == LinkedTasks(private=1)
+    monkeypatch.setattr(world.vault, "list_agents", _broken)
+    assert world.find() == LinkedTasks(unreadable=1)

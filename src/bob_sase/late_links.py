@@ -7,7 +7,7 @@ edits or removes anything:
 - A linked task that has a bead becomes a bead link at once. No agent has to read one.
 - A linked task without a bead waits while the agent runs, because a new note would
   make that agent stop and read it. Before or after the run it goes into one note, with
-  a file for each task that is more than a title.
+  files for tasks with content or outgoing links.
 
 The privacy rule, the rows, and the files are the ones a draft uses
 (:mod:`bob_sase.linked_tasks`). The ledger remembers what each bead has, so a store is
@@ -35,17 +35,16 @@ from bob_sase.errors import BobCommandError, BobSaseError
 from bob_sase.intake import Directory
 from bob_sase.ledger import Ledger, LedgerState, LinkedTarget, Request
 from bob_sase.ledger.rows import iso
-from bob_sase.linked_copies import plan_copies
 from bob_sase.linked_section import late_note, task_row
 from bob_sase.linked_tasks import (
     LINKED_TASK_LIMIT,
-    LinkedTask,
     LinkedTaskFinder,
     LinkedTasks,
     TaskLink,
     TimeBudget,
     task_links,
 )
+from bob_sase.linked_walk import walk_copies
 from bob_sase.models import AgentList, AgentNote, AgentRequest
 from bob_sase.sase_api import Beads, LateLinks, SaseApiError
 from bob_sase.sase_client import SaseProject
@@ -322,7 +321,22 @@ class _Pass:
             )
             if self.deadline.spent and not first:
                 return "cut"
-            self._add(request, project, found, phase)
+            # The freshly read task may have gained or lost a bead since the
+            # referring task was read. Apply the same rules to the current bead.
+            current = tuple(
+                task
+                for task in found.tasks
+                if _wanted(request, phase, links[task.link], task.bead_id)
+            )
+            if current:
+                self._add(
+                    request,
+                    project,
+                    LinkedTasks(current),
+                    phase,
+                    line.locator,
+                    len(links),
+                )
         return "checked"
 
     def _phase(self, request: Request, note: AgentNote) -> Phase | None:
@@ -361,8 +375,8 @@ class _Pass:
 
     def _news(
         self, request: Request, line: AgentRequest, phase: Phase
-    ) -> list[TaskLink]:
-        """The links that could give the bead something it does not have.
+    ) -> dict[TaskLink, LinkedTarget | None]:
+        """Each candidate link and what the bead already has for that task.
 
         A linked task keeps its block ID when it is archived or moved. So one that is
         new here, with the ID of one that is gone, is that same task.
@@ -379,7 +393,7 @@ class _Pass:
             if target.block_id and target.locator not in here
         }
         room = LINKED_TASK_LIMIT - len(known)
-        news = []
+        news = {}
         for link in links:
             locator = cast(str, link.target.locator)
             target = known.get(locator)
@@ -390,20 +404,13 @@ class _Pass:
                         request.request_id, target.locator, locator
                     )
             bead = self.finder.bead_of(link.target)
-            if bead is None:
-                # Nothing says which rows a bead drafted before v13 has.
-                wanted = (
-                    target is None and request.links_recorded and phase != "running"
-                )
-            else:
-                wanted = bead != request.bead_id and (
-                    target is None or target.bead_id != bead
-                )
-            if wanted and target is None:
-                wanted = room > 0
+            if not _wanted(request, phase, target, bead):
+                continue
+            if target is None:
+                if room <= 0:
+                    continue
                 room -= 1
-            if wanted:
-                news.append(link)
+            news[link] = target
         return news
 
     def _add(
@@ -412,6 +419,8 @@ class _Pass:
         project: SaseProject,
         found: LinkedTasks,
         phase: Phase,
+        owner: str,
+        direct_reads: int,
     ) -> None:
         """Write the links and the note, then remember what the bead has now."""
         links = _draft_links(found)
@@ -426,7 +435,11 @@ class _Pass:
         if audience is None:
             self._count(failed=len(links) + bool(rows))
             return
-        wires = self._copies(request, project, rows, audience)
+        wires = (
+            self._copies(request, project, found, audience, owner, direct_reads)
+            if rows
+            else {}
+        )
         files = {locator: str(wire["name"]) for locator, wire in wires.items()}
         late = LateLinks(
             links=links,
@@ -478,8 +491,10 @@ class _Pass:
         self,
         request: Request,
         project: SaseProject,
-        rows: tuple[LinkedTask, ...],
+        linked: LinkedTasks,
         audience: str,
+        owner: str,
+        direct_reads: int,
     ) -> dict[str, Mapping[str, Any]]:
         """The uploaded file of each task that needs one, by its locator."""
 
@@ -488,10 +503,13 @@ class _Pass:
                 return cast(Uploader, self.image_uploader)
             return host_uploader_for(project, self.config, audience)
 
-        linked = LinkedTasks(rows)
-        copies = plan_copies(
+        copies = walk_copies(
             linked,
-            private_sources=self.config.private_sources or (),
+            finder=self.finder,
+            owner=owner,
+            direct_reads=direct_reads,
+            project=project,
+            visibility=request.visibility,
             existing=[
                 target.file
                 for target in self.ledger.linked_targets(request.request_id)
@@ -504,6 +522,15 @@ class _Pass:
             CopyPlan(linked, copies, self.finder.copying, uploader, lambda: audience),
             audience,
         )
+
+
+def _wanted(
+    request: Request, phase: Phase, target: LinkedTarget | None, bead: str | None
+) -> bool:
+    if bead is None:
+        # Nothing says which rows a bead drafted before v13 has.
+        return target is None and request.links_recorded and phase != "running"
+    return bead != request.bead_id and (target is None or target.bead_id != bead)
 
 
 def archived_address(task: str) -> str | None:

@@ -50,8 +50,19 @@ def render_linked_tasks(
     rows += [_note_row(note) for note in linked.notes]
     shown = [row for row in rows if row is not None]
     unreadable = linked.unreadable + len(rows) - len(shown)
-    left_out = [
-        _left_out(count, one, many, more=bool(shown))
+    left_out = omission_counts(linked, unreadable, shown=bool(shown))
+    blocks = [LINKED_INTRO, *shown] if shown else []
+    if left_out:
+        blocks.append("\n".join(left_out))
+    return LinkedSection(
+        "\n\n".join(blocks) or None, linked.private, unreadable, linked.over_limit
+    )
+
+
+def omission_counts(linked: LinkedTasks, unreadable: int, *, shown: bool) -> list[str]:
+    """The counts after the rows of one bead section or one copied task."""
+    return [
+        _left_out(count, one, many, more=shown)
         for count, one, many in (
             (
                 linked.private,
@@ -67,12 +78,6 @@ def render_linked_tasks(
         )
         if count
     ]
-    blocks = [LINKED_INTRO, *shown] if shown else []
-    if left_out:
-        blocks.append("\n".join(left_out))
-    return LinkedSection(
-        "\n\n".join(blocks) or None, linked.private, unreadable, linked.over_limit
-    )
 
 
 def late_note(tasks: Iterable[LinkedTask], files: Mapping[str, str]) -> str:
@@ -97,14 +102,20 @@ def task_row(task: LinkedTask, files: Mapping[str, str] | None = None) -> str | 
     lines = [_reads(task.link, f"“{task.title}”")]
     if task.link.sentence:
         lines.append(task.link.sentence)
+    file = files.get(task.link.target.locator or "")
+    ending = f"snapshot: {file}" if file else "not copied" if task.needs_copy else ""
+    lines.append(task_facts(task, ending))
+    return _safe("\n  ".join(lines))
+
+
+def task_facts(task: LinkedTask, ending: str = "") -> str:
+    """The lane and bead of a task, or its copy information without a bead."""
     facts = [task.request.lane.replace("_", " ")]
     if task.bead_id is not None:
         facts.append(f"bead:{task.bead_id}")
-    elif task.needs_copy:
-        file = files.get(task.link.target.locator or "")
-        facts.append("not copied" if file is None else f"snapshot: {file}")
-    lines.append(" · ".join(facts))
-    return _safe("\n  ".join(lines))
+    elif ending:
+        facts.append(ending)
+    return " · ".join(facts)
 
 
 def _note_row(note: LinkedNote) -> str | None:
@@ -130,6 +141,8 @@ __all__ = [
     "LINKED_INTRO",
     "LinkedSection",
     "late_note",
+    "omission_counts",
     "render_linked_tasks",
+    "task_facts",
     "task_row",
 ]

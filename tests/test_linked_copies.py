@@ -51,9 +51,7 @@ def _said(text: str, **changes: Any) -> dict[str, Any]:
 
 
 def _plan(world: LinkWorld) -> tuple[LinkedCopy, ...]:
-    copies = plan_copies(
-        world.find(), private_sources=world.block.get("private_sources", ())
-    )
+    copies = world.copies()
     for copy in copies:
         assert not leaks_links(copy.data.decode())
         assert len(copy.data) <= COPY_BYTES
@@ -149,7 +147,7 @@ def test_a_copy_reads_as_the_tasks_own_bead_would(world: LinkWorld) -> None:
     assert copy.data.decode() == (
         f"{COPY_INTRO}\n"
         "\n"
-        "Plan the beds after far\n"
+        "Plan the beds after “The far task” (bead:sase-9)\n"
         "Task: peers.md#^beds · in peers\n"
         "Tags: garden\n"
         "\n"
@@ -158,6 +156,7 @@ def test_a_copy_reads_as_the_tasks_own_bead_would(world: LinkWorld) -> None:
         "\n"
         "Notes:\n"
         "- See image-1.png (not copied) and file-1.zip (not copied), not http or [ [\n"
+        "\nLinks:\n- mentions → “The far task”\n  ready · bead:sase-9\n"
     )
     assert COPY_INTRO == (
         "Context only. This is a copy of another task and may be out of date."

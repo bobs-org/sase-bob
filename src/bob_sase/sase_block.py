@@ -319,16 +319,28 @@ def analyze_request_sase_block(
     return (decision.route, decision.resolved, list(decision.refusals))
 
 
-def decide_sase_block(
+@dataclass(frozen=True, repr=False)
+class RoutedBlock:
+    """A present block after discovery, ready for project-specific analysis."""
+
+    route: Route
+    text: str
+    analyzer: Any
+    wires: list[dict[str, Any]]
+    named: ForBead | None
+    explicit_project: SaseProject | None
+    explicit_raw: str | None
+
+
+def route_sase_block(
     request: AgentRequest,
     *,
     projects: Sequence[SaseProject],
     config: BobSaseConfig,
     analyzer: Any | None = None,
-    capabilities: Any | None = None,
     mode: str | None = None,
-) -> SaseBlockDecision:
-    """The full :class:`SaseBlockDecision` for ``request`` (fail closed)."""
+) -> RoutedBlock | SaseBlockDecision:
+    """Settle the route without macros. Refusals and absent blocks end here."""
     from bob_sase.sase_api import SaseApiError, SaseBlockAnalyzerUnavailableError
 
     # Retired spellings refuse before block analysis or mode overrides. Keep
@@ -453,12 +465,35 @@ def decide_sase_block(
             return _refused(None, routed)
         route = routed
     assert route is not None
+    return RoutedBlock(
+        route, text, analyzer, wires, named, explicit_project, explicit_raw
+    )
+
+
+def decide_sase_block(
+    request: AgentRequest,
+    *,
+    projects: Sequence[SaseProject],
+    config: BobSaseConfig,
+    analyzer: Any | None = None,
+    capabilities: Any | None = None,
+    mode: str | None = None,
+) -> SaseBlockDecision:
+    """The full :class:`SaseBlockDecision` for ``request`` (fail closed)."""
+    from bob_sase.sase_api import SaseApiError, SaseBlockAnalyzerUnavailableError
+
+    first_pass = route_sase_block(
+        request, projects=projects, config=config, analyzer=analyzer, mode=mode
+    )
+    if isinstance(first_pass, SaseBlockDecision):
+        return first_pass
+    route, text, named = first_pass.route, first_pass.text, first_pass.named
     try:
-        analysis = analyzer.analyze(
+        analysis = first_pass.analyzer.analyze(
             text,
             project=route.project.key,
             include_macros=True,
-            project_targets=wires,
+            project_targets=first_pass.wires,
         )
     except SaseBlockAnalyzerUnavailableError:
         return _refused(route, _analyzer_unavailable_refusal())
@@ -513,8 +548,8 @@ def decide_sase_block(
         plan_requested=plan_requested,
         linker_requested=linker_requested,
         has_command_substitution=bool(analysis.has_command_substitution),
-        explicit_project=explicit_project,
-        explicit_project_raw=explicit_raw,
+        explicit_project=first_pass.explicit_project,
+        explicit_project_raw=first_pass.explicit_raw,
         sets_model=analysis.sets_model,
         for_bead=(
             None
@@ -586,10 +621,12 @@ def _refused(route: Route | None, refusal: Refusal) -> SaseBlockDecision:
 __all__ = [
     "PROJECT_OVERRIDE_CODES",
     "ResolvedSaseBlock",
+    "RoutedBlock",
     "SaseBlockDecision",
     "analyze_request_sase_block",
     "block_size",
     "decide_sase_block",
     "mode_prerequisite_refusals",
     "project_target_wires",
+    "route_sase_block",
 ]

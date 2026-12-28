@@ -11,8 +11,9 @@ import pytest
 from bob_sase.config import LinkedTasksConfig
 from bob_sase.draft import bead_rules_description
 from bob_sase.late_links import LATE_COUNT_KEYS
-from bob_sase.linked_copies import COPY_INTRO, plan_copies
+from bob_sase.linked_copies import COPY_INTRO
 from bob_sase.linked_tasks import LinkedTaskFinder
+from bob_sase.linked_walk import walk_copies
 from bob_sase.mirror import leaks_links
 from bob_sase.visibility import StoreVisibility
 from e2e.harness import NOTE, SETTLE, Suite
@@ -90,32 +91,51 @@ def test_a_dispatched_bead_names_its_linked_tasks(world: Suite) -> None:
 
 
 def test_a_linked_task_that_says_more_is_copied(world: Suite) -> None:
+    guide = _dispatch(world, _tagged("guide"))
     ship, *_ = TASKS
     peers = (
-        "- [/] #task Mix the soil ^mix\n  - [ ] Sieve it\n  - Ask [[#^plan|Ann]]",
+        "- [/] #task Mix the soil ^mix\n  - [ ] Sieve it\n  - Ask [[#^plan|Ann]]"
+        " about [[#^sieve]]",
         "- [x] #task Prove it grows ^prove\n  - 🪢 **LINKS:** [[#^plan]]",
         "- [ ] #task Plan the beds ^plan",
+        "- [ ] #task Find a sieve ^sieve\n  - See [[#^guide]]",
     )
-    bead = _dispatch(world, ship, *peers)
+    world.replace_note(world.read_note() + "\n".join((ship, *peers)) + "\n")
+    world.tick()
+    world.advance(SETTLE)
+    world.tick()
+    bead = _beads(world)["ship"]
     section = bead.fields["linked_tasks"]
     assert "“Mix the soil”\n  in progress · snapshot: linked-mix.md\n" in section
-    # A title, or a title and managed lines, is all in the row.
-    assert section.count("snapshot:") == 1 and "not copied" not in section
-    (wire,) = bead.copies
-    assert (wire["name"], wire["visibility"]) == ("linked-mix.md", "private")
-    assert world.image_uploader.verify(wire)
+    assert "done · snapshot: linked-prove.md" in section
+    assert section.count("snapshot:") == 2 and "not copied" not in section
+    assert "sieve" not in section and guide.id not in section and not bead.bob_links
+    mix, prove = bead.copies
+    assert [mix["name"], prove["name"]] == ["linked-mix.md", "linked-prove.md"]
+    assert all(
+        wire["visibility"] == "private" and world.image_uploader.verify(wire)
+        for wire in bead.copies
+    )
 
     finder = LinkedTaskFinder(
         bob=world.bob(), directory=world.directory, config=world.config()
     )
-    line = world.bob().request_for_task(world.request().anchor)
-    (copy,) = plan_copies(
-        finder.find(line, project=world.directory.project, visibility="private")
+    line = world.bob().request_for_task(f"{NOTE}#^ship")
+    project = world.directory.project
+    copy, short = walk_copies(
+        finder.find(line, project=project, visibility="private"),
+        finder=finder,
+        owner=line.locator,
+        project=project,
+        visibility="private",
     )
-    assert copy.sha256 == wire["sha256"]
+    assert (copy.sha256, short.sha256) == (mix["sha256"], prove["sha256"])
+    assert "- links to → “Plan the beds”" in short.data.decode()
     text = copy.data.decode()
-    assert text.startswith(f"{COPY_INTRO}\n\nMix the soil\nTask: {NOTE}#^mix")
+    assert text.startswith(f"{COPY_INTRO}\nTasks it links to")
+    assert f"Mix the soil\nTask: {NOTE}#^mix" in text
     assert "1. [ ] Sieve it" in text and "- Ask Ann" in text
+    assert "§1 · Find a sieve" in text and f"bead:{guide.id}" in text
     assert not leaks_links(text)
 
 

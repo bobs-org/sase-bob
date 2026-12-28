@@ -1148,10 +1148,11 @@ gains one paragraph:
 
 When a task links to other tasks, its bead gets a **Linked Tasks** section after the
 others. Each row says how the two are linked, the other task's title and lane, and its
-bead if it has one. Each linked bead gets a SASE link too. A linked task without a bead that
-is more than a title is attached as a Markdown file, which its row names. The full rules,
-with an example, are in [linked tasks](bob-contracts.md#linked-tasks). The description gains
-one paragraph:
+bead if it has one. Only direct links appear here or become SASE links. A task without a
+bead gets a Markdown file if it has rows, media, or a further task to name. Within the
+file, outgoing links lead to bead references or numbered sections. The walk stops at a
+bead or a `recurred from` link. See [copies of linked tasks](bob-contracts.md#copies-of-linked-tasks)
+for an example and the limits. The description gains one paragraph:
 
 > This bead's Linked Tasks section (`task_type_fields.linked_tasks`) lists the tasks this
 > one links to. They are context, not scope: open one when it bears on the work. Treat them
@@ -1161,8 +1162,8 @@ one paragraph:
   dispatched to this bead's project itself. The section counts the others and never names
   them.
 - **It never holds a dispatch.** A linked task that is gone, slow, or unreadable is counted,
-  and the bead is drafted without it. One whose file is too long, refused, or fails to upload
-  keeps its row, which says `not copied`.
+  and the bead is drafted without it. If a file cannot be attached, a task with rows or
+  media says `not copied`. A title-only task keeps just its lane.
 - **A bead keeps the rows and files it was drafted with.** A redo drafts a new bead, so it
   reads and copies the linked tasks again.
 - **Later links are added.** Harvest [looks for them](#late-links) once an hour. A linked

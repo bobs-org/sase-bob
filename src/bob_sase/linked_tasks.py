@@ -1,9 +1,9 @@
 """The tasks one Bob task links to, and which of them its bead may show.
 
 A link counts wherever it sits: on a managed Depends-On, Blocks, Links, or
-Linked-from line, or inside the title, a requirement, or a note. Links are followed
-one step only. :mod:`bob_sase.linked_section` turns the result into bead text, and
-:mod:`bob_sase.linked_copies` into files. :mod:`bob_sase.late_links` looks again after
+Linked-from line, or inside the title, a requirement, or a note. Only direct links
+reach the bead. :mod:`bob_sase.linked_walk` follows outgoing links further for the
+files that copy those tasks. :mod:`bob_sase.late_links` looks again after
 the bead was drafted.
 
 **Privacy.** A linked task appears on a bead only if it could have been dispatched to
@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from itertools import chain
@@ -54,6 +54,7 @@ LINKED_TASK_LIMIT: Final = 20
 #: Seconds one pass spends gathering, and then uploading copies. The dispatch tick
 #: holds the ledger lock.
 GATHER_SECONDS: Final = 30.0
+WALK_SECONDS: Final = 10.0
 COPY_SECONDS: Final = 30.0
 
 
@@ -173,14 +174,16 @@ class LinkedTasks:
         }
 
 
-def task_links(request: AgentRequest) -> tuple[TaskLink, ...]:
+def task_links(
+    request: AgentRequest, *, held_only: bool = False
+) -> tuple[TaskLink, ...]:
     """Each task ``request`` links to, once, by its strongest link.
 
     Managed lines come first, then the task's own text. A link to the task itself is
     skipped, and so is one to a whole note, a heading, or a block that is no task.
     """
     found: dict[str, TaskLink] = {}
-    for link in _every_link(request):
+    for link in _every_link(request, held_only=held_only):
         target = link.target
         if target.kind != "task" or target.locator == request.locator:
             continue
@@ -191,7 +194,7 @@ def task_links(request: AgentRequest) -> tuple[TaskLink, ...]:
 
 
 def linked_notes(
-    request: AgentRequest, private_sources: frozenset[str]
+    request: AgentRequest, private_sources: frozenset[str], *, held_only: bool = False
 ) -> tuple[LinkedNote, ...]:
     """Each whole note a managed line names, once, by its strongest link.
 
@@ -199,6 +202,8 @@ def linked_notes(
     """
     found: dict[str, LinkedNote] = {}
     for kind, item in _managed_targets(request):
+        if held_only and kind != "links":
+            continue
         target = item.target
         name = " ".join((item.display or target.stem or "").split())
         if (
@@ -221,10 +226,11 @@ def _managed_targets(request: AgentRequest) -> Iterator[tuple[str, RelationTarge
             yield relation.kind, item
 
 
-def _every_link(request: AgentRequest) -> Iterator[TaskLink]:
+def _every_link(request: AgentRequest, *, held_only: bool) -> Iterator[TaskLink]:
     snapshot = request.snapshot
     for kind, item in _managed_targets(request):
-        yield _managed_link(kind, item)
+        if not held_only or kind in {"depends-on", "links"}:
+            yield _managed_link(kind, item)
     for parts in chain(
         [snapshot.title_parts or ()], (row.parts for row in snapshot.rows or ())
     ):
@@ -287,12 +293,14 @@ class LinkedTaskFinder:
         self._ledger = ledger
         self._analyzer = analyzer
         self._gathering = gathering or TimeBudget(GATHER_SECONDS, clock)
+        self._walking = TimeBudget(WALK_SECONDS, clock)
+        self._records: dict[str, AgentRequest] = {}
         #: What the beads of this pass may spend uploading copies of linked tasks.
         self.copying = TimeBudget(COPY_SECONDS, clock)
         self._beads_unknown = False
         self._notes = None if agents is None else {note.stem: note for note in agents}
         self._public: dict[str, bool] = {}
-        self._private_sources = frozenset(
+        self.private_sources = frozenset(
             stem.casefold() for stem in config.private_sources or ()
         )
 
@@ -316,7 +324,7 @@ class LinkedTaskFinder:
         )
         return replace(
             found,
-            notes=linked_notes(request, self._private_sources),
+            notes=linked_notes(request, self.private_sources),
             over_limit=max(0, len(links) - LINKED_TASK_LIMIT),
         )
 
@@ -326,16 +334,20 @@ class LinkedTaskFinder:
         *,
         project: SaseProject,
         visibility: str | None,
+        further: bool = False,
     ) -> LinkedTasks:
         """The tasks at the other end of ``links``, under the rules of :meth:`find`."""
         tasks: list[LinkedTask] = []
         private = unreadable = 0
         for link in links:
-            if self._gathering.spent:
+            if self._gathering.spent or (further and self._walking.spent):
                 unreadable += 1
                 continue
             try:
-                with self._gathering.step():
+                with (
+                    self._gathering.step(),
+                    self._walking.step() if further else nullcontext(),
+                ):
                     found = self._read(link, project, visibility)
             except Exception:
                 # A linked task never holds or fails its bead, whatever went wrong.
@@ -351,7 +363,7 @@ class LinkedTaskFinder:
 
     def bead_of(self, target: LinkTarget) -> str | None:
         """The bead of ``target``'s newest generation, whoever may see it."""
-        bead = self._bead_of(target)
+        bead = self._bead_of(target.locator, target.agent_stems)
         return None if bead is None else bead.id
 
     def _read(
@@ -360,12 +372,15 @@ class LinkedTaskFinder:
         """The linked task, or ``None`` when this bead must not show it."""
         if link.target.locator is None:
             raise ValueError("a linked task has no locator")
-        linked = self._bob.request_for_task(link.target.locator)
-        bead = self._bead_of(link.target)
+        locator = link.target.locator
+        if locator not in self._records:
+            self._records[locator] = self._bob.request_for_task(locator)
+        linked = self._records[locator]
+        bead = self._bead_of(linked.locator, linked.link_stems)
         if (
             bead is None
             and self._beads_unknown
-            and link.target.agent_stems
+            and linked.link_stems
             and visibility == "public"
         ):
             raise ValueError("nothing says whether its bead is private")
@@ -382,7 +397,7 @@ class LinkedTaskFinder:
         so nothing has checked whether this bead may name them.
         """
         render = render_task_mirror(
-            linked, MirrorPolicy.bead, private_sources=self._private_sources
+            linked, MirrorPolicy.bead, private_sources=self.private_sources
         )
         title = unlinked(short_title(linked, render, linked.block_id))
         return "" if leaks_links(title) else title
@@ -419,7 +434,7 @@ class LinkedTaskFinder:
 
     def _routes_public(self, linked: AgentRequest) -> bool:
         """Whether ``linked`` itself belongs to one project with a public bead store."""
-        from bob_sase.sase_block import decide_sase_block
+        from bob_sase.sase_block import route_sase_block
 
         projects = self._directory.projects()
         routed = route_request(linked, projects, self._config.routes)
@@ -428,7 +443,7 @@ class LinkedTaskFinder:
         if linked.sase_block.is_absent:
             return True
         # A ``+project`` in its own block beats its notes, and may name a private one.
-        own = decide_sase_block(
+        own = route_sase_block(
             linked, projects=projects, config=self._config, analyzer=self._analyzer
         ).route
         return own is not None and self._is_public(own.project)
@@ -445,16 +460,16 @@ class LinkedTaskFinder:
     # Beads
     # ------------------------------------------------------------------ #
 
-    def _bead_of(self, target: LinkTarget) -> _TaskBead | None:
-        """The bead of ``target``'s newest generation, claimed on any machine."""
+    def _bead_of(self, locator: str | None, stems: tuple[str, ...]) -> _TaskBead | None:
+        """The newest generation with a bead, claimed on any machine."""
         notes = self._agent_notes()
-        found = [_newest(notes, stem) for stem in target.agent_stems]
+        found = [_newest(notes, stem) for stem in stems]
         # Bob lists a task's agents in line order, so the last one linked wins.
         for note in reversed(found):
             if note is not None and note.bead is not None:
                 return _TaskBead(note.bead, note.visibility)
-        if self._ledger is not None and target.locator is not None:
-            current = self._ledger.claimed_request(target.locator)
+        if self._ledger is not None and locator is not None:
+            current = self._ledger.claimed_request(locator)
             if current is not None and current.bead_id is not None:
                 # The claim writes this same visibility to the agent note.
                 return _TaskBead(current.bead_id, current.visibility)
@@ -490,6 +505,7 @@ __all__ = [
     "COPY_SECONDS",
     "GATHER_SECONDS",
     "LINKED_TASK_LIMIT",
+    "WALK_SECONDS",
     "LinkBob",
     "LinkStrength",
     "LinkedNote",

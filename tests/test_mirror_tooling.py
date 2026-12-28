@@ -421,13 +421,15 @@ def test_run_mirror_lists_the_files_it_would_upload(
     text, data = _mirror(capsys, "work.md#^ship")
     (file,) = data["linked_tasks"]["files"]
     size = file.pop("size_bytes")
-    assert size > len(COPY_INTRO)
+    body = file.pop("text")
+    assert body.startswith(COPY_INTRO) and "Start with the roses." in body
+    assert size == len(body.encode())
     assert file == {"name": "linked-beds.md", "audience": "private"}
     assert (
         "  ready · snapshot: linked-beds.md\n\n"
         "this task — links to → “The bare task”\n  ready\n\n"
         "Linked Task Files:\n"
-        f"  linked-beds.md · {size} bytes · private\n\n"
+        f"  linked-beds.md · {size} bytes · private\n{body}\n"
         "Attachments: none\n"
     ) in text
 
@@ -487,3 +489,25 @@ def test_mirror_surfaces_carry_no_vault_syntax_paths_or_private_names() -> None:
     # (the old fail-open placeholder) must never appear.
     assert "\n- ·" not in quoted
     assert "\n·\n" not in quoted
+
+
+@pytest.mark.usefixtures("use_config")
+def test_further_links_change_the_file_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fakes.fake_vault import link_mirror
+
+    world = LinkWorld(project="project")
+    root = world.peer("root")
+    world.link(text=[world.vault.target(root)])
+    _preview_world(monkeypatch, world)
+    _, before = _mirror(capsys, "work.md#^ship")
+    far = world.peer("dig", notes=[{"text": "Use a shovel.", "depth": 1}])
+    link_mirror(root, ("depends-on", world.vault.target(far)))
+    text, after = _mirror(capsys, "work.md#^ship")
+    assert before["mirror_digest"] == after["mirror_digest"]
+    assert before["render"] == after["render"]
+    assert not before["linked_tasks"]["files"]
+    (file,) = after["linked_tasks"]["files"]
+    assert "§1 · The dig task" in file["text"] and file["text"] in text
+    assert "shovel" in file["text"] and "dig" not in after["linked_tasks"]["text"]

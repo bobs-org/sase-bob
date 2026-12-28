@@ -392,7 +392,9 @@ side. The fence is longer than any backtick run inside it. New files follow the 
 Each draft, redo, and claim reads the tasks that its task links to, on a managed line or
 inside its text. It names them in the bead's Linked Tasks section, and records a SASE
 link to each one's bead. `sase bob mirror` reads them too, so its preview shows the same
-rows, titles, and bead IDs. Links are followed one step. A link that Bryan adds
+rows, titles, bead IDs, and files. Only direct links reach the bead's section and SASE
+links. A [copy](#copies-of-linked-tasks) can follow the task's own links further inside
+that file. A link that Bryan adds
 [after dispatch](#links-added-after-dispatch) reaches the bead too.
 
 **How they are linked.** The task that holds the link is on the left. When several links
@@ -408,13 +410,13 @@ join the same two tasks, the first row here that matches speaks for them:
 An older bob sends none of the three label fields, so its managed links read as
 `links to`. A value of the wrong type reads as absent.
 
-**Whose bead.** `bob agents list` gives it, whichever machine claimed the task: the
-target's `agent_stems` name its agent notes, and `next` leads to the newest generation.
-The local ledger answers for a task drafted moments ago, which has no agent note yet. A
+**Whose bead.** The bridge looks up the current task's agent links in `bob agents list`,
+whichever machine claimed it. It follows `next` to the newest generation. The local
+ledger answers for a task drafted moments ago, which has no agent note yet. A
 linked task without a bead gets a row but no link, and
-[a copy](#copies-of-linked-tasks) when it is more than a title. When the list fails, a
-public bead shows no task that has agent notes, because nothing says whether its bead is
-private.
+[a copy](#copies-of-linked-tasks) when it has rows, media, or a further task to name.
+When the list fails, a public bead hides tasks with agent notes because their beads
+might be private.
 
 **What a bead may show.** Only a task that could have been dispatched to the bead's own
 project:
@@ -502,40 +504,94 @@ this task — links to → release_plan (note)
 
 ##### Copies of linked tasks
 
-A linked task that has no bead and is more than a title, because it has rows or media, is
-copied onto the bead as `linked-<block-id>.md`. A number is added when two tasks share an
-ID (`linked-beds-2.md`). Its row names the file as `snapshot:`.
+A direct link to a task without a bead gets a file when the task has rows or media.
+A title alone also gets a file if it can name a further task. The row names the file
+as `snapshot: linked-<block-id>.md`. A number distinguishes tasks with the same ID
+(`linked-beds-2.md`).
+
+For the design background, see [why further tasks share a file and the walk stops at beads](https://github.com/bbugyi200/dev--research/blob/main/202612/recursive_task_snapshots/recursive_task_snapshots__final.md).
 
 ```text
 Context only. This is a copy of another task and may be out of date.
+Tasks it links to are copied below, marked §.
 
-Group links by label
-Task: sase_bob.md#^group-links · in sase_bob ‹ dev
+Review the card layout
+Task: theme.md#^layout · in theme
+Created: 2026-12-20
 
 Requirements:
-1. [ ] Sort the groups by name
+1. [ ] Use the spacing in “Spacing guide” (bead:design-9)
 
-Notes:
-- The mock-up is image-1.png (not copied)
+Links:
+- mentions → “Spacing guide”
+  done · bead:design-9
+- depends on → “Check contrast in dark mode”
+  ready · copied below as §1
+
+---
+
+§1 · Check contrast in dark mode
+Task: theme.md#^contrast · in theme
+Created: 2026-12-21
+
+Requirements:
+1. [ ] Compare the two disabled states
+
+Links:
+- superseded by → “Audit every disabled state”
+  in progress · bead:design-14
+
+1 more linked task is private and is not shown.
 ```
 
-- **It reads as the task's own bead would.** Media are named but not copied, links keep what
-  Bob displays, link syntax that links nothing is reworded, and the task's managed lines are
-  left out. What would hold that task's own dispatch, such as a missing image, does not
-  matter here.
-- **Privacy.** Only a task the bead may show is copied. The file has the bead store's
-  audience, goes to the same attachment store as the task's own files, and passes the same
-  secret scan.
-- **Limits.** 8 files per bead and 32 KB per file. One pass spends at most 30 seconds
-  uploading them.
-- **`not copied`** replaces `snapshot:` when a file is past a limit, still holds a raw link,
-  is refused, or does not arrive. That never holds the bead.
-- **Order.** The files go up just before the bead is created, after the task's own, and a
-  row names only a file that was confirmed. They are attached by a note of their own in the
-  commit that creates the bead. Its first line is always `Linked tasks copied from Bob, for
-  context.` If the store refuses that note, a plain one says to ignore the names.
-- **A retry ignores that note.** It compares only the task's own files, so a linked task that
-  changed since a crash never holds the request. The bead keeps the copies it has.
+Each task reads as its own bead would. Media get names such as `image-1.png (not copied)`.
+A missing file doesn't prevent a copy. A link in the text can name the other task and
+its bead. When there are no outgoing links, the copy keeps the original text. The second
+line of the introduction appears only when there are numbered sections.
+
+**Which links appear.** Inside a file, follow only Depends-On, Links, and mentions in
+the task's title or rows. Ignore Blocks and Linked-from before choosing the strongest
+link. Skip the bead's own task entirely. The list uses the first free heading starting
+with `Links` and leaves out label descriptions. A whole note on the Links line gets
+a plain row such as `- links to → release_plan (note)` if the note may be shown.
+
+**How far to follow.** Visit tasks breadth first, once per file. Each task has its own
+rows and counts. The same privacy checks apply at every step. A hidden task counts as
+private, its link in the text keeps only what Bob displays, and the walk stops there.
+A bead also ends that path. The label `recurred from` shows the previous occurrence
+without copying it or following the chain back through older occurrences.
+
+| After the lane | Meaning |
+| --- | --- |
+| `bead:design-9` | The task has a bead. |
+| `copied below as §1` | The task has rows, media, or further tasks, and this row first names its section. |
+| `see §1` | An earlier row already named this section. |
+| `see top of this file` | The link leads back to the task this file copies. |
+| `not copied` | The task has more to say but no section here. |
+| No ending | The title and lane tell the whole story. |
+
+**Limits and recovery**
+
+- Direct links get the first of the 20 reads per bead. Further reads get up to 10 seconds
+  per pass, within the 30 seconds for all reads. A failed or timed-out read counts as
+  unreadable. Links past the read limit get a separate count.
+- A bead can have 8 copies. Tasks with rows or media have first choice. If their file
+  cannot be attached, their row says `not copied`. A title-only task without a file
+  keeps just its lane.
+- Each file can hold 32 KB. A section containing a raw link is left out, along with
+  sections reachable only through it. An oversized copy loses its last sections first.
+  Rows point only to sections that remain. If the file still fails these checks, the
+  bridge tries the original task text alone for a task with rows or media.
+- The files have the bead store's audience and pass the same secret scan as the task's
+  own files. If the store refuses an expanded copy during preparation, the original
+  copy gets one try through the same scan. An upload failure ends the attempt.
+- Files go up just before bead creation, after the task's own files. One pass spends up
+  to 30 seconds uploading copies. A row names only a confirmed file. A separate note in
+  the creation commit attaches the files. Its first line is always `Linked tasks copied
+  from Bob, for context.` If the store refuses that note, a plain one says to ignore
+  the names.
+- A retry compares only the task's own files. A linked task that changed since a crash
+  never holds the request. Live edits leave copies alone. A redo makes new ones.
 - An older sase without section fields gets no files.
 
 ##### Links added after dispatch

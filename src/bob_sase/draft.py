@@ -88,9 +88,9 @@ from bob_sase.intake import (
 )
 from bob_sase.ledger import Ledger, LedgerState, LinkedTarget, Request
 from bob_sase.ledger.states import HOLDABLE
-from bob_sase.linked_copies import plan_copies
 from bob_sase.linked_section import render_linked_tasks, task_row
 from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
+from bob_sase.linked_walk import walk_copies
 from bob_sase.mirror import (
     HOLD_MESSAGES,
     RENDERER_VERSION,
@@ -633,7 +633,7 @@ def prepare_task_mirror(
         project=project,
         directory=directory,
         config=config,
-        finder=finder,
+        copy_source=(finder, line.locator),
         image_uploader=image_uploader,
         caller=caller,
         authorized_visibility=authorized_visibility,
@@ -711,7 +711,7 @@ def prepare_projection(
     project: SaseProject | None,
     directory: Directory,
     config: BobSaseConfig,
-    finder: LinkedTaskFinder,
+    copy_source: tuple[LinkedTaskFinder, str] | None = None,
     image_uploader: Any = None,
     caller: Literal["host", "agent"] = "host",
     authorized_visibility: str | None = None,
@@ -767,11 +767,16 @@ def prepare_projection(
         uploader=uploader,
         store_visibility=store_visibility,
     )
-    copies = plan_copies(
+    # Live edits only replace the task's own text and attachments.
+    if copy_source is None:
+        return prepared, uploader
+    finder, owner = copy_source
+    copies = walk_copies(
         projection.linked,
-        private_sources=frozenset(
-            stem.casefold() for stem in (getattr(config, "private_sources", ()) or ())
-        ),
+        finder=finder,
+        owner=owner,
+        project=project,
+        visibility=authorized_visibility,
     )
     if copies:
         plan = CopyPlan(

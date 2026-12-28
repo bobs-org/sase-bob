@@ -548,7 +548,6 @@ class UpdateDesk:
                 project=project,
                 directory=self.directory,
                 config=self.config,
-                finder=self._finder,
                 image_uploader=self.image_uploader,
                 authorized_visibility=request.visibility,
             )

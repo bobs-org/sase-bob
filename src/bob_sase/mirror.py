@@ -331,7 +331,7 @@ def drawer_key(title: str) -> str:
     return " ".join(title.split()).upper()
 
 
-def _free_heading(title: str, taken: Collection[str]) -> str:
+def free_heading(title: str, taken: Collection[str]) -> str:
     """``title``, with a suffix when another section is already called that."""
     numbered = (f"{title} (drawer {n})" for n in count(2))
     names = chain((title, f"{title} (drawer)"), numbered)
@@ -577,7 +577,7 @@ class _Renderer:
             if is_drawer:
                 key, shift = drawer_key(row.name or text), 1
                 if key not in drawers:
-                    drawers[key] = _Section(_free_heading(safe, taken))
+                    drawers[key] = _Section(free_heading(safe, taken))
                     taken.add(drawer_key(drawers[key].heading))
                     sections.append(drawers[key])
                 section = drawers[key]

@@ -41,9 +41,10 @@ from bob_sase.claim import ClaimResult, ClaimSource, claim_for_running_agent
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobAgentsUnavailableError, BobCommandError, BobSaseError
 from bob_sase.harvest import DispatchStatus, pause_dispatch, resume_dispatch
-from bob_sase.linked_copies import plan_copies
+from bob_sase.linked_copies import LinkedCopy
 from bob_sase.linked_section import render_linked_tasks
 from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
+from bob_sase.linked_walk import walk_copies
 from bob_sase.mail import mail_json, mail_text, read_mail
 from bob_sase.mirror import (
     HOLD_MESSAGES,
@@ -1209,22 +1210,29 @@ def _mirror_linked_tasks(
     destination: object,
     visibility: object,
     env: Mapping[str, str] | None,
-) -> LinkedTasks:
-    """The linked tasks a bead drafted now would show, read without any lock."""
+) -> tuple[LinkedTasks, tuple[LinkedCopy, ...]]:
+    """The linked tasks and copies of a fresh draft, read without any lock."""
     from bob_sase.intake import SaseDirectory
     from bob_sase.ledger import ledger_path, readonly_ledger
 
     project = next((item for item in projects if item.name == destination), None)
     with readonly_ledger(ledger_path(env)) as ledger:
-        return LinkedTaskFinder(
+        finder = LinkedTaskFinder(
             bob=bob,
             directory=SaseDirectory(lambda: projects, lambda: resolver),
             config=config,
             ledger=ledger,
-        ).find(
-            request,
+        )
+        audience = visibility if isinstance(visibility, str) else None
+        linked = finder.find(request, project=project, visibility=audience)
+        if not request.mirror_capable:
+            return linked, ()
+        return linked, walk_copies(
+            linked,
+            finder=finder,
+            owner=request.locator,
             project=project,
-            visibility=visibility if isinstance(visibility, str) else None,
+            visibility=audience,
         )
 
 
@@ -1301,7 +1309,7 @@ def run_mirror(
     private_sources = frozenset(
         stem.casefold() for stem in config.private_sources or ()
     )
-    linked = _mirror_linked_tasks(
+    linked, copies = _mirror_linked_tasks(
         request,
         bob=bob,
         projects=projects,
@@ -1343,7 +1351,6 @@ def run_mirror(
         request, private_sources=private_sources, bound=bound
     )
     shown = linked if request.mirror_capable else LinkedTasks()
-    copies = plan_copies(shown, private_sources=private_sources)
     section = render_linked_tasks(shown, {copy.locator: copy.name for copy in copies})
 
     planned = (
@@ -1391,7 +1398,12 @@ def run_mirror(
             "unreadable": section.unreadable,
             "over_limit": section.over_limit,
             "files": [
-                {"name": copy.name, "size_bytes": copy.size, "audience": audience}
+                {
+                    "name": copy.name,
+                    "size_bytes": copy.size,
+                    "audience": audience,
+                    "text": copy.data.decode(),
+                }
                 for copy in copies
             ],
         },
@@ -1428,6 +1440,7 @@ def run_mirror(
         out.write("\nLinked Task Files:\n")
         for copy in copies:
             out.write(f"  {copy.name} · {copy.size} bytes · {audience}\n")
+            out.write(copy.data.decode())
     if planned:
         out.write("\nAttachments:\n")
         for entry in planned:
