@@ -88,7 +88,7 @@ def test_cancel_on_the_target_stops_the_run_even_with_keep(
     world.assert_dropped(reason)
     assert world.sase.cancels == [(BEAD, reason)] * 2
     assert world.bead.close_reason == reason
-    assert world.vault.claims[BEAD]["for_bead_state"] == "closed"
+    assert world.vault.claims[BEAD]["for_bead_state"] == "closed_elsewhere"
     assert world.task.lane != "cancelled"
 
 
@@ -114,15 +114,23 @@ def test_other_closes_including_an_agent_cancel_do_not_stop_a_run(
     world.finish_agent()
     world.bead.status, world.bead.resolution = "closed", "done"
     world.tick()
-    assert world.vault.claims[BEAD]["for_bead_state"] == "closed"
+    assert world.vault.claims[BEAD]["for_bead_state"] == "closed_elsewhere"
 
 
-@pytest.mark.parametrize("closed", [True, False])
+@pytest.mark.parametrize(
+    ("close", "reason", "expected"),
+    [
+        ("when_done", f"delivered by {BEAD}", "closed"),
+        ("when_done", "delivered by bob-cli-10", "closed_elsewhere"),
+        ("never", "Fixed by hand", "closed_elsewhere"),
+        ("when_done", None, "open"),
+    ],
+)
 def test_harvest_reports_the_actual_target_at_review(
-    world: World, closed: bool
+    world: World, close: str, reason: str | None, expected: str
 ) -> None:
     world.gated()
-    target = _link(world, "never" if closed else "when_done")
+    target = _link(world, close)
     world.tick()
     note = world.vault.claims[BEAD]
     assert (note["for_bead"], note["for_bead_state"]) == (TARGET, "working")
@@ -131,13 +139,42 @@ def test_harvest_reports_the_actual_target_at_review(
     assert world.note == ("running", "")
     world.finish_agent()
     world.bead.status, world.bead.resolution = "closed", "done"
-    if closed:
+    if reason is not None:
         target.status, target.resolution = "closed", "done"
+        target.close_reason = reason
     world.tick()
     (review,) = world.vault.list_agents().agents
     assert review.state in ("review", "review_thin")
     assert review.for_bead == TARGET
-    assert review.for_bead_state == ("closed" if closed else "open")
+    assert review.for_bead_state == expected
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_bob_without_closed_elsewhere_clears_working(
+    world: World, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    world.running()
+    target = _link(world)
+    monkeypatch.setattr(
+        world.vault,
+        "agents_update_help",
+        lambda: "--for-bead <ID>\n--for-bead-state <STATE> [closed, open, working]",
+    )
+    world.tick()
+    assert world.vault.claims[BEAD]["for_bead_state"] == "working"
+    if cancel:
+        world.sase.close(BOB_CLI, TARGET)
+    else:
+        target.status, target.resolution = "closed", "done"
+        world.finish_agent()
+        world.bead.status, world.bead.resolution = "closed", "done"
+    world.tick()
+    if cancel:
+        world.assert_dropped(f"{TARGET} was canceled")
+    else:
+        assert world.note[0] in ("review", "review_thin")
+    assert world.vault.claims[BEAD]["for_bead"] == TARGET
+    assert "for_bead_state" not in world.vault.claims[BEAD]
 
 
 def test_an_older_bob_still_gets_the_review(

@@ -74,25 +74,40 @@ def resolve_pending_gate_id(
 
 def bob_supports_gate_id(bob: object | None) -> bool:
     """True when ``bob agents update --help`` lists ``--gate-id``."""
-    return _update_supports(bob, "--gate-id")
+    return "--gate-id" in _update_help(bob).split()
+
+
+@dataclass(frozen=True)
+class ForBeadSupport:
+    """Which facts about a named bead this Bob can store."""
+
+    flags: bool
+    closed_elsewhere: bool
+
+
+def detect_for_bead_support(bob: object | None) -> ForBeadSupport:
+    """Read both flags and the comma-separated state choices in one probe."""
+    text = _update_help(bob)
+    return ForBeadSupport(
+        flags={"--for-bead", "--for-bead-state"}.issubset(text.split()),
+        closed_elsewhere=re.search(r"\bclosed_elsewhere\b", text) is not None,
+    )
 
 
 def bob_supports_for_bead(bob: object | None) -> bool:
-    """Publish the target and its state only when Bob can store both."""
-    return _update_supports(bob, "--for-bead", "--for-bead-state")
+    """Whether Bob accepts both bead flags, regardless of the state choices."""
+    return detect_for_bead_support(bob).flags
 
 
-def _update_supports(bob: object | None, *flags: str) -> bool:
-    if bob is None:
-        return False
+def _update_help(bob: object | None) -> str:
     help_fn = getattr(bob, "agents_update_help", None)
     if not callable(help_fn):
-        return False
+        return ""
     try:
         text = help_fn()
     except Exception:
-        return False
-    return isinstance(text, str) and all(flag in text.split() for flag in flags)
+        return ""
+    return text if isinstance(text, str) else ""
 
 
 def sase_supports_pending_gate() -> bool:
@@ -119,9 +134,11 @@ def detect_gateway_support(
 
 
 __all__ = [
+    "ForBeadSupport",
     "GatewaySupport",
     "bob_supports_for_bead",
     "bob_supports_gate_id",
+    "detect_for_bead_support",
     "detect_gateway_support",
     "opaque_notification_id",
     "resolve_pending_gate_id",

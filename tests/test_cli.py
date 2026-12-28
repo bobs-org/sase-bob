@@ -534,17 +534,28 @@ def test_doctor_says_whether_a_task_can_work_on_an_existing_bead(
     assert check["hint"] == (None if attaches else "update sase")
 
 
-@pytest.mark.parametrize("flags", ["--for-bead", "--for-bead-state", "both"])
-def test_doctor_checks_both_bead_note_flags(
-    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str], flags: str
+@pytest.mark.parametrize(
+    "help_text",
+    [
+        "--for-bead <ID>",
+        "--for-bead-state <STATE>",
+        "--for-bead <ID>\n--for-bead-state <STATE> [closed, open, working]",
+        None,
+    ],
+)
+def test_doctor_checks_bead_note_flags_and_closed_elsewhere(
+    fake_bob: FakeBob, capsys: pytest.CaptureFixture[str], help_text: str | None
 ) -> None:
     fake_bob.modern()
-    if flags != "both":
-        fake_bob.respond(["agents", "update", "--help"], stdout=f"{flags} <VALUE>")
+    if help_text is not None:
+        fake_bob.respond(["agents", "update", "--help"], stdout=help_text)
     code, data = _json(capsys, "doctor")
     assert code == 0
     (check,) = [c for c in data["checks"] if c["id"] == "bob.for_bead"]
-    assert check["status"] == ("ok" if flags == "both" else "warn")
+    assert check["status"] == ("ok" if help_text is None else "warn")
+    assert check["hint"] == (None if help_text is None else "update bob-cli")
+    if help_text and "working" in help_text:
+        assert "closed_elsewhere" in check["summary"]
     _assert_read_only(fake_bob)
 
 

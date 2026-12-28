@@ -25,6 +25,9 @@ from e2e.real_sase_live import _launch as launch_worker
 from e2e.real_sase_plans import (
     _close_bead,
     _create_child_epic_via_source,
+    _materialize_turn,
+    _MonotonicClock,
+    _sase_project_file,
     _setup_plans_world,
 )
 from e2e.real_sase_redo import _redo_command
@@ -145,6 +148,16 @@ def _finish(w: MixedSaseWorld, target: str, run: str, case: str) -> None:
     )
     _sync_sase_beads(w, "push")
     _close_bead(w, land)
+    if case == "epic":
+        # Review waits for the land agent's finalizers as well as the close.
+        _materialize_turn(
+            project_key=SASE_KEY,
+            project_file=_sase_project_file(w),
+            workspace_dir=w.sase_root,
+            agent_name=child["land_agent_name"],
+            timestamp=_MonotonicClock().next_ts(),
+            state="settled",
+        )
     with open_bead_project_for_beads_dir(w.sase_beads_dir) as store:
         closed = store.show(run)
         bug = store.show(target)
@@ -229,6 +242,8 @@ def run_works_on(
         _recovery(w, target, run, artifacts)
     else:
         _finish(w, target, run, case)
+        if case in {"done", "epic"}:
+            _harvest(w, target, run, artifacts, expected="closed")
     named = w.beads.named_bead(SASE_KEY, target)
     assert named
     return {
@@ -302,7 +317,8 @@ def _cancel(
         assert json.loads((artifacts / "done.json").read_text())["outcome"] == "stopped"
         agent = w.bob().show_agent(run)
         assert agent.state == "dropped" and agent.for_bead == target, agent.raw
-        assert agent.for_bead_state == ("open" if case == "cancel_task" else "closed")
+        expected = "open" if case == "cancel_task" else "closed_elsewhere"
+        assert agent.for_bead_state == expected, agent.raw
     finally:
         child.kill()
         child.wait()
@@ -329,12 +345,15 @@ def _recovery(w: MixedSaseWorld, target: str, run: str, artifacts: Path) -> None
     _finish(w, target, run, "done")
 
 
-def _redo(w: MixedSaseWorld, target: str, run: str, case: str, artifacts: Path) -> None:
-    failed = case == "redo_failed"
-    if case == "redo_manual":
-        _close_bead(w, target, reason="Handled independently")
-    if not failed:
-        _finish(w, target, run, case)
+def _harvest(
+    w: MixedSaseWorld,
+    target: str,
+    run: str,
+    artifacts: Path,
+    *,
+    expected: str,
+    failed: bool = False,
+) -> None:
     materialize_enforced_completion(
         w,
         run,
@@ -348,8 +367,22 @@ def _redo(w: MixedSaseWorld, target: str, run: str, case: str, artifacts: Path) 
     agent = w.bob().show_agent(run)
     assert agent.state == state, (agent.raw, w.requests())
     assert agent.for_bead == target
-    assert agent.for_bead_state == ("open" if failed else "closed"), agent.raw
-    _redo_command(w, run, state=state)
+    assert agent.for_bead_state == expected, agent.raw
+
+
+def _redo(w: MixedSaseWorld, target: str, run: str, case: str, artifacts: Path) -> None:
+    failed = case == "redo_failed"
+    if case == "redo_manual":
+        _close_bead(w, target, reason="Handled independently")
+    if not failed:
+        _finish(w, target, run, case)
+    expected = {
+        "redo": "closed",
+        "redo_manual": "closed_elsewhere",
+        "redo_failed": "open",
+    }
+    _harvest(w, target, run, artifacts, expected=expected[case], failed=failed)
+    _redo_command(w, run, state="failed" if failed else "review")
     _tick(w, "redo")
     _tick(w, "redo replay")
     named = w.beads.named_bead(SASE_KEY, target)

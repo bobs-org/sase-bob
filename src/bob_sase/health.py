@@ -39,7 +39,7 @@ from bob_sase.enforcement import (
 from bob_sase.errors import BobSaseError
 from bob_sase.gateway import (
     GatewaySupport,
-    bob_supports_for_bead,
+    detect_for_bead_support,
     detect_gateway_support,
 )
 from bob_sase.late_links import LateCheck
@@ -417,8 +417,17 @@ def _bead_attach_check(attaches: bool | None) -> Check:
 
 
 def _bead_note_check(client: BobClient) -> Check:
-    if bob_supports_for_bead(client):
+    support = detect_for_bead_support(client)
+    if support.flags and support.closed_elsewhere:
         return Check("bob.for_bead", "ok", "agent notes report the outcome of #for")
+    if support.flags:
+        return Check(
+            "bob.for_bead",
+            "warn",
+            "bob agents update lacks closed_elsewhere. Agent notes show only "
+            "the bead ID when it closed without this run.",
+            hint="update bob-cli",
+        )
     return Check(
         "bob.for_bead",
         "warn",

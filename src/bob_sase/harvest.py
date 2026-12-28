@@ -82,8 +82,9 @@ from bob_sase.evidence_links import (
 )
 from bob_sase.for_bead import bead_note_facts
 from bob_sase.gateway import (
+    ForBeadSupport,
     GatewaySupport,
-    bob_supports_for_bead,
+    detect_for_bead_support,
     detect_gateway_support,
     resolve_pending_gate_id,
 )
@@ -310,8 +311,10 @@ class Harvest:
     _linked_runs: dict[str, BeadRecord] = field(default_factory=dict, init=False)
 
     @cached_property
-    def _reports_bead(self) -> bool:
-        return bob_supports_for_bead(self.bob)
+    def _for_bead_support(self) -> ForBeadSupport:
+        if self.cancels is not None:
+            return self.cancels.for_bead_support
+        return detect_for_bead_support(self.bob)
 
     def run(self) -> Mapping[str, int]:
         self._enrichment_budget = EnrichmentBudget(
@@ -440,7 +443,7 @@ class Harvest:
             self._trip(TRIP_PRIVACY)
             return
 
-        if bead and bead.works_on and request.has_note and self._reports_bead:
+        if bead and bead.works_on and request.has_note and self._for_bead_support.flags:
             self._linked_runs[request.request_id] = bead
 
         if request.grant_state in GRANT_JOURNAL:
@@ -2825,6 +2828,7 @@ class Harvest:
                 request.destination.key,
                 run,
                 ended=_ledger_state(state) in TERMINAL_FROM,
+                supports_closed_elsewhere=self._for_bead_support.closed_elsewhere,
             )
             if merged_facts(request.note_facts, linked) != request.note_facts:
                 payload.update(linked)

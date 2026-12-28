@@ -272,7 +272,12 @@ def lost_attachment(
 
 
 def bead_note_facts(
-    beads: Beads, project: str, run: BeadRecord, *, ended: bool
+    beads: Beads,
+    project: str,
+    run: BeadRecord,
+    *,
+    ended: bool,
+    supports_closed_elsewhere: bool = True,
 ) -> dict[str, str]:
     """Report what happened to the target, even if someone else closed it."""
     if run.works_on is None:
@@ -283,7 +288,13 @@ def bead_note_facts(
         found = beads.bead(project, target)
         if found is None:
             return {}
-        state = "closed" if found.is_closed else "open"
+        if not found.is_closed:
+            state = "open"
+        elif found.delivered_by == run.id:
+            state = "closed"
+        else:
+            # An empty value clears a previous "working" on older Bob versions.
+            state = "closed_elsewhere" if supports_closed_elsewhere else ""
     return {"for_bead": target, "for_bead_state": state}
 
 

@@ -325,9 +325,11 @@ bead's project, `private_sources` included.
   that bead's own close requirements.
 
 **Review.** The agent note names the bead in `for_bead`. Its `for_bead_state` reads
-`working` during the run, then `closed` or `open` according to the bead itself. Accept
-leaves the bead alone. On an older Bob the note omits both fields, and `sase bob doctor`
-warns under `bob.for_bead`.
+`working` during the run. At the end, `closed` means this run delivered the bead,
+`closed_elsewhere` means it closed without this run, and `open` means it stays open.
+Accept leaves the bead alone. If Bob lacks `closed_elsewhere`, a close by someone else
+leaves just the bead ID on the note. Versions without the two flags omit both fields.
+`sase bob doctor` warns about either limitation under `bob.for_bead`.
 
 **Request changes** reads the task's current block. If a run in this chain delivered
 the named bead, dispatch blocks it on the new run before reopening it as `ready`.

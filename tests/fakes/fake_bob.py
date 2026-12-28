@@ -422,7 +422,10 @@ class FakeBob(FakeCli):
         self.respond(["agents", "update"], fixture="agents_update.json")
         self.respond(
             ["agents", "update", "--help"],
-            stdout="--for-bead <ID>\n--for-bead-state <STATE>\n",
+            stdout=(
+                "--for-bead <ID>\n--for-bead-state <STATE>\n"
+                "[possible values: closed, closed_elsewhere, open, working]\n"
+            ),
         )
         return self
 

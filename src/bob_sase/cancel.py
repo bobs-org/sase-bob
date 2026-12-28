@@ -34,12 +34,13 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import cached_property
 from typing import Final, Protocol
 
 from bob_sase.draft import GONE_CODES
 from bob_sase.errors import BobCommandError, BobSaseError, TaskCancelPendingError
 from bob_sase.for_bead import bead_note_facts
-from bob_sase.gateway import bob_supports_for_bead
+from bob_sase.gateway import ForBeadSupport, detect_for_bead_support
 from bob_sase.intake import NotWriterError
 from bob_sase.launch_gate import (
     DROPPED_NOTE,
@@ -172,6 +173,11 @@ class CancelDesk:
 
     def __post_init__(self) -> None:
         self.tasks = TaskReads(self.bob)
+
+    @cached_property
+    def for_bead_support(self) -> ForBeadSupport:
+        """Share the update help probe with harvest for this tick."""
+        return detect_for_bead_support(self.bob)
 
     # ------------------------------------------------------------------ #
     # What the other stages ask
@@ -380,8 +386,16 @@ class CancelDesk:
         if self.beads is not None:
             project = request.destination.key
             run = self.beads.bead(project, request.bead_id)
-            if run and run.works_on and bob_supports_for_bead(self.bob):
-                fields.update(bead_note_facts(self.beads, project, run, ended=True))
+            if run and run.works_on and self.for_bead_support.flags:
+                fields.update(
+                    bead_note_facts(
+                        self.beads,
+                        project,
+                        run,
+                        ended=True,
+                        supports_closed_elsewhere=self.for_bead_support.closed_elsewhere,
+                    )
+                )
         try:
             result = self.bob.dispatch_update(
                 agent=request.bead_id,

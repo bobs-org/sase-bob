@@ -6,12 +6,15 @@ import sys
 import types
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from bob_sase.gateway import (
     GatewaySupport,
+    bob_supports_for_bead,
     bob_supports_gate_id,
+    detect_for_bead_support,
     detect_gateway_support,
     opaque_notification_id,
     resolve_pending_gate_id,
@@ -133,6 +136,19 @@ def test_bob_supports_gate_id_fails_closed() -> None:
         raise RuntimeError("help failed")
 
     assert bob_supports_gate_id(SimpleNamespace(agents_update_help=boom)) is False
+
+
+def test_for_bead_probe_reads_flags_and_state_choices_together() -> None:
+    flags = "--for-bead <ID>\n--for-bead-state <STATE>\n"
+    help_text = Mock(return_value=flags + "[closed, closed_elsewhere, open, working]")
+    bob = SimpleNamespace(agents_update_help=help_text)
+    support = detect_for_bead_support(bob)
+    help_text.assert_called_once_with()
+    assert support.flags and support.closed_elsewhere
+
+    help_text.return_value = flags + "[closed, open, working]"
+    assert bob_supports_for_bead(bob)
+    assert not detect_for_bead_support(bob).closed_elsewhere
 
 
 def test_sase_supports_pending_gate_without_module(

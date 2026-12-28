@@ -294,6 +294,16 @@ class BeadRecord:
             raise SaseApiError("bead_no_longer_unused")
 
     @property
+    def delivered_by(self) -> str | None:
+        """The run ID recognized by SASE in this bead's close reason."""
+        try:
+            from sase.core.bead_read_facade import delivered_by
+
+            return delivered_by(self.close_reason)
+        except Exception as exc:
+            raise SaseApiError("bead_delivered_by", exc) from exc
+
+    @property
     def in_progress(self) -> bool:
         return self.status == "in_progress"
 
@@ -1490,9 +1500,7 @@ def redo_changes(
     superseding = [key for key, run in prior.items() if not run.is_closed]
     if found is not None and found.record.closed_done:
         target = found.record
-        from sase.core.bead_read_facade import delivered_by
-
-        delivered = prior.get(delivered_by(target.close_reason) or "")
+        delivered = prior.get(target.delivered_by or "")
         if (
             delivered is not None
             and delivered.closed_done

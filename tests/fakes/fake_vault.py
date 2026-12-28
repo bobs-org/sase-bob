@@ -754,7 +754,10 @@ class FakeVault:
 
     def agents_update_help(self) -> str | None:
         """Supports bead outcomes. Tests inject GatewaySupport for gate IDs."""
-        return "--for-bead <ID>\n--for-bead-state <STATE>"
+        return (
+            "--for-bead <ID>\n--for-bead-state <STATE>\n"
+            "[possible values: closed, closed_elsewhere, open, working]"
+        )
 
     def set_note_state(self, agent: str, state: str, reason: str = "") -> None:
         """Move a claimed note to ``state`` (accept, drop, review, ...)."""
