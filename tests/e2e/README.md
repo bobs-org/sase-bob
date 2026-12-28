@@ -109,6 +109,16 @@ mirror and the running agent's prompt say so, and the drafted bead keeps its cop
 The sase-block proof (`E2E_DRIVER_MODE=sase_blocks`) is described in
 [docs/dispatch.md](../../docs/dispatch.md#sase_block-dispatch).
 
+`test_real_sase_works_on.py` takes a task with a `#for` block from intake through
+launch against a Git-backed bead store. It checks the close events in the same
+commit for direct and delegated work, the outcomes that leave a bead open,
+finalizer recovery, redo, and both directions of cancellation. The stop pass
+targets a disposable process. The race uses two isolated homes and ledgers
+sharing one bare bead remote. The crash cases exit the driver during attachment
+and restart it on the same files. Other cases run `sase bob add` twice and
+simulate an older core without the creation probe. Run these cases with the
+source environment above and `just e2e tests/e2e/test_real_sase_works_on.py`.
+
 The redo proof runs the debug `bob agents redo` command against a completed
 Review, retries the same change request, interrupts the real bead-link write
 after bead creation, reopens the stores, and follows the repaired generation

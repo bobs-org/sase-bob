@@ -196,6 +196,7 @@ def setup_research_sidecars(
     mixed: MixedSaseWorld,
     *,
     include_agents: bool = False,
+    shared_sase_beads: Path | None = None,
 ) -> dict[str, dict[str, Path]]:
     """Materialize research sidecars, optionally including a private agent store."""
     from sase.bead.config import get_default_config
@@ -277,13 +278,17 @@ def setup_research_sidecars(
         sidecars: dict[str, SddSidecar] = {}
         for role in roles:
             bare = bares_root / key / f"{role}.git"
-            _seed_bare_sidecar(
-                mixed,
-                bare=bare,
-                role=role,
-                slug=slug,
-                scratch=scratch_root / key,
-            )
+            if key == SASE_KEY and role == "beads" and shared_sase_beads is not None:
+                # A second machine clones the already initialized store.
+                bare = shared_sase_beads
+            else:
+                _seed_bare_sidecar(
+                    mixed,
+                    bare=bare,
+                    role=role,
+                    slug=slug,
+                    scratch=scratch_root / key,
+                )
             repo_map[f"{slug}--{role}.git"] = str(bare)
             repo_map_path.write_text(
                 json.dumps(repo_map, indent=2, sort_keys=True) + "\n",
@@ -319,6 +324,9 @@ def setup_research_sidecars(
                 sidecars=sidecars,
             ),
         )
+        sidecar_paths[key] = role_paths
+        if key == SASE_KEY and shared_sase_beads is not None:
+            continue
         beads_repo = role_paths["beads"]
         cfg = get_default_config(checkout)
         rust_beads.init_store(
@@ -336,7 +344,6 @@ def setup_research_sidecars(
                 cwd=beads_repo,
             )
             mixed._run(["git", "push", "-q", "origin", "main"], cwd=beads_repo)
-        sidecar_paths[key] = role_paths
 
     shutil.rmtree(scratch_root, ignore_errors=True)
     mixed._open_mixed_store_contexts()

@@ -33,6 +33,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "plans",
         "routes",
         "sase_blocks",
+        "works_on",
         "gateway",
         "live",
     }:
@@ -126,6 +127,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "E2E_PLANS_SCENARIO",
         "E2E_ROUTES_SCENARIO",
         "E2E_LIVE_SCENARIO",
+        "E2E_WORKS_ON",
         "BOB_E2E_RESEARCH_CAPTURE",
     ):
         value = source_env.get(key, "").strip()
@@ -341,6 +343,12 @@ def main() -> int:
             from e2e.real_sase_routes import run_routes_driver
 
             report, owned = run_routes_driver(world, bob_bin)
+            suite.close()
+            suite = owned
+        elif mode == "works_on":
+            from e2e.real_sase_works_on import run_works_on
+
+            report, owned = run_works_on(world, bob_bin, os.environ["E2E_WORKS_ON"])
             suite.close()
             suite = owned
         elif mode == "sase_blocks":

@@ -362,7 +362,7 @@ def _bead(mixed: MixedSaseWorld, bead_id: str) -> dict[str, Any]:
     }
 
 
-def _launch(mixed: MixedSaseWorld, bead_id: str) -> None:
+def _launch(mixed: MixedSaseWorld, bead_id: str) -> Path:
     """Let SASE work the bead, up to the moment where the agent's process starts."""
     from sase.bead.cli_work_task import launch_task_bead_work
     from sase.bead.store_locator import open_bead_project_for_beads_dir
@@ -385,6 +385,7 @@ def _launch(mixed: MixedSaseWorld, bead_id: str) -> None:
         )
     assert [str(spawn["agent_name"]) for spawn in spawned] == [bead_id]
     _sync_sase_beads(mixed, "push")
+    return Path(spawned[0]["artifacts_dir"])
 
 
 def _facts(mixed: MixedSaseWorld, bead_id: str) -> dict[str, Any]:

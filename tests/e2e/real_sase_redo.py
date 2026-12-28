@@ -20,7 +20,9 @@ from e2e.real_sase_completion import materialize_enforced_completion
 FEEDBACK = "Add a short checklist for checking the repaired irrigation timer."
 
 
-def _redo_command(world: Any, prior_bead: str) -> dict[str, Any]:
+def _redo_command(
+    world: Any, prior_bead: str, *, state: str = "review"
+) -> dict[str, Any]:
     proc = subprocess.run(
         [
             str(world.bob_bin),
@@ -29,7 +31,7 @@ def _redo_command(world: Any, prior_bead: str) -> dict[str, Any]:
             "--agent",
             prior_bead,
             "--expect-state",
-            "review",
+            state,
             "--feedback-file",
             "-",
             "--format",

@@ -110,20 +110,21 @@ class RecordingBob(BobClient):
         super().__init__(bob_bin, env=env, timeout=timeout)
         self.log = log
 
-    def _run(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:  # type: ignore[override]
-        proc = super()._run(args)
-        payload: object | None
+    def _run(
+        self, args: Sequence[str], *, payload: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        proc = super()._run(args, payload=payload)
         try:
-            payload = json.loads(proc.stdout) if proc.stdout.strip() else None
+            response = json.loads(proc.stdout) if proc.stdout.strip() else None
         except json.JSONDecodeError:
-            payload = None
+            response = None
         self.log.append(
             {
                 "argv": [self.bob_bin, *args],
                 "returncode": proc.returncode,
                 "stdout": proc.stdout,
                 "stderr": proc.stderr,
-                "payload": payload,
+                "payload": response,
                 "env": {
                     key: self.env.get(key)
                     for key in (

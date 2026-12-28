@@ -151,6 +151,7 @@ def materialize_enforced_completion(
     *,
     timestamp: str,
     finalizer_status: str,
+    artifacts: Path | None = None,
 ) -> dict[str, Any]:
     """Write real host records for one bead; return lookup facts.
 
@@ -158,7 +159,11 @@ def materialize_enforced_completion(
     instance results, names, timestamps and done markers stay current.
     ``finalizer_status`` is ``failed`` or ``success``.
     """
-    artifacts = _artifact_dir(suite, timestamp)
+    if artifacts is None:
+        artifacts = _artifact_dir(suite, timestamp)
+    else:
+        suite._require_inside_sandbox(artifacts)
+        assert artifacts.name == timestamp
     run_id = f"e2e-completion-{timestamp}"
     finalizer_summary = seal_finalizer_files(
         artifacts, run_id=run_id, finalizer_status=finalizer_status
