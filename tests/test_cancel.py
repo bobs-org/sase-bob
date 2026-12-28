@@ -1218,3 +1218,29 @@ def test_the_gate_command_builds_its_own_desk(world: World) -> None:
     world.tick()
     assert world.answer().detail == "launched 0; queued 1 for the next ticks"
     assert world.launcher.submits == [] and world.request.state is not S.HELD
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_an_interrupted_draft_is_recovered_with_intake_off_then_reopens(
+    world: World, cancel: bool
+) -> None:
+    _reserved(world)
+    world.beads.crash_after_create = True
+    world.tick(stages=(DRAFT,))
+    assert world.request.bead_id is None and world.bead.status == "open"
+    world.block["dispatch"]["enabled"] = False
+    if cancel:
+        world.cancel_task()
+    else:
+        world.task.closed = True
+    for _ in range(4):
+        world.tick()
+    assert world.request.never_claimed and world.request.bead_id == BEAD
+    assert world.bead.resolution == "canceled"
+    assert world.sase.cancels == ([(BEAD, BEAD_REASON)] if cancel else [])
+    world.block["dispatch"]["enabled"] = True
+    world.task.closed = False
+    world.reopen_task()
+    for _ in range(3):
+        world.tick()
+    assert world.requests[1].state is S.GATED and world.task.row is None

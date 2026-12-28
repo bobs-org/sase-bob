@@ -17,6 +17,7 @@ from bob_sase.enforcement import (
 )
 from bob_sase.errors import BobContractError
 from bob_sase.intake import (
+    CHANGED,
     Intake,
     IntakeReport,
     NotWriterError,
@@ -990,7 +991,7 @@ def test_an_edit_to_a_reserved_line_waits_for_draft(h: Harness) -> None:
     report = h.tick()
     assert report.as_counts()["held"] == 0
     (request,) = h.ledger.requests()
-    assert request.state is S.RESERVED
+    assert request.state is S.RESERVED and request.awaits_claim
     assert h.tick().as_counts()["held"] == 0
 
 
@@ -1024,7 +1025,7 @@ def test_a_refused_line_with_a_live_generation_joins_it(h: Harness) -> None:
     assert task.row == "⚠️ AGENT: stale"  # joining never writes a row
 
 
-def test_a_line_that_returns_edited_joins_its_generation(
+def test_a_line_that_returns_edited_joins_until_draft_checks_it(
     h: Harness,
 ) -> None:
     task = _reserve_one(h)
@@ -1037,7 +1038,7 @@ def test_a_line_that_returns_edited_joins_its_generation(
     assert report.as_counts()["joined"] == 1
     assert report.as_counts()["held"] == 0
     (request,) = h.ledger.requests()
-    assert request.state is S.RESERVED
+    assert request.state is S.RESERVED and request.awaits_claim
 
 
 def test_a_refused_line_whose_block_gains_a_live_generation_joins_it(
@@ -1092,7 +1093,7 @@ def test_a_digest_race_while_anchoring_a_refused_line(h: Harness) -> None:
     assert [o.state for o in h.obs()] == [S.OBSERVED]
 
 
-def test_a_restored_older_copy_waits_for_draft_recovery(h: Harness) -> None:
+def test_a_restored_older_copy_waits_for_the_live_request(h: Harness) -> None:
     task = _reserve_one(h)
     (request,) = h.ledger.requests()
     # A sync restores the line as it was before anchoring: no block ID.
@@ -1102,7 +1103,7 @@ def test_a_restored_older_copy_waits_for_draft_recovery(h: Harness) -> None:
     assert report.as_counts()["held"] == 0
     assert report.as_counts()["reserved"] == 0
     held = h.ledger.request(request.request_id)
-    assert held is not None and held.state is S.RESERVED
+    assert held is not None and held.state is S.RESERVED and held.awaits_claim
     assert len(h.ledger.requests()) == 1
     assert task.block_id is None  # never re-anchored into a new generation
 
@@ -1543,3 +1544,38 @@ def test_a_run_still_needs_its_link_after_losing_its_note(
     assert not task.row
     latest = h.ledger.current_request(run.anchor)
     assert latest and latest.generation == (3 if withdrawn else 2)
+
+
+def test_a_withdrawal_never_hides_an_older_missing_link(h: Harness) -> None:
+    task = _reserve_one(h)
+    (first,) = h.ledger.requests()
+    _finish(h, first.request_id)
+    strip_tag(task, link="agents/2026/sase-77")
+    h.tick()
+    task.mode = "agent"
+    h.settle()
+    (second,) = h.ledger.requests(S.RESERVED)
+    h.ledger.withdraw(second.request_id, expect=S.RESERVED, reason=CHANGED)
+    task.links.clear()
+    h.settle()
+    assert "already ran" in (task.row or "")
+    assert len(h.ledger.requests()) == 2
+
+
+@pytest.mark.parametrize("note", [False, True])
+def test_a_legacy_preclaim_drop_rechecks_the_vault(h: Harness, note: bool) -> None:
+    from fakes.fake_beads import FakeBeads
+
+    h.beads = FakeBeads()
+    task = _reserve_one(h)
+    (first,) = h.ledger.requests()
+    h.ledger.transition(
+        first.request_id, expect=S.RESERVED, to=S.DROPPED, reason="task closed"
+    )
+    if note:
+        h.vault.claims["sase-1"] = {"request": first.request_id}
+    h.tick()
+    assert h.obs()[0].state is S.OBSERVED
+    h.tick()
+    assert bool(task.row and "already ran" in task.row) == note
+    assert len(h.ledger.requests()) == (1 if note else 2)

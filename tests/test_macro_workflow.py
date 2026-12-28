@@ -50,7 +50,12 @@ def executor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_bob: FakeBob)
     monkeypatch.setenv("SASE_ARTIFACTS_DIR", str(artifacts))
     monkeypatch.setenv("SASE_AGENT_NAME", "bob-cli-k3")
     monkeypatch.delenv("SASE_AGENT_PROJECT_FILE", raising=False)
-    # The python steps run in a child interpreter: make sure it imports this tree.
+    # The child interpreter cannot inherit use_config's monkeypatch. Give it
+    # the packaged bind defaults even on a host that enforces dispatch.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.setenv("PYTHONPATH", str(SRC))
     workflows = _plugin_workflows()
     monkeypatch.setattr(loader, "get_all_workflows", lambda *_a, **_k: workflows)

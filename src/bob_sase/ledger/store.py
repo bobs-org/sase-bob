@@ -392,6 +392,8 @@ class Ledger:
         """
         if to is S.RESERVED:
             raise IllegalTransitionError("only reserve() moves an observation there")
+        if expect is S.RESERVED and to is S.OBSERVED:
+            raise IllegalTransitionError("only withdraw() restarts a reservation")
         at = iso(self.now())
         with self._write() as conn:
             row = self._one("SELECT * FROM observations WHERE id = ?", observation_id)
@@ -547,7 +549,7 @@ class Ledger:
           record generation 1, and count it for today's New York day.
         - A current generation exists: the line belongs to it (no new ID and
           no count), unless ``supersedes`` names that generation, which must
-          then be terminal (Bryan's explicit re-tag): the next generation.
+          then be terminal (a re-tag or restart after withdrawal).
         - Replaying a reserve returns the request it already made.
 
         Raises :class:`DigestCollisionError` when the fresh ID or its
@@ -926,16 +928,33 @@ class Ledger:
         assert found is not None
         return found
 
-    def withdraw(self, request_id: str, *, expect: LedgerState, reason: str) -> Request:
-        """Retire an unused intake request and its sightings in one transaction."""
+    def withdraw(
+        self,
+        request_id: str,
+        *,
+        expect: LedgerState,
+        reason: str,
+        intent_digest: str | None = None,
+        bead_id: str | None = None,
+        note_state: str | None = None,
+        closed: bool = False,
+    ) -> Request:
+        """Retire unused intake and give any remaining tag its first sighting."""
         at = iso(self.now())
         with self._write() as conn:
             req = self.request(request_id)
-            if req is None or req.state is not expect:
-                raise StaleStateError(f"request {request_id} is no longer {expect}")
-            if not req.can_withdraw:
-                raise IllegalTransitionError(f"cannot withdraw request {request_id}")
-            check_transition(REQUEST_FLOW, expect, S.DROPPED)
+            if (
+                req is None
+                or req.state is not expect
+                or not req.awaits_claim
+                or req != self.current_request(req.anchor)
+            ):
+                raise StaleStateError(f"request {request_id} no longer awaits claim")
+            if req.cancel_seen_at is not None and req.bead_settled != "canceling":
+                raise IllegalTransitionError("cancellation is still settling")
+            check_transition(REQUEST_FLOW, expect, S.DROPPED, reason=reason)
+            if bead_id and req.bead_id not in (None, bead_id):
+                raise IllegalTransitionError("withdrawal cannot change a bead ID")
             self._update(
                 conn,
                 "requests",
@@ -946,16 +965,70 @@ class Ledger:
                     "state": S.DROPPED,
                     "reason": reason,
                     "withdrawn": 1,
-                    "held_from": None,
-                    "held_since": None,
                     "updated_at": at,
                     "state_since": at,
+                    "held_since": None,
+                    "held_from": None,
+                    "bead_id": bead_id or req.bead_id,
+                    "note_state": note_state,
+                    "bead_settled": "closed" if closed else None,
                 },
             )
-            conn.execute("DELETE FROM observations WHERE request_id = ?", (request_id,))
+            if intent_digest is None:
+                conn.execute(
+                    "DELETE FROM observations WHERE request_id = ?", (request_id,)
+                )
+            else:
+                check_transition(OBSERVATION_FLOW, S.RESERVED, S.OBSERVED)
+                conn.execute(
+                    "UPDATE observations SET state = ?, request_id = NULL, "
+                    "reason = NULL, intent_digest = ?, sightings = 1, first_seen = ?, "
+                    "last_seen = ?, state_since = ?, arrived_at = ? "
+                    "WHERE request_id = ? AND state = ?",
+                    (S.OBSERVED, intent_digest, at, at, at, at, request_id, S.RESERVED),
+                )
             dropped = self.request(request_id)
             assert dropped is not None
             return dropped
+
+    def retire_attachment(self, request_id: str, *, reason: str) -> None:
+        """A manual #for lost its race and the caller closed its unused draft."""
+        at = iso(self.now())
+        with self._write() as conn:
+            req = self.request(request_id)
+            if (
+                req is None
+                or req.state is not S.DRAFTED
+                or req.claim_source == "intake"
+                or req.has_note
+                or req.bead_id is None
+            ):
+                raise StaleStateError("no unbound attachment")
+            check_transition(REQUEST_FLOW, S.DRAFTED, S.DROPPED)
+            self._update(
+                conn,
+                "requests",
+                "request_id",
+                request_id,
+                S.DRAFTED,
+                {
+                    "state": S.DROPPED,
+                    "reason": reason,
+                    "withdrawn": 1,
+                    "state_since": at,
+                    "updated_at": at,
+                    "bead_settled": "closed",
+                },
+            )
+
+    def previous(self, request: Request) -> Request | None:
+        """The preceding generation on this anchor, if any."""
+        row = self._one(
+            "SELECT * FROM requests WHERE anchor = ? AND generation = ?",
+            request.anchor,
+            request.generation - 1,
+        )
+        return Request.from_row(row) if row else None
 
     def stage_gate(
         self, request_id: str, *, expect: LedgerState, gate_request_id: str
@@ -1261,7 +1334,7 @@ class Ledger:
         )
         for row in rows:
             request = Request.from_row(row)
-            if not request.unused:
+            if not request.never_claimed:
                 return request
         return None
 
@@ -1302,7 +1375,7 @@ class Ledger:
             (residence, intent_digest),
         )
         found = (Request.from_row(row) for row in rows)
-        return tuple(req for req in found if not req.is_terminal or req.pending_close)
+        return tuple(req for req in found if not req.is_terminal or req.cleanup_pending)
 
     # ------------------------------------------------------------------ #
     # Budget, notifications, trips

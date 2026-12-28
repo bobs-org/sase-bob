@@ -18,6 +18,7 @@ from bob_sase.ledger import LedgerState, only_run
 from bob_sase.scan import Refusal
 from bob_sase.tick import TICK_RUN
 from e2e.harness import (
+    LINK_RE,
     OTHER_HOST,
     PROJECT_KEY,
     SENTINEL_SIBLING,
@@ -84,7 +85,7 @@ def test_untag_edit_and_retag_after_draft(e2e: Suite) -> None:
     original = e2e.read_note()
     e2e.replace_note(original.replace(" #agent", "", 1))
     e2e.tick()
-    assert e2e.request().unused
+    assert e2e.request().never_claimed
     assert e2e.beads.get(draft.bead_id).resolution == "canceled"
     e2e.replace_note(original.replace("%model:opus", "%model:haiku"))
     e2e.tick()
@@ -135,6 +136,16 @@ def test_crash_between_bob_writes_reuses_the_orphan_note(
     assert "🤖" not in note
     e2e.scan_outputs()
     e2e.set_fault("BOB_AGENTS_TEST_FAIL_AFTER_NOTE_WRITE", None)
+    if edit == "recipe":
+        _add_recipe(e2e, "%model:haiku")
+        e2e.tick()
+        assert e2e.request().withdrawn
+        assert e2e.beads.get(notes[0].stem).resolution == "canceled"
+        (orphan,) = e2e.bob().list_agents().agents
+        assert orphan.state == "dropped"
+        assert not e2e.launcher.submits
+        e2e.scan_outputs()
+        return
     if edit:
         _edit_after_bind(e2e, edit)
         return
@@ -175,6 +186,58 @@ def test_crash_after_claim_keeps_the_link_and_records_once(
     assert e2e.read_note() == identity
     e2e.assert_joined(e2e.request())
     e2e.assert_control_untouched(before)
+
+
+@pytest.mark.parametrize("boundary", ["draft", "note", "link"])
+def test_block_edit_at_an_interrupted_claim(e2e: Suite, boundary: str) -> None:
+    e2e.live_updates = True
+    e2e.write_tasks(
+        "- [ ] #task Water the ferns #agent ^ferns\n  ```sase\n  %model:opus\n  ```"
+    )
+    e2e.tick()
+    e2e.advance(60)
+    fault = "BOB_AGENTS_TEST_FAIL_AFTER_NOTE_WRITE"
+    if boundary == "note":
+        e2e.set_fault(fault, "1")
+        e2e.tick()
+        assert e2e.fault_fired()
+        e2e.set_fault(fault, None)
+    else:
+        if boundary == "draft":
+            e2e.crash_before_draft_record()
+        else:
+            e2e.crash_before_claimed()
+        with pytest.raises(CrashInjected):
+            e2e.tick()
+    (original,) = e2e.beads.all()
+    e2e.edit_title("%model:opus", "%model:haiku")
+    e2e.tick()
+    old = e2e.request()
+    assert old.bead_id == original.id
+    states = {note.stem: note.state for note in e2e.bob().list_agents().agents}
+    if boundary == "link":
+        assert old.held_from is S.CLAIMED and old.reason == CHANGED
+        assert states == {original.id: "held"}
+        linked_bead = original.id
+    else:
+        assert old.never_claimed and original.resolution == "canceled"
+        assert states == ({original.id: "dropped"} if boundary == "note" else {})
+        assert not LINK_RE.search(e2e.tagged_line())
+        e2e.advance(60)
+        e2e.sync()
+        e2e.advance(1)
+        assert e2e.tick().counts.get("claimed") == 1
+        (replacement,) = e2e.requests(S.GATED)
+        assert replacement.generation == 2 and replacement.bead_id
+        assert (
+            e2e.beads.get(replacement.bead_id).fields["sase_block"].strip()
+            == "%model:haiku"
+        )
+        linked_bead = replacement.bead_id
+        assert e2e.tick().counts.get("claimed", 0) == 0
+    (link,) = LINK_RE.finditer(e2e.tagged_line())
+    assert link.group("bead") == link.group("label") == linked_bead
+    e2e.scan_outputs()
 
 
 def test_launch_ack_crash_before_ack_harvest_recovers(e2e: Suite) -> None:

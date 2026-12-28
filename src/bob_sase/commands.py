@@ -824,9 +824,7 @@ def run_preview(
 
     resolver = VisibilityResolver(repos, env=env)
     report = _preview_request(request, projects, resolver, config, beads=LocalBeads())
-    pending = _preview_hold(request, env)
-    if pending is not None:
-        report["request"] = pending
+    report["request"] = _live_request(request, env)
     if fmt == "json":
         _dump(report, out)
     else:
@@ -848,23 +846,6 @@ _MODE_PREREQUISITE_CODES: Final = frozenset(
         "research_swarm_unavailable",
     }
 )
-
-
-def _preview_hold(
-    line: AgentRequest, env: Mapping[str, str] | None
-) -> dict[str, str] | None:
-    """Eligibility is independent of a hold already recorded on this machine."""
-    from bob_sase.block_reservation import request_warning
-    from bob_sase.ledger import ledger_path, readonly_ledger
-
-    try:
-        with readonly_ledger(ledger_path(env)) as ledger:
-            current = ledger.current_request(line.locator) if ledger else None
-    except Exception:
-        return None
-    if current is None or (warning := request_warning(current)) is None:
-        return None
-    return {"state": current.state.value, "reason": warning[0]}
 
 
 def _arming_refusals(
@@ -1066,20 +1047,43 @@ def _preview_model_line(model: Mapping[str, Any]) -> str:
             return f"model {model['value']} (by size)"
 
 
+def _live_request(
+    request: AgentRequest, env: Mapping[str, str] | None
+) -> dict[str, str | None] | None:
+    """Best effort only. Preview neither creates nor migrates a dispatch ledger."""
+    from bob_sase.block_reservation import request_warning
+    from bob_sase.ledger import ledger_path, readonly_ledger
+
+    try:
+        with readonly_ledger(ledger_path(env)) as ledger:
+            current = ledger.current_request(request.locator) if ledger else None
+            if current and not current.is_terminal:
+                warning = request_warning(current)
+                return {
+                    "state": current.state.value,
+                    "reason": warning[0] if warning else None,
+                }
+    except Exception:
+        return None
+    return None
+
+
 def _print_preview(
     report: Mapping[str, Any], waits: Sequence[TaskWait], out: TextIO
 ) -> None:
     destination = report.get("destination_label") or "No route"
     out.write(f"{destination}\n")
-    pending = report.get("request")
-    if isinstance(pending, Mapping):
-        out.write(f"  request {pending['state']} · {pending['reason']}\n")
     route = report.get("route")
     if isinstance(route, Mapping):
         out.write(f"  via {route['via']} from {route['note']}\n")
     machine = report.get("machine")
     if isinstance(machine, Mapping) and machine.get("name"):
         out.write(f"  machine {machine['name']}\n")
+    current = report.get("request")
+    if isinstance(current, Mapping) and current.get("state") == "held":
+        out.write(f"  held · {current['reason']}\n")
+    elif isinstance(current, Mapping) and current.get("reason"):
+        out.write(f"  request {current['state']} · {current['reason']}\n")
     block = report.get("sase_block")
     if isinstance(block, Mapping) and block.get("present"):
         block_mode = block.get("mode")

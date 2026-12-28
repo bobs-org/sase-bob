@@ -12,7 +12,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from bob_sase.sase_api import CanceledWork, SaseApiError
+from bob_sase.ledger import Request
+from bob_sase.sase_api import CanceledWork, SaseApiError, withdrawal_target
 from fakes.fake_beads import FakeBeads, StoredBead
 
 
@@ -45,8 +46,21 @@ class FakeBeadCancels:
         )
 
     def cancel(
-        self, project: str, bead_id: str, *, reason: str, seconds: float
+        self,
+        project: str,
+        bead_id: str,
+        *,
+        reason: str,
+        seconds: float,
+        withdrawal: Request | None = None,
     ) -> CanceledWork | None:
+        if withdrawal:
+            draft = withdrawal_target(
+                withdrawal,
+                self.beads.draft(project, withdrawal.external_ref, None).matches,
+            )
+            if draft.id != bead_id:
+                raise SaseApiError("withdrawal_conflict")
         assert seconds > 0
         self.cancels.append((bead_id, reason))
         if self.fail_next:

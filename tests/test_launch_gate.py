@@ -1128,7 +1128,7 @@ def test_a_revoked_bead_already_taken_is_left_alone(h: Harness) -> None:
     assert h.request().bead_settled == "ready"
 
 
-def test_a_held_pre_claim_request_revokes_without_note_or_bead(h: Harness) -> None:
+def test_a_held_pre_claim_request_retries_once_without_triage(h: Harness) -> None:
     h.intake(advance=0)
     h.vault.add("bob.md", tagged("Water the plants"))
     h.intake()
@@ -1138,8 +1138,16 @@ def test_a_held_pre_claim_request_revokes_without_note_or_bead(h: Harness) -> No
         request.request_id, expect=S.RESERVED, to=S.HELD, reason=CHANGED
     )
     h.gates_stage(advance=25 * 3600)
-    revoked = h.ledger.request(request.request_id)
-    assert revoked is not None and revoked.state is S.REVOKED
+    assert h.ledger.requests(S.HELD)
+    h.draft_and_claim()
+    assert h.ledger.requests(S.DROPPED)[0].never_claimed
+    h.intake(advance=65)
+    (second,) = h.ledger.requests(S.RESERVED)
+    h.ledger.transition(second.request_id, expect=S.RESERVED, to=S.HELD, reason=CHANGED)
+    h.gates_stage(advance=25 * 3600)
+    h.draft_and_claim()
+    assert len(h.ledger.requests()) == 2 and h.ledger.requests(S.HELD)
+    assert "how or where it runs changed" in (h.task().row or "")
     assert h.beads.ops == [] and [c for c in h.vault.calls if c[0] == "update"] == []
 
 

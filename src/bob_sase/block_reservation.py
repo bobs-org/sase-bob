@@ -28,17 +28,16 @@ from bob_sase.models import (
     owner_of,
     sase_block_digest,
 )
+from bob_sase.preclaim import GONE_CODES
 from bob_sase.sase_api import SaseApiError, live_updates_on
 from bob_sase.scan import INVALID_INSTRUCTIONS, classify
-from bob_sase.task_types import BOB_TASK_TYPE, request_tag_mode
+from bob_sase.task_types import request_tag_mode
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from bob_sase.config import BobSaseConfig
     from bob_sase.intake import Directory, IntakeBob
-    from bob_sase.ledger import Ledger, Request
-    from bob_sase.sase_api import BeadRecord, Beads
+    from bob_sase.ledger import Request
+    from bob_sase.sase_api import BeadRecord
     from bob_sase.scan import ScanItem
 
 #: Hold reasons for a live re-check that no longer qualifies the reservation.
@@ -187,9 +186,6 @@ def reservation_drift(request: Request, item: ScanItem) -> str | None:
     return None
 
 
-GONE_CODES: Final = frozenset(
-    {"task_not_found", "task_closed", "not_a_task", "invalid_locator"}
-)
 SETTINGS_CHANGED: Final = "dispatch settings changed"
 CLAIM_FOUND: Final = "claim already recorded"
 ID_COLLISION: Final = "ID collision"
@@ -219,7 +215,10 @@ def line_moved_on(request: Request, line: AgentRequest | None, *, live: bool) ->
         or line.lane in CLOSED_LANES
         or line.mode != request_tag_mode(request.mode)
         or not live_block_matches(request, line)
-        or (not live and line.intent_digest != request.intent_digest)
+        or (
+            (not live or request.state in (S.HELD, S.REVOKED))
+            and line.intent_digest != request.intent_digest
+        )
     )
 
 
@@ -244,12 +243,14 @@ def recheck(
     if line is not None and not owner_of(line).owned:
         return Recheck(line, None, moved_reason(owner_of(line)), True)
     linked = line is not None and request.bead_id in line.link_stems
-    if (
-        line is None
-        or line.lane in CLOSED_LANES
-        or (not linked and line.mode != request_tag_mode(request.mode))
-    ):
-        return Recheck(line, None, CHANGED, True)
+    if line is None:
+        return Recheck(None, None, CHANGED, True)
+    if line.lane in CLOSED_LANES:
+        return Recheck(line, None, "task closed", not linked)
+    if not linked and line.mode != request_tag_mode(request.mode):
+        # A retired tag can have no route at all. Its next intake must
+        # qualify the new tag from scratch before it may draft anything.
+        return Recheck(line, None, CHANGED if line.mode else "tag removed", True)
     item = classify(
         line,
         projects=directory.projects(),
@@ -291,90 +292,6 @@ def recheck(
     return Recheck(line, item, reason)
 
 
-def adoptable(
-    ledger: Ledger, request: Request, matches: Sequence[BeadRecord]
-) -> BeadRecord | None:
-    """One matching Bob draft, with no other ledger owner."""
-    if len(matches) != 1 or not request.digest_ok:
-        return None
-    match = matches[0]
-    if (
-        match.external_ref != request.external_ref
-        or match.task_type != BOB_TASK_TYPE
-        or match.fields.get("request_digest") != request.digest12
-        or match.fields.get("mode", "direct") != request.mode
-        or match.fields.get("generation") != str(request.generation)
-        or not bead_recipe_matches(request, match)
-    ):
-        return None
-    owner = ledger.request_for_bead(match.id)
-    if owner is not None and owner.request_id != request.request_id:
-        return None
-    return match
-
-
-def withdraw_unused(
-    request: Request,
-    check: Recheck,
-    *,
-    ledger: Ledger,
-    bob: IntakeBob,
-    beads: Beads,
-) -> str | None:
-    """Withdraw only on positive evidence. Return the reason to hold otherwise."""
-    line = check.line
-    if not check.withdraw or not request.can_withdraw:
-        return check.reason or CHANGED
-    if not request.digest_ok:
-        return ID_COLLISION
-    project = request.destination.key
-    # Draft checks for a lost create before calling us. Old holds skip draft.
-    if request.state is S.HELD and not request.bead_id:
-        matches = beads.draft(project, request.external_ref, None).matches
-        if matches:
-            match = adoptable(ledger, request, matches)
-            if match is None:
-                return ID_COLLISION
-            recovered_id = (
-                beads.confirm_run(project, match) if match.works_on else match.id
-            )
-            request = ledger.transition(
-                request.request_id,
-                expect=S.HELD,
-                to=S.HELD,
-                reason=request.reason,
-                bead_id=recovered_id,
-            )
-    bead_id = request.bead_id
-    if bead_id is not None and line is not None and bead_id in line.link_stems:
-        return CLAIM_FOUND
-    notes = bob.list_agents()
-    if notes.warnings:
-        raise SaseApiError("incomplete_agent_list")
-    for note in notes.agents:
-        if note.request == request.request_id or (
-            bead_id is not None and bead_id in (note.bead, note.stem)
-        ):
-            return CLAIM_FOUND
-    if bead_id is not None:
-        bead = beads.bead(project, bead_id, fresh=True)
-        if (
-            bead is None
-            or bead.id != bead_id
-            or adoptable(ledger, request, [bead]) is None
-            or bead.status != "open"
-            or bead.assignee
-            or bead.return_record
-        ):
-            return BEAD_CHANGED
-    if line is not None and owner_of(line).owned and line.lane not in CLOSED_LANES:
-        bob.refuse(task=request.anchor, clear=True)
-    ledger.withdraw(
-        request.request_id, expect=request.state, reason=check.reason or CHANGED
-    )
-    return None
-
-
 def request_warning(request: Request) -> tuple[str, str] | None:
     """Public, bounded copy for a pre-claim hold or its handoff."""
     from bob_sase.store import PERMANENT_REASONS
@@ -385,7 +302,7 @@ def request_warning(request: Request) -> tuple[str, str] | None:
         if request.bead_settled == "ready":
             return "handed to triage", "check the bead in triage before trying again"
         return "waiting for triage handoff", "check the bead before trying again"
-    if request.state is not S.HELD or not request.preclaim:
+    if request.state is not S.HELD:
         return None
     reason = request.reason or ""
     if reason in PERMANENT_REASONS:
@@ -403,7 +320,7 @@ def request_warning(request: Request) -> tuple[str, str] | None:
     } and not re.fullmatch(r"not dispatchable: [a-z0-9_-]{1,42}", reason):
         reason = "dispatch paused"
     if reason in {CLAIM_FOUND, BEAD_CHANGED, ID_COLLISION, "request conflict"}:
-        return reason, "check the existing run before trying again"
+        return reason, "check the conflicting bead"
     return reason, "remove the tag, wait for this warning to clear, then tag again"
 
 
@@ -423,7 +340,6 @@ __all__ = [
     "STORE_VISIBILITY_UNKNOWN",
     "VISIBILITY_CHANGED",
     "Recheck",
-    "adoptable",
     "bead_recipe_matches",
     "line_moved_on",
     "live_block_matches",
@@ -436,5 +352,4 @@ __all__ = [
     "request_warning",
     "reservation_drift",
     "stored_block_matches",
-    "withdraw_unused",
 ]

@@ -8,10 +8,11 @@ from typing import Any
 
 import pytest
 
+from bob_sase.block_reservation import STORE_VISIBILITY_UNKNOWN
 from bob_sase.config import parse_config
 from bob_sase.draft import run_claim, run_draft
 from bob_sase.harvest import run_harvest
-from bob_sase.intake import run_intake
+from bob_sase.intake import CHANGED, run_intake
 from bob_sase.launch_gate import run_gates
 from bob_sase.ledger import Ledger, LedgerState, Request
 from bob_sase.models import sase_block_digest
@@ -1090,7 +1091,7 @@ def test_redo_rechecks_route_before_retrying_failed_draft(h: Harness) -> None:
     made = h.ledger.current_request(prior.anchor)
     assert held.get("held") == 1
     assert made is not None and made.state is S.HELD
-    assert made.reason == "destination not dispatchable"
+    assert made.reason == STORE_VISIBILITY_UNKNOWN
     assert len(h.beads.payloads) == payloads_before_hold
     assert not any(
         claim.get("request") == made.request_id for claim in h.vault.claims.values()
@@ -1560,7 +1561,7 @@ def test_redo_holds_when_the_live_recipe_drifts_after_reservation(
         h.react()
         made = h.ledger.current_request(prior.anchor)
         assert made is not None and made.state is S.HELD
-        assert made.reason == "changed"
+        assert made.reason == CHANGED
         assert made.bead_id is None
         assert len(h.beads.payloads) == payloads
         assert _beads_for(h, made) == []
@@ -1632,7 +1633,7 @@ def test_redo_recovered_bead_must_carry_the_reserved_recipe(
         assert counts["redo_claimed"] == 1
         assert made.state is S.CLAIMED and made.bead_id == stored.id
         return
-    assert made.state is S.HELD and made.reason == "changed"
+    assert made.state is S.HELD and made.reason == CHANGED
     assert made.bead_id is None
     assert not _claimed_by(h, made)
 
@@ -1652,6 +1653,6 @@ def test_redo_never_binds_a_drafted_bead_whose_recipe_was_tampered(
 
     made = h.ledger.current_request(prior.anchor)
     assert made is not None and made.state is S.HELD
-    assert made.reason == "changed"
+    assert made.reason == CHANGED
     assert not _claimed_by(h, made)
     assert len(_beads_for(h, made)) == 1

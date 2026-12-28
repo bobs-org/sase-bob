@@ -1509,7 +1509,7 @@ def test_untag_during_attachment_prepare_records_any_lost_draft(
     h.image_uploader.prepare = edit_after_prepare  # type: ignore[method-assign]
     assert h.draft()["dropped"] == 1
     request = h.request()
-    assert request.unused and request.pending_close == recover
+    assert request.never_claimed and request.cleanup_pending == recover
     assert h.image_uploader.uploads == int(recover)
     if recover:
         (bead,) = h.beads.all()
@@ -1633,6 +1633,22 @@ def test_a_crash_after_claim_then_a_retry_gives_one_note_and_pickup(
     assert len(h.vault.claims) == 1 and h.vault.pickups() == 1
     (task,) = h.vault.notes["bob.md"]
     assert task.links == ["agents/2026/bob-cli-1"]
+
+
+def test_a_link_that_moved_with_its_task_still_completes_the_claim(h: Harness) -> None:
+    task = tagged("Water")
+    request = h.reserve(task)
+    h.draft()
+    bead = h.request().bead_id
+    assert bead
+    h.vault.claim(task=request.anchor, bead=bead, request=request.request_id)
+    h.vault.notes["bob.md"].remove(task)
+    h.vault.add("garden.md", task)
+    h.vault.claims[bead]["task"] = f"[[garden#^{task.block_id}]]"
+    h.claim()
+    assert h.request().held_from is S.CLAIMED
+    assert h.beads.get(bead).status == "open"
+    assert not task.row
 
 
 def test_double_reserve_then_draft_gives_one_bead(h: Harness) -> None:
@@ -1887,16 +1903,54 @@ def test_a_tag_removed_before_the_claim_withdraws(h: Harness) -> None:
     _, task = h.vault.resolve(request.anchor)
     task.mode = None
     h.claim()
-    assert h.request().unused
+    assert h.request().state is S.DROPPED and h.request().reason == "tag removed"
     assert task.links == []
 
 
-def test_an_edited_line_withdraws_before_the_draft(h: Harness) -> None:
+@pytest.mark.parametrize("legacy", [S.HELD, S.REVOKED])
+@pytest.mark.parametrize("edit", ["recipe", "untag"])
+def test_legacy_holds_withdraw_on_the_first_pass(
+    h: Harness, legacy: LedgerState, edit: str
+) -> None:
+    task = tagged("Water")
+    request = h.reserve(task)
+    h.ledger.transition(
+        request.request_id, expect=S.RESERVED, to=S.HELD, reason=CHANGED
+    )
+    if legacy is S.REVOKED:
+        h.ledger.transition(
+            request.request_id, expect=S.HELD, to=S.REVOKED, reason="handed to triage"
+        )
+    if edit == "recipe":
+        task.sase_block = present_block("%model:opus")
+        task.edits += 1
+    else:
+        task.mode = None
+    assert h.draft()["withdrawn"] == 1
+    assert h.request().never_claimed and not task.row
+
+
+def test_a_draft_with_evidence_of_work_is_never_withdrawn(h: Harness) -> None:
+    task = tagged("Water")
+    h.reserve(task)
+    h.draft()
+    (bead,) = h.beads.all()
+    bead.assignee = "worker"
+    task.title = "Repot"
+    h.claim()
+    assert h.request().reason == ID_COLLISION
+    assert "check the conflicting bead" in (task.row or "")
+    h.clock.advance(days=2)
+    h.draft()
+    assert h.request().state is S.HELD and bead.status == "open"
+
+
+def test_an_edited_line_resettles_before_the_draft(h: Harness) -> None:
     request = h.reserve(tagged("Water"))
     _, task = h.vault.resolve(request.anchor)
     task.title = "Water, edited"
     h.draft()
-    assert h.request().unused
+    assert h.request().state is S.DROPPED and h.request().reason == CHANGED
     assert h.beads.all() == []
 
 
@@ -1934,7 +1988,9 @@ def test_a_closed_or_vanished_task_withdraws(h: Harness, gone: str) -> None:
     else:
         h.vault.notes["bob.md"].clear()
     h.claim()
-    assert h.request().unused
+    assert h.request().state is S.DROPPED and h.request().reason == (
+        "task closed" if gone == "closed" else CHANGED
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -2037,7 +2093,7 @@ def test_another_mode_withdraws_before_the_draft(
     _, task = h.vault.resolve(request.anchor)
     task.mode = "agent_plan"
     h.draft()
-    assert h.request().unused
+    assert h.request().state is S.DROPPED and h.request().reason == CHANGED
     assert h.beads.all() == []
 
 

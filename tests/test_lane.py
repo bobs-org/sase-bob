@@ -769,3 +769,33 @@ def test_the_lane_job_reports_counts_only(
         assert written["counters"]["reserved"] == 1
         assert written["counters"]["passes"] == 2
         assert written["summary"].startswith(f"{LANE_JOB_NAME}: outcome=ok intake=on")
+
+
+def test_a_new_recipe_settles_again_in_the_lane(
+    world: LaneWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fakes.fake_vault import present_block
+
+    task = world.tag()
+    real = world.beads.draft
+
+    def edit_after_create(*args: Any) -> Any:
+        result = real(*args)
+        if result.created:
+            monkeypatch.setattr(world.beads, "draft", real)
+            task.edits += 1
+            task.sase_block = present_block("%model:opus")
+        return result
+
+    monkeypatch.setattr(world.beads, "draft", edit_after_create)
+    result = world.lane()
+    assert result.counts["withdrawn"] == result.counts["granted"] == 1
+    old, new = world.requests
+    assert old.never_claimed and old.bead_settled == "closed"
+    assert new.generation == 2 and new.grant_state == "granted"
+    assert (
+        new.bead_id
+        and world.beads.get(new.bead_id).fields["sase_block"] == "%model:opus"
+    )
+    assert world.tick().counts.get("granted", 0) == 0
+    assert len(world.admission.grants) == 1

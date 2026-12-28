@@ -37,6 +37,7 @@ from datetime import datetime, timedelta
 from functools import cached_property
 from typing import Final, Protocol
 
+from bob_sase import preclaim
 from bob_sase.draft import GONE_CODES
 from bob_sase.errors import BobCommandError, BobSaseError, TaskCancelPendingError
 from bob_sase.for_bead import bead_note_facts
@@ -51,9 +52,11 @@ from bob_sase.launch_gate import (
 from bob_sase.ledger import Ledger, LedgerError, LedgerState, Request
 from bob_sase.models import (
     CANCELED_LANE,
+    CLOSED_LANES,
     AgentList,
     AgentNote,
     AgentRequest,
+    RefuseResult,
     UpdateResult,
     owner_of,
 )
@@ -89,6 +92,8 @@ class CancelBob(Protocol):
     def request_for_task(self, locator: str) -> AgentRequest: ...
 
     def vault_synced_at(self) -> datetime | None: ...
+
+    def refuse(self, *, task: str, clear: bool) -> RefuseResult: ...
 
     def dispatch_update(
         self,
@@ -347,12 +352,32 @@ class CancelDesk:
     def _finish(self, request: Request, named_reason: str | None = None) -> None:
         """Cancel the bead, stop its agents, and drop the request once all is done."""
         work: CanceledWork | None = None
-        if request.bead_id is not None:
+        found = None
+        line = None
+        bead_id = request.bead_id
+        if request.awaits_claim:
+            if self.beads is None:
+                self.counts["deferred"] += 1
+                return
+            try:
+                line = self.tasks.line(request, again=True)
+            except BobCommandError as exc:
+                if exc.error_code not in GONE_CODES:
+                    raise
+                line = None
+            found = preclaim.recover(self.ledger, self.bob, self.beads, request, line)
+            if found.linked:
+                request = preclaim.record_claim(self.ledger, request)
+                found = None
+            else:
+                bead_id = found.bead_id
+        if bead_id is not None:
             work = self.sase.cancel(
                 request.destination.key,
-                request.bead_id,
+                bead_id,
                 reason=named_reason or BEAD_REASON,
                 seconds=STOP_SECONDS,
+                withdrawal=request if found else None,
             )
             if work is None:
                 # Its agent closed the bead first. Harvest says how that ended.
@@ -361,9 +386,21 @@ class CancelDesk:
             if work.remaining:
                 self.counts["canceling"] += 1
                 return
-        self._drop(
-            self._withdraw_grant(request), _reason(work, named_reason or TASK_CANCELED)
-        )
+        reason = _reason(work, named_reason or TASK_CANCELED)
+        if found:
+            intent = None
+            if line and line.lane not in CLOSED_LANES and owner_of(line).owned:
+                # The task may have reopened while the confirmed stop retried.
+                self.bob.refuse(task=line.locator, clear=True)
+                if line.mode:
+                    intent = line.intent_digest
+            found.withdraw(
+                self.ledger, request, reason, intent=intent, closed=bead_id is not None
+            )
+            self.counts["withdrawn"] += 1
+            self.counts["canceled"] += 1
+            return
+        self._drop(self._withdraw_grant(request), reason)
 
     def _drop(self, request: Request, reason: str) -> None:
         """Write the note first: until it is written, the request stays open."""

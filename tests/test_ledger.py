@@ -1081,7 +1081,7 @@ def test_observation_compare_and_set(ledger: Ledger) -> None:
         ledger.transition_observation(99, expect=S.OBSERVED, to=S.SETTLED)
 
 
-@pytest.mark.parametrize("current", sorted(set(OBSERVATION_FLOW) - {S.RESERVED}))
+@pytest.mark.parametrize("current", sorted(OBSERVATION_FLOW))
 def test_every_observation_move(ledger: Ledger, current: LedgerState) -> None:
     """Every target from ``current``: legal moves land, the rest raise."""
     for n, target in enumerate(LedgerState):
@@ -1092,7 +1092,7 @@ def test_every_observation_move(ledger: Ledger, current: LedgerState) -> None:
         )
         move = {"expect": current, "to": target, "reason": "why"}
         # Only reserve() reaches reserved, even from anchored.
-        if target in OBSERVATION_FLOW[current] and target is not S.RESERVED:
+        if target in OBSERVATION_FLOW[current] and S.RESERVED not in (target, current):
             moved = ledger.transition_observation(obs.id, **move)
             assert moved.state is target
         else:
@@ -2057,6 +2057,90 @@ def test_an_edit_during_the_wait_makes_the_tag_new(
     assert (obs.state, obs.wait_state, obs.arrived_at) == (S.OBSERVED, None, clock.now)
 
 
+def test_withdrawal_is_atomic_and_survives_reopen(
+    ledger: Ledger, clock: Clock, tmp_path: Path
+) -> None:
+    obs = _anchored(ledger)
+    req = _reserve(ledger, obs)
+    other = _reserved(ledger, "other")
+    clock.advance(hours=1)
+    with pytest.raises(StaleStateError):
+        ledger.withdraw(req.request_id, expect=S.DRAFTED, reason="task changed")
+    conn = _raw(ledger)
+    conn.execute(
+        "CREATE TRIGGER crash BEFORE UPDATE ON observations BEGIN "
+        "SELECT RAISE(ABORT, 'crash'); END"
+    )
+
+    def withdraw() -> Request:
+        return ledger.withdraw(
+            req.request_id,
+            expect=S.RESERVED,
+            reason="task changed",
+            bead_id="sase-1",
+            note_state="claimed",
+            intent_digest="new",
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="crash"):
+        withdraw()
+    assert ledger.request(req.request_id) == req
+    assert ledger.observation(obs).state is S.RESERVED
+    conn.execute("DROP TRIGGER crash")
+    dropped = withdraw()
+    assert dropped.never_claimed and dropped.cleanup_pending
+    assert dropped.note_state == "claimed"
+    ledger.close()
+    again = Ledger.connect(tmp_path / "dispatch.sqlite")
+    try:
+        assert again.request(req.request_id) == dropped
+        assert again.request(other.request_id) == other
+        reset = again.observation(obs)
+        assert reset and reset.block_id == "fix" and reset.intent_digest == "new"
+        assert reset.state is S.OBSERVED and reset.sightings == 1
+        assert reset.request_id is reset.reason is None
+        assert reset.first_seen == reset.last_seen == reset.arrived_at == clock.now
+        assert reset.state_since == clock.now
+    finally:
+        again.close()
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        {"claim_source": "cli"},
+        {"worker_run": "a"},
+        {"redo_change_id": "redo"},
+        {"launch_attempts": 1},
+        {"launch_proc_id": "proc"},
+        {"launch_acked_at": NOON},
+        {"gate_request_id": "gate"},
+        {"grant_state": "revoked"},
+        {"admitted_at": NOON},
+        {"bead_settled": "ready"},
+        {"note_facts": "{}"},
+    ],
+)
+def test_missing_note_does_not_erase_work(
+    ledger: Ledger, evidence: dict[str, Any]
+) -> None:
+    req = replace(_reserved(ledger), **evidence)
+    assert not req.awaits_claim
+    assert not replace(req, state=S.DROPPED, reason="task closed").never_claimed
+
+
+def test_withdrawal_rechecks_claim_evidence_and_bead(ledger: Ledger) -> None:
+    req = _reserved(ledger)
+    ledger.transition(req.request_id, expect=S.RESERVED, to=S.DRAFTED, bead_id="sase-1")
+    with pytest.raises(IllegalTransitionError):
+        ledger.withdraw(
+            req.request_id, expect=S.DRAFTED, bead_id="sase-2", reason="gone"
+        )
+    ledger.annotate(req.request_id, expect=S.DRAFTED, note_state="claimed")
+    with pytest.raises(StaleStateError):
+        ledger.withdraw(req.request_id, expect=S.DRAFTED, reason="gone")
+
+
 def test_withdraw_rechecks_the_row_and_removes_only_its_own_observations(
     ledger: Ledger,
 ) -> None:
@@ -2068,7 +2152,7 @@ def test_withdraw_rechecks_the_row_and_removes_only_its_own_observations(
     dropped = ledger.withdraw(
         req.request_id, expect=S.HELD, reason="moved to another host"
     )
-    assert dropped.unused and dropped.withdrawn
+    assert dropped.never_claimed and dropped.withdrawn
     assert dropped.held_from is dropped.held_since is None
     assert ledger.claimed_request(req.anchor) is None
     assert [obs.request_id for obs in ledger.observations()] == [other.request_id]
@@ -2098,13 +2182,14 @@ def test_withdraw_rejects_changed_evidence(
     req = _reserved(ledger)
     fields = {"gate_request_id": None, "held_from": S.DRAFTED, **evidence}
     _force(ledger, req.request_id, S.HELD, **fields)
-    with pytest.raises(IllegalTransitionError):
+    error = IllegalTransitionError if "cancel_seen_at" in evidence else StaleStateError
+    with pytest.raises(error):
         ledger.withdraw(req.request_id, expect=S.HELD, reason="gone")
     assert ledger.observations()[0].request_id == req.request_id
     assert ledger.requests()[0].state is S.HELD
 
 
-def test_only_the_old_unused_for_drop_is_known_to_have_no_claim(ledger: Ledger) -> None:
+def test_legacy_drop_with_launch_evidence_still_needs_a_link(ledger: Ledger) -> None:
     req = _reserved(ledger)
     dropped = ledger.transition(
         req.request_id,
@@ -2113,7 +2198,7 @@ def test_only_the_old_unused_for_drop_is_known_to_have_no_claim(ledger: Ledger) 
         reason="task changed",
         bead_id="run-1",
     )
-    assert dropped.unused and not dropped.withdrawn
+    assert dropped.never_claimed and not dropped.withdrawn
     assert ledger.claimed_request(req.anchor) is None
     ledger.annotate(req.request_id, expect=S.DROPPED, launch_proc_id="p")
     assert ledger.claimed_request(req.anchor) is not None

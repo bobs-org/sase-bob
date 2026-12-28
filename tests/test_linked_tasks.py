@@ -199,6 +199,39 @@ def test_the_ledger_knows_a_bead_without_an_agent_note(
     assert found.bound_beads == {"peers.md#^peer": "sase-9"}
 
 
+def test_ledger_fallback_looks_past_withdrawals(
+    world: LinkWorld, tmp_path: Path
+) -> None:
+    from bob_sase.ledger import LedgerState as S
+    from fakes.reservation import reserve
+
+    peer = world.peer()
+    world.link(("links", world.vault.target(peer)))
+    ledger = Ledger.connect(tmp_path / "ledger.sqlite")
+    try:
+        anchor = "peers.md#^peer"
+        for claimed in (False, True):
+            if claimed:
+                run = reserve(ledger, anchor)
+                ledger.transition(
+                    run.request_id, expect=S.RESERVED, to=S.DRAFTED, bead_id="sase-9"
+                )
+                ledger.transition(run.request_id, expect=S.DRAFTED, to=S.CLAIMED)
+                ledger.transition(run.request_id, expect=S.CLAIMED, to=S.DROPPED)
+            unused = reserve(ledger, anchor)
+            ledger.withdraw(
+                unused.request_id,
+                expect=S.RESERVED,
+                reason="tag removed",
+                bead_id=f"unused-{unused.generation}",
+                closed=True,
+            )
+            found = world.find(world.finder(ledger=ledger))
+            assert found.bound_beads == ({anchor: "sase-9"} if claimed else {})
+    finally:
+        ledger.close()
+
+
 def _broken(*_args: Any) -> Any:
     raise BobCommandError(["agents", "list"], 1, "", "boom [[Secret]]")
 

@@ -129,6 +129,7 @@ ACTION_KEYS: Final = frozenset(
         "raced",
         "forgotten",
         "drafted",
+        "withdrawn",
         "adopted",
         "claimed",
         "reclaimed",

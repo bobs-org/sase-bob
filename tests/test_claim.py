@@ -3013,3 +3013,47 @@ def test_hand_claim_skips_withdrawals_for_bob_but_supersedes_the_latest_row(
             request=claimed.request_id,
             supersedes="run-1",
         )
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_claim_after_withdrawal_skips_the_unlinked_bead(
+    h: ClaimHarness, monkeypatch: pytest.MonkeyPatch, resume: bool
+) -> None:
+    from bob_sase.draft import run_draft
+    from bob_sase.intake import run_intake
+
+    h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        ledger.take_baseline([])
+        args = {
+            "ledger": ledger,
+            "bob": h.vault,
+            "directory": h.directory,
+            "config": h.config,
+            "beads": h.beads,
+        }
+        run_intake(**args)
+        h.clock.advance(seconds=65)
+        run_intake(**args)
+        run_draft(**args)
+        (old,) = ledger.requests(S.DRAFTED)
+        ledger.withdraw(old.request_id, expect=S.DRAFTED, reason="tag removed")
+    assert h.claim("bob.md#^t1").reason == "withdrawal_pending"
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        h.beads.close(BOB_CLI, old.bead_id, reason="tag removed", withdrawal=old)
+        ledger.annotate(old.request_id, expect=S.DROPPED, bead_settled="closed")
+
+    claim = h.vault.claim
+
+    def bind(**kwargs: Any) -> Any:
+        assert kwargs["supersedes"] is None
+        return claim(**kwargs)
+
+    monkeypatch.setattr(h.vault, "claim", bind)
+    if resume:
+        h.vault.fail_next["claim"] = "lock_busy"
+        with pytest.raises(BobCommandError):
+            h.claim("bob.md#^t1")
+    attached = h.claim("bob.md#^t1")
+    assert attached.status == "attached" and attached.bead_id
+    assert h.beads.get(attached.bead_id).derives_from is None

@@ -50,7 +50,7 @@ def _launch_new(world: World, block: str = NEW) -> None:
     world.tick()
     world.tick()
     first, new = world.requests
-    assert first.unused and first.bead_settled == "closed"
+    assert first.never_claimed and first.bead_settled == "closed"
     assert world.bead.resolution == "canceled"
     assert new.generation == 2 and new.state is S.GATED and new.bead_id
     assert world.beads.get(new.bead_id).fields["sase_block"] == block
@@ -81,14 +81,14 @@ def test_untag_and_retag(world: World, edit: bool, failed_close: bool) -> None:
     if failed_close:
         world.beads.fail_op = "close"
     world.tick()
-    assert world.request.unused
+    assert world.request.never_claimed
     if edit:
         world.task.sase_block = present_block(NEW)
     world.task.mode = "agent"
     if failed_close:
         for _ in range(3):
             world.tick()
-            assert world.request.pending_close and world.bead.status == "open"
+            assert world.request.cleanup_pending and world.bead.status == "open"
         world.beads.fail_op = None
         world.tick()
         assert world.request.bead_settled == "closed"
@@ -101,7 +101,7 @@ def test_tagged_edit_restarts_once(world: World, held: bool) -> None:
         _legacy_hold(world)
     world.task.sase_block = present_block(NEW)
     world.tick()
-    assert world.request.unused
+    assert world.request.never_claimed
     _launch_new(world)
 
 
@@ -121,7 +121,7 @@ def test_untag_beats_triage_even_without_an_observation(
     world.now += timedelta(hours=25)
     world.tick()
     world.tick()
-    assert world.request.unused and world.bead.resolution == "canceled"
+    assert world.request.never_claimed and world.bead.resolution == "canceled"
     assert not world.gates.pending() and not world.launcher.submits
 
 
@@ -185,7 +185,7 @@ def test_warning_retries_then_a_new_tag_qualifies_and_waits(world: World) -> Non
     world.tick()
     assert world.task.row and world.request.state is S.HELD
     world.tick()
-    assert world.task.row is None and world.request.unused
+    assert world.task.row is None and world.request.never_claimed
     world.vault.wait_labels = ("starts after",)
     world.task.waits_for = [waits_on("waiting", "agent_active")]
     world.task.mode = "agent"
@@ -195,7 +195,7 @@ def test_warning_retries_then_a_new_tag_qualifies_and_waits(world: World) -> Non
     assert world.task.row and "public" in world.task.row
     world.directory.audience = "private"
     assert world.tick().counts["waiting"] == 1
-    assert world.request.unused and not world.task.row
+    assert world.request.never_claimed and not world.task.row
     world.task.waits_for = [waits_on("finished", "landed")]
     world.tick()
     assert world.requests[-1].state is S.GATED
@@ -204,7 +204,7 @@ def test_warning_retries_then_a_new_tag_qualifies_and_waits(world: World) -> Non
 
 @pytest.mark.parametrize("link", [True, False])
 @pytest.mark.parametrize("edit", ["recipe", "restored", "missing"])
-def test_a_claim_note_protects_an_interrupted_bind(
+def test_an_interrupted_bind_needs_an_open_unlinked_task_to_restart(
     world: World, link: bool, edit: str
 ) -> None:
     req = world.request
@@ -219,6 +219,12 @@ def test_a_claim_note_protects_an_interrupted_bind(
         world.task.mode, world.task.lane, world.task.pickups = "agent", "ready", 0
     else:
         world.vault.notes["bob.md"].clear()
+    if not link and edit == "recipe":
+        world.tick()
+        assert world.request.withdrawn and world.bead.resolution == "canceled"
+        assert world.vault.note(BEAD) == ("dropped", CHANGED)
+        _launch_new(world)
+        return
     for _ in range(3):
         world.tick()
         # A restored link in a different location defers the targeted read.
@@ -256,25 +262,35 @@ def test_only_our_unused_open_bead_may_be_withdrawn(world: World, change: str) -
         world.bead.external_ref = "other"
     world.task.mode = None
     world.tick()
-    assert not world.request.unused and not world.bead.resolution
+    assert not world.request.never_claimed and not world.bead.resolution
 
 
 def test_a_bead_taken_between_lookup_and_close_is_left_alone(world: World) -> None:
     world.task.mode = None
 
     world.tick(stages=(INTAKE, CLAIM))
-    assert world.request.pending_close
+    assert world.request.cleanup_pending
     world.bead.status = "in_progress"
     world.task.mode = "agent"
     for _ in range(3):
         world.tick()
-    assert world.request.pending_close and world.bead.status == "in_progress"
+    assert world.request.cleanup_pending and world.bead.status == "in_progress"
 
 
 def test_a_handoff_warning_clears_when_triage_launches(world: World) -> None:
     _legacy_hold(world)
     world.vault.chains["bob.md"][0]["sase_project"] = "sase"
     world.now += timedelta(hours=25)
+    world.tick()
+    assert world.request.state is S.HELD and world.bead.status == "open"
+    # A handoff from before the upgrade may already be in the ledger.
+    with closing(world.ledger()) as ledger:
+        ledger.transition(
+            world.request.request_id,
+            expect=S.HELD,
+            to=S.REVOKED,
+            reason="handed to triage",
+        )
     world.tick()
     world.tick()
     assert world.request.state is S.REVOKED and world.bead.status == "ready"
@@ -298,7 +314,7 @@ def test_no_claim_note_lookup_means_no_withdrawal(
         world.tick(stages=(INTAKE, CLAIM))
         assert world.request.state is S.DRAFTED
     world.tick()
-    assert world.request.unused
+    assert world.request.never_claimed
 
 
 def test_a_closed_task_with_an_orphan_note_is_not_canceled_by_harvest(
@@ -318,7 +334,7 @@ def test_restored_idless_copy_waits_for_the_old_bead_to_close(world: World) -> N
     world.beads.fail_op = "close"
     for _ in range(3):
         world.tick()
-        assert world.request.pending_close and not world.task.block_id
+        assert world.request.cleanup_pending and not world.task.block_id
     world.beads.fail_op = None
     world.tick()
     world.tick()

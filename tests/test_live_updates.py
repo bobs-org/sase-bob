@@ -17,6 +17,7 @@ import pytest
 from bob_sase import live_updates, sase_api
 from bob_sase.asks import UPDATE_CLOSING, UPDATE_LEAD
 from bob_sase.config import parse_config
+from bob_sase.draft import CHANGED
 from bob_sase.harvest import dispatch_status
 from bob_sase.health import _live_updates_check
 from bob_sase.launch_gate import GateOutcome
@@ -690,13 +691,14 @@ def test_another_recipe_still_holds_before_the_launch(world: LiveWorld) -> None:
     assert world.request.state is S.HELD and world.launcher.submits == []
 
 
-def test_another_recipe_replaces_a_reserved_request(world: LiveWorld) -> None:
+def test_another_recipe_restarts_a_reserved_request(world: LiveWorld) -> None:
     world.reserved(sase_block=present_block("%model:opus"))
     world.edit(sase_block=present_block("%model:haiku"))
     world.tick()
-    assert world.request.unused
-    world.ticks(2)
-    assert world.requests[-1].state is S.GATED
+    assert (world.request.state, world.request.reason) == (S.DROPPED, CHANGED)
+    assert world.request.never_claimed and not world.beads.all()
+    world.tick()
+    assert world.requests[1].state is S.GATED
     assert world.bead.fields["sase_block"] == "%model:haiku"
 
 
@@ -762,7 +764,7 @@ def test_an_edit_in_the_middle_of_a_launch_only_delays_it(world: LiveWorld) -> N
 
 
 @pytest.mark.parametrize("why", ["switch", "sase"])
-def test_without_live_updates_an_edit_starts_over(
+def test_without_live_updates_an_edit_resettles(
     world: LiveWorld, monkeypatch: pytest.MonkeyPatch, why: str
 ) -> None:
     if why == "switch":
@@ -772,10 +774,9 @@ def test_without_live_updates_an_edit_starts_over(
     world.reserved()
     world.edit("Water the ferns")
     world.ticks(3)
-    first, new = world.requests
-    assert first.unused and new.state is S.GATED
-    assert world.beads.updates == []
-    assert world.text.startswith("Water the ferns")
+    old, new = world.requests
+    assert old.never_claimed and new.state is S.GATED
+    assert not world.beads.updates and world.text.startswith("Water the ferns")
 
 
 def test_a_running_agent_hears_nothing_without_live_updates(world: LiveWorld) -> None:
@@ -1020,3 +1021,135 @@ def test_the_ledger_holds_no_words(world: LiveWorld) -> None:
     ledger.close()
     assert "live_texts" in dump and NOON.date().isoformat() in dump
     assert "zinnias" not in dump and "greenhouse" not in dump
+
+
+@pytest.mark.parametrize("when", ["reserved", "drafted", "lost", "retagged"])
+def test_only_the_new_recipe_launches(world: LiveWorld, when: str) -> None:
+    from bob_sase.launch_gate import answer_gate
+
+    world.reserved(sase_block=present_block("%model:opus"))
+    if when != "reserved":
+        world.beads.crash_after_create = when == "lost"
+        world.tick(stages=(DRAFT,))
+    if when == "retagged":
+        world.task.mode = None
+        world.tick()
+        assert world.request.never_claimed and not world.task.row
+        world.task.mode = "agent"
+    world.edit(sase_block=present_block("%model:haiku"))
+    world.tick()
+    assert world.request.never_claimed
+    assert not world.vault.claims
+    if when == "reserved":
+        assert not world.beads.all()
+    else:
+        assert world.bead.resolution == "canceled"
+        assert world.request.bead_settled == "closed"
+    world.ticks(10)
+    first, second = world.requests
+    assert first.state is S.DROPPED and second.generation == 2
+    assert second.bead_id and second.gate_request_id
+    assert world.beads.get(second.bead_id).fields["sase_block"] == "%model:haiku"
+    assert list(world.vault.claims) == [second.bead_id]
+    world.gates.answer(second.gate_request_id)
+    answer_gate(
+        "launch",
+        second.gate_request_id,
+        config=world.config,
+        bob=world.vault,
+        directory=world.directory,
+        beads=world.beads,
+        gates=world.gates,
+        launcher=world.launcher,
+        cancels=world.sase,
+        clock=world.clock,
+    )
+    world.tick()
+    assert world.launcher.submits == [(second.destination.key, second.bead_id)]
+
+
+def test_untag_retries_clear_and_never_counts_an_absent_tag(world: LiveWorld) -> None:
+    world.reserved()
+    world.tick(stages=(DRAFT,))
+    world.vault.chains["bob.md"][0]["sase_project"] = "sase"
+    world.vault.fail_next["refuse"] = "lock_busy"
+    world.tick()
+    assert world.request.state is S.HELD and not world.task.row
+    world.tick()
+    assert "destination changed" in (world.task.row or "")
+    since = world.request.held_since
+    world.now += timedelta(days=2)
+    world.tick()
+    assert world.request.held_since == since and world.bead.status == "open"
+    world.task.mode = None
+    world.vault.fail_next["refuse"] = "lock_busy"
+    world.tick()
+    assert world.request.state is S.HELD and world.task.row
+    world.ticks(3)
+    assert world.request.never_claimed and not world.task.row
+    assert world.bead.resolution == "canceled" and not world.launcher.submits
+    world.vault.chains["bob.md"][0]["sase_project"] = "bob-cli"
+    world.task.mode = "agent"
+    world.tick()
+    assert len(world.requests) == 1
+    world.tick()
+    assert world.requests[1].state is S.GATED
+
+
+def test_replacement_waits_for_the_right_bead_to_close(world: LiveWorld) -> None:
+    import copy
+
+    world.reserved()
+    world.tick(stages=(DRAFT,))
+    world.edit(sase_block=present_block("%model:opus"))
+    world.beads.fail_op = "close"
+    world.tick()
+    assert world.request.cleanup_pending
+    original = world.bead
+    unrelated = copy.deepcopy(original)
+    unrelated.external_ref = "other"
+    original.id = "bob-cli-renamed"
+    world.beads.seed(world.request.destination.key, unrelated)
+    world.beads.fail_op = None
+    world.tick()
+    assert world.request.bead_settled == "closed"
+    assert original.resolution == "canceled" and unrelated.status == "open"
+    world.tick()
+    assert world.requests[1].state is S.GATED
+
+
+def test_a_completed_bind_is_held_from_claimed_after_a_crash(world: LiveWorld) -> None:
+    world.reserved()
+    world.tick(stages=(DRAFT,))
+    req = world.request
+    world.vault.claim(
+        task=req.anchor,
+        bead=BEAD,
+        request=req.request_id,
+        size=req.effective_size,
+        visibility=req.visibility,
+    )
+    world.edit(sase_block=present_block("%model:opus"))
+    world.tick()
+    assert world.request.held_from is S.CLAIMED
+    assert world.note == ("held", CHANGED)
+    world.now += timedelta(days=2)
+    world.tick()
+    assert not world.request.never_claimed and not world.request.awaits_claim
+    assert world.bead.status == "ready"
+
+
+def test_orphan_note_is_retired_even_if_the_note_write_fails_once(
+    world: LiveWorld,
+) -> None:
+    world.reserved()
+    world.tick(stages=(DRAFT,))
+    req = world.request
+    world.vault.claims[BEAD] = {"request": req.request_id, "task": req.anchor}
+    world.edit(sase_block=present_block("%model:opus"))
+    world.vault.fail_next["update"] = "lock_busy"
+    world.tick()
+    assert world.request.never_claimed and world.request.note_state == "claimed"
+    world.tick()
+    assert world.note == ("dropped", CHANGED)
+    assert world.task.pickups == 1

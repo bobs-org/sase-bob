@@ -34,7 +34,7 @@ the two paths never launch the same request:
 3. **Drop.** The bead closes (``canceled``, "dropped from the launch gate"),
    the request and its note become ``dropped``, and the task line is never
    touched again.
-4. **Revoke.** A request held ``dispatch.held_revoke_hours``, or with
+4. **Revoke.** A claimed request held ``dispatch.held_revoke_hours``, or with
    ``dispatch.max_failed_launches`` failed launches, loses bridge authority:
    its gate is cancelled, it becomes ``revoked``, its note ``Held · handed to
    triage``, and its bead moves to ``ready`` so TaskTriage raises its normal
@@ -62,12 +62,11 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
+from bob_sase import preclaim
 from bob_sase.block_reservation import (
     BEAD_CHANGED,
     bead_recipe_matches,
     live_block_matches,
-    read_anchor,
-    recheck,
     recheck_mode,
     reservation_drift,
 )
@@ -525,6 +524,8 @@ class LaunchDesk:
         overdue = timedelta(hours=dispatch.held_revoke_hours)
         now = self.ledger.now()
         for request in self._intake_requests(S.GATED, S.HELD):
+            if request.awaits_claim:
+                continue
             held_long = (
                 request.state is S.HELD
                 and request.held_since is not None
@@ -535,11 +536,6 @@ class LaunchDesk:
                     self._revoke_grant_hold(request)
                 continue
             if held_long or request.failure_count >= dispatch.max_failed_launches:
-                # A deferred lookup, cancel or failed warning clear must not
-                # turn an untag into a launchable triage bead at the deadline.
-                if request.preclaim and not self._still_held(request):
-                    self.counts["deferred"] += 1
-                    continue
                 self.ledger.transition(
                     request.request_id,
                     expect=request.state,
@@ -547,23 +543,6 @@ class LaunchDesk:
                     reason=TRIAGE_REASON,
                 )
                 self.counts["revoked"] += 1
-
-    def _still_held(self, request: Request) -> bool:
-        try:
-            line = read_anchor(self.bob, request)
-            if self.cancels is not None and line is not None:
-                self.cancels.check(request, line)
-            check = recheck(
-                request,
-                line,
-                directory=self.directory,
-                config=self.config,
-                capabilities=self._mode_capabilities,
-                analyzer=self.analyzer,
-            )
-            return not check.withdraw
-        except (BobCommandError, SaseApiError, TaskCancelPendingError):
-            return False
 
     def _recover_grant_backed(self) -> None:
         """Persist matching journal grants before eligibility, timeout, or close."""
@@ -1023,12 +1002,14 @@ class LaunchDesk:
             try:
                 if request.state is S.DROPPED:
                     reason = request.reason or DROP_CLOSE_REASON
-                    if request.unused:
+                    if request.never_claimed:
+                        if not request.withdrawn and preclaim.note_for(
+                            self.bob, request, bead_id
+                        ):
+                            # Older drops can be missing their claim history.
+                            continue
                         self.beads.close(
-                            project,
-                            bead_id,
-                            reason=reason,
-                            unused_ref=request.external_ref,
+                            project, bead_id, reason=reason, withdrawal=request
                         )
                     else:
                         self.beads.close(project, bead_id, reason=reason)
@@ -1061,7 +1042,7 @@ class LaunchDesk:
                         settled = "ready"
                 else:  # pragma: no cover - callers pass dropped or revoked
                     continue
-            except SaseApiError:
+            except (SaseApiError, BobCommandError):
                 self.counts["deferred"] += 1
                 continue
             self.ledger.annotate(

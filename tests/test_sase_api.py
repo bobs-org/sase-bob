@@ -2070,6 +2070,41 @@ def test_launch_proc_status_reads_real_proc_store_and_handles_older_host(
 
 
 @pytest.mark.contract
+@pytest.mark.parametrize("ready", [False, True])
+def test_withdrawal_rechecks_the_draft_inside_the_store(
+    store: Path, tmp_path: Path, ready: bool
+) -> None:
+    from bob_sase.ledger import Ledger
+    from tests.test_ledger import _reserved
+
+    ledger = Ledger.connect(
+        tmp_path / "ledger.db",
+        new_request_id=lambda: "00000000-0000-4000-8000-000000000001",
+    )
+    try:
+        request = _reserved(ledger)
+    finally:
+        ledger.close()
+    created = draft_in_store(store, REF, _draft()).created
+    assert created
+    wrong = replace(request, digest12="0" * 12)
+    with pytest.raises(SaseApiError, match="withdrawal_conflict"):
+        close_in_store(store, created.id, reason="gone", withdrawal=wrong)
+    if ready:
+        ready_in_store(store, created.id)
+        with pytest.raises(SaseApiError, match="withdrawal_conflict"):
+            close_in_store(store, created.id, reason="withdraw", withdrawal=request)
+        bead = bead_in_store(store, created.id)
+        assert bead and bead.status == "ready"
+    else:
+        for _ in range(2):
+            closed = close_in_store(
+                store, created.id, reason="withdraw", withdrawal=request
+            )
+            assert closed.is_closed and closed.resolution == "canceled"
+
+
+@pytest.mark.contract
 def test_bead_lookup_close_and_ready_in_a_real_store(store: Path) -> None:
     created = draft_in_store(store, REF, _draft()).created
     assert created is not None
@@ -2081,12 +2116,8 @@ def test_bead_lookup_close_and_ready_in_a_real_store(store: Path) -> None:
         "open",
     )
     assert bead_in_store(store, "nope-404") is None
-    with pytest.raises(SaseApiError, match="bead_no_longer_unused"):
-        close_in_store(store, created.id, reason="gone", unused_ref="bob:req:other")
     ready = ready_in_store(store, created.id)
     assert ready.status == "ready"
-    with pytest.raises(SaseApiError, match="bead_no_longer_unused"):
-        close_in_store(store, created.id, reason="gone", unused_ref=REF)
     # Idempotent: a bead that is no longer open is left as it is.
     assert ready_in_store(store, created.id).status == "ready"
     closed = close_in_store(store, created.id, reason=DROP_CLOSE_REASON)

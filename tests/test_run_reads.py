@@ -85,10 +85,10 @@ class Sase:
         bead_id: str,
         *,
         reason: str,
-        unused_ref: str | None = None,
+        withdrawal: Request | None = None,
     ) -> Any:
         return self.h.beads.close(
-            checkout.name, bead_id, reason=reason, unused_ref=unused_ref
+            checkout.name, bead_id, reason=reason, withdrawal=withdrawal
         )
 
     def named(self, name: str) -> Any:

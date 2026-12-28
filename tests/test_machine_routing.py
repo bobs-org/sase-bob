@@ -251,7 +251,11 @@ def test_observed_then_foreign_is_forgotten_without_vault_write(
         writes_before = list(athena.writes())
         live.machine = "apollo"
         moved = run_intake(
-            ledger=ledger, bob=athena, directory=directory, config=config
+            ledger=ledger,
+            bob=athena,
+            directory=directory,
+            config=config,
+            beads=FakeBeads(),
         )
         assert moved.as_counts()["foreign"] == 1
         assert moved.as_counts()["forgotten"] == 1
@@ -357,7 +361,7 @@ def test_draft_drops_a_moved_reserved_request(tmp_path: Path) -> None:
         assert is_moved_reason(moved.reason)
         assert athena.claims == {} and task.links == []
         bead = next(iter(beads.stores.values()))[0]
-        assert moved.pending_close and bead.status == "open"
+        assert moved.cleanup_pending and bead.status == "open"
     finally:
         ledger.close()
 
@@ -449,7 +453,7 @@ def test_a_claim_bob_refuses_for_a_moved_task_is_dropped_and_the_rest_go_on(
     assert counts["dropped"] == 1 and counts["claimed"] == 1
     moved, kept = sorted(h.ledger.requests(), key=lambda r: str(r.bead_id))
     assert moved.state is S.DROPPED and is_moved_reason(moved.reason)
-    assert moved.pending_close and h.beads.get("bob-cli-1").status == "open"
+    assert moved.cleanup_pending and h.beads.get("bob-cli-1").status == "open"
     assert kept.state is S.CLAIMED
     assert set(h.vault.claims) == {"bob-cli-2"}
     assert task.links == [] and stayed.links != []
@@ -500,7 +504,7 @@ def test_a_moved_draft_waits_for_the_bead_ownership_check(h: Harness) -> None:
     assert request.state is S.DRAFTED
     h.beads.fail_ops = False
     assert h.claim()["dropped"] == 1
-    assert h.ledger.requests()[0].pending_close
+    assert h.ledger.requests()[0].cleanup_pending
 
 
 def test_an_anchor_bob_refuses_for_a_moved_task_forgets_only_that_line(

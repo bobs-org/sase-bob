@@ -45,6 +45,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, Final, Protocol
 
+from bob_sase import preclaim
 from bob_sase.bob_client import WAIT_LABELS_INVALID
 from bob_sase.bridge import refresh
 from bob_sase.cancel import BEAD_CANCELED, CancelDesk
@@ -388,7 +389,9 @@ class Harvest:
             return
         bead_id = request.bead_id
         if bead_id is None:
-            if self._closed_before_launch(request, live=False):
+            if request.awaits_claim:
+                self._before_claim(request)
+            elif self._closed_before_launch(request, live=False):
                 self._drop_closed(request)
             return
 
@@ -416,7 +419,11 @@ class Harvest:
 
         if request.mode != "research":
             bead = bead or self.beads.bead(request.destination.key, bead_id)
-        if not correcting_failed and self._canceled_in_sase(request, bead):
+        if (
+            not correcting_failed
+            and request.bead_settled != "closed"
+            and self._canceled_in_sase(request, bead)
+        ):
             return
         if request.mode != "research" and not _agent_matches_generation(
             request, lookup.agent
@@ -459,6 +466,10 @@ class Harvest:
             return
 
         live = bool(lookup.agent and (lookup.agent.is_live or lookup.agent.is_done))
+        if request.awaits_claim:
+            if not live:
+                self._before_claim(request)
+            return
         if not correcting_failed and self._closed_before_launch(request, live=live):
             self._drop_closed(request)
             return
@@ -2721,6 +2732,38 @@ class Harvest:
             request.request_id, expect=S.LAUNCHED, to=S.DROPPED, reason=BEAD_CANCELED
         )
         self.counts["harvested"] += 1
+
+    def _before_claim(self, request: Request) -> None:
+        """Recover lost drafts on closed or moved tasks even with intake off."""
+        try:
+            line = self.bob.request_for_task(request.anchor)
+        except BobCommandError as exc:
+            if exc.error_code != "task_closed":
+                return
+            line = None
+        if line and self.cancels is not None:
+            self.cancels.check(request, line)
+        moved = line is not None and not owner_of(line).owned
+        if line and not moved and line.lane not in CLOSED_LANES:
+            return
+        found = preclaim.recover(self.ledger, self.bob, self.beads, request, line)
+        if found.linked:
+            line = found.linked
+            if self.cancels is not None:
+                self.cancels.check(request, line)
+            moved = not owner_of(line).owned
+            if not moved and line.lane not in CLOSED_LANES:
+                return
+            request = preclaim.record_claim(self.ledger, request)
+            if moved:
+                self._drop_moved(request, line)
+            else:
+                self._drop_closed(request)
+            return
+        reason = moved_reason(owner_of(line)) if line and moved else TASK_CLOSED
+        found.withdraw(self.ledger, request, reason)
+        self.counts["withdrawn"] += 1
+        self.counts["dropped" if moved else "closed_tasks"] += 1
 
     def _drop_closed(self, request: Request) -> None:
         if request.grant_state in GRANT_JOURNAL and request.grant_state not in (

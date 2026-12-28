@@ -401,6 +401,16 @@ def test_a_lost_manual_race_cancels_the_unbound_draft(
     assert result.status == "refused" and result.reason == "for_in_progress"
     assert agent.beads.get(RUN).resolution == "canceled"
     assert not agent.vault.claims and "bead_id" not in agent.read_meta()
+    from bob_sase.ledger import open_ledger
+
+    with open_ledger(agent.env) as ledger:
+        (lost,) = ledger.requests()
+        assert lost.never_claimed and not lost.cleanup_pending
+    agent.beads.get(TARGET).status = "open"
+    monkeypatch.setattr(agent.beads, "attach", original)
+    again = agent.claim("bob.md#^test", analyzer=_analyzer(_call(TARGET)))
+    assert again.status == "attached" and again.bead_id
+    assert agent.beads.get(again.bead_id).derives_from is None
 
 
 def test_a_macro_cannot_fall_back_to_an_unattached_task(agent: ClaimHarness) -> None:
@@ -420,7 +430,32 @@ def test_a_macro_cannot_fall_back_to_an_unattached_task(agent: ClaimHarness) -> 
     assert "Do not start" in result["prompt"] and "Fix it" not in result["prompt"]
 
 
-def test_a_held_unclaimed_run_is_canceled_at_revocation(h: Harness) -> None:
+def test_withdrawing_a_lost_run_uses_its_published_id(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _reserve(h)
+    h.beads.crash_after_create = True
+    run_draft(**_world(h))
+    assert h.ledger.requests(S.RESERVED)
+    h.task().mode = None
+
+    def rename(project: str, bead: sase_api.BeadRecord) -> str:
+        assert project == BOB_CLI and bead.id == RUN
+        h.beads.get(RUN).id = "bob-cli-published"
+        return "bob-cli-published"
+
+    monkeypatch.setattr(h.beads, "confirm_run", rename)
+    assert run_draft(**_world(h))["withdrawn"] == 1
+    h.gates_stage()
+    (old,) = h.ledger.requests(S.DROPPED)
+    assert old.never_claimed and old.bead_id == "bob-cli-published"
+    assert h.beads.get(old.bead_id).resolution == "canceled"
+    assert h.beads.get(TARGET).status != "closed"
+
+
+def test_an_expired_unclaimed_run_frees_its_target_but_keeps_its_hold(
+    h: Harness,
+) -> None:
     _reserve(h)
     run_draft(**_world(h))
     request = h.request(RUN)
@@ -428,8 +463,11 @@ def test_a_held_unclaimed_run_is_canceled_at_revocation(h: Harness) -> None:
         request.request_id, expect=S.DRAFTED, to=S.HELD, reason="changed"
     )
     h.gates_stage(advance=48 * 3600)
-    assert h.request(RUN).state is S.DROPPED
+    run_draft(**_world(h))
+    assert h.request(RUN).state is S.HELD
     assert h.beads.get(RUN).resolution == "canceled"
+    assert h.beads.get(TARGET).status != "closed"
+    assert h.task().row
 
 
 def test_keep_is_stamped_before_claim_and_the_owner_reads_it(

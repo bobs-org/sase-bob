@@ -35,8 +35,10 @@ leaves it ``drafted`` for the next tick; ``request_conflict`` holds it.
 line is re-read and re-checked: it must still carry the tag with the intent
 it was reserved with (or already carry this request's own link), still route
 to the persisted destination, still pass exposure, and its store must still
-have the visibility it was reserved with. An unused edit can start over. A change of
-destination or audience holds the original request and its bead.
+have the visibility it was reserved with. Until the link lands, removing
+the tag or changing the recipe withdraws the request and retires its unused
+draft. A remaining tag settles again. A route or exposure change holds the
+request and puts a warning on the task. A linked claim keeps its bead.
 
 **Re-claim.** A claimed request whose tag reappears on its anchored line (a
 sync restored an older copy) is handed back by intake (``joined``); claim
@@ -52,20 +54,21 @@ import re
 from collections import Counter
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
+from bob_sase import preclaim
 from bob_sase.block_reservation import (
     GONE_CODES,
     ID_COLLISION,
     SETTINGS_CHANGED,
     Recheck,
-    adoptable,
     live_block_matches,
     read_anchor,
     recheck,
     recipe_recovery_reason,
     recipe_required,
-    withdraw_unused,
+    request_warning,
 )
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import (
@@ -81,6 +84,7 @@ from bob_sase.intake import (
     IntakeBob,
     NotWriterError,
     refusal_row,
+    row_text,
 )
 from bob_sase.ledger import Ledger, LedgerState, LinkedTarget, Request
 from bob_sase.ledger.states import HOLDABLE
@@ -142,6 +146,7 @@ S = LedgerState
 REQUEST_CONFLICT: Final = "request conflict"
 #: A drafted request whose bead commit has not reached its store's remote.
 UNPUBLISHED: Final = "unpublished"
+TIMED_OUT: Final = "pre-claim timeout"
 
 VAULT_INSTRUCTIONS: Final = (
     "This task lives in Bryan's Bob vault. Never edit vault files. "
@@ -205,6 +210,7 @@ DRAFT_COUNT_KEYS: Final = (
     "claimed",
     "reclaimed",
     "unpublished",
+    "withdrawn",
 )
 
 
@@ -1361,6 +1367,9 @@ class Drafter:
                 self.config.enforcement.enabled and self.config.modes.research
             ),
         )
+        for request in self.ledger.requests(S.HELD, S.REVOKED):
+            if request.awaits_claim:
+                self._guarded(self._revisit, request)
         for request in self.ledger.requests(S.RESERVED):
             self._guarded(self._draft, request)
         return self.counts
@@ -1372,9 +1381,11 @@ class Drafter:
             return False
         if not request.digest_ok:
             return self._hold(request, ID_COLLISION)
+        check = self._check(request)
+        if check.withdraw:
+            return self._stop(request, check)
         if recipe_required(request):
             return self._hold(request, recipe_recovery_reason(request))
-        check = self._check(request)
         line, item = check.line, check.item
         drifted = check.reason is not None
         works_on = item.works_on if item else None
@@ -1394,7 +1405,7 @@ class Drafter:
                 self.beads, request.destination.key, request.external_ref
             )
             if matches:
-                adopted = adoptable(self.ledger, request, matches)
+                adopted = preclaim.adoptable(self.ledger, request, matches)
                 if adopted is None or (not drifted and adopted.works_on != works_on):
                     return self._hold(request, ID_COLLISION)
                 bead = (
@@ -1570,13 +1581,10 @@ class Drafter:
         reason = check.reason
         if reason is None:
             return False
-        if check.withdraw:
-            reason = withdraw_unused(
-                request, check, ledger=self.ledger, bob=self.bob, beads=self.beads
-            )
-            if reason is None:
-                self.counts["dropped"] += 1
-                return False
+        if self._moved(request, check.line):
+            return False
+        if check.withdraw and request.awaits_claim:
+            return self._withdraw(request, check.line, reason)
         return self._hold(request, reason)
 
     def _check_image_destination(
@@ -1612,7 +1620,7 @@ class Drafter:
     ) -> tuple[str | None, str | None]:
         """The bead to record and its ledger reason (``None``: hold instead)."""
         if found.matches:
-            match = adoptable(self.ledger, request, found.matches)
+            match = preclaim.adoptable(self.ledger, request, found.matches)
             if match is None:
                 return None, ID_COLLISION
             self.counts["adopted"] += 1
@@ -1651,14 +1659,22 @@ class Drafter:
             # Attachments bind in the claiming run, redos in reactions.
             return False
         assert request.bead_id is not None
-        if recipe_required(request):
-            return self._hold(request, recipe_recovery_reason(request))
-        if request.reason == UNPUBLISHED and not self._published(request):
-            return False
         check = self._check(request)
         line, item = check.line, check.item
         if check.reason is not None or line is None or item is None:
             return self._stop(request, check)
+        if request.reason == UNPUBLISHED and not self._published(request):
+            return False
+        bead = self.beads.bead(request.destination.key, request.bead_id)
+        if (
+            bead is None
+            or not preclaim.owns(request, bead)
+            or bead.works_on != item.works_on
+            or bead.status != "open"
+            or bead.assignee
+            or bead.return_record is not None
+        ):
+            return self._hold(request, ID_COLLISION)
         if item.works_on is not None:
             refusal = self.beads.attach(
                 request.destination.key,
@@ -1753,6 +1769,7 @@ class Drafter:
         if recipe_required(request):
             return self._hold(request, recipe_recovery_reason(request))
         line = self.bob.request_for_task(request.anchor)
+        self._check_line(request, line)
         if self._moved(request, line):
             return False
         if (
@@ -1780,9 +1797,15 @@ class Drafter:
 
     def _check(self, request: Request) -> Recheck:
         line = read_anchor(self.bob, request)
-        if self.cancels is not None and line is not None:
-            self.cancels.check(request, line)
+        if line is not None:
+            self._check_line(request, line)
         return self._matching_item(request, line)
+
+    def _check_line(self, request: Request, line: AgentRequest) -> None:
+        if self.cancels is not None:
+            self.cancels.check(request, line)
+        if line.mode and not line.intent_digest and owner_of(line).owned:
+            raise SaseApiError("missing_intent")
 
     def _matching_item(self, request: Request, line: AgentRequest | None) -> Recheck:
         return recheck(
@@ -1803,13 +1826,182 @@ class Drafter:
             return line.lane in CLOSED_LANES
         return line.intent_digest != request.intent_digest
 
-    def _hold(self, request: Request, reason: str) -> bool:
-        """Hold a request in the ledger (only from a holdable state)."""
-        if request.state in HOLDABLE:
+    def _withdraw(
+        self,
+        request: Request,
+        line: AgentRequest | None,
+        reason: str,
+        *,
+        recovered: preclaim.Recovery | None = None,
+    ) -> bool:
+        try:
+            found = recovered or preclaim.recover(
+                self.ledger, self.bob, self.beads, request, line
+            )
+        except preclaim.Conflict:
+            return self._hold(request, ID_COLLISION)
+        if found.linked:
+            self._check_line(request, found.linked)
+            if self._moved(request, found.linked):
+                return False
+            return self._hold(preclaim.record_claim(self.ledger, request), CHANGED)
+        intent = None
+        if line and owner_of(line).owned and line.lane not in CLOSED_LANES:
+            if self.bob.refuse(task=request.anchor, clear=True).changed:
+                self.counts["rows_cleared"] += 1
+                current = self._check(request).line
+                if self._moved(request, current):
+                    return False
+                if (
+                    current is None
+                    or current.intent_digest != line.intent_digest
+                    or current.mode != line.mode
+                    or found.bead_id in current.link_stems
+                ):
+                    self.counts["raced"] += 1
+                    return False
+            if line.mode:
+                intent = line.intent_digest
+        found.withdraw(self.ledger, request, reason, intent=intent)
+        self.counts["withdrawn"] += 1
+        self.counts["dropped"] += 1
+        return False
+
+    def _revisit(self, request: Request) -> bool:
+        check = self._check(request)
+        line = check.line
+        item = check.item if check.reason is None else None
+        if check.withdraw:
+            return self._stop(request, check)
+        assert line is not None
+        if request.bead_id in line.link_stems:
+            return self._hold(request, request.reason or CHANGED)
+        since = request.held_since or request.state_since
+        expired = self.ledger.now() - since >= timedelta(
+            hours=self.config.dispatch.held_revoke_hours
+        )
+        if (
+            not expired
+            and request.state is S.HELD
+            and request.reason == CHANGED
+            and item is not None
+            and request.bead_settled is None
+        ):
+            # An old hold whose original task is back can reuse its draft.
+            assert request.held_from is not None
+            self._clear_warning(request, line)
             self.ledger.transition(
+                request.request_id, expect=S.HELD, to=request.held_from
+            )
+            return False
+        if expired or request.state is S.REVOKED:
+            try:
+                found = preclaim.recover(
+                    self.ledger, self.bob, self.beads, request, line
+                )
+            except preclaim.Conflict:
+                return self._hold(request, ID_COLLISION)
+            if found.linked:
+                return self._withdraw(request, line, CHANGED, recovered=found)
+            prior = self.ledger.previous(request)
+            retried = (
+                prior
+                and prior.reason == TIMED_OUT
+                and prior.intent_digest == request.intent_digest
+            )
+            if (
+                item
+                and (request.reason == CHANGED or request.state is S.REVOKED)
+                and not retried
+                and line.intent_digest == request.intent_digest
+                and (found.bead is None or found.bead.works_on == item.works_on)
+            ):
+                return self._withdraw(request, line, TIMED_OUT, recovered=found)
+            if found.bead and found.bead.works_on and request.bead_settled != "closed":
+                # Free the target without losing a persistent, visible hold.
+                self.beads.close(
+                    request.destination.key,
+                    found.bead.id,
+                    reason="unclaimed run expired",
+                    withdrawal=request,
+                )
+                self.ledger.annotate(
+                    request.request_id, expect=request.state, bead_settled="closed"
+                )
+        if check.reason and request.reason == CHANGED and check.reason != CHANGED:
+            return self._hold(request, check.reason)
+        self._show_hold(request, line)
+        return False
+
+    def _clear_warning(self, request: Request, line: AgentRequest) -> None:
+        if self.bob.refuse(task=line.locator, clear=True).changed:
+            self.counts["rows_cleared"] += 1
+        for obs in self.ledger.observations(S.RESERVED):
+            if obs.request_id == request.request_id and obs.reason:
+                self.ledger.record_warning(obs, None)
+
+    def _show_hold(
+        self, request: Request, line: AgentRequest | None, *, conflict: bool = False
+    ) -> None:
+        if (
+            not line
+            or line.lane in CLOSED_LANES
+            or not owner_of(line).owned
+            or request.bead_id in line.link_stems
+        ):
+            return
+        if not line.mode:
+            self._clear_warning(request, line)
+            return
+        warning = request_warning(request)
+        if conflict:
+            warning = ID_COLLISION, "check the conflicting bead"
+        elif request.reason == CHANGED or request.state is S.REVOKED:
+            warning = (
+                "how or where it runs changed while it was being picked up",
+                "remove the tag until this row goes, then tag it again",
+            )
+        if warning is None:
+            return
+        text = row_text(*warning)
+        observations = [
+            obs
+            for obs in self.ledger.observations(S.RESERVED)
+            if obs.request_id == request.request_id
+        ]
+        if observations and all(obs.reason == text for obs in observations):
+            return
+        reason, fix = warning
+        if self.bob.refuse(task=request.anchor, reason=reason, fix=fix).changed:
+            self.counts["rows_written"] += 1
+        for obs in observations:
+            self.ledger.record_warning(obs, text)
+
+    def _hold(self, request: Request, reason: str) -> bool:
+        """Do not hide a hold behind an interrupted task write."""
+        line = None
+        if request.awaits_claim:
+            line = self._check(request).line
+            if self._moved(request, line):
+                return False
+            if line and request.bead_id in line.link_stems:
+                try:
+                    note = preclaim.note_for(self.bob, request, request.bead_id)
+                except preclaim.Conflict:
+                    note = None
+                if note:
+                    request = preclaim.record_claim(self.ledger, request)
+                else:
+                    reason = REQUEST_CONFLICT
+        if request.state in HOLDABLE or (
+            request.state is S.HELD and reason != request.reason
+        ):
+            request = self.ledger.transition(
                 request.request_id, expect=request.state, to=S.HELD, reason=reason
             )
             self.counts["held"] += 1
+        if request.awaits_claim:
+            self._show_hold(request, line, conflict=reason == ID_COLLISION)
         return False
 
     def _moved(self, request: Request, line: AgentRequest | None) -> bool:
@@ -1822,6 +2014,18 @@ class Drafter:
     def _drop_moved(self, request: Request, line: AgentRequest) -> None:
         """Drop a pre-launch request that moved; close its unlaunched bead."""
         reason = moved_reason(owner_of(line))
+        if request.awaits_claim:
+            found = preclaim.recover(self.ledger, self.bob, self.beads, request, line)
+            if not found.linked:
+                found.withdraw(self.ledger, request, reason)
+                self.counts["withdrawn"] += 1
+                self.counts["dropped"] += 1
+                return
+            self._check_line(request, found.linked)
+            request = preclaim.record_claim(self.ledger, request)
+            if owner_of(found.linked).owned:
+                self._hold(request, CHANGED)
+                return
         if request.state not in HOLDABLE:
             return
         try:
@@ -1866,26 +2070,11 @@ class Drafter:
             if exc.error_code == "wrong_machine":
                 try:
                     line = self.bob.request_for_task(request.anchor)
-                except BobCommandError:
-                    line = None
-                if line is not None and not owner_of(line).owned:
-                    # A reservation needs the full lost-draft lookup next pass.
-                    if request.state is S.DRAFTED:
-                        try:
-                            if self.cancels is not None:
-                                self.cancels.check(request, line)
-                            return self._stop(
-                                request, self._matching_item(request, line)
-                            )
-                        except (BobCommandError, SaseApiError, TaskCancelPendingError):
-                            self.counts["deferred"] += 1
-                    elif not request.preclaim:
-                        self._drop_moved(request, line)
-                    else:
-                        self.counts["deferred"] += 1
-                else:
-                    self.counts["deferred"] += 1
-                return False
+                    self._check_line(request, line)
+                    if self._moved(request, line):
+                        return False
+                except (BobCommandError, SaseApiError, TaskCancelPendingError):
+                    pass
             # stale_note, lock_busy, a timeout: try again next tick.
             self.counts["deferred"] += 1
         except (SaseApiError, TaskCancelPendingError):

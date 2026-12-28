@@ -114,6 +114,7 @@ class RecordingBob(BobClient):
         self, args: Sequence[str], *, payload: str | None = None
     ) -> subprocess.CompletedProcess[str]:
         proc = super()._run(args, payload=payload)
+        response: object | None
         try:
             response = json.loads(proc.stdout) if proc.stdout.strip() else None
         except json.JSONDecodeError:

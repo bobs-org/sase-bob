@@ -15,7 +15,8 @@ every tagged task bob reports through:
    disappears for one tick and returns.
 3. **qualify**: epic 1's task refusals, then routing and exposure
    (:mod:`bob_sase.scan`), then the bead that a ``#for`` names
-   (:mod:`bob_sase.for_bead`): it has to be free here, and is not looked at again.
+   (:mod:`bob_sase.for_bead`). Each fresh reservation checks availability.
+   Claim publishes the dependency before binding.
    Neither the day's request count nor the returns awaiting review ever refuse a task.
 4. **anchor**: ``bob agents anchor`` gives the line a block ID, guarded by
    its intent digest, note revision, and occurrence (twin-safe). A refusal
@@ -26,6 +27,10 @@ every tagged task bob reports through:
    whose task has to wait for another one (:mod:`bob_sase.waits`) keeps its tag, and
    nothing more happens to it until bob says that the other task has landed. Any
    other line is reserved, which draws its request ID and counts it for the day.
+
+A live generation owns its anchor. Draft rechecks an unclaimed task for
+withdrawal. Intake holds a changed claim and requires the previous claim's
+link on a re-tag, looking past verified withdrawals once cleanup finishes.
 
 Every write goes through bob, which accepts it only from the machine that owns
 the task. A ``not_writer`` refusal (this host is not a configured machine, or
@@ -44,6 +49,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
+from bob_sase import preclaim
 from bob_sase.block_reservation import GONE_CODES
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import (
@@ -469,9 +475,6 @@ class Intake:
                 and ("research" in modes or has_sase_block)
             ),
         )
-        # Held requests get no draft or claim pass. Check them even if a
-        # previous tick has already forgotten their observation.
-        self._revisit_holds()
         # Forget lines that went away first, so a line anchored this tick can
         # never collide with a stale observation of the same key. Foreign keys
         # stay present so this host does not treat them as vanished (and write).
@@ -551,13 +554,13 @@ class Intake:
             if owner is not None:
                 # Leave a reservation to draft's lost-create lookup and a draft
                 # to claim. Only a safe withdrawal frees this restored copy.
-                if owner.preclaim or owner.pending_close:
+                if owner.preclaim or owner.cleanup_pending:
                     self._counts["deferred"] += 1
                 else:
                     self._hold(owner)
                 return
         current = self.ledger.current_request(line.locator) if line.block_id else None
-        if current is not None and current.pending_close:
+        if current is not None and current.cleanup_pending:
             self._counts["deferred"] += 1
             return
         if current is not None and not current.is_terminal:
@@ -661,7 +664,7 @@ class Intake:
         assert item.effective_mode is not None
         supersedes: str | None = None
         if current is not None:
-            prior = self.ledger.claimed_request(current.anchor)
+            prior = preclaim.prior_claim(self.ledger, self.bob, self.beads, current)
             if prior is not None and (
                 prior.bead_id is None or prior.bead_id not in line.link_stems
             ):
@@ -814,77 +817,6 @@ class Intake:
     # Identity
     # ------------------------------------------------------------------ #
 
-    def _revisit_holds(self) -> None:
-        """Do this before observing, so a withdrawal always starts settling anew."""
-        from bob_sase.block_reservation import read_anchor, recheck, withdraw_unused
-
-        for request in self.ledger.requests(S.HELD):
-            if not request.preclaim or (
-                self.cancels is not None and self.cancels.waits(request)
-            ):
-                continue
-            try:
-                line = read_anchor(self.bob, request)
-                if line is not None and self.cancels is not None:
-                    self.cancels.check(request, line)
-                check = recheck(
-                    request,
-                    line,
-                    directory=self.directory,
-                    config=self.config,
-                    capabilities=self._capabilities,
-                    analyzer=self.analyzer,
-                )
-                if check.withdraw:
-                    reason = withdraw_unused(
-                        request,
-                        check,
-                        ledger=self.ledger,
-                        bob=self.bob,
-                        beads=self.beads,
-                    )
-                    if reason is None:
-                        self._counts["dropped"] += 1
-                        continue
-                    # Even a protected request loses its warning on untag.
-                    if (
-                        line is not None
-                        and not line.mode
-                        and owner_of(line).owned
-                        and line.lane not in CLOSED_LANES
-                    ):
-                        self._clear_warning(request)
-                elif request.reason == CHANGED and request.can_withdraw:
-                    reason = check.reason
-                    if reason is None:
-                        assert request.held_from is not None
-                        self._clear_warning(request)
-                        self.ledger.transition(
-                            request.request_id,
-                            expect=S.HELD,
-                            to=request.held_from,
-                        )
-                        continue
-                else:
-                    continue
-                if reason != request.reason:
-                    self.ledger.transition(
-                        request.request_id,
-                        expect=S.HELD,
-                        to=S.HELD,
-                        reason=reason,
-                    )
-            except BobCommandError as exc:
-                self._bob_refused(exc)
-            except (SaseApiError, TaskCancelPendingError):
-                self._counts["deferred"] += 1
-
-    def _clear_warning(self, request: Request) -> None:
-        for obs in self.ledger.observations(S.RESERVED):
-            if obs.request_id == request.request_id and obs.reason:
-                self._clear_row(obs.locator)
-                self.ledger.record_warning(obs, None)
-
     def _check_reserved(self, obs: Observation, line: AgentRequest) -> None:
         from bob_sase.block_reservation import request_warning
 
@@ -893,7 +825,7 @@ class Intake:
         request = self.ledger.request(obs.request_id)
         if request is None:
             return
-        if request.unused:
+        if request.never_claimed:
             self.ledger.forget(obs.id, expect=S.RESERVED)
             self.ledger.observe(_observed_line(line))
             return
@@ -901,7 +833,10 @@ class Intake:
             if self.cancels.waits(request):
                 return
             self.cancels.check(request, line)
-        warning = request_warning(request)
+        # Draft owns unclaimed holds, even when their sighting is missing.
+        if request.awaits_claim:
+            return
+        warning = request_warning(request) if request.state is S.REVOKED else None
         if line.lane not in CLOSED_LANES and owner_of(line).owned:
             if warning is not None and obs.reason != row_text(*warning):
                 reason, fix = warning

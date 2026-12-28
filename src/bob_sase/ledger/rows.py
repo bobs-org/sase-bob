@@ -367,60 +367,69 @@ class Request:
 
     @property
     def no_claim_evidence(self) -> bool:
-        """Absence of a note alone says nothing about a launch or handoff."""
+        """Even a missing agent note cannot erase evidence of a claim."""
         return (
             self.claim_source == "intake"
-            and self.redo_change_id is None
-            and not self.gates_staged
-            and not self.gate_only
             and not self.launch_attempts
             and not self.failure_count
+            and not self.gates_staged
+            and not self.gate_only
             and all(
                 value is None
                 for value in (
-                    self.cancel_seen_at,
+                    self.redo_change_id,
+                    self.worker_agent,
+                    self.worker_run,
+                    self.lead_agent,
+                    self.plan_question,
+                    self.report_artifact,
                     self.note_state,
                     self.note_reason,
                     self.note_progress,
                     self.note_gate_id,
-                    self.note_facts,
                     self.note_observed_at,
+                    self.note_facts,
                     self.gate_request_id,
                     self.gate_state,
                     self.gate_notification_id,
                     self.grant_state,
                     self.granted_at,
+                    self.admitted_at,
                     self.launch_submitted_at,
                     self.launch_proc_id,
                     self.launch_acked_at,
-                    self.admitted_at,
-                    self.worker_agent,
-                    self.worker_run,
-                    self.lead_agent,
-                    self.report_artifact,
-                    self.plan_question,
                 )
             )
         )
 
     @property
-    def can_withdraw(self) -> bool:
-        return self.preclaim and self.no_claim_evidence and self.bead_settled is None
-
-    @property
-    def unused(self) -> bool:
-        """Skip only proven withdrawals and the old pre-claim #for drop."""
+    def awaits_claim(self) -> bool:
+        """Candidate only. The task link can be ahead of the ledger."""
+        s = LedgerState
         return (
-            self.state is LedgerState.DROPPED
-            and (self.withdrawn or self.reason == CHANGED)
-            and self.no_claim_evidence
-            and self.bead_settled in (None, "closed")
+            self.no_claim_evidence
+            and self.bead_settled in (None, "canceling", "closed")
+            and (self.preclaim or (self.state is s.REVOKED and self.bead_id is None))
         )
 
     @property
-    def pending_close(self) -> bool:
+    def never_claimed(self) -> bool:
+        """For legacy drops the caller must also check Bob and the bead store."""
+        return self.state is LedgerState.DROPPED and (
+            self.withdrawn
+            or (
+                self.no_claim_evidence
+                and self.bead_settled in (None, "closed")
+                and self.reason in ("task closed", "task canceled", "task changed")
+            )
+        )
+
+    @property
+    def cleanup_pending(self) -> bool:
         return (
-            self.unused and self.bead_id is not None and self.bead_settled != "closed"
+            self.never_claimed
+            and self.bead_id is not None
+            and self.bead_settled != "closed"
         )
 
     @property

@@ -59,6 +59,7 @@ from bob_sase.task_types import (
 )
 
 if TYPE_CHECKING:
+    from bob_sase.ledger import Request
     from bob_sase.scan import Refusal
 
 
@@ -277,21 +278,6 @@ class BeadRecord:
     @property
     def is_closed(self) -> bool:
         return self.status == "closed"
-
-    def check_unused(self, bead_id: str, external_ref: str) -> None:
-        """Under the store lock, refuse a relocation or a run taken since lookup."""
-        if (
-            self.id != bead_id
-            or self.external_ref != external_ref
-            or self.task_type != BOB_TASK_TYPE
-            or self.assignee
-            or self.return_record
-            or not (
-                self.status == "open"
-                or (self.is_closed and self.resolution == CANCELED_RESOLUTION)
-            )
-        ):
-            raise SaseApiError("bead_no_longer_unused")
 
     @property
     def delivered_by(self) -> str | None:
@@ -752,7 +738,12 @@ class Beads(Protocol):
     def issue_tree(self, project: str) -> list[dict[str, Any]]: ...
 
     def close(
-        self, project: str, bead_id: str, *, reason: str, unused_ref: str | None = None
+        self,
+        project: str,
+        bead_id: str,
+        *,
+        reason: str,
+        withdrawal: Request | None = None,
     ) -> BeadRecord: ...
 
     def assign_in_progress(
@@ -1631,31 +1622,52 @@ def issue_tree_in_store(checkout: Path) -> list[dict[str, Any]]:
     return _tree_rows(all_issues_in_store(checkout))
 
 
+def withdrawal_target(request: Request, matches: Sequence[BeadRecord]) -> BeadRecord:
+    """Check again under the mutation lock. Publication can recycle a local ID."""
+    from bob_sase.preclaim import unused
+
+    if (
+        len(matches) != 1
+        or not unused(request, matches[0])
+        or (not request.withdrawn and request.bead_id not in (None, matches[0].id))
+    ):
+        raise SaseApiError("withdrawal_conflict")
+    return matches[0]
+
+
 def close_in_store(
-    checkout: Path, bead_id: str, *, reason: str, unused_ref: str | None = None
+    checkout: Path, bead_id: str, *, reason: str, withdrawal: Request | None = None
 ) -> BeadRecord:
-    """Close one bead ``canceled`` with ``reason``; a closed bead is left as is."""
+    """Cancel a bead. A withdrawal follows only the unique unused draft."""
     from sase.bead.cli_common import bead_store_mutation
 
     with bead_store_mutation(
         cwd=checkout, no_push=True, mutation_origin="machine"
     ) as mutation:
         project = mutation.project
-        record = BeadRecord.of(project.show(bead_id))
-        if unused_ref is not None:
-            record.check_unused(bead_id, unused_ref)
-        if record.is_closed:
-            return record
-        (closed,) = project.close(
-            [bead_id],
-            reason=reason,
-            resolution=CANCELED_RESOLUTION,
-            author=DRAFT_AUTHOR,
-        )
-        record = BeadRecord.of(closed)
-        mutation.commit(f"chore(beads): close bob bead {bead_id}")
+        if withdrawal is not None:
+            record = withdrawal_target(
+                withdrawal,
+                _matching_beads(project.list_issues(), withdrawal.external_ref),
+            )
+            bead_id = record.id
+        else:
+            record = BeadRecord.of(project.show(bead_id))
+            if record.is_closed:
+                return record
+        if not record.is_closed:
+            (closed,) = project.close(
+                [bead_id],
+                reason=reason,
+                resolution=CANCELED_RESOLUTION,
+                author=DRAFT_AUTHOR,
+            )
+            record = BeadRecord.of(closed)
+            mutation.commit(f"chore(beads): close bob bead {bead_id}")
         beads_dir = Path(project.beads_dir)
-    _publish(beads_dir, bead_id)
+    published, _ = _publish(beads_dir, bead_id)
+    if withdrawal is not None and not published:
+        raise SaseApiError("withdrawal_unpublished")
     return record
 
 
@@ -2515,14 +2527,22 @@ class SaseBeads:
         return listed
 
     def close(
-        self, project: str, bead_id: str, *, reason: str, unused_ref: str | None = None
+        self,
+        project: str,
+        bead_id: str,
+        *,
+        reason: str,
+        withdrawal: Request | None = None,
     ) -> BeadRecord:
         with self._writing(project):
             closed: BeadRecord = _in_project_store(
                 "bead_close",
                 project,
                 lambda checkout: close_in_store(
-                    checkout, bead_id, reason=reason, unused_ref=unused_ref
+                    checkout,
+                    bead_id,
+                    reason=reason,
+                    withdrawal=withdrawal,
                 ),
                 open_store=self._open_store,
             )
@@ -2789,7 +2809,13 @@ class BeadCancels(Protocol):
     def target_canceled(self, project: str, bead_id: str) -> bool: ...
 
     def cancel(
-        self, project: str, bead_id: str, *, reason: str, seconds: float
+        self,
+        project: str,
+        bead_id: str,
+        *,
+        reason: str,
+        seconds: float,
+        withdrawal: Request | None = None,
     ) -> CanceledWork | None: ...
 
     def inspect(self, project: str, bead_id: str) -> CanceledWork | None: ...
@@ -2823,7 +2849,9 @@ def bead_cancel_available() -> bool:
         return False
 
 
-def cancel_in_store(checkout: Path, bead_id: str, *, reason: str) -> bool | None:
+def cancel_in_store(
+    checkout: Path, bead_id: str, *, reason: str, withdrawal: Request | None = None
+) -> bool | None:
     """Cancel one bead and everything open below it, for the person who asked.
 
     A bead that is closed already stays as it is. Returns whether the cancel
@@ -2841,6 +2869,13 @@ def cancel_in_store(checkout: Path, bead_id: str, *, reason: str) -> bool | None
     ):
         project = mutation.project
         record = BeadRecord.of(project.show(bead_id))
+        if withdrawal is not None:
+            draft = withdrawal_target(
+                withdrawal,
+                _matching_beads(project.list_issues(), withdrawal.external_ref),
+            )
+            if draft.id != bead_id:
+                raise SaseApiError("withdrawal_conflict")
         if record.is_closed and record.resolution != CANCELED_RESOLUTION:
             return None
         if not record.is_closed:
@@ -2849,7 +2884,7 @@ def cancel_in_store(checkout: Path, bead_id: str, *, reason: str) -> bool | None
                 reason=reason,
                 resolution=CANCELED_RESOLUTION,
                 author=DRAFT_AUTHOR,
-                force=True,
+                force=withdrawal is None,
             )
             mutation.commit(f"chore(beads): cancel bob bead {bead_id}")
         beads_dir = Path(project.beads_dir)
@@ -2909,12 +2944,20 @@ class SaseBeadCancels:
         return self.inspect(project, bead_id) is not None
 
     def cancel(
-        self, project: str, bead_id: str, *, reason: str, seconds: float
+        self,
+        project: str,
+        bead_id: str,
+        *,
+        reason: str,
+        seconds: float,
+        withdrawal: Request | None = None,
     ) -> CanceledWork | None:
         """Cancel the bead, then stop its agents; repeat it until nothing remains."""
         try:
             with self._open_store(project) as (checkout, beads_dir, _context):
-                published = cancel_in_store(checkout, bead_id, reason=reason)
+                published = cancel_in_store(
+                    checkout, bead_id, reason=reason, withdrawal=withdrawal
+                )
                 if published is None:
                     return None
                 # sase's own job stops the agents too, once it can see the cancel.

@@ -116,6 +116,7 @@ def test_preview_shows_all_modes_without_task_text_or_project_keys(
         "via": "sase_project",
         "note": "bob",
     }
+    assert data["request"] is None
     assert data["destination_label"] == "→ bob-cli 🔒"
     assert data["visibility"] == "private"
     assert {mode: row["size"] for mode, row in data["modes"].items()} == {
@@ -129,6 +130,34 @@ def test_preview_shows_all_modes_without_task_text_or_project_keys(
     assert fake_bob.argvs() == [
         ["agents", "requests", "--task", "bob.md#^gkeep-images", "-f", "json"]
     ]
+
+
+def test_preview_reports_a_local_hold_without_changing_admission(
+    fake_bob: FakeBob,
+    fake_sase: FakeCli,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from bob_sase.ledger import LedgerState as S
+    from bob_sase.ledger import open_ledger
+    from tests.test_ledger import _reserved
+
+    fake_bob.modern()
+    key = "gh_bobs-org__bob-cli"
+    _sase_world(
+        fake_sase, projects=[project_row(key, "bob-cli")], repos=_repos("bob-cli", key)
+    )
+    with open_ledger() as ledger:
+        req = _reserved(ledger, "gkeep-images")
+        ledger.transition(
+            req.request_id, expect=S.RESERVED, to=S.HELD, reason="task changed"
+        )
+    argv = ["preview", "--task", req.anchor]
+    assert main([*argv, "-f", "json"], prog="sase bob") == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["request"] == {"state": "held", "reason": "task changed"}
+    assert data["modes"]["direct"]["allowed"]
+    assert main(argv, prog="sase bob") == 0
+    assert "  held · task changed" in capsys.readouterr().out.splitlines()
 
 
 def test_preview_names_the_notes_that_give_instructions_and_quotes_none(
@@ -1284,8 +1313,11 @@ def test_preview_keeps_eligibility_separate_from_preclaim_holds(
     if reason:
         state = "revoked" if stage in ("revoked", "no_bead") else "held"
         assert data["request"] == {"state": state, "reason": reason}
-        assert f"  request {state} · {reason}\n" in text
+        label = "held" if state == "held" else "request revoked"
+        assert f"  {label} · {reason}\n" in text
+    elif stage == "reserved":
+        assert data["request"] == {"state": "reserved", "reason": None}
     else:
-        assert "request" not in data and "  request " not in text
+        assert data["request"] is None and "  request " not in text
     if stage == "missing":
         assert not path.exists()

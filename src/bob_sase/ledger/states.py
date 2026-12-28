@@ -46,8 +46,7 @@ class LedgerState(StrEnum):
 
 S = LedgerState
 
-#: A generation in one of these is over: only Bryan's explicit re-tag (or a
-#: redo change request) starts the next one.
+#: A re-tag, redo or restart after withdrawal can replace a terminal generation.
 TERMINAL_STATES: Final = frozenset(
     {S.REVIEW, S.REVIEW_THIN, S.DECLINED, S.FAILED, S.DROPPED, S.ACCEPTED}
 )
@@ -69,7 +68,7 @@ OBSERVATION_FLOW: Final[Mapping[LedgerState, frozenset[LedgerState]]] = (
             S.SETTLED: frozenset({S.OBSERVED, S.REFUSED, S.ANCHORED}),
             S.REFUSED: frozenset({S.OBSERVED, S.REFUSED, S.ANCHORED}),
             S.ANCHORED: frozenset({S.OBSERVED, S.REFUSED, S.ANCHORED, S.RESERVED}),
-            S.RESERVED: frozenset(),
+            S.RESERVED: frozenset({S.OBSERVED}),
         }
     )
 )

@@ -39,7 +39,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
-from bob_sase import fanout
+from bob_sase import fanout, preclaim
 from bob_sase.block_reservation import bead_recipe_matches, live_block_matches
 from bob_sase.bob_client import WAIT_LABELS_INVALID, BobClient
 from bob_sase.config import BobSaseConfig, load_config
@@ -58,6 +58,7 @@ from bob_sase.errors import (
     BobCommandError,
     BobContractError,
     BobImageUnavailableError,
+    BobSaseError,
 )
 from bob_sase.for_bead import ForBead, check_bead, lost_attachment, work_instructions
 from bob_sase.intake import DIRECT_MODE, Directory
@@ -423,6 +424,8 @@ def claim_for_running_agent(
     waits = len(unfinished(line.waits_for))
     if dry_run:
         planned = _run_dry_run(
+            bob=bob_client,
+            beads=beads_client,
             env=source_env,
             line=line,
             requested_mode=mode,
@@ -441,6 +444,8 @@ def claim_for_running_agent(
     pre_mirror: tuple[TaskProjection, PreparedMirror, Uploader] | None = None
     if not ledger_path(source_env).is_file():
         precheck = _inspect_ledger_state(
+            bob=bob_client,
+            beads=beads_client,
             ledger=None,
             line=line,
             requested_mode=mode,
@@ -958,6 +963,8 @@ def _resolve_route_and_privacy(
 
 def _run_dry_run(
     *,
+    bob: ClaimBob,
+    beads: Beads,
     env: Mapping[str, str],
     line: AgentRequest,
     requested_mode: str,
@@ -966,6 +973,8 @@ def _run_dry_run(
 ) -> ClaimResult:
     with readonly_ledger(ledger_path(env)) as ledger:
         inspected = _inspect_ledger_state(
+            bob=bob,
+            beads=beads,
             ledger=ledger,
             line=line,
             requested_mode=requested_mode,
@@ -1007,6 +1016,8 @@ def _run_dry_run(
 
 def _inspect_ledger_state(
     *,
+    bob: ClaimBob,
+    beads: Beads,
     ledger: Ledger | None,
     line: AgentRequest,
     requested_mode: str,
@@ -1031,15 +1042,6 @@ def _inspect_ledger_state(
         if (ledger is not None and line.block_id)
         else None
     )
-    if current is not None and current.pending_close:
-        return ClaimResult(
-            status="conflict",
-            reason="active_generation",
-            message="the previous draft is still waiting to close",
-            mode=target.mode,
-            project=target.route.project.name,
-            visibility=target.store.visibility,
-        )
     same_caller = False
     if current is not None and not current.is_terminal:
         if target.mode == "research":
@@ -1151,8 +1153,15 @@ def _inspect_ledger_state(
     if current is not None and current.is_terminal:
         supersedes = current.request_id
         assert ledger is not None
-        prior = ledger.claimed_request(current.anchor)
-        supersedes_stem = prior.bead_id if prior is not None else None
+        try:
+            prior = preclaim.prior_claim(ledger, bob, beads, current)
+        except BobSaseError:
+            return ClaimResult(
+                status="refused",
+                reason="withdrawal_pending",
+                message="the previous draft has not finished closing",
+            )
+        supersedes_stem = prior.bead_id if prior else None
 
     return _InspectedState(
         current=current,
@@ -1225,6 +1234,8 @@ def _attach_with_lock(
 ) -> ClaimResult:
     defer_pre_anchor = not line.block_id
     inspected = _inspect_ledger_state(
+        bob=bob,
+        beads=beads,
         ledger=ledger,
         line=line,
         requested_mode=requested_mode,
@@ -1268,7 +1279,7 @@ def _attach_with_lock(
         )
         if drift is not None:
             return drift
-        supersedes_stem = _prior_bead_for_generation(ledger, req)
+        supersedes_stem = _prior_bead_for_generation(ledger, req, bob, beads)
         return _drive_attach_pipeline(
             ledger=ledger,
             req=req,
@@ -1304,6 +1315,8 @@ def _attach_with_lock(
     supersedes_stem = inspected.supersedes_stem
     if defer_pre_anchor or anchored.anchor != line.locator:
         reinspected = _inspect_ledger_state(
+            bob=bob,
+            beads=beads,
             ledger=ledger,
             line=replace(
                 anchored.claim_line,
@@ -1344,7 +1357,7 @@ def _attach_with_lock(
                 req=req,
                 claim_line=anchored.claim_line,
                 claim_digest=anchored.claim_digest,
-                supersedes_stem=_prior_bead_for_generation(ledger, req),
+                supersedes_stem=_prior_bead_for_generation(ledger, req, bob, beads),
                 target=target,
                 caller=caller,
                 config=config,
@@ -1844,10 +1857,10 @@ def _drive_attach_pipeline(
                 # the race after qualification. Retire its unbound draft.
                 if bead_id not in claim_line.link_stems:
                     reason = blocked.message.partition(" · ")[0]
-                    beads.close(req.destination.key, bead_id, reason=reason)
-                    ledger.transition(
-                        req.request_id, expect=S.DRAFTED, to=S.DROPPED, reason=reason
+                    beads.close(
+                        req.destination.key, bead_id, reason=reason, withdrawal=req
                     )
+                    ledger.retire_attachment(req.request_id, reason=reason)
                 return ClaimResult(
                     status="refused",
                     reason=blocked.code,
@@ -2149,9 +2162,11 @@ def _drafted_bead_id(req: Request, found: Any) -> str:
     raise SaseApiError("bead_draft", ValueError("ambiguous or mismatched draft"))
 
 
-def _prior_bead_for_generation(ledger: Ledger, req: Request) -> str | None:
-    prior = ledger.claimed_request(req.anchor, before=req.generation)
-    return prior.bead_id if prior is not None else None
+def _prior_bead_for_generation(
+    ledger: Ledger, req: Request, bob: ClaimBob, beads: Beads
+) -> str | None:
+    prior = preclaim.prior_claim(ledger, bob, beads, ledger.previous(req))
+    return prior.bead_id if prior else None
 
 
 def _bead_has_instructions(beads: Beads, req: Request, line: AgentRequest) -> bool:

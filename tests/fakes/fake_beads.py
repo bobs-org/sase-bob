@@ -28,6 +28,7 @@ from typing import Any
 
 from bob_sase.asks import note_for_epic
 from bob_sase.for_bead import attach_refusal
+from bob_sase.ledger import Request
 from bob_sase.sase_api import (
     BeadDraft,
     BeadDraftLink,
@@ -45,6 +46,7 @@ from bob_sase.sase_api import (
     TaskUpdated,
     WorksOn,
     redo_changes,
+    withdrawal_target,
 )
 from bob_sase.scan import Refusal
 from bob_sase.task_types import BOB_TASK_FIELD
@@ -343,13 +345,20 @@ class FakeBeads:
         return [bead.issue_tree_dict() for bead in self.stores.get(project, [])]
 
     def close(
-        self, project: str, bead_id: str, *, reason: str, unused_ref: str | None = None
+        self,
+        project: str,
+        bead_id: str,
+        *,
+        reason: str,
+        withdrawal: Request | None = None,
     ) -> BeadRecord:
+        if withdrawal is not None:
+            bead_id = withdrawal_target(
+                withdrawal, self.draft(project, withdrawal.external_ref, None).matches
+            ).id
         found = self._op("close", project, bead_id)
         if found is None:
             raise SaseApiError("bead_close", KeyError(bead_id))
-        if unused_ref is not None:
-            found.record().check_unused(bead_id, unused_ref)
         if found.status != "closed":
             found.status, found.close_reason = "closed", reason
             found.resolution = "canceled"
