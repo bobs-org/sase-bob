@@ -454,7 +454,7 @@ class LinkedTaskFinder:
             if note is not None and note.bead is not None:
                 return _TaskBead(note.bead, note.visibility)
         if self._ledger is not None and target.locator is not None:
-            current = self._ledger.current_request(target.locator)
+            current = self._ledger.claimed_request(target.locator)
             if current is not None and current.bead_id is not None:
                 # The claim writes this same visibility to the agent note.
                 return _TaskBead(current.bead_id, current.visibility)

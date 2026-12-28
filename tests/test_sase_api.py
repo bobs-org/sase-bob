@@ -2081,8 +2081,12 @@ def test_bead_lookup_close_and_ready_in_a_real_store(store: Path) -> None:
         "open",
     )
     assert bead_in_store(store, "nope-404") is None
+    with pytest.raises(SaseApiError, match="bead_no_longer_unused"):
+        close_in_store(store, created.id, reason="gone", unused_ref="bob:req:other")
     ready = ready_in_store(store, created.id)
     assert ready.status == "ready"
+    with pytest.raises(SaseApiError, match="bead_no_longer_unused"):
+        close_in_store(store, created.id, reason="gone", unused_ref=REF)
     # Idempotent: a bead that is no longer open is left as it is.
     assert ready_in_store(store, created.id).status == "ready"
     closed = close_in_store(store, created.id, reason=DROP_CLOSE_REASON)

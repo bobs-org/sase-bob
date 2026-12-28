@@ -236,6 +236,7 @@ def _intake_stage(ctx: TickContext) -> Mapping[str, int]:
         directory=ctx.directory,
         config=ctx.config,
         beads=ctx.beads,
+        cancels=ctx.cancels,
     )
     return report.as_counts()
 

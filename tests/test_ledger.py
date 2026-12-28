@@ -157,7 +157,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 18
+    assert ledger.schema_version == SCHEMA_VERSION == 19
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -272,7 +272,7 @@ def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> Non
     assert "grant_state" not in names and "granted_at" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 18
+    assert ledger.schema_version == SCHEMA_VERSION == 19
     assert ledger.launch_authority() == "gate"
     assert ledger.launch_decisions_enabled()
     conn = _raw(ledger)
@@ -292,7 +292,7 @@ def test_v5_adds_redo_change_id_defaulting_to_null(tmp_path: Path) -> None:
     assert "redo_change_id" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 18
+    assert ledger.schema_version == SCHEMA_VERSION == 19
     conn = _raw(ledger)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
     assert "redo_change_id" in columns
@@ -339,7 +339,7 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 18
+    assert ledger.schema_version == SCHEMA_VERSION == 19
     migrated = ledger.request("req-v5")
     assert migrated is not None
     assert migrated.mode == "direct"
@@ -444,7 +444,7 @@ def test_migrates_intake_rows_preserving_gateway_ids(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 18
+    assert ledger.schema_version == SCHEMA_VERSION == 19
     migrated = ledger.request("req-v6")
     assert migrated is not None
     assert migrated.gate_notification_id == ("pending" if version == 7 else None)
@@ -474,7 +474,7 @@ def test_v9_adds_nullable_plan_question_defaulting_to_null(tmp_path: Path) -> No
     assert "plan_question" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 18
+    assert ledger.schema_version == SCHEMA_VERSION == 19
     names = {row[1] for row in ledger._conn.execute("PRAGMA table_info(requests)")}
     assert "plan_question" in names
     req = _reserved(ledger)
@@ -508,7 +508,7 @@ def test_v10_adds_sase_block_dispatch_facts(tmp_path: Path) -> None:
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 18
+    assert ledger.schema_version == SCHEMA_VERSION == 19
     legacy = _reserved(ledger)
     assert legacy.sase_block_digest is None
     assert legacy.requires_cmdsub_gate is False
@@ -664,7 +664,7 @@ def test_v16_keeps_what_v15_knew(tmp_path: Path) -> None:
 
     ledger = Ledger.connect(path)
     noon = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
-    assert ledger.schema_version == SCHEMA_VERSION == 18
+    assert ledger.schema_version == SCHEMA_VERSION == 19
     assert ledger.live_text("r") == LiveText("r", checked_at=noon)
     assert ledger.live_notes("r") == (LiveNote("n1", noon),)
     assert ledger.live_copies("r") == ()
@@ -2055,3 +2055,65 @@ def test_an_edit_during_the_wait_makes_the_tag_new(
     edited = ObservedLine("bob.md#^fix", 0, "bob.md", "bbbbbbbbbbbb")
     obs = ledger.observe(edited)
     assert (obs.state, obs.wait_state, obs.arrived_at) == (S.OBSERVED, None, clock.now)
+
+
+def test_withdraw_rechecks_the_row_and_removes_only_its_own_observations(
+    ledger: Ledger,
+) -> None:
+    req, other = _reserved(ledger), _reserved(ledger, "other")
+    ledger.transition(req.request_id, expect=S.RESERVED, to=S.HELD, reason="wait")
+    with pytest.raises(StaleStateError):
+        ledger.withdraw(req.request_id, expect=S.RESERVED, reason="gone")
+    assert len(ledger.observations()) == 2
+    dropped = ledger.withdraw(
+        req.request_id, expect=S.HELD, reason="moved to another host"
+    )
+    assert dropped.unused and dropped.withdrawn
+    assert dropped.held_from is dropped.held_since is None
+    assert ledger.claimed_request(req.anchor) is None
+    assert [obs.request_id for obs in ledger.observations()] == [other.request_id]
+    with pytest.raises(StaleStateError):
+        ledger.withdraw(req.request_id, expect=S.HELD, reason="gone")
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        {"grant_state": "pending"},
+        {"note_state": "claimed"},
+        {"gate_state": "closed"},
+        {"launch_proc_id": "p"},
+        {"launch_attempts": 1},
+        {"worker_agent": "worker"},
+        {"claim_source": "cli"},
+        {"redo_change_id": "redo"},
+        {"held_from": S.CLAIMED},
+        {"cancel_seen_at": NOON.isoformat()},
+        {"note_facts": "{}"},
+    ],
+)
+def test_withdraw_rejects_changed_evidence(
+    ledger: Ledger, evidence: dict[str, Any]
+) -> None:
+    req = _reserved(ledger)
+    fields = {"gate_request_id": None, "held_from": S.DRAFTED, **evidence}
+    _force(ledger, req.request_id, S.HELD, **fields)
+    with pytest.raises(IllegalTransitionError):
+        ledger.withdraw(req.request_id, expect=S.HELD, reason="gone")
+    assert ledger.observations()[0].request_id == req.request_id
+    assert ledger.requests()[0].state is S.HELD
+
+
+def test_only_the_old_unused_for_drop_is_known_to_have_no_claim(ledger: Ledger) -> None:
+    req = _reserved(ledger)
+    dropped = ledger.transition(
+        req.request_id,
+        expect=S.RESERVED,
+        to=S.DROPPED,
+        reason="task changed",
+        bead_id="run-1",
+    )
+    assert dropped.unused and not dropped.withdrawn
+    assert ledger.claimed_request(req.anchor) is None
+    ledger.annotate(req.request_id, expect=S.DROPPED, launch_proc_id="p")
+    assert ledger.claimed_request(req.anchor) is not None

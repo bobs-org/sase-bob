@@ -2963,3 +2963,53 @@ def test_legacy_research_claim_keeps_the_configured_linker(h: ClaimHarness) -> N
     res = h.claim("bob.md#^lg1", source="skill")
     assert res.status == "attached" and res.mode == "research"
     assert "__final.md" in (res.delivery_instructions or "")
+
+
+@pytest.mark.parametrize("previous", [True, False])
+@pytest.mark.parametrize("resume", [True, False])
+def test_hand_claim_skips_withdrawals_for_bob_but_supersedes_the_latest_row(
+    h: ClaimHarness,
+    previous: bool,
+    resume: bool,
+) -> None:
+    from fakes.reservation import reserve
+
+    anchor = "bob.md#^fern"
+    (task,) = h.vault.add("bob.md", tagged("Water", block_id="fern"))
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        if previous:
+            first = reserve(ledger, anchor)
+            ledger.transition(
+                first.request_id, expect=S.RESERVED, to=S.DRAFTED, bead_id="run-1"
+            )
+            h.vault.claim(task=anchor, bead="run-1", request=first.request_id)
+            ledger.transition(first.request_id, expect=S.DRAFTED, to=S.CLAIMED)
+            ledger.transition(first.request_id, expect=S.CLAIMED, to=S.DROPPED)
+        for number in (2, 3):
+            unused = reserve(ledger, anchor)
+            ledger.transition(
+                unused.request_id,
+                expect=S.RESERVED,
+                to=S.DRAFTED,
+                bead_id=f"run-{number}",
+            )
+            ledger.withdraw(unused.request_id, expect=S.DRAFTED, reason="gone")
+            ledger.annotate(unused.request_id, expect=S.DROPPED, bead_settled="closed")
+    if resume:
+        h.beads.fail_next = True
+        with pytest.raises(SaseApiError):
+            h.claim(anchor)
+    claimed = h.claim(anchor)
+    assert claimed.status == "attached" and claimed.bead_id
+    assert h.beads.get(claimed.bead_id).derives_from == ("run-1" if previous else None)
+    assert task.links == [f"agents/2026/{claimed.bead_id}"]
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        assert ledger.current_request(anchor).generation == unused.generation + 1
+    if previous:
+        # The old link was consumed. An exact retry may still finish the bind.
+        h.vault.claim(
+            task=anchor,
+            bead=claimed.bead_id,
+            request=claimed.request_id,
+            supersedes="run-1",
+        )

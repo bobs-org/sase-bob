@@ -1031,6 +1031,15 @@ def _inspect_ledger_state(
         if (ledger is not None and line.block_id)
         else None
     )
+    if current is not None and current.pending_close:
+        return ClaimResult(
+            status="conflict",
+            reason="active_generation",
+            message="the previous draft is still waiting to close",
+            mode=target.mode,
+            project=target.route.project.name,
+            visibility=target.store.visibility,
+        )
     same_caller = False
     if current is not None and not current.is_terminal:
         if target.mode == "research":
@@ -1141,7 +1150,9 @@ def _inspect_ledger_state(
     supersedes_stem: str | None = None
     if current is not None and current.is_terminal:
         supersedes = current.request_id
-        supersedes_stem = current.bead_id
+        assert ledger is not None
+        prior = ledger.claimed_request(current.anchor)
+        supersedes_stem = prior.bead_id if prior is not None else None
 
     return _InspectedState(
         current=current,
@@ -2139,15 +2150,8 @@ def _drafted_bead_id(req: Request, found: Any) -> str:
 
 
 def _prior_bead_for_generation(ledger: Ledger, req: Request) -> str | None:
-    if req.generation <= 1:
-        return None
-    for candidate in ledger.requests():
-        if (
-            candidate.anchor == req.anchor
-            and candidate.generation == req.generation - 1
-        ):
-            return candidate.bead_id
-    return None
+    prior = ledger.claimed_request(req.anchor, before=req.generation)
+    return prior.bead_id if prior is not None else None
 
 
 def _bead_has_instructions(beads: Beads, req: Request, line: AgentRequest) -> bool:

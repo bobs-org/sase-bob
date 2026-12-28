@@ -902,6 +902,12 @@ class FakeVault:
         ):
             raise self._error("bind", "request_conflict", "another bead")
         link = f"{AGENTS_DIR}/{bead}"
+        if (
+            supersedes is not None
+            and f"{AGENTS_DIR}/{supersedes}" not in found.links
+            and not (prior is not None and link in found.links)
+        ):
+            raise self._error("bind", "request_conflict", "missing superseded link")
         consumed: list[str] = []
         if link not in found.links:
             if found.mode is not None:

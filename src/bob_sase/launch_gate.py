@@ -66,6 +66,8 @@ from bob_sase.block_reservation import (
     BEAD_CHANGED,
     bead_recipe_matches,
     live_block_matches,
+    read_anchor,
+    recheck,
     recheck_mode,
     reservation_drift,
 )
@@ -533,6 +535,11 @@ class LaunchDesk:
                     self._revoke_grant_hold(request)
                 continue
             if held_long or request.failure_count >= dispatch.max_failed_launches:
+                # A deferred lookup, cancel or failed warning clear must not
+                # turn an untag into a launchable triage bead at the deadline.
+                if request.preclaim and not self._still_held(request):
+                    self.counts["deferred"] += 1
+                    continue
                 self.ledger.transition(
                     request.request_id,
                     expect=request.state,
@@ -540,6 +547,23 @@ class LaunchDesk:
                     reason=TRIAGE_REASON,
                 )
                 self.counts["revoked"] += 1
+
+    def _still_held(self, request: Request) -> bool:
+        try:
+            line = read_anchor(self.bob, request)
+            if self.cancels is not None and line is not None:
+                self.cancels.check(request, line)
+            check = recheck(
+                request,
+                line,
+                directory=self.directory,
+                config=self.config,
+                capabilities=self._mode_capabilities,
+                analyzer=self.analyzer,
+            )
+            return not check.withdraw
+        except (BobCommandError, SaseApiError, TaskCancelPendingError):
+            return False
 
     def _recover_grant_backed(self) -> None:
         """Persist matching journal grants before eligibility, timeout, or close."""
@@ -999,7 +1023,15 @@ class LaunchDesk:
             try:
                 if request.state is S.DROPPED:
                     reason = request.reason or DROP_CLOSE_REASON
-                    self.beads.close(project, bead_id, reason=reason)
+                    if request.unused:
+                        self.beads.close(
+                            project,
+                            bead_id,
+                            reason=reason,
+                            unused_ref=request.external_ref,
+                        )
+                    else:
+                        self.beads.close(project, bead_id, reason=reason)
                     settled = "closed"
                 elif request.state is S.REVOKED:
                     bead = self.beads.bead(project, bead_id)

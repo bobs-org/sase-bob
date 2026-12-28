@@ -342,10 +342,14 @@ class FakeBeads:
             raise SaseApiError("bead_issue_tree", RuntimeError("injected"))
         return [bead.issue_tree_dict() for bead in self.stores.get(project, [])]
 
-    def close(self, project: str, bead_id: str, *, reason: str) -> BeadRecord:
+    def close(
+        self, project: str, bead_id: str, *, reason: str, unused_ref: str | None = None
+    ) -> BeadRecord:
         found = self._op("close", project, bead_id)
         if found is None:
             raise SaseApiError("bead_close", KeyError(bead_id))
+        if unused_ref is not None:
+            found.record().check_unused(bead_id, unused_ref)
         if found.status != "closed":
             found.status, found.close_reason = "closed", reason
             found.resolution = "canceled"

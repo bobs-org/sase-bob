@@ -255,7 +255,17 @@ def test_observed_then_foreign_is_forgotten_without_vault_write(
         )
         assert moved.as_counts()["foreign"] == 1
         assert moved.as_counts()["forgotten"] == 1
-        assert moved.as_counts()["dropped"] == 1
+        assert moved.as_counts()["dropped"] == 0
+        assert (
+            run_draft(
+                ledger=ledger,
+                bob=athena,
+                directory=directory,
+                config=config,
+                beads=FakeBeads(),
+            )["dropped"]
+            == 1
+        )
         assert athena.writes() == writes_before
         (request,) = ledger.requests()
         assert request.state is S.DROPPED
@@ -347,8 +357,7 @@ def test_draft_drops_a_moved_reserved_request(tmp_path: Path) -> None:
         assert is_moved_reason(moved.reason)
         assert athena.claims == {} and task.links == []
         bead = next(iter(beads.stores.values()))[0]
-        assert bead.status == "closed"
-        assert is_moved_reason(bead.close_reason)
+        assert moved.pending_close and bead.status == "open"
     finally:
         ledger.close()
 
@@ -440,7 +449,7 @@ def test_a_claim_bob_refuses_for_a_moved_task_is_dropped_and_the_rest_go_on(
     assert counts["dropped"] == 1 and counts["claimed"] == 1
     moved, kept = sorted(h.ledger.requests(), key=lambda r: str(r.bead_id))
     assert moved.state is S.DROPPED and is_moved_reason(moved.reason)
-    assert h.beads.get("bob-cli-1").status == "closed"
+    assert moved.pending_close and h.beads.get("bob-cli-1").status == "open"
     assert kept.state is S.CLAIMED
     assert set(h.vault.claims) == {"bob-cli-2"}
     assert task.links == [] and stayed.links != []
@@ -480,16 +489,18 @@ def test_a_wrong_machine_claim_on_a_vanished_task_is_retried(
     assert request.state is S.DRAFTED
 
 
-def test_a_moved_draft_whose_bead_will_not_close_is_still_dropped(h: Harness) -> None:
+def test_a_moved_draft_waits_for_the_bead_ownership_check(h: Harness) -> None:
     (task,) = h.reserve("Water")
     h.draft()
     task.machine = "apollo"
     h.beads.fail_ops = True
     counts = h.claim()
-    assert counts["dropped"] == 1 and counts["deferred"] == 1
+    assert counts["dropped"] == 0 and counts["deferred"] == 1
     (request,) = h.ledger.requests()
-    # Unsettled, so the launch gate closes the bead on the next tick.
-    assert request.state is S.DROPPED and request.bead_settled is None
+    assert request.state is S.DRAFTED
+    h.beads.fail_ops = False
+    assert h.claim()["dropped"] == 1
+    assert h.ledger.requests()[0].pending_close
 
 
 def test_an_anchor_bob_refuses_for_a_moved_task_forgets_only_that_line(

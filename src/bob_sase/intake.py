@@ -40,16 +40,21 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Any, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
+from bob_sase.block_reservation import GONE_CODES
 from bob_sase.config import BobSaseConfig
-from bob_sase.errors import BobCommandError, BobContractError, BobSaseError
+from bob_sase.errors import (
+    BobCommandError,
+    BobContractError,
+    BobSaseError,
+    TaskCancelPendingError,
+)
 from bob_sase.for_bead import (
     CANNOT_ATTACH,
     LOOKUP_FAILED,
-    NamedBeads,
     check_bead,
 )
 from bob_sase.ledger import (
@@ -61,19 +66,20 @@ from bob_sase.ledger import (
     Request,
     request_fingerprint,
 )
-from bob_sase.ledger.rows import WAITS, iso, when
+from bob_sase.ledger.rows import CHANGED, WAITS, iso, when
 from bob_sase.ledger.states import HOLDABLE
 from bob_sase.models import (
+    CLOSED_LANES,
+    AgentList,
     AgentRequest,
     AnchorResult,
     RefuseResult,
     RequestsReport,
     VaultSync,
     WaitState,
-    moved_reason,
     owner_of,
 )
-from bob_sase.sase_api import SaseBeads, live_updates_on
+from bob_sase.sase_api import Beads, SaseApiError, SaseBeads, live_updates_on
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import (
     Destination,
@@ -91,22 +97,19 @@ from bob_sase.visibility import (
 )
 from bob_sase.waits import unfinished
 
+if TYPE_CHECKING:
+    from bob_sase.cancel import CancelDesk
+
 S = LedgerState
 
 #: The bead ``mode`` field for an ``#agent`` request.
 DIRECT_MODE: Final = "direct"
 #: The bead ``size`` for a ``#agent`` request (``large`` for plan, else medium).
 DIRECT_SIZE: Final = "medium"
-#: The reason a request is held when its line no longer matches it.
-CHANGED: Final = "task changed"
 #: Meta key: when intake last read the vault, and for how long that tells when a tag it
 #: did not see can have come. While intake was off, nobody waited for one.
 READ_AT_KEY: Final = "intake_read_at"
 READ_LASTS: Final = timedelta(minutes=5)
-#: bob refusals that mean the task line is gone for good (forget it).
-_GONE_CODES: Final = frozenset(
-    {"task_not_found", "task_closed", "not_a_task", "invalid_locator"}
-)
 #: Row copy for refusals whose scan message has no `` · <fix>`` part.
 _ROW_COPY: Final[Mapping[str, tuple[str, str]]] = {
     "mode_disabled": (
@@ -251,6 +254,8 @@ class NotWriterError(BobSaseError):
 
 class IntakeBob(Protocol):
     """The ``bob`` verbs intake calls (:class:`~bob_sase.bob_client.BobClient`)."""
+
+    def list_agents(self) -> AgentList: ...
 
     def vault_sync(self) -> VaultSync: ...
 
@@ -400,14 +405,16 @@ class Intake:
         directory: Directory,
         config: BobSaseConfig,
         analyzer: Any | None = None,
-        beads: NamedBeads | None = None,
+        beads: Beads | None = None,
+        cancels: CancelDesk | None = None,
     ) -> None:
         self.ledger = ledger
         self.bob = bob
         self.directory = directory
         self.config = config
         self.analyzer = analyzer
-        self.beads: NamedBeads = beads or SaseBeads()
+        self.beads: Beads = beads or SaseBeads()
+        self.cancels = cancels
         self.report = IntakeReport()
         self._counts = self.report.counts
         self._tick_locators: frozenset[str] = frozenset()
@@ -462,6 +469,9 @@ class Intake:
                 and ("research" in modes or has_sase_block)
             ),
         )
+        # Held requests get no draft or claim pass. Check them even if a
+        # previous tick has already forgotten their observation.
+        self._revisit_holds()
         # Forget lines that went away first, so a line anchored this tick can
         # never collide with a stale observation of the same key. Foreign keys
         # stay present so this host does not treat them as vanished (and write).
@@ -518,13 +528,15 @@ class Intake:
                 obs.id, expect=S.OBSERVED, to=S.SETTLED
             )
             self._counts["settled"] += 1
-        if obs.state is S.RESERVED:
-            self._check_reserved(obs, line)
-            return
         try:
-            self._decide(obs, line)
+            if obs.state is S.RESERVED:
+                self._check_reserved(obs, line)
+            else:
+                self._decide(obs, line)
         except BobCommandError as exc:
             self._bob_refused(exc, obs)
+        except (SaseApiError, TaskCancelPendingError):
+            self._counts["deferred"] += 1
 
     # ------------------------------------------------------------------ #
     # Qualify, anchor, refuse, reserve
@@ -537,10 +549,17 @@ class Intake:
                 self._counts["deferred"] += 1
                 return
             if owner is not None:
-                # An older copy of a live request's line: never a new generation.
-                self._hold(owner)
+                # Leave a reservation to draft's lost-create lookup and a draft
+                # to claim. Only a safe withdrawal frees this restored copy.
+                if owner.preclaim or owner.pending_close:
+                    self._counts["deferred"] += 1
+                else:
+                    self._hold(owner)
                 return
         current = self.ledger.current_request(line.locator) if line.block_id else None
+        if current is not None and current.pending_close:
+            self._counts["deferred"] += 1
+            return
         if current is not None and not current.is_terminal:
             # The line belongs to its live generation: no routing, no new count.
             if current.claim_source == "intake":
@@ -564,6 +583,19 @@ class Intake:
         if holding:
             self._wait(obs, line, holding[0].state)
             return
+        if obs.state is S.SETTLED and line.block_id is None:
+            anchored = self._anchor(obs, line)
+            if anchored is None:
+                return
+            obs = anchored
+            # Bob can mint the same ID a restored copy lost. Check its history
+            # before reserve() can silently join the terminal generation.
+            if self.ledger.current_request(obs.locator) is not None:
+                assert obs.block_id is not None
+                self._decide(
+                    obs, replace(line, locator=obs.locator, block_id=obs.block_id)
+                )
+                return
         ready = self._make_ready(obs, line)
         if ready is not None:
             self._reserve(ready, line, decision)
@@ -601,10 +633,9 @@ class Intake:
     def _qualify(self, line: AgentRequest, current: Request | None) -> Decision:
         """Refusals first, then the route and exposure.
 
-        ``current`` is the block's terminal generation, if it has one: only
-        Bryan's explicit re-tag (the line still links that generation's
-        agent) supersedes it. Routing, ``sase``-block analysis, and exposure
-        share :func:`bob_sase.scan.classify` with the scan preview.
+        A fresh reservation supersedes the current terminal generation, but
+        the link must name the latest generation that might have run.
+        The scan preview uses the same :func:`bob_sase.scan.classify` checks.
         """
         item = classify(
             line,
@@ -630,7 +661,10 @@ class Intake:
         assert item.effective_mode is not None
         supersedes: str | None = None
         if current is not None:
-            if current.bead_id is None or current.bead_id not in line.link_stems:
+            prior = self.ledger.claimed_request(current.anchor)
+            if prior is not None and (
+                prior.bead_id is None or prior.bead_id not in line.link_stems
+            ):
                 return retag_refusal()
             supersedes = current.request_id
         return Qualified(
@@ -772,18 +806,112 @@ class Intake:
             self._counts["reserved"] += 1
             return
         self._counts["joined"] += 1
-        self._check_same(made.request, line)
+        joined = self.ledger.observation(obs.id)
+        assert joined is not None
+        self._check_reserved(joined, line)
 
     # ------------------------------------------------------------------ #
     # Identity
     # ------------------------------------------------------------------ #
 
+    def _revisit_holds(self) -> None:
+        """Do this before observing, so a withdrawal always starts settling anew."""
+        from bob_sase.block_reservation import read_anchor, recheck, withdraw_unused
+
+        for request in self.ledger.requests(S.HELD):
+            if not request.preclaim or (
+                self.cancels is not None and self.cancels.waits(request)
+            ):
+                continue
+            try:
+                line = read_anchor(self.bob, request)
+                if line is not None and self.cancels is not None:
+                    self.cancels.check(request, line)
+                check = recheck(
+                    request,
+                    line,
+                    directory=self.directory,
+                    config=self.config,
+                    capabilities=self._capabilities,
+                    analyzer=self.analyzer,
+                )
+                if check.withdraw:
+                    reason = withdraw_unused(
+                        request,
+                        check,
+                        ledger=self.ledger,
+                        bob=self.bob,
+                        beads=self.beads,
+                    )
+                    if reason is None:
+                        self._counts["dropped"] += 1
+                        continue
+                    # Even a protected request loses its warning on untag.
+                    if (
+                        line is not None
+                        and not line.mode
+                        and owner_of(line).owned
+                        and line.lane not in CLOSED_LANES
+                    ):
+                        self._clear_warning(request)
+                elif request.reason == CHANGED and request.can_withdraw:
+                    reason = check.reason
+                    if reason is None:
+                        assert request.held_from is not None
+                        self._clear_warning(request)
+                        self.ledger.transition(
+                            request.request_id,
+                            expect=S.HELD,
+                            to=request.held_from,
+                        )
+                        continue
+                else:
+                    continue
+                if reason != request.reason:
+                    self.ledger.transition(
+                        request.request_id,
+                        expect=S.HELD,
+                        to=S.HELD,
+                        reason=reason,
+                    )
+            except BobCommandError as exc:
+                self._bob_refused(exc)
+            except (SaseApiError, TaskCancelPendingError):
+                self._counts["deferred"] += 1
+
+    def _clear_warning(self, request: Request) -> None:
+        for obs in self.ledger.observations(S.RESERVED):
+            if obs.request_id == request.request_id and obs.reason:
+                self._clear_row(obs.locator)
+                self.ledger.record_warning(obs, None)
+
     def _check_reserved(self, obs: Observation, line: AgentRequest) -> None:
-        """A handed-off line whose intent moved holds its request as changed."""
+        from bob_sase.block_reservation import request_warning
+
         if obs.request_id is None:
             return
         request = self.ledger.request(obs.request_id)
-        if request is not None:
+        if request is None:
+            return
+        if request.unused:
+            self.ledger.forget(obs.id, expect=S.RESERVED)
+            self.ledger.observe(_observed_line(line))
+            return
+        if self.cancels is not None:
+            if self.cancels.waits(request):
+                return
+            self.cancels.check(request, line)
+        warning = request_warning(request)
+        if line.lane not in CLOSED_LANES and owner_of(line).owned:
+            if warning is not None and obs.reason != row_text(*warning):
+                reason, fix = warning
+                if self.bob.refuse(task=request.anchor, reason=reason, fix=fix).changed:
+                    self._counts["rows_written"] += 1
+                self.ledger.record_warning(obs, row_text(*warning))
+            elif warning is None and obs.reason:
+                self._clear_row(obs.locator)
+                self.ledger.record_warning(obs, None)
+        if not request.preclaim:
             self._check_same(request, line)
 
     def _check_same(self, request: Request, line: AgentRequest) -> None:
@@ -844,39 +972,36 @@ class Intake:
         for obs in self.ledger.observations():
             if (obs.locator, obs.occurrence) in present:
                 continue
-            if obs.block_id is not None and obs.state is not S.RESERVED:
+            if obs.state is S.RESERVED and obs.request_id is not None:
+                request = self.ledger.request(obs.request_id)
+                # Keep the receipt through a failed lookup or warning clear.
+                if request and request.state is S.HELD and request.preclaim:
+                    continue
+            if obs.block_id is not None and (obs.state is not S.RESERVED or obs.reason):
                 try:
-                    self._clear_row(obs.locator)
+                    if obs.state is S.RESERVED:
+                        line = self.bob.request_for_task(obs.locator)
+                        if line.mode or not owner_of(line).owned:
+                            continue
+                        if line.lane not in CLOSED_LANES:
+                            self._clear_row(obs.locator)
+                    else:
+                        self._clear_row(obs.locator)
                 except BobCommandError as exc:
                     if exc.error_code == "not_writer":
                         raise NotWriterError(exc.message, hint=exc.hint) from exc
-                    if exc.error_code not in _GONE_CODES:
+                    if exc.error_code not in GONE_CODES:
                         self._counts["deferred"] += 1
                         continue
             if self.ledger.forget(obs.id, expect=obs.state):
                 self._counts["forgotten"] += 1
 
     def _forget_foreign(self, line: AgentRequest) -> None:
-        """Drop a reserved generation and forget the observation; no vault write."""
+        """Leave any request to its stage, which also checks for lost drafts."""
         assert line.occurrence is not None
         obs = self.ledger.observation_at(line.locator, line.occurrence)
         if obs is None:
             return
-        if obs.request_id is not None:
-            request = self.ledger.request(obs.request_id)
-            if (
-                request is not None
-                and not request.is_terminal
-                and request.claim_source == "intake"
-                and request.state is S.RESERVED
-            ):
-                self.ledger.transition(
-                    request.request_id,
-                    expect=request.state,
-                    to=S.DROPPED,
-                    reason=moved_reason(owner_of(line)),
-                )
-                self._counts["dropped"] += 1
         if self.ledger.forget(obs.id, expect=obs.state):
             self._counts["forgotten"] += 1
 
@@ -976,7 +1101,8 @@ def run_intake(
     directory: Directory,
     config: BobSaseConfig,
     analyzer: Any | None = None,
-    beads: NamedBeads | None = None,
+    beads: Beads | None = None,
+    cancels: CancelDesk | None = None,
 ) -> IntakeReport:
     """One intake pass; raises :class:`NotWriterError` on bob's writer pin."""
     return Intake(
@@ -986,6 +1112,7 @@ def run_intake(
         config=config,
         analyzer=analyzer,
         beads=beads,
+        cancels=cancels,
     ).run()
 
 

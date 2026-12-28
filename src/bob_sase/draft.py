@@ -35,9 +35,8 @@ leaves it ``drafted`` for the next tick; ``request_conflict`` holds it.
 line is re-read and re-checked: it must still carry the tag with the intent
 it was reserved with (or already carry this request's own link), still route
 to the persisted destination, still pass exposure, and its store must still
-have the visibility it was reserved with. Drift holds the request as
-``task changed``, and a request never gets a second bead: a route that moves
-after draft keeps the original bead.
+have the visibility it was reserved with. An unused edit can start over. A change of
+destination or audience holds the original request and its bead.
 
 **Re-claim.** A claimed request whose tag reappears on its anchored line (a
 sync restored an older copy) is handed back by intake (``joined``); claim
@@ -56,12 +55,17 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 from bob_sase.block_reservation import (
-    bead_recipe_matches,
+    GONE_CODES,
+    ID_COLLISION,
+    SETTINGS_CHANGED,
+    Recheck,
+    adoptable,
     live_block_matches,
-    recheck_mode,
+    read_anchor,
+    recheck,
     recipe_recovery_reason,
     recipe_required,
-    reservation_drift,
+    withdraw_unused,
 )
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import (
@@ -116,7 +120,6 @@ from bob_sase.prompt import (
 from bob_sase.sase_api import (
     BeadDraft,
     BeadDraftLink,
-    BeadRecord,
     Beads,
     DraftResult,
     SaseApiError,
@@ -124,7 +127,6 @@ from bob_sase.sase_api import (
     live_updates_on,
 )
 from bob_sase.task_types import (
-    BOB_TASK_TYPE,
     bob_task_fields,
     request_tag_mode,
 )
@@ -132,13 +134,11 @@ from bob_sase.task_types import (
 if TYPE_CHECKING:
     from bob_sase.cancel import CancelDesk
     from bob_sase.sase_client import SaseProject
-    from bob_sase.scan import ScanItem
     from bob_sase.store import PreparedMirror, Uploader
 
 S = LedgerState
 
 #: Ledger reasons this module writes.
-ID_COLLISION: Final = "ID collision"
 REQUEST_CONFLICT: Final = "request conflict"
 #: A drafted request whose bead commit has not reached its store's remote.
 UNPUBLISHED: Final = "unpublished"
@@ -197,10 +197,6 @@ FENCED_LINKED_LEAD_IN: Final = (
 
 #: Request states that already hold a claim a joined line can be re-bound to.
 CLAIMED_LIVE: Final = frozenset({S.CLAIMED, S.GATED, S.LAUNCHING, S.LAUNCHED})
-#: bob refusals that mean the anchored line is gone or closed.
-GONE_CODES: Final = frozenset(
-    {"task_not_found", "task_closed", "not_a_task", "invalid_locator"}
-)
 #: Counts these stages add to the tick's (``held``, ``raced`` and
 #: ``deferred`` are shared with intake).
 DRAFT_COUNT_KEYS: Final = (
@@ -1378,11 +1374,10 @@ class Drafter:
             return self._hold(request, ID_COLLISION)
         if recipe_required(request):
             return self._hold(request, recipe_recovery_reason(request))
-        line, item = self._check(request)
-        drifted = item is None
+        check = self._check(request)
+        line, item = check.line, check.item
+        drifted = check.reason is not None
         works_on = item.works_on if item else None
-        if self._moved(request, line):
-            return False
         enforced = self.config.enforcement.enabled
         from bob_sase.store import (
             PERMANENT_REASONS,
@@ -1393,15 +1388,20 @@ class Drafter:
         )
 
         projection: TaskProjection | None = None
+        bead: str | None
         try:
             matches = preflight_lookup(
                 self.beads, request.destination.key, request.external_ref
             )
             if matches:
-                adopted = self._adoptable(request, matches)
+                adopted = adoptable(self.ledger, request, matches)
                 if adopted is None or (not drifted and adopted.works_on != works_on):
                     return self._hold(request, ID_COLLISION)
-                bead = adopted.id
+                bead = (
+                    self.beads.confirm_run(request.destination.key, adopted)
+                    if adopted.works_on is not None
+                    else adopted.id
+                )
                 reason = None
                 if (
                     not drifted
@@ -1415,40 +1415,42 @@ class Drafter:
                         )
                     )
                     if prepared.wires:
-                        current, checked = self._check(request)
-                        if self._moved(request, current):
+                        latest = self._check(request)
+                        if self._raced(line, latest, works_on):
+                            if latest.reason is not None:
+                                self.counts["adopted"] += 1
+                                drafted = self.ledger.transition(
+                                    request.request_id,
+                                    expect=S.RESERVED,
+                                    to=S.DRAFTED,
+                                    bead_id=bead,
+                                    enforced=enforced,
+                                )
+                                return self._stop(drafted, latest)
                             return False
                         self._check_image_destination(
-                            request, current, prepared.store_visibility
+                            request, latest.line, prepared.store_visibility
                         )
-                        changed = checked is None or checked.works_on != works_on
-                        if changed or current is None or current.digest != line.digest:
-                            return self._raced(request, changed, current)
                     if not recovered_draft_matches(draft, adopted):
                         return self._hold(request, "manifest_mismatch")
                     if not verify_recovered(adopted, uploader=uploader):
                         return self._hold(request, "unpublished_bytes")
-                if adopted.works_on is not None:
-                    bead = self.beads.confirm_run(request.destination.key, adopted)
                 self.counts["adopted"] += 1
             elif drifted or line is None:
-                bead, reason = None, CHANGED
+                return self._stop(request, check)
             else:
                 draft, prepared, uploader, projection = self._prepare_dispatch_draft(
                     request, line, enforced=enforced, works_on=works_on
                 )
                 # Prepare and validate the whole attachment set first. Re-read the
                 # anchored task and destination before publishing any bytes.
-                current, checked = self._check(request)
-                if self._moved(request, current):
-                    return False
+                latest = self._check(request)
+                if self._raced(line, latest, works_on):
+                    return self._stop(request, latest)
                 if prepared.wires:
                     self._check_image_destination(
-                        request, current, prepared.store_visibility
+                        request, latest.line, prepared.store_visibility
                     )
-                changed = checked is None or checked.works_on != works_on
-                if changed or current is None or current.digest != line.digest:
-                    return self._raced(request, changed, current)
                 from bob_sase.store import upload_all, with_linked_copies
 
                 upload_all(prepared, uploader=uploader)
@@ -1507,7 +1509,7 @@ class Drafter:
             persist_mirror_digest(self.ledger, drafted.request_id, projection)
         if drifted:
             # The bead is recorded first, so it is never drafted twice.
-            self._hold(drafted, CHANGED)
+            return self._stop(drafted, check)
         return True
 
     def _prepare_dispatch_draft(
@@ -1545,13 +1547,37 @@ class Drafter:
         return draft, prepared, uploader, projection
 
     def _raced(
-        self, request: Request, drifted: bool, line: AgentRequest | None
+        self,
+        original: AgentRequest,
+        latest: Recheck,
+        works_on: WorksOn | None,
     ) -> bool:
-        """The task changed while its draft was prepared. The next tick drafts it."""
-        if self.live and not drifted and line is not None:
+        """A changed full digest alone only delays preparation until next tick."""
+        if latest.reason is not None:
+            return True
+        if (
+            latest.line is None
+            or latest.line.digest != original.digest
+            or latest.item is None
+            or latest.item.works_on != works_on
+        ):
             self.counts["raced"] += 1
+            return True
+        return False
+
+    def _stop(self, request: Request, check: Recheck) -> bool:
+        """Preserve a real hold, or retire a provably unused draft."""
+        reason = check.reason
+        if reason is None:
             return False
-        return self._hold(request, CHANGED)
+        if check.withdraw:
+            reason = withdraw_unused(
+                request, check, ledger=self.ledger, bob=self.bob, beads=self.beads
+            )
+            if reason is None:
+                self.counts["dropped"] += 1
+                return False
+        return self._hold(request, reason)
 
     def _check_image_destination(
         self, request: Request, line: AgentRequest | None, expected: str
@@ -1586,7 +1612,7 @@ class Drafter:
     ) -> tuple[str | None, str | None]:
         """The bead to record and its ledger reason (``None``: hold instead)."""
         if found.matches:
-            match = self._adoptable(request, found.matches)
+            match = adoptable(self.ledger, request, found.matches)
             if match is None:
                 return None, ID_COLLISION
             self.counts["adopted"] += 1
@@ -1598,28 +1624,6 @@ class Drafter:
             self.counts["unpublished"] += 1
             return found.created.id, UNPUBLISHED
         return found.created.id, None
-
-    def _adoptable(
-        self, request: Request, matches: Sequence[BeadRecord]
-    ) -> BeadRecord | None:
-        """The one existing bead this request may adopt, or ``None``."""
-        if len(matches) != 1:
-            return None
-        match = matches[0]
-        if match.task_type != BOB_TASK_TYPE:
-            return None
-        if match.fields.get("request_digest") != request.digest12:
-            return None
-        if match.fields.get("mode", DIRECT_MODE) != request.mode:
-            return None
-        if match.fields.get("generation") != str(request.generation):
-            return None
-        if not bead_recipe_matches(request, match):
-            return None
-        owner = self.ledger.request_for_bead(match.id)
-        if owner is not None and owner.request_id != request.request_id:
-            return None
-        return match
 
     # ------------------------------------------------------------------ #
     # Claim
@@ -1651,29 +1655,10 @@ class Drafter:
             return self._hold(request, recipe_recovery_reason(request))
         if request.reason == UNPUBLISHED and not self._published(request):
             return False
-        line, item = self._check(request)
-        if self._moved(request, line):
-            return False
-        if item is None or line is None:
-            if request.sase_block_digest and (
-                line is None
-                or (not line.mode and request.bead_id not in line.link_stems)
-            ):
-                run = self.beads.bead(request.destination.key, request.bead_id)
-                if run and run.works_on and run.external_ref == request.external_ref:
-                    if line is not None and line.lane not in CLOSED_LANES:
-                        self.bob.refuse(task=request.anchor, clear=True)
-                    # No claim, no agent note, and no tag left to wait on.
-                    # LaunchDesk retries the close even after a crash here.
-                    self.ledger.transition(
-                        request.request_id,
-                        expect=S.DRAFTED,
-                        to=S.DROPPED,
-                        reason=CHANGED,
-                    )
-                    self.counts["dropped"] += 1
-                    return False
-            return self._hold(request, CHANGED)
+        check = self._check(request)
+        line, item = check.line, check.item
+        if check.reason is not None or line is None or item is None:
+            return self._stop(request, check)
         if item.works_on is not None:
             refusal = self.beads.attach(
                 request.destination.key,
@@ -1691,9 +1676,12 @@ class Drafter:
                 and self.bob.refuse(task=request.anchor, clear=True).changed
             ):
                 # A managed row is part of the digest that protects the bind.
-                line, checked = self._check(request)
-                if line is None or checked is None or checked.works_on != item.works_on:
-                    return self._hold(request, CHANGED)
+                check = self._check(request)
+                line = check.line
+                if check.reason is not None or line is None or check.item is None:
+                    return self._stop(request, check)
+                if check.item.works_on != item.works_on:
+                    return self._hold(request, SETTINGS_CHANGED)
         try:
             self._bind(request, line)
         except BobCommandError as exc:
@@ -1705,9 +1693,11 @@ class Drafter:
             if code == "request_conflict":
                 return self._hold(request, REQUEST_CONFLICT)
             if code in GONE_CODES:
-                if self.cancels is not None and code == "task_closed":
-                    self.cancels.check(request, self.bob.request_for_task(line.locator))
-                return self._hold(request, CHANGED)
+                check = self._check(request)
+                if check.reason is None:
+                    self.counts["raced"] += 1
+                    return False
+                return self._stop(request, check)
             raise
         self.ledger.transition(request.request_id, expect=S.DRAFTED, to=S.CLAIMED)
         self.counts["claimed"] += 1
@@ -1777,7 +1767,7 @@ class Drafter:
             or not live_block_matches(request, line)
         ):
             return False
-        if self._matching_item(request, line) is None:
+        if self._matching_item(request, line).reason is not None:
             return False
         result = self._bind(request, line)
         if result.changed:
@@ -1788,44 +1778,21 @@ class Drafter:
     # Drift and holds
     # ------------------------------------------------------------------ #
 
-    def _check(self, request: Request) -> tuple[AgentRequest | None, ScanItem | None]:
-        """The anchored line and its classification if it still matches."""
-        try:
-            line = self.bob.request_for_task(request.anchor)
-        except BobCommandError as exc:
-            if exc.error_code in GONE_CODES:
-                return None, None
-            raise
-        if self.cancels is not None:
+    def _check(self, request: Request) -> Recheck:
+        line = read_anchor(self.bob, request)
+        if self.cancels is not None and line is not None:
             self.cancels.check(request, line)
-        return line, self._matching_item(request, line)
+        return self._matching_item(request, line)
 
-    def _matching_item(self, request: Request, line: AgentRequest) -> ScanItem | None:
-        claimed = request.bead_id is not None and request.bead_id in line.link_stems
-        if not claimed and (
-            line.mode
-            != (
-                "agent"
-                if request.sase_block_digest is not None
-                else request_tag_mode(request.mode)
-            )
-            or self._reworded(request, line)
-        ):
-            return None
-        if not live_block_matches(request, line):
-            return None
-        from bob_sase.scan import classify
-
-        item = classify(
+    def _matching_item(self, request: Request, line: AgentRequest | None) -> Recheck:
+        return recheck(
+            request,
             line,
-            projects=self.directory.projects(),
+            directory=self.directory,
             config=self.config,
-            visibility=self.directory.visibility,
-            mode=recheck_mode(request),
             capabilities=getattr(self, "_mode_capabilities", None),
             analyzer=self.analyzer,
         )
-        return item if reservation_drift(request, item) is None else None
 
     def _reworded(self, request: Request, line: AgentRequest) -> bool:
         """Whether the task no longer reads as it was reserved, and that matters.
@@ -1902,7 +1869,20 @@ class Drafter:
                 except BobCommandError:
                     line = None
                 if line is not None and not owner_of(line).owned:
-                    self._drop_moved(request, line)
+                    # A reservation needs the full lost-draft lookup next pass.
+                    if request.state is S.DRAFTED:
+                        try:
+                            if self.cancels is not None:
+                                self.cancels.check(request, line)
+                            return self._stop(
+                                request, self._matching_item(request, line)
+                            )
+                        except (BobCommandError, SaseApiError, TaskCancelPendingError):
+                            self.counts["deferred"] += 1
+                    elif not request.preclaim:
+                        self._drop_moved(request, line)
+                    else:
+                        self.counts["deferred"] += 1
                 else:
                     self.counts["deferred"] += 1
                 return False

@@ -17,7 +17,6 @@ import pytest
 from bob_sase import live_updates, sase_api
 from bob_sase.asks import UPDATE_CLOSING, UPDATE_LEAD
 from bob_sase.config import parse_config
-from bob_sase.draft import CHANGED
 from bob_sase.harvest import dispatch_status
 from bob_sase.health import _live_updates_check
 from bob_sase.launch_gate import GateOutcome
@@ -691,11 +690,14 @@ def test_another_recipe_still_holds_before_the_launch(world: LiveWorld) -> None:
     assert world.request.state is S.HELD and world.launcher.submits == []
 
 
-def test_another_recipe_holds_a_reserved_request(world: LiveWorld) -> None:
+def test_another_recipe_replaces_a_reserved_request(world: LiveWorld) -> None:
     world.reserved(sase_block=present_block("%model:opus"))
     world.edit(sase_block=present_block("%model:haiku"))
     world.tick()
-    assert (world.request.state, world.request.reason) == (S.HELD, CHANGED)
+    assert world.request.unused
+    world.ticks(2)
+    assert world.requests[-1].state is S.GATED
+    assert world.bead.fields["sase_block"] == "%model:haiku"
 
 
 def test_another_recipe_is_nothing_to_a_running_agent(world: LiveWorld) -> None:
@@ -760,7 +762,7 @@ def test_an_edit_in_the_middle_of_a_launch_only_delays_it(world: LiveWorld) -> N
 
 
 @pytest.mark.parametrize("why", ["switch", "sase"])
-def test_without_live_updates_an_edit_holds_as_before(
+def test_without_live_updates_an_edit_starts_over(
     world: LiveWorld, monkeypatch: pytest.MonkeyPatch, why: str
 ) -> None:
     if why == "switch":
@@ -770,8 +772,10 @@ def test_without_live_updates_an_edit_holds_as_before(
     world.reserved()
     world.edit("Water the ferns")
     world.ticks(3)
-    assert (world.request.state, world.request.reason) == (S.HELD, CHANGED)
-    assert world.beads.updates == world.beads.all() == []
+    first, new = world.requests
+    assert first.unused and new.state is S.GATED
+    assert world.beads.updates == []
+    assert world.text.startswith("Water the ferns")
 
 
 def test_a_running_agent_hears_nothing_without_live_updates(world: LiveWorld) -> None:

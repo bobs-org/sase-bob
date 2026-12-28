@@ -1209,3 +1209,83 @@ def test_arming_json_hides_task_text_and_project_keys(
     assert _refusals(report, "arming") == dict.fromkeys(MODES, "blocked")
     assert reply["request"]["snapshot"]["title"] not in output
     assert "gh_bobs-org" not in output
+
+
+@pytest.mark.parametrize(
+    "stage,reason",
+    [
+        ("missing", None),
+        ("unreadable", None),
+        ("reserved", None),
+        ("held", "destination changed"),
+        ("unknown", "dispatch paused"),
+        ("revoked", "handed to triage"),
+        ("no_bead", "no bead was recorded"),
+    ],
+)
+def test_preview_keeps_eligibility_separate_from_preclaim_holds(
+    fake_bob: FakeBob,
+    fake_sase: FakeCli,
+    capsys: pytest.CaptureFixture[str],
+    stage: str,
+    reason: str | None,
+) -> None:
+    from bob_sase.ledger import LedgerState as S
+    from bob_sase.ledger import ledger_path, open_ledger
+    from fakes.reservation import reserve
+
+    fake_bob.modern()
+    key = "gh_bobs-org__bob-cli"
+    _sase_world(
+        fake_sase, projects=[project_row(key, "bob-cli")], repos=_repos("bob-cli", key)
+    )
+    anchor = "bob.md#^gkeep-images"
+    path = ledger_path()
+    if stage == "unreadable":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"unreadable")
+    elif stage != "missing":
+        with open_ledger() as ledger:
+            req = reserve(ledger, anchor)
+            if stage != "reserved":
+                if stage != "no_bead":
+                    req = ledger.transition(
+                        req.request_id,
+                        expect=S.RESERVED,
+                        to=S.DRAFTED,
+                        bead_id="bob-cli-9",
+                    )
+                ledger.transition(
+                    req.request_id,
+                    expect=req.state,
+                    to=S.HELD,
+                    reason="SECRET private text"
+                    if stage == "unknown"
+                    else "destination changed",
+                )
+                if stage in ("revoked", "no_bead"):
+                    ledger.transition(
+                        req.request_id,
+                        expect=S.HELD,
+                        to=S.REVOKED,
+                        reason="handed to triage",
+                    )
+                    if stage == "revoked":
+                        ledger.annotate(
+                            req.request_id, expect=S.REVOKED, bead_settled="ready"
+                        )
+    argv = ["preview", "--task", anchor]
+    assert main(argv, prog="sase bob") == 0
+    text = capsys.readouterr().out
+    assert main([*argv, "-f", "json"], prog="sase bob") == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["modes"]["direct"]["allowed"]
+    assert "SECRET" not in text + json.dumps(data)
+    if reason:
+        state = "revoked" if stage in ("revoked", "no_bead") else "held"
+        assert data["request"] == {"state": state, "reason": reason}
+        assert f"  request {state} · {reason}\n" in text
+    else:
+        assert "request" not in data and "  request " not in text
+    if stage == "missing":
+        assert not path.exists()

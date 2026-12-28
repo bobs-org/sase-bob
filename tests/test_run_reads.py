@@ -79,8 +79,17 @@ class Sase:
     def all_issues(self, checkout: Path) -> list[Any]:
         return [_issue(bead) for bead in self.h.beads.stores.get(checkout.name, [])]
 
-    def close(self, checkout: Path, bead_id: str, *, reason: str) -> Any:
-        return self.h.beads.close(checkout.name, bead_id, reason=reason)
+    def close(
+        self,
+        checkout: Path,
+        bead_id: str,
+        *,
+        reason: str,
+        unused_ref: str | None = None,
+    ) -> Any:
+        return self.h.beads.close(
+            checkout.name, bead_id, reason=reason, unused_ref=unused_ref
+        )
 
     def named(self, name: str) -> Any:
         found = self.h.agents.by_name.get(name, AgentLookup()).agent

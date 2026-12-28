@@ -278,6 +278,21 @@ class BeadRecord:
     def is_closed(self) -> bool:
         return self.status == "closed"
 
+    def check_unused(self, bead_id: str, external_ref: str) -> None:
+        """Under the store lock, refuse a relocation or a run taken since lookup."""
+        if (
+            self.id != bead_id
+            or self.external_ref != external_ref
+            or self.task_type != BOB_TASK_TYPE
+            or self.assignee
+            or self.return_record
+            or not (
+                self.status == "open"
+                or (self.is_closed and self.resolution == CANCELED_RESOLUTION)
+            )
+        ):
+            raise SaseApiError("bead_no_longer_unused")
+
     @property
     def in_progress(self) -> bool:
         return self.status == "in_progress"
@@ -726,7 +741,9 @@ class Beads(Protocol):
 
     def issue_tree(self, project: str) -> list[dict[str, Any]]: ...
 
-    def close(self, project: str, bead_id: str, *, reason: str) -> BeadRecord: ...
+    def close(
+        self, project: str, bead_id: str, *, reason: str, unused_ref: str | None = None
+    ) -> BeadRecord: ...
 
     def assign_in_progress(
         self, project: str, bead_id: str, *, assignee: str
@@ -1606,7 +1623,9 @@ def issue_tree_in_store(checkout: Path) -> list[dict[str, Any]]:
     return _tree_rows(all_issues_in_store(checkout))
 
 
-def close_in_store(checkout: Path, bead_id: str, *, reason: str) -> BeadRecord:
+def close_in_store(
+    checkout: Path, bead_id: str, *, reason: str, unused_ref: str | None = None
+) -> BeadRecord:
     """Close one bead ``canceled`` with ``reason``; a closed bead is left as is."""
     from sase.bead.cli_common import bead_store_mutation
 
@@ -1615,6 +1634,8 @@ def close_in_store(checkout: Path, bead_id: str, *, reason: str) -> BeadRecord:
     ) as mutation:
         project = mutation.project
         record = BeadRecord.of(project.show(bead_id))
+        if unused_ref is not None:
+            record.check_unused(bead_id, unused_ref)
         if record.is_closed:
             return record
         (closed,) = project.close(
@@ -2485,12 +2506,16 @@ class SaseBeads:
         )
         return listed
 
-    def close(self, project: str, bead_id: str, *, reason: str) -> BeadRecord:
+    def close(
+        self, project: str, bead_id: str, *, reason: str, unused_ref: str | None = None
+    ) -> BeadRecord:
         with self._writing(project):
             closed: BeadRecord = _in_project_store(
                 "bead_close",
                 project,
-                lambda checkout: close_in_store(checkout, bead_id, reason=reason),
+                lambda checkout: close_in_store(
+                    checkout, bead_id, reason=reason, unused_ref=unused_ref
+                ),
                 open_store=self._open_store,
             )
         _schedule_convergence(project)

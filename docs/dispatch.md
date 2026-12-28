@@ -63,7 +63,7 @@ bob_sase:
 | `modes.research`               | `true` / `false`    | allow `#research_swarm` recipes; requires enforcement and research APIs       |
 | `gateway.gate_id`              | `true` / `false`    | publish the pending SASE notification ID on `needs_you` notes               |
 | `linked_tasks.enabled`         | `true` / `false`    | the kill switch for [linked tasks](bob-contracts.md#linked-tasks): off writes no bead links, no Linked Tasks section, and no copies, never checks for later links, and shows links as Bob does |
-| `live_updates.enabled`         | `true` / `false`    | [live updates](#live-updates): an edited task updates its bead and tells the agent. Off, a bead keeps the text it was drafted with, and an edit before the claim holds the request |
+| `live_updates.enabled`         | `true` / `false`    | [live updates](#live-updates): an edited task updates its bead and tells the agent. Off, a bead keeps the text it was drafted with, and an edit before the claim starts a new generation if the request is unused |
 
 A bad value never crashes anything: that one key keeps its default and
 `sase bob doctor` names the problem. An unknown key under `dispatch:` is reported with
@@ -232,9 +232,10 @@ approved grant recovered through an individual Launch/Drop gate.
 **Exact digest admission.** Every draft re-check, claim, gate launch, and
 approved-grant admission re-reads the live vault line and the bead and requires
 `line.sase_block.revision == request.sase_block_digest` (or absent on both
-sides when the request has none). Adding a block after reserve is drift
-(`task changed`); nothing launches. This holds with [live updates](#live-updates) too:
-they carry the task's text, never its recipe.
+sides when the request has none). Adding, removing or editing a block invalidates that
+generation's recipe. An [unused intake request](#changing-a-task-after-you-tag-it)
+can start over. Once claimed, the request is held as `task changed`. Live updates
+carry task text only.
 
 **Recovery keeps the reservation.** A reserved block is the recipe of record.
 Before redo or claim recovery reuses a draft, adopts a recovered bead, or binds
@@ -243,10 +244,10 @@ the reservation: a present recipe must match the reserved revision and the exact
 hash of the bead's stored `sase_block` text, an absent recipe must stay absent
 on both sides, and the derived mode, size, linker, gate flag, destination, and
 exposure must all agree. A new redo captures the current recipe once at
-reservation and checks later passes against that capture. Any drift — an edited,
-removed, or added block, or a tampered bead text or digest — holds the request
-as `task changed` with no duplicate bead and no second count; an interrupted claim
-returns a safe conflict instead of a raw error. Claim delivery uses the
+reservation and checks later passes against that capture. Redo drift holds the request as `task changed`.
+An interrupted hand claim returns a safe conflict. A mismatch in the stored
+bead also stops recovery. None of these cases creates a second bead or count.
+Claim delivery uses the
 reserved linker flag for block requests (legacy claims keep the configured
 default), so a linker-disabled swarm never asks its lead for a linker report.
 An unlaunched historical plan or research reservation without a pinned block is
@@ -569,7 +570,7 @@ To go back:
 
 | Part | Off switch | What is left |
 | ---- | ---------- | ------------ |
-| Live updates, the epic's note, the done note | `live_updates.enabled: false` | a bead keeps the text it has, and an edit before the claim holds the request again |
+| Live updates, the epic's note, the done note | `live_updates.enabled: false` | a bead keeps the text it has, and an edit before the claim starts a new generation if the request is unused |
 | The short lane | disable its `dispatch_lane` job | the tick takes tags once a minute |
 | The 10-second confirmation | `dispatch.settle_seconds: 60` | a tag has to last a minute, as before |
 | The rare heartbeats | `dispatch.heartbeat_seconds: 0` | one vault commit per live agent and tick |
@@ -703,9 +704,10 @@ held, and no trip is set, because the text never reached the bead.
 
 A refused text is checked again after the next edit, and every 10 minutes without one.
 
-**Before the claim** an edit does not hold the request as `task changed`: the bead gets the
-new text and the request goes on. Another mode, `sase` block, or destination still holds it.
-An approved launch stays approved, because the grant names the bead and not its text.
+**Before the claim** a text edit updates the same bead when live updates are on.
+With live updates off, an unused request starts over with the new text. A recipe
+edit or destination change follows the [tag rules](#changing-a-task-after-you-tag-it).
+An approved launch stays approved because the grant names the bead.
 
 **After a crash** the next tick finishes the same write. The bead ends up with one note,
 wherever the first try stopped.
@@ -769,11 +771,45 @@ unread and missed, and what is blocked and why. It warns as `bob.task_changes` w
 does not know the keys; everything else works without them. `sase bob dispatch status -f json`
 has the same numbers as `live_updates`.
 
+## Changing a task after you tag it
+
+While `#agent` is still on the task, dispatch may already have reserved it and
+drafted a bead. You can still edit it. The following rules apply before the claim.
+
+| What changes | What dispatch does |
+| --- | --- |
+| You remove the tag or the original task disappears | Withdraws the unused request and closes its draft as canceled. |
+| You finish or cancel the task | Checks cancellation first. A canceled task waits for the [cancel desk](#canceled-tasks). |
+| You tag it again after dispatch saw the tag disappear | Settles the tag again and starts a new generation with the current block. |
+| You add, change or remove a `sase` block while the tag stays | Starts a new generation if the destination and audience still match. |
+| You edit the text with live updates on | Updates the same bead. |
+| You edit the text with live updates off | Starts a new generation with the current text. |
+| The destination, visibility or exposure changes | Holds the request and explains why, even if you edited the block too. |
+| Dispatch finds an ID collision, an attachment problem or another hold | Shows the reason on the task and waits until it can proceed safely. |
+
+For example, to choose a different destination, remove the tag and let dispatch
+see it gone. Wait for this row to disappear before tagging again.
+
+```text
+⚠️ AGENT: destination changed · remove the tag, wait for this warning to clear, then tag again
+```
+
+Only an unused intake request can restart. Dispatch checks for a Bob agent note
+even if the link is missing. A link to the draft, evidence of a claim or launch,
+or a bead somebody has taken protects the request. Conflicting or incomplete
+reads wait for another check. Dispatch verifies the identity and ownership of an
+open, unassigned draft again under the store lock before closing it. A failed close
+is retried before a replacement can start. For `#for` only the run bead is closed.
+
+After the claim, changing the recipe still holds the request. Keep the 🤖 link
+when tagging a task that already ran. Use [preview](commands.md#sase-bob-preview---task-locator----note-path---line-n--f-textjson)
+to see a hold separately from the current task's eligibility.
+
 ## Intake
 
-Intake turns a settled tag into a reserved request, or into one inline refusal row. It
-calls only bob verbs, and every vault write is a dispatch write that bob accepts only
-from the machine that owns the task.
+Intake turns a settled tag into a reserved request, or into one inline refusal row.
+It checks the bead store when recovering old holds. Every vault write goes through
+bob on the machine that owns the task.
 
 1. **Observe.** One `bob agents requests` call. Every active `#agent` line and
    retired-tag refusal candidate is recorded by its locator, occurrence, and
@@ -830,18 +866,22 @@ A Done or Cancelled task keeps its row: bob never edits a closed task.
 **Identity at intake.** These follow the ledger's rules
 ([identity and generations](#identity-and-generations)):
 
-- A line whose block already has a **live** generation joins it, with no routing, no
-  refusal row, and no new count. If its intent changed, the request is held as
-  `task changed`. With [live updates](#live-updates), new text alone does not hold it.
-- A line whose block's generation is **terminal** starts the next generation only when
-  it still links that generation's agent (Bryan's explicit re-tag). Otherwise it gets
-  the re-tag refusal row.
-- An id-less line whose residence and intent match a live request whose anchored line
-  has vanished (`bob agents requests --task` answers `task_not_found`) is an older
-  copy a sync restored. It holds that request as `task changed` and never reserves a new
-  generation. A twin whose anchored sibling still exists is its own request.
-- Intake holds only from `reserved`, `drafted`, `claimed`, or `gated`, and records the
-  hold in the ledger.
+- A line with a live generation joins it without another count. Draft and claim
+  recheck a reserved or drafted request in the same pass. A changed intent after
+  claim still holds the request as `task changed` unless live updates cover the edit.
+- Intake checks a pre-claim hold directly at its anchor, even if the observation
+  disappeared. A missing entry in the bulk list alone cannot withdraw a request.
+  An old `task changed` hold that matches exactly resumes where it stopped. A
+  changed route, exposure or derived setting keeps the original hold time and
+  gets a specific reason. Intake writes one warning per change on an open, owned
+  task and retries failed writes and clears.
+- After withdrawal, a tag that stays or returns settles, qualifies and checks its
+  waits again. It needs the link to the last claimed generation, if any. Ambiguous
+  history still requires the link.
+- An id-less line matching a live request whose anchor disappeared may be a copy
+  restored by sync. It waits for recovery of the old draft and safe withdrawal.
+  A claimed owner stays protected. A twin whose anchored sibling still exists
+  is its own request.
 
 **Machine check.** A `not_writer` refusal from bob stops intake for the tick: the tick's
 outcome is `refused`, and nothing is posted. Harvest owns notifications. A
@@ -872,8 +912,8 @@ finishes does not count yet, and neither does a partial, failed, or declined run
   not when the wait is over. The first time, B is anchored and an old refusal row is
   cleared. From then on, a tick over a waiting tag asks bob nothing more. The observation
   stays `anchored` with a reason such as `waits:needs_you`, the state of the most urgent
-  link. A line whose block already has a live generation joins it as always, whatever it
-  waits for.
+  link. A line with a live generation joins it. After withdrawal, the
+  replacement checks every wait again.
 - **Release.** Once every wait is finished, B is reserved like any other line. An edit to B
   during the wait settles first.
 - **Refuse.** Some links can never be satisfied. B then gets a refusal row, which names no
@@ -928,11 +968,13 @@ sase-bob's one adapter for sase's Python surface (`bob_sase.sase_api`):
    carry the tag with the intent it was reserved with (with [live updates](#live-updates),
    only the same mode and recipe, on an open task), still route to the same project
    key and pass [exposure](#routing-and-exposure), and its bead store must still have
-   the visibility it was reserved with. If the live line belongs to another machine,
-   the request is **dropped** (not held): its unlaunched bead is closed as canceled
-   and the settle copy is `moved to <owner> · add #agent to run there`. Drift holds
-   the request as `task changed` (after recording any bead a lost earlier draft left
-   behind; see below), and nothing is created.
+   the visibility it was reserved with. If the task moved machines,
+   dispatch withdraws an unused request on the old owner. For other changes it
+   follows the [tag rules](#changing-a-task-after-you-tag-it). It looks up and
+   records any lost draft first, even if the task changed while attachments were
+   being prepared. A change to the full digest alone, such as a warning row,
+   retries the same reservation next tick. A change to derived mode, size,
+   linker or gate policy alone holds it as `dispatch settings changed`.
 2. **Dedupe first.** A machine-owned writable store for the project is leased (never
    your primary checkout) and refreshed. Under the store's write lock, every bead in
    every status, closed included, is searched for `external_ref: bob:req:<digest12>`.
@@ -1068,7 +1110,7 @@ gains one paragraph:
 - **A value bob cannot read stops the task before it has a bead.** The task gets a warning
   row that names the note
   ([`invalid_agent_instructions`](commands.md#refusals)), and the row clears itself once
-  the note is fixed. A request already reserved is held as `task changed`. A redo waits as
+  the note is fixed. A request already reserved is held as `agent instructions unreadable`. A redo waits as
   `agent instructions unreadable` and continues after the fix. A bead that is already
   drafted still launches, because it has its own copy.
 - **An agent that is already running is never stopped.** `sase bob claim` and `#bob(...)`
@@ -1222,10 +1264,13 @@ bob agents bind --task <path#^id> --agent <bead> --run <request-id> \
 - On success the ledger moves to `claimed`, and the line reads
   `[[agents/<YYYY>/<bead>|🤖 <bead>]]` in an In Progress lane with one Work Log pickup.
 - A stale digest (exit 3) leaves the request `drafted` for the next tick (`raced`).
-- `request_conflict` holds it as `request conflict`; a closed or vanished task holds
-  it as `task changed`; `not_writer` stops the stage (outcome `refused`);
-  `wrong_machine` drops the request when the task has moved, as at draft; any other bob
-  refusal defers it to the next tick.
+- If bob reports a closed or missing task at bind, dispatch reads it again.
+  An unchanged line retries the same draft. If a fresh listing still shows the
+  tag despite a missing targeted read, dispatch waits. A confirmed change follows
+  the [tag rules](#changing-a-task-after-you-tag-it).
+- `request_conflict` holds it as `request conflict`. `not_writer` stops the stage
+  (outcome `refused`). `wrong_machine` follows the same ownership check as draft.
+  Other bob refusals defer the request to the next tick.
 
 **Re-claim.** When a claimed request's tag reappears on its anchored line, intake hands
 the line back to its live generation (`joined`). Claim re-runs the same bind only when
@@ -1234,9 +1279,9 @@ heals it with one link and one pickup (`reclaimed`). With [live updates](#live-u
 restored copy may have other text. Any other reappearance, as of a tag next to its own link,
 no longer matches the request, and intake holds it as `task changed`.
 
-Holds from draft and claim are ledger-only: a request held before its claim has no
-agent note yet. Once a request is claimed, the [launch gate](#notes) keeps its note in
-step with every later hold, including intake's.
+Before claim, intake shows a warning on the task and clears it when the hold
+ends or the tag goes away. After claim the [launch gate](#notes) keeps the agent
+note in step with every later hold, including intake's.
 
 ## The launch gate
 
@@ -1336,7 +1381,12 @@ A request `held` for `dispatch.held_revoke_hours`, or `gated` or `held` with
 `revoked` (reason `handed to triage`), its pending gate is cancelled, its note reads
 `Held · handed to triage`, and an `open` bead moves to `ready`, so TaskTriage raises
 its normal gate. This is the only path that sets `ready`, and the bridge never acts on
-that bead again. A request held before it was drafted has no bead or note to hand over.
+that bead again. Before handing off
+a pre-claim hold, dispatch checks the task again. A pending cancellation or an
+unconfirmed read waits. An unused request whose tag disappeared or whose recipe
+changed is withdrawn before triage. A warning points to triage only after the bead
+is ready. If there was never a draft, it says `no bead was recorded`. Once the
+bead runs, intake clears the warning.
 
 An approved grant revoked because its live task no longer passes a launch check stays
 held with the current reason and its original `held_since`. If the reason clears before
@@ -1842,9 +1892,9 @@ refuses to open rather than be written by code that does not know its shape.
 
 | Table           | One row per                                   | Holds                                                                                 |
 | --------------- | --------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state, and its reason (a refusal's text, or a code such as `waits:waiting`); since v18 when the tag came to this machine |
+| `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state, and its reason (a refusal, the last warning written for a reservation, or a code such as `waits:waiting`); since v18 when the tag came to this machine |
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
-| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only`; since v13 `links_recorded` (the draft recorded its linked tasks) and `links_checked_at`; since v14 `cancel_seen_at`; since v17 `note_observed_at` and `note_facts`, what the agent note last got from harvest (times, host, model, and counts); since v18 `tag_arrived_at` and `admitted_at` ([start times](#start-times)) |
+| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only`; since v13 `links_recorded` (the draft recorded its linked tasks) and `links_checked_at`; since v14 `cancel_seen_at`; since v17 `note_observed_at` and `note_facts`, what the agent note last got from harvest (times, host, model, and counts); since v18 `tag_arrived_at` and `admitted_at` ([start times](#start-times)), since v19 `withdrawn` for a verified unused generation |
 | `linked_targets` | linked task a request's bead has (since v13) | its locator, the bead it is linked to, the name of the file that copies it, when it was recorded; [the late check](#late-links) adds only what is missing here |
 | `live_texts`    | request with a followed bead (since v15)      | how far [live updates](#live-updates) are: the renderer that wrote the bead's text, a digest of the task and its parent notes when it was last compared, the digest of a text that waits and since when, whether a write is unfinished, texts sent and when, and the reason code of a refusal; since v16 when the task was first seen done, whether its `sase` block changed, and how many changes the run missed |
 | `live_notes`    | note that told an agent of an edit (since v15) | its ID on the bead, and when it was sent; since v16 when it was read, and whether it says that the task was marked done |
@@ -1920,7 +1970,9 @@ The rules the moves enforce:
   `failed` counts a failed launch.
 - A new sighting with a different `intent_digest` restarts the settle clock (back to
   `observed`), unless the line is already reserved. A reserved line keeps its request
-  and records the new digest, so the request can be held as changed.
+  and records the new digest until the request is rechecked. Withdrawal drops the
+  request, clears its hold and forgets only observations pointing to it in one
+  transaction.
 
 ### Follow-through facts
 
@@ -1948,9 +2000,11 @@ changes a state, a reason, or an identity:
   records generation 1, and adds one to today's count.
 - **A current generation exists:** the line belongs to it. There is no new ID and no
   new count, even when that generation is terminal.
-- **An explicit re-tag:** the caller names the terminal generation the re-tag
-  supersedes, and gets generation N+1. Naming a live generation, or one that is not
-  current, raises.
+- **A replacement or explicit re-tag** names the current terminal request as
+  `supersedes` and gets generation N+1. Naming a live or older request raises.
+  The 🤖 link for a re-tag or hand claim comes from the last earlier generation
+  that could have run. Skip withdrawals and legacy pre-claim `#for` drops with
+  no claim or launch evidence. If none could have run, no link is required.
 - **A replay** returns the request it already made.
 
 `digest12` is the first 12 hex of SHA-256 over the request ID. It is a lookup key only:

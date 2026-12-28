@@ -32,6 +32,7 @@ TURN_FILE: Final = "dispatch-turn.lock"
 UNSYNCED_SETTLE_SECONDS: Final = 60
 #: The day budgets roll over at midnight here, whatever the host's zone.
 NEW_YORK: Final = ZoneInfo("America/New_York")
+CHANGED: Final = "task changed"
 EXTERNAL_REF_PREFIX: Final = "bob:req:"
 
 
@@ -351,6 +352,76 @@ class Request:
     #: launch (v18). Without a tag, as for a redo, or without a grant, there is none.
     tag_arrived_at: datetime | None = None
     admitted_at: datetime | None = None
+    #: A proven unused intake generation retired before claim (v19).
+    withdrawn: bool = False
+
+    @property
+    def preclaim(self) -> bool:
+        """Only intake owns this reservation, including a hold at that step."""
+        step = self.held_from if self.state is LedgerState.HELD else self.state
+        return (
+            step in (LedgerState.RESERVED, LedgerState.DRAFTED)
+            and self.claim_source == "intake"
+            and self.redo_change_id is None
+        )
+
+    @property
+    def no_claim_evidence(self) -> bool:
+        """Absence of a note alone says nothing about a launch or handoff."""
+        return (
+            self.claim_source == "intake"
+            and self.redo_change_id is None
+            and not self.gates_staged
+            and not self.gate_only
+            and not self.launch_attempts
+            and not self.failure_count
+            and all(
+                value is None
+                for value in (
+                    self.cancel_seen_at,
+                    self.note_state,
+                    self.note_reason,
+                    self.note_progress,
+                    self.note_gate_id,
+                    self.note_facts,
+                    self.note_observed_at,
+                    self.gate_request_id,
+                    self.gate_state,
+                    self.gate_notification_id,
+                    self.grant_state,
+                    self.granted_at,
+                    self.launch_submitted_at,
+                    self.launch_proc_id,
+                    self.launch_acked_at,
+                    self.admitted_at,
+                    self.worker_agent,
+                    self.worker_run,
+                    self.lead_agent,
+                    self.report_artifact,
+                    self.plan_question,
+                )
+            )
+        )
+
+    @property
+    def can_withdraw(self) -> bool:
+        return self.preclaim and self.no_claim_evidence and self.bead_settled is None
+
+    @property
+    def unused(self) -> bool:
+        """Skip only proven withdrawals and the old pre-claim #for drop."""
+        return (
+            self.state is LedgerState.DROPPED
+            and (self.withdrawn or self.reason == CHANGED)
+            and self.no_claim_evidence
+            and self.bead_settled in (None, "closed")
+        )
+
+    @property
+    def pending_close(self) -> bool:
+        return (
+            self.unused and self.bead_id is not None and self.bead_settled != "closed"
+        )
 
     @property
     def is_terminal(self) -> bool:
@@ -478,6 +549,7 @@ class Request:
             note_observed_at=maybe_when(_maybe_column(row, "note_observed_at")),
             note_facts=_maybe_column(row, "note_facts"),
             tag_arrived_at=maybe_when(_maybe_column(row, "tag_arrived_at")),
+            withdrawn=bool(_maybe_column_int(row, "withdrawn")),
             admitted_at=maybe_when(_maybe_column(row, "admitted_at")),
         )
 

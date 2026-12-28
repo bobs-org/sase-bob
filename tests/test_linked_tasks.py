@@ -189,7 +189,7 @@ def test_the_ledger_knows_a_bead_without_an_agent_note(
     ledger = Ledger.connect(tmp_path / "ledger.sqlite")
     monkeypatch.setattr(
         ledger,
-        "current_request",
+        "claimed_request",
         lambda anchor: Row if anchor == "peers.md#^peer" else None,
     )
     try:
@@ -389,3 +389,23 @@ def test_one_pass_stops_reading_when_its_time_is_up(world: LinkWorld) -> None:
     assert len(first.tasks) + first.unreadable == 4
     second = world.find(finder)
     assert (len(second.tasks), second.unreadable) == (0, 4)
+
+
+def test_a_withdrawn_draft_is_never_a_link_target(
+    world: LinkWorld, tmp_path: Path
+) -> None:
+    from contextlib import closing
+
+    from bob_sase.ledger import LedgerState as S
+    from fakes.reservation import reserve
+
+    peer = world.peer()
+    world.link(("links", world.vault.target(peer)))
+    with closing(Ledger.connect(tmp_path / "ledger.sqlite")) as ledger:
+        req = reserve(ledger, "peers.md#^peer")
+        ledger.transition(
+            req.request_id, expect=S.RESERVED, to=S.DRAFTED, bead_id="sase-8"
+        )
+        ledger.withdraw(req.request_id, expect=S.DRAFTED, reason="gone")
+        found = world.find(world.finder(ledger=ledger))
+        assert [task.bead_id for task in found.tasks] == [None]

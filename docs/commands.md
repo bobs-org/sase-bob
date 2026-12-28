@@ -606,6 +606,14 @@ plan mode disabled) shows that refusal and is never marked allowed, and an allow
 block's visibility uses its derived output stores. A task without a block keeps the
 per-mode preview.
 
+When this machine's ledger shows a current pre-claim hold or handoff, preview
+also reports `request` with `state` (`held` or `revoked`) and a safe `reason`.
+For example, `"request": {"state": "held", "reason": "destination changed"}`
+appears in text as `request held · destination changed`. A handoff without a
+draft says `no bead was recorded`. This status is separate from eligibility.
+Preview omits the object and text line when no such request exists or the ledger
+is absent or unreadable. It never creates a ledger.
+
 `allowed` answers for the host that runs the command, so every mode refuses with
 `wrong_machine` when another machine owns the task. Each mode also has `arming`
 (`allowed`, `refusal`), which answers whether a person may add `#agent` here and leave

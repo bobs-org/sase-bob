@@ -2632,7 +2632,14 @@ class Harvest:
         return request
 
     def _closed_before_launch(self, request: Request, *, live: bool) -> bool:
-        if request.state is S.LAUNCHED or request.acknowledged or live:
+        # Intake, draft and claim must first rule out a lost draft or bind.
+        # Never bypass a deferred withdrawal by dropping it during harvest.
+        if (
+            request.preclaim
+            or request.state is S.LAUNCHED
+            or request.acknowledged
+            or live
+        ):
             return False
         try:
             line = self.bob.request_for_task(request.anchor)
@@ -2681,7 +2688,12 @@ class Harvest:
     def _moved_before_launch(
         self, request: Request, *, live: bool
     ) -> AgentRequest | None:
-        if request.state is S.LAUNCHED or request.acknowledged or live:
+        if (
+            request.preclaim
+            or request.state is S.LAUNCHED
+            or request.acknowledged
+            or live
+        ):
             return None
         try:
             line = self.bob.request_for_task(request.anchor)

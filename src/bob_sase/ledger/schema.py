@@ -309,6 +309,9 @@ _V18: Final = (
     "ALTER TABLE requests ADD COLUMN admitted_at TEXT",
 )
 
+#: v19: only an explicit withdrawal can vouch for a drop with no claim.
+_V19: Final = ("ALTER TABLE requests ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0",)
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     (1, _V1),
     (2, _V2),
@@ -328,6 +331,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (16, _V16),
     (17, _V17),
     (18, _V18),
+    (19, _V19),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 

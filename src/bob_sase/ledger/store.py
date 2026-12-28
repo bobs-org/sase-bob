@@ -294,8 +294,8 @@ class Ledger:
 
         A new ``intent_digest`` restarts the settle clock (back to
         ``observed``), except on a line already handed to a request: that row
-        keeps its request and only records the new digest, so the caller can
-        hold the request as changed.
+        keeps its request and only records the new digest, for the caller to
+        recheck against the original reservation.
 
         ``arrived_at`` is when the news came to this machine, if that is known to be
         earlier than now. An edit does not make the tag any newer, unless it answers a
@@ -423,6 +423,17 @@ class Ledger:
         found = self.observation(observation_id)
         assert found is not None
         return found
+
+    def record_warning(self, obs: Observation, text: str | None) -> None:
+        """Remember a successful warning write or clear on this handoff."""
+        with self._write() as conn:
+            result = conn.execute(
+                "UPDATE observations SET reason = ? "
+                "WHERE id = ? AND state = ? AND request_id = ?",
+                (text, obs.id, S.RESERVED, obs.request_id),
+            )
+            if not result.rowcount:
+                raise StaleStateError(f"observation {obs.id} changed")
 
     def forget(self, observation_id: int, *, expect: LedgerState) -> bool:
         """Drop one observation still in ``expect`` (its tag is gone).
@@ -915,6 +926,37 @@ class Ledger:
         assert found is not None
         return found
 
+    def withdraw(self, request_id: str, *, expect: LedgerState, reason: str) -> Request:
+        """Retire an unused intake request and its sightings in one transaction."""
+        at = iso(self.now())
+        with self._write() as conn:
+            req = self.request(request_id)
+            if req is None or req.state is not expect:
+                raise StaleStateError(f"request {request_id} is no longer {expect}")
+            if not req.can_withdraw:
+                raise IllegalTransitionError(f"cannot withdraw request {request_id}")
+            check_transition(REQUEST_FLOW, expect, S.DROPPED)
+            self._update(
+                conn,
+                "requests",
+                "request_id",
+                request_id,
+                expect,
+                {
+                    "state": S.DROPPED,
+                    "reason": reason,
+                    "withdrawn": 1,
+                    "held_from": None,
+                    "held_since": None,
+                    "updated_at": at,
+                    "state_since": at,
+                },
+            )
+            conn.execute("DELETE FROM observations WHERE request_id = ?", (request_id,))
+            dropped = self.request(request_id)
+            assert dropped is not None
+            return dropped
+
     def stage_gate(
         self, request_id: str, *, expect: LedgerState, gate_request_id: str
     ) -> Request:
@@ -1208,6 +1250,21 @@ class Ledger:
         )
         return None if row is None else Request.from_row(row)
 
+    def claimed_request(
+        self, anchor: str, *, before: int | None = None
+    ) -> Request | None:
+        """Newest generation that might have run, optionally before a given one."""
+        rows = self._conn.execute(
+            "SELECT * FROM requests WHERE anchor = ? AND (? IS NULL OR generation < ?) "
+            "ORDER BY generation DESC",
+            (anchor, before, before),
+        )
+        for row in rows:
+            request = Request.from_row(row)
+            if not request.unused:
+                return request
+        return None
+
     def active_request_for_worker(self, worker_agent: str) -> Request | None:
         return self._active_for("worker_agent", worker_agent)
 
@@ -1234,7 +1291,7 @@ class Ledger:
     def live_requests_matching(
         self, residence: str, intent_digest: str
     ) -> tuple[Request, ...]:
-        """Non-terminal requests reserved from this note with this intent.
+        """Live requests and withdrawals still waiting for a bead close.
 
         A sync can restore an older copy of a line without its block ID or
         link; such a line **is** the live request it matches.
@@ -1245,7 +1302,7 @@ class Ledger:
             (residence, intent_digest),
         )
         found = (Request.from_row(row) for row in rows)
-        return tuple(req for req in found if not req.is_terminal)
+        return tuple(req for req in found if not req.is_terminal or req.pending_close)
 
     # ------------------------------------------------------------------ #
     # Budget, notifications, trips

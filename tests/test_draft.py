@@ -152,6 +152,7 @@ class Harness:
             directory=self.directory,
             config=self.config,
             analyzer=self.analyzer,
+            beads=self.beads,
         )
         return report.as_counts()
 
@@ -1488,7 +1489,36 @@ def test_held_recovery_does_not_count_as_adopted(h: Harness) -> None:
     assert h.request().reason == "unpublished_bytes"
 
 
-def test_digest_change_between_export_and_upload_holds(h: Harness) -> None:
+@pytest.mark.parametrize("recover", [True, False])
+def test_untag_during_attachment_prepare_records_any_lost_draft(
+    h: Harness, recover: bool
+) -> None:
+    task = tagged("Water", images=["img/fern.png"])
+    h.reserve(task)
+    if recover:
+        h.beads.crash_after_create = True
+        assert h.draft()["deferred"] == 1
+        assert h.request().bead_id is None
+    original = h.image_uploader.prepare
+
+    def edit_after_prepare(*args: Any, **kwargs: Any) -> Any:
+        wire = original(*args, **kwargs)
+        task.mode = None
+        return wire
+
+    h.image_uploader.prepare = edit_after_prepare  # type: ignore[method-assign]
+    assert h.draft()["dropped"] == 1
+    request = h.request()
+    assert request.unused and request.pending_close == recover
+    assert h.image_uploader.uploads == int(recover)
+    if recover:
+        (bead,) = h.beads.all()
+        assert request.bead_id == bead.id
+    else:
+        assert not h.beads.all()
+
+
+def test_digest_change_between_export_and_upload_retries(h: Harness) -> None:
     task = tagged(
         "Water",
         block_id="abc123",
@@ -1505,10 +1535,11 @@ def test_digest_change_between_export_and_upload_holds(h: Harness) -> None:
 
     h.image_uploader.prepare = mutate_after_prepare  # type: ignore[method-assign]
     counts = Counter(h.draft())
-    assert counts["held"] == 1
-    assert h.request().reason == CHANGED
+    assert counts["raced"] == 1
+    assert h.request().state is S.RESERVED
     assert h.image_uploader.uploads == 0
     assert h.beads.all() == []
+    assert h.draft()["drafted"] == 1
 
 
 def test_legacy_bob_holds_an_image_task_without_creating_a_bead(h: Harness) -> None:
@@ -1798,7 +1829,7 @@ def test_a_route_change_before_draft_holds_and_drafts_nothing(h: Harness) -> Non
     h.vault.chains["bob.md"][0]["sase_project"] = "sase"
     counts = Counter(h.draft())
     assert counts["held"] == 1
-    assert h.request().state is S.HELD and h.request().reason == CHANGED
+    assert h.request().state is S.HELD and h.request().reason == "destination changed"
     assert h.beads.all() == [] and h.beads.creates() == 0
     assert h.beads.calls == [(BOB_CLI, h.request().external_ref, False)]
 
@@ -1810,7 +1841,7 @@ def test_a_route_change_after_a_lost_draft_adopts_then_holds(h: Harness) -> None
     h.vault.chains["bob.md"][0]["sase_project"] = "sase"
     h.draft()
     held = h.request()
-    assert held.state is S.HELD and held.reason == CHANGED
+    assert held.state is S.HELD and held.reason == "destination changed"
     assert held.bead_id == "bob-cli-1"  # recorded, so never drafted twice
     assert [b.id for b in h.beads.all()] == ["bob-cli-1"]
 
@@ -1822,7 +1853,7 @@ def test_a_route_change_after_draft_keeps_the_original_bead(h: Harness) -> None:
     counts = Counter(h.claim())
     assert counts["held"] == 1 and counts["claimed"] == 0
     held = h.request()
-    assert held.state is S.HELD and held.reason == CHANGED
+    assert held.state is S.HELD and held.reason == "destination changed"
     assert held.bead_id == "bob-cli-1"
     assert held.destination.key == BOB_CLI
     assert calls_of(h.vault, "claim") == []
@@ -1839,7 +1870,7 @@ def test_a_store_that_turned_public_holds_before_the_claim(h: Harness) -> None:
     h.directory.stores["bob-cli"] = PUBLIC
     h.block["allow_public"] = True  # still allowed, but not what was approved
     h.claim()
-    assert h.request().state is S.HELD and h.request().reason == CHANGED
+    assert h.request().state is S.HELD and h.request().reason == "visibility changed"
 
 
 def test_a_destination_closed_to_dispatch_holds(h: Harness) -> None:
@@ -1847,25 +1878,25 @@ def test_a_destination_closed_to_dispatch_holds(h: Harness) -> None:
     h.draft()
     h.block["routes"] = {"bob": "sase"}  # genuine drift: new destination
     h.claim()
-    assert h.request().state is S.HELD and h.request().reason == CHANGED
+    assert h.request().state is S.HELD and h.request().reason == "destination changed"
 
 
-def test_a_tag_removed_before_the_claim_holds(h: Harness) -> None:
+def test_a_tag_removed_before_the_claim_withdraws(h: Harness) -> None:
     request = h.reserve(tagged("Water"))
     h.draft()
     _, task = h.vault.resolve(request.anchor)
     task.mode = None
     h.claim()
-    assert h.request().state is S.HELD and h.request().reason == CHANGED
+    assert h.request().unused
     assert task.links == []
 
 
-def test_an_edited_line_holds_before_the_draft(h: Harness) -> None:
+def test_an_edited_line_withdraws_before_the_draft(h: Harness) -> None:
     request = h.reserve(tagged("Water"))
     _, task = h.vault.resolve(request.anchor)
     task.title = "Water, edited"
     h.draft()
-    assert h.request().state is S.HELD and h.request().reason == CHANGED
+    assert h.request().unused
     assert h.beads.all() == []
 
 
@@ -1895,7 +1926,7 @@ def test_historical_recipe_mode_without_a_pinned_block_is_held(
 
 
 @pytest.mark.parametrize("gone", ["closed", "deleted"])
-def test_a_closed_or_vanished_task_holds(h: Harness, gone: str) -> None:
+def test_a_closed_or_vanished_task_withdraws(h: Harness, gone: str) -> None:
     request = h.reserve(tagged("Water"))
     h.draft()
     if gone == "closed":
@@ -1903,7 +1934,7 @@ def test_a_closed_or_vanished_task_holds(h: Harness, gone: str) -> None:
     else:
         h.vault.notes["bob.md"].clear()
     h.claim()
-    assert h.request().state is S.HELD and h.request().reason == CHANGED
+    assert h.request().unused
 
 
 # --------------------------------------------------------------------------- #
@@ -1933,12 +1964,13 @@ def test_a_request_conflict_holds(h: Harness) -> None:
     assert h.request().state is S.HELD and h.request().reason == REQUEST_CONFLICT
 
 
-def test_a_closed_task_at_bind_holds(h: Harness) -> None:
+def test_a_closed_task_at_bind_retries(h: Harness) -> None:
     h.reserve(tagged("Water"))
     h.draft()
     h.vault.fail_next["claim"] = "task_closed"
     h.claim()
-    assert h.request().state is S.HELD and h.request().reason == CHANGED
+    assert h.request().state is S.DRAFTED
+    assert h.claim()["claimed"] == 1
 
 
 def test_a_busy_vault_defers_the_claim(h: Harness) -> None:
@@ -1996,7 +2028,7 @@ def test_a_reworded_restore_is_reclaimed_only_with_live_updates(
 
 
 @pytest.mark.parametrize("live", [False, True])
-def test_another_mode_holds_before_the_draft(
+def test_another_mode_withdraws_before_the_draft(
     h: Harness, monkeypatch: pytest.MonkeyPatch, live: bool
 ) -> None:
     if live:
@@ -2005,7 +2037,7 @@ def test_another_mode_holds_before_the_draft(
     _, task = h.vault.resolve(request.anchor)
     task.mode = "agent_plan"
     h.draft()
-    assert h.request().state is S.HELD and h.request().reason == CHANGED
+    assert h.request().unused
     assert h.beads.all() == []
 
 

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from bob_sase.bob_client import BobClient
 from bob_sase.harvest import UNPROVEN
 from bob_sase.intake import CHANGED, Intake
 from bob_sase.ledger import LedgerState, only_run
@@ -58,7 +59,65 @@ def test_crash_after_draft_adopts_the_same_bead(e2e: Suite) -> None:
     e2e.assert_quiet(e2e.tick())
 
 
-def test_crash_between_bob_writes_reuses_the_orphan_note(e2e: Suite) -> None:
+def _add_recipe(e2e: Suite, recipe: str) -> None:
+    head = e2e.tagged_line()
+    e2e.replace_note(
+        e2e.read_note().replace(head, f"{head}\n  ```sase\n  {recipe}\n  ```", 1)
+    )
+
+
+def test_untag_edit_and_retag_after_draft(e2e: Suite) -> None:
+    e2e.write_note(tagged=True)
+    _add_recipe(e2e, "%model:opus")
+    e2e.tick()
+    e2e.advance(60)
+
+    def stop_before_bind(*_args: object, **_kwargs: object) -> None:
+        raise CrashInjected("before bind")
+
+    with e2e.monkeypatch.context() as patch:
+        patch.setattr(BobClient, "claim", stop_before_bind)
+        with pytest.raises(CrashInjected):
+            e2e.tick()
+    draft = e2e.request()
+    assert draft.state is S.DRAFTED and draft.bead_id
+    original = e2e.read_note()
+    e2e.replace_note(original.replace(" #agent", "", 1))
+    e2e.tick()
+    assert e2e.request().unused
+    assert e2e.beads.get(draft.bead_id).resolution == "canceled"
+    e2e.replace_note(original.replace("%model:opus", "%model:haiku"))
+    e2e.tick()
+    e2e.advance(60)
+    e2e.tick()
+    _, new = e2e.requests()
+    assert new.state is S.GATED and new.bead_id
+    assert e2e.beads.get(new.bead_id).fields["sase_block"] == "%model:haiku"
+    e2e.answer_launch()
+    e2e.tick()
+    assert e2e.launcher.beads() == [new.bead_id]
+    assert len(e2e.agent_notes()) == 1
+    e2e.scan_outputs()
+
+
+def _edit_after_bind(e2e: Suite, edit: str) -> None:
+    if edit == "restored":
+        e2e.restore_idless()
+    else:
+        _add_recipe(e2e, "%model:haiku")
+    for _ in range(3):
+        e2e.advance(60)
+        assert e2e.tick().errors == ()
+        assert e2e.request().state is S.HELD
+        assert len(e2e.beads.all()) == 1 and e2e.beads.all()[0].status == "open"
+        assert len(e2e.agent_notes()) == 1 and not e2e.launcher.submits
+    e2e.scan_outputs()
+
+
+@pytest.mark.parametrize("edit", [None, "recipe", "restored"])
+def test_crash_between_bob_writes_reuses_the_orphan_note(
+    e2e: Suite, edit: str | None
+) -> None:
     e2e.write_note(tagged=True)
     e2e.tick()
     e2e.advance(60)
@@ -76,6 +135,9 @@ def test_crash_between_bob_writes_reuses_the_orphan_note(e2e: Suite) -> None:
     assert "🤖" not in note
     e2e.scan_outputs()
     e2e.set_fault("BOB_AGENTS_TEST_FAIL_AFTER_NOTE_WRITE", None)
+    if edit:
+        _edit_after_bind(e2e, edit)
+        return
     claimed = e2e.tick()
     assert claimed.counts.get("claimed", 0) == 1
     stems = [path.stem for path in e2e.agent_notes()]
@@ -84,7 +146,10 @@ def test_crash_between_bob_writes_reuses_the_orphan_note(e2e: Suite) -> None:
     e2e.assert_joined(e2e.request())
 
 
-def test_crash_after_claim_keeps_the_link_and_records_once(e2e: Suite) -> None:
+@pytest.mark.parametrize("edit", [None, "recipe", "restored"])
+def test_crash_after_claim_keeps_the_link_and_records_once(
+    e2e: Suite, edit: str | None
+) -> None:
     e2e.write_note(tagged=True)
     e2e.tick()
     e2e.advance(60)
@@ -101,6 +166,9 @@ def test_crash_after_claim_keeps_the_link_and_records_once(e2e: Suite) -> None:
     assert req.bead_id
     identity = note
     e2e.scan_outputs()
+    if edit:
+        _edit_after_bind(e2e, edit)
+        return
     result = e2e.tick()
     assert result.counts.get("claimed", 0) == 1
     assert e2e.request().state is S.GATED
