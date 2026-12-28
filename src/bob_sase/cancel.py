@@ -16,6 +16,9 @@ request:
    ``dropped`` and the request end. Until then each tick asks again, so a tick
    that died anywhere is finished by the next one.
 
+A run that a person logged is none of this: :mod:`bob_sase.logged_runs` finishes those,
+in the same stage and with the time that is left.
+
 ``[x]`` cancels nothing: before launch it drops the request as ever, and an agent
 that runs may finish.
 
@@ -134,11 +137,15 @@ class TaskReads:
             self._begun = True
             self.synced_at = self.bob.vault_synced_at() if synced else None
 
-    def note(self, request: Request) -> AgentNote | None:
-        """The request's agent note, if it has one."""
+    def notes(self) -> Mapping[str, AgentNote]:
+        """Every agent note by its stem."""
         if self._notes is None:
             self._notes = {note.stem: note for note in self.bob.list_agents().agents}
-        return self._notes.get(request.bead_id or "")
+        return self._notes
+
+    def note(self, request: Request) -> AgentNote | None:
+        """The request's agent note, if it has one."""
+        return self.notes().get(request.bead_id or "")
 
     def line(self, request: Request, *, again: bool = False) -> AgentRequest:
         """The request's task, wherever it is now.
@@ -175,6 +182,8 @@ class CancelDesk:
     ask_sync: Callable[[], bool] = lambda: False
     #: What :meth:`run` read, for the stages after this one.
     tasks: TaskReads = field(init=False)
+    #: When this tick's stage begins no other request.
+    ends_at: float = field(default=0.0, init=False)
 
     def __post_init__(self) -> None:
         self.tasks = TaskReads(self.bob)
@@ -216,6 +225,11 @@ class CancelDesk:
             and self.sase.ready()
         )
 
+    def logged(self, request: Request) -> bool:
+        """Whether a person has filed the run, so that every stage leaves it alone."""
+        note = self.tasks.note(request)
+        return note is not None and note.is_logged
+
     def follow(self, request: Request) -> bool:
         """Retire ``request`` if a person canceled its bead in SASE.
 
@@ -237,6 +251,7 @@ class CancelDesk:
 
     def run(self) -> Mapping[str, int]:
         """One tick's pass; raises :class:`NotWriterError` on bob's pin."""
+        self.ends_at = self.monotonic() + STAGE_SECONDS
         requests = [
             request
             for request in self.ledger.requests()
@@ -253,15 +268,14 @@ class CancelDesk:
         )
         tasks_available = True
         try:
-            self.tasks.note(requests[0])
+            requests = [item for item in requests if not self.logged(item)]
         except BobSaseError:
             self.counts["deferred"] += 1
             # SASE can still stop a run even if Bob cannot list the notes.
             tasks_available = False
-        ends_at = self.monotonic() + STAGE_SECONDS
         # Cancels under way come last: a slow one never keeps a new one waiting.
         for request in sorted(requests, key=self.finishing):
-            if self.monotonic() >= ends_at:
+            if self.monotonic() >= self.ends_at:
                 break
             try:
                 self._one(request, tasks_available=tasks_available)
@@ -308,7 +322,7 @@ class CancelDesk:
         ):
             self._finish(self._annotate(request, bead_settled=CANCELING))
             return
-        self._withdraw_grant(request)
+        self.withdraw_grant(request)
 
     def _named_cancel(self, request: Request) -> str | None:
         """A person's stop order on the bead this run works on, including keep."""
@@ -400,7 +414,7 @@ class CancelDesk:
             self.counts["withdrawn"] += 1
             self.counts["canceled"] += 1
             return
-        self._drop(self._withdraw_grant(request), reason)
+        self._drop(self.withdraw_grant(request), reason)
 
     def _drop(self, request: Request, reason: str) -> None:
         """Write the note first: until it is written, the request stays open."""
@@ -420,19 +434,7 @@ class CancelDesk:
             fields["progress"] = ""
         if request.note_gate_id:
             fields["gate_id"] = ""
-        if self.beads is not None:
-            project = request.destination.key
-            run = self.beads.bead(project, request.bead_id)
-            if run and run.works_on and self.for_bead_support.flags:
-                fields.update(
-                    bead_note_facts(
-                        self.beads,
-                        project,
-                        run,
-                        ended=True,
-                        supports_closed_elsewhere=self.for_bead_support.closed_elsewhere,
-                    )
-                )
+        fields.update(self.named_bead_facts(request.destination.key, request.bead_id))
         try:
             result = self.bob.dispatch_update(
                 agent=request.bead_id,
@@ -460,7 +462,21 @@ class CancelDesk:
         self.counts["notes"] += 1
         return True
 
-    def _withdraw_grant(self, request: Request) -> Request:
+    def named_bead_facts(self, project: str, bead_id: str) -> Mapping[str, str]:
+        """What the note says about the bead that an ended run worked on, if any."""
+        run = None if self.beads is None else self.beads.bead(project, bead_id)
+        if not (run and run.works_on and self.for_bead_support.flags):
+            return {}
+        assert self.beads is not None
+        return bead_note_facts(
+            self.beads,
+            project,
+            run,
+            ended=True,
+            supports_closed_elsewhere=self.for_bead_support.closed_elsewhere,
+        )
+
+    def withdraw_grant(self, request: Request) -> Request:
         """Take back a launch approval that nothing has used yet.
 
         SASE launches approved beads by itself, also while a cancel is waiting. A

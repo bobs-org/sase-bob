@@ -1263,6 +1263,46 @@ def test_dispatch_update_for_an_older_request_changes_no_state(
     assert result.state == result.state_before == "needs_you"
 
 
+def test_dispatch_update_settles_a_logged_run(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
+    _client().dispatch_update(
+        agent="sase-q1",
+        request=CLAIM_REQUEST,
+        state="dropped",
+        reason="ended",
+        log_settled=True,
+    )
+    (argv,) = fake_bob.argvs()
+    assert "--log-settled" in argv
+    assert argv[argv.index("--reason") + 1] == "ended"
+
+
+@pytest.mark.parametrize(
+    ("code", "owned"), [(None, True), ("wrong_machine", False), ("not_writer", False)]
+)
+def test_owns_note_asks_with_an_update_that_changes_nothing(
+    fake_bob: FakeBob, code: str | None, owned: bool
+) -> None:
+    if code is None:
+        fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
+    else:
+        error = {"ok": False, "error": {"code": code, "message": "no"}}
+        fake_bob.respond(["agents", "update"], json_data=error, exit=2)
+    assert _client().owns_note(agent="sase-q1", request=CLAIM_REQUEST) is owned
+    (argv,) = fake_bob.argvs()
+    assert argv == [
+        *("agents", "update", "--agent", "sase-q1", "--run", CLAIM_REQUEST),
+        *("--request", CLAIM_REQUEST, "--origin", "dispatch", "-f", "json"),
+    ]
+
+
+def test_owns_note_does_not_guess_when_bob_fails(fake_bob: FakeBob) -> None:
+    error = {"ok": False, "error": {"code": "vault_busy", "message": "no"}}
+    fake_bob.respond(["agents", "update"], json_data=error, exit=1)
+    with pytest.raises(BobCommandError):
+        _client().owns_note(agent="sase-q1", request=CLAIM_REQUEST)
+
+
 def test_dispatch_update_on_another_host_is_not_writer(fake_bob: FakeBob) -> None:
     fake_bob.respond(["agents", "update"], fixture="error_not_writer.json", exit=2)
     with pytest.raises(BobCommandError) as excinfo:

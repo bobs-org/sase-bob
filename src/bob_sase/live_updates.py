@@ -268,6 +268,8 @@ class UpdateDesk:
 
     def _one(self, request: Request, text: LiveText) -> None:
         try:
+            if self.cancels.logged(request):
+                return
             line = self.cancels.tasks.line(request)
         except BobSaseError as exc:
             if not _is_gone(exc):

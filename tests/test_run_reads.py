@@ -558,7 +558,13 @@ def test_only_requests_that_harvest_follows_are_read(
     )
     h.beads.get(str(research.bead_id)).assignee = "research.beds.final"
     notes = [
-        SimpleNamespace(agent=agent, stem=agent, origin=origin, is_active=active)
+        SimpleNamespace(
+            agent=agent,
+            stem=agent,
+            origin=origin,
+            is_active=active,
+            is_logged=False,
+        )
         for agent, origin, active in (
             ("bound.1", "manual", True),
             ("bound.over", "manual", False),

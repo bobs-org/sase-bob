@@ -728,6 +728,7 @@ class BobClient:
         gate_id: str | None = None,
         for_bead: str | None = None,
         for_bead_state: str | None = None,
+        log_settled: bool = False,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch``: one dispatch-state write.
 
@@ -738,6 +739,7 @@ class BobClient:
         verify, evidence) when one was recorded. bob accepts it only from the
         note's ``dispatch_host``, wherever the task points now; an update for
         another request is an older generation and never regresses the note.
+        ``log_settled`` confirms that nothing is left of a logged run.
         """
         args = ["--agent", agent, "--run", request, "--state", state]
         args += ["--reason", reason or "", "--request", request]
@@ -762,6 +764,8 @@ class BobClient:
             ("--for-bead", for_bead),
             ("--for-bead-state", for_bead_state),
         )
+        if log_settled:
+            args.append("--log-settled")
         if evidence is None:
             data, version = self._run_json("agents update", args)
             return UpdateResult.from_json(data, version)
@@ -771,6 +775,21 @@ class BobClient:
             args += ["--evidence-json", f"@{evidence_path}"]
             data, version = self._run_json("agents update", args)
         return UpdateResult.from_json(data, version)
+
+    def owns_note(self, *, agent: str, request: str) -> bool:
+        """Whether this machine is the one that dispatched the note's run.
+
+        No view of a note names its ``dispatch_host``. But bob checks it before every
+        dispatch update, and an update without any facts changes nothing.
+        """
+        args = ["--agent", agent, "--run", request, "--request", request]
+        try:
+            self._run_json("agents update", [*args, "--origin", DISPATCH_ORIGIN])
+        except BobCommandError as exc:
+            if exc.error_code in ("wrong_machine", "not_writer"):
+                return False
+            raise
+        return True
 
     def record_task_changes(
         self, *, agent: str, request: str, changes: TaskChanges

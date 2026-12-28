@@ -37,12 +37,12 @@ from bob_sase.harvest import (
     UNPROVEN,
     WAITING_REASON,
     Harvest,
-    _agent_matches_generation,
     _artifact_count,
     _completion_facts,
     _rfc3339,
     _verified_skill_linker_report,
     _worker_agent_for,
+    agent_matches_generation,
     dispatch_status,
     load_last_tick,
     pause_dispatch,
@@ -3512,7 +3512,7 @@ def test_worker_identity_matches_run_or_bound_bead(h: Harness, tmp_path: Path) -
     req = h.to_launching(h.claim("Water")[0], acked=True)
     assert req.bead_id is not None
     assert _worker_agent_for(req) == req.bead_id
-    assert _agent_matches_generation(req, None)
+    assert agent_matches_generation(req, None)
 
     original = _meta(tmp_path / "20261215170000")
     later = _meta(tmp_path / "20261215180000", bead_id=req.bead_id)
@@ -3532,11 +3532,11 @@ def test_worker_identity_matches_run_or_bound_bead(h: Harness, tmp_path: Path) -
     missing = NamedAgentRecord(
         name="1o3", artifacts_dir=None, is_done=False, outcome=None, is_live=True
     )
-    assert _agent_matches_generation(attached, same_run)
-    assert _agent_matches_generation(attached, later_turn)
-    assert not _agent_matches_generation(attached, spoof)
-    assert not _agent_matches_generation(attached, None)
-    assert not _agent_matches_generation(attached, missing)
+    assert agent_matches_generation(attached, same_run)
+    assert agent_matches_generation(attached, later_turn)
+    assert not agent_matches_generation(attached, spoof)
+    assert not agent_matches_generation(attached, None)
+    assert not agent_matches_generation(attached, missing)
 
 
 def test_attached_live_worker_writes_running(h: Harness, tmp_path: Path) -> None:

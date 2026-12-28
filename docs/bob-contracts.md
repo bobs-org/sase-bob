@@ -890,6 +890,17 @@ bob agents update --agent <bead> --run <request-id> --state <state> \
   flags the `#bob` macro uses. Resolution runs before the update, in the run's
   own project key, and inside the harvest pass's resolver budget.
 
+#### Logged runs
+
+`bob agents list` and `show` carry `logged_at` and `log_settled_at`. A bob without them
+logs no runs. For a note with the first and without the second, `log_settled=True` adds
+`--log-settled` to the dispatch update. Bob keeps the first stamp when it is repeated.
+[Logged runs](dispatch.md#logged-runs) says when that happens.
+
+No view of a note names its `dispatch_host`. `BobClient.owns_note` therefore sends a
+dispatch update without any facts. Bob checks the owner first and then changes nothing:
+`wrong_machine` or `not_writer` means that the run is another machine's.
+
 #### Task changes
 
 [Live updates](dispatch.md#sent-read-and-missed) write what became of the edits to a task

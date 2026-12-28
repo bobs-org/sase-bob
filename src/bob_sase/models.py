@@ -1654,6 +1654,13 @@ class AgentNote:
     for_bead_state: str | None = None
     #: ``None`` when this bob does not know the keys.
     task_changes: TaskChanges | None = None
+    #: Why the note has its state, as in ``Dropped · reason``.
+    reason: str | None = None
+    #: When a person filed the run in its task's Agent Log, which asks its owner to stop
+    #: whatever is left of it, and when the owner said that nothing is. An older bob has
+    #: neither key.
+    logged_at: str | None = None
+    log_settled_at: str | None = None
 
     @property
     def is_active(self) -> bool:
@@ -1663,6 +1670,11 @@ class AgentNote:
     @property
     def is_known_state(self) -> bool:
         return self.state in AGENT_STATES
+
+    @property
+    def is_logged(self) -> bool:
+        """Whether only :mod:`bob_sase.logged_runs` may still act on the run."""
+        return self.logged_at is not None
 
     @classmethod
     def from_json(cls, value: object, context: str = "agent_note") -> AgentNote:
@@ -1715,6 +1727,9 @@ class AgentNote:
             for_bead=_opt_str(data, "for_bead", context),
             for_bead_state=_opt_str(data, "for_bead_state", context),
             task_changes=TaskChanges.from_json(data, context),
+            reason=_opt_str(data, "reason", context),
+            logged_at=_opt_str(data, "logged_at", context),
+            log_settled_at=_opt_str(data, "log_settled_at", context),
         )
 
 

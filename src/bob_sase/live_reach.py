@@ -170,6 +170,8 @@ class ReachDesk:
     # ------------------------------------------------------------------ #
 
     def _one(self, request: Request) -> None:
+        if self.updates.cancels.logged(request):
+            return
         text = self.ledger.live_text(request.request_id)
         if is_followed(request):
             line = self.updates.line(request)

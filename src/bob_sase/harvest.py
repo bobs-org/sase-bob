@@ -38,7 +38,7 @@ import json
 import math
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
@@ -176,6 +176,8 @@ UNPROVEN: Final = "launch unproven"
 WAITING_REASON: Final = "waiting"
 #: How long a refusal row may sit before harvest posts one notification.
 REFUSAL_HOLD: Final = timedelta(days=1)
+#: Agent-note states in which bob refuses to log a run.
+_NEVER_LOGGED: Final = frozenset({"claimed", "queued", "running"})
 #: Agent-note states that need a ``done.json`` (a write without one is a trip).
 REVIEW_NOTES: Final = frozenset({"review", "review_thin"})
 #: Failed reasons a later tick may still correct to a Review.
@@ -310,6 +312,8 @@ class Harvest:
     _grant_decisions: dict[tuple[str, str], dict[str, object]] | None = None
     _enrichment_budget: EnrichmentBudget | None = field(default=None, repr=False)
     _linked_runs: dict[str, BeadRecord] = field(default_factory=dict, init=False)
+    #: The notes of the runs that a person had logged when this pass began.
+    _logged: frozenset[str] = field(default=frozenset(), init=False)
 
     @cached_property
     def _for_bead_support(self) -> ForBeadSupport:
@@ -332,6 +336,8 @@ class Harvest:
         with self._others_may_write():
             if self.reads is not None:
                 self.reads.read_ahead()
+        with suppress(BobSaseError):
+            self._logged = _logged_stems(self.bob.list_agents().agents)
         self._notify_stale_refusals()
         self._recover_owned_grants()
         self._grant_decisions = self._evaluate_waiting_grants()
@@ -383,7 +389,7 @@ class Harvest:
         # Drop is a card action. Reactions retries any required cancellation
         # or revocation and settles the ledger; harvest must leave the card's
         # state untouched while that cleanup is pending.
-        if request.note_state == "dropped":
+        if request.note_state == "dropped" or request.bead_id in self._logged:
             return
         if self._awaits_cancel(request):
             return
@@ -425,7 +431,7 @@ class Harvest:
             and self._canceled_in_sase(request, bead)
         ):
             return
-        if request.mode != "research" and not _agent_matches_generation(
+        if request.mode != "research" and not agent_matches_generation(
             request, lookup.agent
         ):
             if self._privacy_leak(request, bead):
@@ -641,7 +647,7 @@ class Harvest:
                 if request.mode == "research"
                 else self.agents.lookup(_worker_agent_for(request))
             )
-            matched = _agent_matches_generation(request, lookup.agent)
+            matched = agent_matches_generation(request, lookup.agent)
             proofs.append(
                 {
                     "project": project,
@@ -892,7 +898,7 @@ class Harvest:
         request, fresh_lookup, fresh_bead = self._read_again(request)
         usable = not fresh_lookup.unavailable and (
             request.mode == "research"
-            or _agent_matches_generation(request, fresh_lookup.agent)
+            or agent_matches_generation(request, fresh_lookup.agent)
         )
         if res_launched or (usable and _grant_proof(fresh_lookup, fresh_bead)):
             return (
@@ -1067,7 +1073,7 @@ class Harvest:
             request, lookup, bead = self._read_again(request)
             if lookup.unavailable or (read_before and bead is None):
                 return  # the next tick decides
-            if request.mode != "research" and not _agent_matches_generation(
+            if request.mode != "research" and not agent_matches_generation(
                 request, lookup.agent
             ):
                 lookup = AgentLookup()
@@ -1154,7 +1160,7 @@ class Harvest:
             return
         assert request.bead_id is not None
 
-        worker_matched = request.worker_run is None or _agent_matches_generation(
+        worker_matched = request.worker_run is None or agent_matches_generation(
             request, lookup.agent
         )
         already_read = issue_rows is not None
@@ -1972,7 +1978,7 @@ class Harvest:
                     return
         # As in plan mode, an unrelated agent that reuses the planner's name
         # contributes nothing; only a child epic can still be tracked.
-        matched = _agent_matches_generation(request, lookup.agent)
+        matched = agent_matches_generation(request, lookup.agent)
         self._map_plan(
             request,
             lookup if matched else AgentLookup(),
@@ -2116,7 +2122,7 @@ class Harvest:
     ) -> None:
         if not self._enforcement_ready():
             return
-        if request.worker_run is not None and not _agent_matches_generation(
+        if request.worker_run is not None and not agent_matches_generation(
             request, lookup.agent
         ):
             return
@@ -2921,6 +2927,8 @@ class Harvest:
                     request.request_id, expect=request.state, **annotations
                 )
                 return True
+        if self._logged_meanwhile(request):
+            return False
         kwargs: dict[str, object] = {
             "agent": request.bead_id,
             "request": request.request_id,
@@ -2980,6 +2988,19 @@ class Harvest:
         )
         self.counts["notes"] += 1
         return True
+
+    def _logged_meanwhile(self, request: Request) -> bool:
+        """Whether a person logged the run after this pass read the notes.
+
+        A late answer must not change what its log entry says. Bob logs no run that is
+        at work, so the frequent writes about those need no look.
+        """
+        if request.bead_id is None or request.note_state in _NEVER_LOGGED:
+            return False
+        try:
+            return self.bob.show_agent(request.bead_id).is_logged
+        except BobSaseError:
+            return False  # The write will say what is wrong.
 
     def _facts_due(self, request: Request, payload: Mapping[str, str]) -> bool:
         """Whether these run facts are worth a vault commit on this tick.
@@ -3280,7 +3301,7 @@ def _proven_plan_question(
     agent = lookup.agent
     if agent is None or agent.is_done:
         return False
-    if not _agent_matches_generation(request, agent):
+    if not agent_matches_generation(request, agent):
         return False
     if not agent.has_pending_question:
         return False
@@ -3533,7 +3554,7 @@ def _plan_failure_reason(completion: HostCompletionRecord) -> str:
     return "run failed"
 
 
-def _agent_matches_generation(request: Request, agent: NamedAgentRecord | None) -> bool:
+def agent_matches_generation(request: Request, agent: NamedAgentRecord | None) -> bool:
     """True when ``agent`` is this generation, not a later reuse of its name."""
     if request.worker_run is None:
         return True
@@ -3844,6 +3865,10 @@ def _bound_agents(notes: Iterable[AgentNote]) -> list[str]:
     ]
 
 
+def _logged_stems(notes: Iterable[AgentNote]) -> frozenset[str]:
+    return frozenset(note.stem for note in notes if note.is_logged)
+
+
 def _is_interrupted_attach(request: Request) -> bool:
     """Whether the request still belongs to the worker that claims it by hand."""
     return request.claim_source != "intake" and request.state not in (
@@ -3853,7 +3878,7 @@ def _is_interrupted_attach(request: Request) -> bool:
 
 
 def agents_to_follow(
-    ledger: Ledger, beads: Beads, notes: Iterable[AgentNote] = ()
+    ledger: Ledger, beads: Beads, notes: Sequence[AgentNote] = ()
 ) -> tuple[set[str], set[str]]:
     """The agents and research clans that harvest is about to look up.
 
@@ -3862,9 +3887,10 @@ def agents_to_follow(
     """
     names = set(_bound_agents(notes))
     clans: set[str] = set()
+    logged = _logged_stems(notes)
     for request in ledger.requests():
         bead_id = request.bead_id
-        if bead_id is None or request.note_state == "dropped":
+        if bead_id is None or bead_id in logged or request.note_state == "dropped":
             continue
         if request.is_terminal and not _correction_due(ledger, request):
             continue
@@ -3879,11 +3905,11 @@ def agents_to_follow(
                 bead = None
             names.update(research_owner_names(request, bead))
             clans.update(research_clan_names(request, bead))
-        names.update(_child_plan_agents(read_issue_tree(beads, project), bead_id))
+        names.update(child_plan_agents(read_issue_tree(beads, project), bead_id))
     return names, clans
 
 
-def _child_plan_agents(
+def child_plan_agents(
     rows: Sequence[Mapping[str, Any]] | None, bead_id: str
 ) -> set[str]:
     """The land agent and the open phases of the epic that a bead's plan became."""
@@ -3993,6 +4019,9 @@ class DispatchStatus:
     start_times: StartTimes = field(default_factory=StartTimes)
     #: The tags whose tasks wait for another one, by the state of the most urgent wait.
     waits: Mapping[str, int] = field(default_factory=dict)
+    #: The logged runs that cannot be settled, because nobody finds their beads. Only
+    #: the doctor names them.
+    lost_runs: tuple[str, ...] = ()
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -4019,6 +4048,7 @@ class DispatchStatus:
                 "total": sum(self.waits.values()),
                 "by_state": dict(self.waits),
             },
+            "lost_runs": len(self.lost_runs),
         }
 
 
@@ -4031,6 +4061,7 @@ def dispatch_status(
     """Read-only dispatch snapshot (no writer lock)."""
     from bob_sase.ledger import ledger_path
     from bob_sase.ledger.store import Ledger
+    from bob_sase.logged_runs import load_lost_runs
 
     path = ledger_path(env)
     if not path.is_file():
@@ -4065,6 +4096,7 @@ def dispatch_status(
                 for obs in ledger.observations(S.ANCHORED)
                 if obs.wait_state is not None
             ),
+            lost_runs=load_lost_runs(ledger),
         )
     finally:
         ledger.close()

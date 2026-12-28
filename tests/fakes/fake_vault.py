@@ -75,6 +75,10 @@ _IMAGE_BYTES = base64.b64decode(
 )
 
 
+#: What a note says about its run once a person has logged it.
+LOG_KEYS = ("logged_at", "logged_state", "log_settled_at")
+
+
 def _hex(text: str, n: int) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:n]
 
@@ -261,6 +265,8 @@ class FakeVault:
         self.mail_read = True
         #: False plays a bob whose agent notes have no ``task_changes_*`` keys.
         self.task_facts = True
+        #: False plays a bob that knows nothing of logged runs.
+        self.log_facts = True
         #: Claimed agent notes by agent (bead) name: request, bead, and task.
         self.claims: dict[str, dict[str, Any]] = claims if claims is not None else {}
         #: Standalone agent notes for relink tests, by stem: full note rows
@@ -606,6 +612,7 @@ class FakeVault:
                     "request": claimed["request"],
                     "task": claimed["task"],
                     "ended_at": claimed.get("ended_at"),
+                    **{key: claimed.get(key) for key in LOG_KEYS if self.log_facts},
                 },
                 "agent_note",
             )
@@ -744,6 +751,7 @@ class FakeVault:
                 "for_bead_state",
                 "mode",
                 "state_since",
+                *(LOG_KEYS if self.log_facts else ()),
             ):
                 if note.get(key) is not None:
                     row[key] = note[key]
@@ -773,6 +781,21 @@ class FakeVault:
             return
         note["state"] = state
         note["reason"] = reason
+
+    def log_run(self, agent: str, at: str = "2026-12-24T17:30:00+00:00") -> None:
+        """``bob agents drop --log``: a person files the run. Its state stays."""
+        note = self.claims[agent]
+        note["logged_at"] = at
+        note["logged_state"] = note.get("state", "claimed")
+
+    def owns_note(self, *, agent: str, request: str) -> bool:
+        self.calls.append(("owns", agent, request))
+        try:
+            self._writer("update")
+            self._note_writer("update", self.claims[agent])
+        except BobCommandError:
+            return False
+        return True
 
     def set_change_request(self, agent: str, change_id: str, feedback: str) -> None:
         """Record a redo change request on a claimed note."""
@@ -995,6 +1018,7 @@ class FakeVault:
         gate_id: str | None = None,
         for_bead: str | None = None,
         for_bead_state: str | None = None,
+        log_settled: bool = False,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch`` on a claimed note."""
         facts = {
@@ -1022,6 +1046,10 @@ class FakeVault:
         self._note_writer("update", note)
         before = (note.get("state", "claimed"), note.get("reason", ""))
         older = note["request"] != request
+        if log_settled and not older:
+            if "logged_at" not in note:
+                raise self._error("update", "invalid_value", "the note is not logged")
+            note.setdefault("log_settled_at", "2026-12-24T18:00:00+00:00")
         recorded = {key: value for key, value in returning.items() if value is not None}
         sparse: dict[str, Any] = {
             key: value

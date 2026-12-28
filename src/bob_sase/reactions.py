@@ -17,6 +17,7 @@ harvest, so a dropped note never gets overwritten:
   ``bind --supersedes``, then leave launch to the gates stage (a gate under
   ``gate``, a grant under ``approved``). Idempotent by change-request ID
   across crashes; a non-terminal generation's redo is ignored.
+- **A logged run** gets none of this, whatever its note says.
 - **Size and visibility.** Claims already write both (see ``draft``); harvest
   backfills them on any non-terminal or review-state dispatch note that lacks
   them.
@@ -210,7 +211,9 @@ class Reactor:
         if request.bead_id is None:
             return
         note = by_stem.get(request.bead_id)
-        if note is None:
+        if note is None or note.is_logged:
+            # The owner cancels what is left of a logged run (bob_sase.logged_runs). A
+            # Drop here would leave its bead open.
             return
         # Never touch manual-bind notes: only dispatch claims react. A missing
         # origin (old bob) is treated as dispatch-owned when the ledger owns it.

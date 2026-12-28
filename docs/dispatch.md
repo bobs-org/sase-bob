@@ -422,7 +422,8 @@ Each tick:
    30 seconds, because the [short lane](#the-short-lane) and gate answers use it, too.
 2. Sees to [canceled tasks](#canceled-tasks), whatever the intake switch says and before
    anything can launch, and then to edited ones ([live updates](#live-updates)), so that a
-   launch finds the current text, and to who has read the changes.
+   launch finds the current text, and to who has read the changes. The first of these also
+   finishes the runs that a person [logged](#logged-runs).
 3. Runs the **intake-gated stages** only while `dispatch.enabled` is true and no trip
    is set: [intake](#intake), then [draft, then claim](#draft-and-claim). This is the
    kill switch: with intake off, no stage up to and including claim runs, so the tick
@@ -510,7 +511,8 @@ One run of the lane:
    answers card reactions. The pass reports the admission sources first, as every tick does,
    so SASE never holds its grant as `source unknown`.
 2. **Follows** what that pass could not decide yet. A new tag has to last through another
-   sync, and an edit or a cancel has to settle. So the lane looks every 3 seconds, without
+   sync, and an edit or a cancel has to settle. A [logged run](#logged-runs) can have agents
+   that are still stopping. So the lane looks every 3 seconds, without
    the lock, and runs another pass once one of them is ready or the vault has more news.
    Something that a pass was free to decide and did not, as when bob was busy with a sync, is
    tried three times. A tag that [waits for another task](#waiting-for-another-task) keeps no
@@ -654,6 +656,42 @@ does `bead.cancel.stops_agents: false`. A canceled task is then handled like a d
 
 Ticks count `cancel_seen` (first sightings), `canceling` (agents are left), and
 `canceled` (requests dropped).
+
+## Logged runs
+
+`bob agents drop --log` files a run that is over in its task's Agent Log and stamps
+`logged_at` on the agent note. That asks the run's owner, the machine that dispatched it,
+to finish the run. The owner answers with `log_settled_at` once nothing of it is left.
+
+The `cancels` stage does this right after the canceled tasks. It takes every logged run
+that is not settled, whatever state the ledger has for it, because a run that reads
+`failed` can still have an open bead and agents at work. Logging is a person's explicit
+act, so nothing has to settle first.
+
+| The run's bead | What happens |
+| -------------- | ------------ |
+| open | it closes `canceled` with the reason `run logged in Bob`, and SASE stops its agents, as for a [canceled task](#canceled-tasks) |
+| closed as done, or in any other way by an agent | it keeps its result, and the run settles once none of its named agents is live: the worker, a swarm's members, and the open phases and land agent of the epic that its plan became |
+| canceled | the run settles once SASE says that none of its agents is left |
+
+Then the note reads `dropped` with the reason it already had, and gets `log_settled_at`.
+Its outcome, summary, and evidence stay. The ledger's request ends as `dropped` last. Each
+tick repeats all of this until it is done, so a crash at any point resumes there. While it
+is under way, `bead_settled` reads `canceling`, and the [short lane](#the-short-lane)
+follows it.
+
+**Everything else leaves a logged run alone**: harvest with its late correction from Failed
+to Review, live updates, late links, launch gates, and the [card reactions](#card-reactions).
+
+If the ledger does not know the run, the bridge looks for its bead by ID in the enabled
+projects, and settles from there on the machine that owns the note. A bead of that ID that
+was made for another request does not count. If nobody finds the bead, the run stays
+unsettled, and `sase bob doctor` names it as `dispatch.logged_runs`.
+
+An older bob logs no runs, so nothing here applies. A SASE that cannot stop a canceled
+bead's agents leaves a logged run with an open bead unsettled.
+
+Ticks count `log_settled`, and `canceling` while agents are left.
 
 ## Live updates
 
@@ -1470,6 +1508,7 @@ so a dropped note never gets overwritten. Counts only, never vault text.
   launch to the gates stage (a gate under `gate`, a grant under `approved`).
   Idempotent by change-request ID across crashes (after reserve, after draft,
   after claim); a redo of a non-terminal generation is ignored.
+- **A [logged run](#logged-runs)** gets no reaction, whatever its note says.
 - **Size and visibility.** Claims write both (`large` for plan, `medium` otherwise,
   plus the request's visibility). Reactions backfill them on any non-terminal or review-state
   dispatch note that lacks them.
@@ -1624,7 +1663,8 @@ bump). `sase bob dispatch status` prints intake, the trip, today's request count
 counts by ledger state, the [start times](#start-times), that last tick, and the last pass of
 the [short lane](#the-short-lane). `sase bob doctor` adds
 `dispatch.ledger`, `dispatch.trip`, `dispatch.intake`, `dispatch.routine`,
-`dispatch.writer`, [`dispatch.late_links`](#late-links),
+`dispatch.writer`, [`dispatch.logged_runs`](#logged-runs),
+[`dispatch.late_links`](#late-links),
 [`dispatch.live_updates`](#live-updates),
 [`dispatch.start_times`](#start-times), `enforcement.sase`, and `gateway.gate_id` checks.
 `enforcement.sase` is an error when enforcement is on but this sase lacks
@@ -2014,7 +2054,7 @@ changes a state, a reason, or an identity:
 | `launch_submitted_at`                 | the launch was handed to sase; with no acknowledgement it is unproven |
 | `launch_proc_id`, `launch_acked_at`   | the acknowledgement                                                  |
 | `note_state`, `note_reason`           | the agent note's last-written state (a claim writes `claimed`)       |
-| `bead_settled`                        | `closed` after Drop, `ready` after a revoke, `left_open` after a card Drop that left a worker running; for a [canceled task](#canceled-tasks) also `canceling` until no agent is left, or `finished` when the bead had been closed first |
+| `bead_settled`                        | `closed` after Drop, `ready` after a revoke, `left_open` after a card Drop that left a worker running; for a [canceled task](#canceled-tasks) also `canceling` until no agent is left, or `finished` when the bead had been closed first. A [logged run](#logged-runs) gets these three in the same way |
 | `cancel_seen_at`                      | when the task was first seen canceled; empty while it reads open (v14) |
 | `gate_only`                           | recovered revoked grant must return through an individual gate       |
 | `admitted_at`                         | when SASE first admitted the launch (v18)                            |

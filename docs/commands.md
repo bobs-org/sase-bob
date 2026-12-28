@@ -426,7 +426,8 @@ and `failed`. `live_updates` has what [live updates](dispatch.md#live-updates) h
 `unread` counts the notes that a followed bead's agents have yet to read, `missed` counts the
 changes that runs returned without, and `blocked` maps each reason code to its beads.
 `waits` counts the waiting tags: `total`, and `by_state` with the most urgent wait of each
-(`needs_you`, `not_started`, `waiting`). In text that is one line, only when a tag waits:
+(`needs_you`, `not_started`, `waiting`). `lost_runs` counts the
+[logged runs](dispatch.md#logged-runs) whose beads nobody finds. In text that is one line, only when a tag waits:
 
 ```text
   waits   3 · 1 needs you · `sase bob scan --dry-run` lists them
@@ -688,7 +689,9 @@ answer is a warning. `dispatch.late_links` reports the last
 when they are on but this sase cannot change a bead's task text, and when the text of any bead
 is blocked. `dispatch.start_times` warns when tags take
 [longer than they should](dispatch.md#start-times) to become launches, and names the slowest
-step. `bob.agent_wait_labels` names the labels that
+step. `dispatch.logged_runs` warns when nobody finds the bead of a
+[logged run](dispatch.md#logged-runs), and names the run, because the next run on its task
+waits for it. `bob.agent_wait_labels` names the labels that
 [keep an agent waiting](dispatch.md#waiting-for-another-task). It warns when this bob does not
 know that setting, because it would launch a waiting task at once. `bob.task_changes` warns
 when live updates are on but this bob's agent notes cannot say what became of an edit.

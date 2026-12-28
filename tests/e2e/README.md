@@ -59,6 +59,11 @@ and that a public bead only counts a private task. `test_real_sase_mirror.py` up
 copy through real SASE, for a dispatch and for a claim, and checks that a copy holding a
 secret is left out.
 
+`test_logged_runs.py` needs only `BOB_E2E_BIN` too. A run is logged in Bob, and one tick
+stops it and stamps its agent note, for an open bead and for a done one. Every other fact of
+the note stays as it was. A run that no ledger knows is settled only by the machine that
+dispatched it. It skips when that bob has no `--log-settled`.
+
 `test_real_sase_live.py` drills live updates with only the launch of the agent faked: two
 vault clones with a real `bob vault-sync` and note queue between them, a real bead store,
 and a real SASE session as the agent. The Mac tags a task and edits it while the server

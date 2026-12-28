@@ -8,7 +8,8 @@ every machine bob's ``agents.machines`` lists, each for the tasks it owns
    ledger's writer lock. A tick that finds another one running exits at once with
    outcome ``busy``; for the ledger it waits a moment, because the short lane
    (:mod:`bob_sase.lane`) and gate answers use it, too;
-2. sees to **canceled tasks** (:mod:`bob_sase.cancel`), whatever the intake switch
+2. sees to **canceled tasks** (:mod:`bob_sase.cancel`) and to runs that a person logged
+   (:mod:`bob_sase.logged_runs`), whatever the intake switch
    says and before anything else can launch, and then to **edited tasks**
    (:mod:`bob_sase.live_updates`), so that a launch finds the current text, and to
    who has read the changes (:mod:`bob_sase.live_reach`);
@@ -75,6 +76,7 @@ from bob_sase.ledger import (
 from bob_sase.ledger.rows import iso
 from bob_sase.live_reach import REACH_COUNT_KEYS, ReachBob, ReachDesk
 from bob_sase.live_updates import LIVE_COUNT_KEYS, LiveBob, UpdateDesk
+from bob_sase.logged_runs import LOG_COUNT_KEYS, LogBob, LogDesk
 from bob_sase.models import AgentNote
 from bob_sase.reactions import REACTION_COUNT_KEYS, run_reactions
 from bob_sase.sase_api import (
@@ -161,6 +163,7 @@ ACTION_KEYS: Final = frozenset(
         "epic_notes",
         "change_facts",
         *CANCEL_COUNT_KEYS,
+        *LOG_COUNT_KEYS,
     }
 )
 #: Every count the admission report adds to the tick's.
@@ -173,6 +176,7 @@ TICK_COUNT_KEYS: Final = (
     *(key for key in REACTION_COUNT_KEYS if key not in COUNT_KEYS),
     *(key for key in HARVEST_COUNT_KEYS if key not in COUNT_KEYS),
     *CANCEL_COUNT_KEYS,
+    *LOG_COUNT_KEYS,
     *LIVE_COUNT_KEYS,
     *REACH_COUNT_KEYS,
     *REPORT_COUNT_KEYS,
@@ -223,7 +227,17 @@ class Stage:
 
 
 def _cancels_stage(ctx: TickContext) -> Mapping[str, int]:
-    return {} if ctx.cancels is None else ctx.cancels.run()
+    if ctx.cancels is None:
+        return {}
+    logged = LogDesk(
+        ledger=ctx.ledger,
+        bob=cast(LogBob, ctx.bob),
+        beads=ctx.beads,
+        agents=ctx.agents,
+        cancels=ctx.cancels,
+        research_clan=ctx.research_clan,
+    )
+    return Counter(ctx.cancels.run()) + Counter(logged.run())
 
 
 def _updates_stage(ctx: TickContext) -> Mapping[str, int]:

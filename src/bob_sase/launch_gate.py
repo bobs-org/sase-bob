@@ -1069,7 +1069,7 @@ class LaunchDesk:
             self._write_note(request, state, reason, gate_id=gate_id)
 
     def _note_dropped(self, request: Request) -> bool:
-        """Whether the current card state is a Drop that reactions must see."""
+        """Whether the card was dropped or its run logged, which others finish."""
         return (
             self._note_states is not None
             and request.bead_id is not None
@@ -1079,7 +1079,8 @@ class LaunchDesk:
     def _load_note_states(self) -> bool:
         try:
             self._note_states = {
-                note.stem: note.state for note in self.bob.list_agents().agents
+                note.stem: DROPPED_NOTE if note.is_logged else note.state
+                for note in self.bob.list_agents().agents
             }
         except Exception:
             self._note_states = None

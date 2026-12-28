@@ -296,7 +296,8 @@ class Request:
     note_reason: str | None = None
     #: What the bridge last did to the bead: ``closed``, ``ready`` or ``left_open``.
     #: For a canceled task also ``canceling`` until its agents are gone, or
-    #: ``finished`` when the bead had been closed before the cancel.
+    #: ``finished`` when the bead had been closed before the cancel. A logged run gets
+    #: these three in the same way, whatever its state.
     bead_settled: str | None = None
     #: Whether this generation was drafted under ``enforcement.enabled``.
     enforced: bool = False

@@ -602,6 +602,7 @@ def _dispatch_checks(
     checks.append(_late_links_check(config, status.late_links))
     checks.append(_live_updates_check(config, status.live_updates))
     checks.append(_start_times_check(status.start_times))
+    checks.append(_logged_runs_check(status.lost_runs))
     checks.append(
         Check(
             "dispatch.routine",
@@ -641,6 +642,20 @@ def _late_links_check(config: BobSaseConfig, last: LateCheck | None) -> Check:
         "warn" if last.failed else "ok",
         f"late links {state} {last.started_at:%Y-%m-%d %H:%M} UTC: {facts}",
         hint="the next hourly check tries again" if last.failed else None,
+    )
+
+
+def _logged_runs_check(lost: Sequence[str]) -> Check:
+    """Name the logged runs whose tasks can never run again without help."""
+    name = "dispatch.logged_runs"
+    if not lost:
+        return Check(name, "ok", "no logged run is missing its bead")
+    return Check(
+        name,
+        "warn",
+        f"nobody finds the bead of {_count(len(lost), 'logged run')}, so nobody can "
+        f"say that it is over: {', '.join(lost)}",
+        hint="enable the project of that bead in sase again, or restore the bead",
     )
 
 

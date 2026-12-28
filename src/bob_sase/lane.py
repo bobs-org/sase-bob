@@ -237,7 +237,7 @@ class _Lane:
         with readonly_ledger(ledger_path(self.env)) as ledger:
             if ledger is None:
                 return []
-            found = self._cancels(ledger)
+            found = self._cancels(ledger) + self._logged(ledger)
             if self.config.dispatch.enabled and ledger.active_trip() is None:
                 found += self._tags(ledger, sync) + self._requests(ledger)
             if live_updates_on(self.config):
@@ -295,6 +295,15 @@ class _Lane:
                 sure_at = seen_at + CANCEL_SETTLE
                 found.append(_Open(key, sure_at, sure_at))
         return found
+
+    @staticmethod
+    def _logged(ledger: Ledger) -> list[_Open]:
+        """Logged runs that a pass found something left of (bob_sase.logged_runs)."""
+        return [
+            _Open(("logged", request.request_id, ""), request.updated_at)
+            for request in ledger.requests()
+            if request.bead_settled == CANCELING and request.cancel_seen_at is None
+        ]
 
     @staticmethod
     def _edits(ledger: Ledger) -> list[_Open]:
