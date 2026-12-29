@@ -662,6 +662,8 @@ Ticks count `cancel_seen` (first sightings), `canceling` (agents are left), and
 `bob agents drop --log` files a run that is over in its task's Agent Log and stamps
 `logged_at` on the agent note. That asks the run's owner, the machine that dispatched it,
 to finish the run. The owner answers with `log_settled_at` once nothing of it is left.
+See [Run another agent on the same task](https://bobs-org.github.io/guides/run-another-agent-on-the-same-task/)
+for the user guide.
 
 The `cancels` stage does this right after the canceled tasks. It takes every logged run
 that is not settled, whatever state the ledger has for it, because a run that reads
