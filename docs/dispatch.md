@@ -1241,7 +1241,9 @@ the row shows the project and research reference in place of the lane. A link to
 note and a link to its reading task share one row. The bead omits its own agents'
 reports. A public bead counts reports from private or unknown repositories without
 naming them. A link inside the task's own text gains the same words. When a row or the
-text names a report, the description also tells the worker how to open it.
+text names a report, the description also tells the worker how to open it. For design
+background, see the
+[linked research reports study](https://github.com/bbugyi200/dev--research/blob/main/202612/bob_task_report_links/bob_task_report_links.md).
 
 > Some linked tasks name a research report. Read one when it bears on the work:
 > `sase artifact read -p <project> <research ref> "<why>"`. If you write a plan, name
