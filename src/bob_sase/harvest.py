@@ -39,7 +39,7 @@ import math
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
 from pathlib import Path
@@ -182,7 +182,19 @@ _NEVER_LOGGED: Final = frozenset({"claimed", "queued", "running"})
 REVIEW_NOTES: Final = frozenset({"review", "review_thin"})
 #: Failed reasons a later tick may still correct to a Review.
 CORRECTABLE_REASONS: Final = frozenset(
-    {REASON_NO_RETURN, REASON_RUN_FAILED, REASON_NO_ANSWER}
+    {
+        REASON_NO_RETURN,
+        REASON_RUN_FAILED,
+        REASON_NO_ANSWER,
+        "killed",
+        "lost",
+        "error",
+        "followup failed",
+        "plan timed out",
+        "plan cancelled",
+        "phase failed",
+        "land agent failed",
+    }
 )
 #: Meta key for the last tick's counts-only summary (no schema bump).
 LAST_TICK_KEY: Final = "last_tick"
@@ -437,16 +449,21 @@ class Harvest:
             if self._privacy_leak(request, bead):
                 self._trip(TRIP_PRIVACY)
                 return
-            if request.mode != "plan":
+            has_returner = (
+                correcting_failed
+                and _return_agent_name(bead, exclude=_worker_agent_for(request))
+                is not None
+            )
+            if request.mode != "plan" and not has_returner:
                 # A recycled name with a different run/bead is not this
                 # generation: leave the old observation untouched instead of
                 # renewing observed_at via Checking.
                 return
             # An upgraded plan generation may already own a child epic
             # whose phases and land agent are independent of the original
-            # short worker name. Drop the mismatched worker lookup so
-            # _map_plan only tracks the child epic and never trusts the
-            # unrelated worker.
+            # short worker name, and a failed card may have been finished by
+            # another agent. Drop the mismatched worker lookup so the mapper
+            # never trusts the unrelated worker.
             lookup = AgentLookup()
 
         if lookup.live_count > 1 or self._duplicate_beads(request):
@@ -510,9 +527,21 @@ class Harvest:
         """The agent that delivers the request, recording a swarm's owner once known."""
         if request.mode != "research":
             return request, self.agents.lookup(_worker_agent_for(request))
-        owner = find_research_owner(request, bead, self.agents)
+        recorded_bead = bead
+        if bead is not None and bead.assignee:
+            assignee = bead.assignee.strip()
+            if request.lead_agent is not None:
+                if assignee != request.lead_agent:
+                    recorded_bead = None
+            elif not (is_research_planner(assignee) or _is_research_lead(assignee)):
+                recorded_bead = None
+        owner = find_research_owner(request, recorded_bead, self.agents)
         # A guessed name that no agent has says nothing about a launch.
-        if owner.proven and request.lead_agent != owner.name:
+        if (
+            owner.proven
+            and request.lead_agent != owner.name
+            and request.state is not S.FAILED
+        ):
             request = self.ledger.annotate(
                 request.request_id, expect=request.state, lead_agent=owner.name
             )
@@ -520,6 +549,89 @@ class Harvest:
 
     def _failed_card_correction_due(self, request: Request) -> bool:
         return _correction_due(self.ledger, request)
+
+    def _credit_returner(
+        self,
+        request: Request,
+        *,
+        worker_name: str,
+        completion: HostCompletionRecord | None,
+        lookup: AgentLookup,
+        bead: BeadRecord | None,
+    ) -> _CreditedRun:
+        """Judge a failed or ended worker's card by who recorded the bead's return.
+
+        Applies only when another agent recorded the return during a SASE run
+        (both ``recorded_by`` and ``run`` present, in a different session from
+        ``worker_name``) and the recorded worker has already failed or ended.
+        A return without ``run`` (recorded by hand or by an older SASE) stays
+        with the first agent. An agent whose own run does not name this bead
+        is rejected, and its return never credits an earlier settled worker.
+        """
+        returner = _return_agent_name(bead, exclude=worker_name)
+        if returner is None:
+            return _CreditedRun(completion, lookup, bead)
+        worker_ended = request.state is S.FAILED or (
+            completion is not None
+            and completion.verdict in {"failed", "finalizer_failed", "settled"}
+        )
+        if not worker_ended:
+            return _CreditedRun(completion, lookup, bead)
+        ret_lookup = self.agents.lookup(returner)
+        if ret_lookup.unavailable:
+            return _CreditedRun(completion, lookup, bead, inconclusive=True)
+        if not agent_matches_generation(request, ret_lookup.agent, require_bead=True):
+            stripped = None if bead is None else replace(bead, return_record=None)
+            return _CreditedRun(completion, lookup, stripped)
+        ret_completion = self._host().lookup(returner)
+        return _CreditedRun(ret_completion, ret_lookup, bead)
+
+    def _apply_open_epic_returner(
+        self,
+        request: Request,
+        *,
+        worker_name: str,
+        completion: HostCompletionRecord | None,
+        lookup: AgentLookup,
+        bead: BeadRecord,
+        progress: str,
+        retained: Mapping[str, str],
+    ) -> bool:
+        """Credit a returning agent when an open child epic has failed.
+
+        Returns ``True`` when the returning agent handled or deferred the note
+        (so the caller should return), or ``False`` to keep the failure path.
+        """
+        credited = self._credit_returner(
+            request,
+            worker_name=worker_name,
+            completion=completion,
+            lookup=lookup,
+            bead=bead,
+        )
+        if credited.inconclusive:
+            return True
+        if credited.completion is completion and credited.lookup is lookup:
+            return False
+        mapped = self._judge_answer(
+            request,
+            credited.bead,
+            map_enforced_note(credited.completion, credited.bead),
+        )
+        if mapped.checking or mapped.state is None:
+            return True
+        self._write_plan_note(
+            request,
+            mapped.state,
+            mapped.reason,
+            credited.bead,
+            credited.completion,
+            credited.lookup,
+            write_return=mapped.write_return,
+            progress=progress,
+            plan_questions=dict(retained),
+        )
+        return True
 
     def _correct_failed_from_host(
         self,
@@ -529,7 +641,23 @@ class Harvest:
     ) -> None:
         if bead is None:
             return
-        completion = self._host().lookup(_worker_agent_for(request))
+        worker_name = _worker_agent_for(request)
+        worker_matched = request.worker_run is None or agent_matches_generation(
+            request, lookup.agent
+        )
+        completion = self._host().lookup(worker_name) if worker_matched else None
+        if not worker_matched:
+            lookup = AgentLookup()
+        credited = self._credit_returner(
+            request,
+            worker_name=worker_name,
+            completion=completion,
+            lookup=lookup,
+            bead=bead,
+        )
+        if credited.inconclusive:
+            return
+        completion, lookup, bead = credited.completion, credited.lookup, credited.bead
         mapped = self._judge_answer(request, bead, map_enforced_note(completion, bead))
         if mapped.checking or mapped.state not in REVIEW_NOTES | {"declined"}:
             return
@@ -541,7 +669,9 @@ class Harvest:
             now=iso(self.ledger.now()),
             include_terminal=True,
         )
-        returning = _return_write(bead.return_record, write=mapped.write_return)
+        returning = _return_write(
+            None if bead is None else bead.return_record, write=mapped.write_return
+        )
         if not self._write_note(
             request,
             mapped.state,
@@ -1103,7 +1233,7 @@ class Harvest:
     def _map_note(self, request: Request, lookup: AgentLookup, bead: object) -> None:
         if request.mode == "research":
             record = bead if isinstance(bead, BeadRecord) else None
-            if is_research_planner(research_owner_name(request, record)):
+            if _is_planned_research(request, record):
                 self._map_planned_research(request, lookup, record)
             else:
                 self._map_research(request, lookup, record)
@@ -1160,6 +1290,7 @@ class Harvest:
             return
         assert request.bead_id is not None
 
+        worker_name = _worker_agent_for(request)
         worker_matched = request.worker_run is None or agent_matches_generation(
             request, lookup.agent
         )
@@ -1169,21 +1300,36 @@ class Harvest:
             if issue_rows is None:
                 return
         child_epic = child_plan(issue_rows, request.bead_id)
-        if not worker_matched and child_epic is None:
+        has_returner = (
+            request.state is S.FAILED
+            and _return_agent_name(bead, exclude=worker_name) is not None
+        )
+        if not worker_matched and child_epic is None and not has_returner:
             return
         if already_read:
             completion = parent_completion if worker_matched else None
         else:
-            completion = (
-                self._host().lookup(_worker_agent_for(request))
-                if worker_matched
-                else None
-            )
+            completion = self._host().lookup(worker_name) if worker_matched else None
 
         if child_epic is None:
             if _stopped_cancellation(request, lookup, bead, completion):
                 self._drop_canceled(request)
                 return
+            credited = self._credit_returner(
+                request,
+                worker_name=worker_name,
+                completion=completion,
+                lookup=lookup,
+                bead=bead,
+            )
+            if credited.inconclusive:
+                return
+            completion, lookup, bead = (
+                credited.completion,
+                credited.lookup,
+                credited.bead,
+            )
+            assert bead is not None
             if completion is None:
                 # Only a missing session match permits the current named marker
                 # fallback. A matched but unknown host observation is opaque.
@@ -1299,7 +1445,9 @@ class Harvest:
                 )
                 return
             if completion.verdict == "settled":
-                if not bead.finished or bead.return_record is None:
+                if bead.return_record is None or (
+                    not bead.finished and not bead.return_record.declined
+                ):
                     self._write_plan_note(
                         request,
                         "failed",
@@ -1344,8 +1492,23 @@ class Harvest:
             return
 
         if epic_status == "closed" and epic_resolution == "done":
-            land = self._host().lookup(f"{child_epic['id']}.land")
             land_id = f"{child_epic['id']}.land"
+            land = self._host().lookup(land_id)
+            credited_land = self._credit_returner(
+                request,
+                worker_name=land_id,
+                completion=land,
+                lookup=lookup,
+                bead=bead,
+            )
+            if credited_land.inconclusive:
+                return
+            land, lookup, bead = (
+                credited_land.completion,
+                credited_land.lookup,
+                credited_land.bead,
+            )
+            assert bead is not None
             retained_closed = _decode_plan_questions(request.plan_question)
             retained_closed = (
                 {k: v for k, v in retained_closed.items() if k == land_id}
@@ -1466,7 +1629,9 @@ class Harvest:
                     ),
                 )
                 return
-            if not bead.finished or bead.return_record is None:
+            if bead.return_record is None or (
+                not bead.finished and not bead.return_record.declined
+            ):
                 self._write_plan_note(
                     request,
                     "failed",
@@ -1746,6 +1911,23 @@ class Harvest:
             None,
         )
         if failed is not None:
+            failed_name = (
+                land_id
+                if failed is land
+                else next(
+                    (wid for wid, rec in record_by_id.items() if rec is failed), ""
+                )
+            )
+            if self._apply_open_epic_returner(
+                request,
+                worker_name=failed_name,
+                completion=failed,
+                lookup=lookup,
+                bead=bead,
+                progress=progress,
+                retained=retained,
+            ):
+                return
             reason = (
                 "finalizer failed"
                 if failed.verdict == "finalizer_failed"
@@ -1811,6 +1993,16 @@ class Harvest:
             and not child_execution
             and not took_over
         ):
+            if self._apply_open_epic_returner(
+                request,
+                worker_name=worker_name,
+                completion=completion,
+                lookup=lookup,
+                bead=bead,
+                progress=progress,
+                retained=retained,
+            ):
+                return
             self._write_plan_note(
                 request,
                 "failed",
@@ -1821,6 +2013,17 @@ class Harvest:
                 progress=progress,
                 plan_questions=dict(retained),
             )
+            return
+
+        if request.state is S.FAILED and self._apply_open_epic_returner(
+            request,
+            worker_name=worker_name,
+            completion=None,
+            lookup=lookup,
+            bead=bead,
+            progress=progress,
+            retained=retained,
+        ):
             return
 
         if (
@@ -1962,7 +2165,11 @@ class Harvest:
             return
         owner = _worker_agent_for(request)
         completion = self._host().lookup(owner)
-        if child_plan(rows, request.bead_id) is None and not bead.is_closed:
+        if (
+            child_plan(rows, request.bead_id) is None
+            and not bead.is_closed
+            and request.state is not S.FAILED
+        ):
             clan_name = research_clan_names(request, bead)[0]
             awaits = _awaits_research(owner, f"{clan_name}.final", lookup, completion)
             if awaits is not False:
@@ -2122,11 +2329,19 @@ class Harvest:
     ) -> None:
         if not self._enforcement_ready():
             return
-        if request.worker_run is not None and not agent_matches_generation(
+        worker_name = _worker_agent_for(request)
+        worker_matched = request.worker_run is None or agent_matches_generation(
             request, lookup.agent
-        ):
+        )
+        has_returner = (
+            request.state is S.FAILED
+            and _return_agent_name(bead, exclude=worker_name) is not None
+        )
+        if not worker_matched and not has_returner:
             return
-        completion = self._host().lookup(_worker_agent_for(request))
+        completion = self._host().lookup(worker_name) if worker_matched else None
+        if not worker_matched:
+            lookup = AgentLookup()
 
         # A direct worker can hand off to a child before its sponsor closes.
         # Only a cancellation candidate needs a tree read on a session gap.
@@ -2152,6 +2367,17 @@ class Harvest:
                 # Never fall back to the parent on an unreadable tree or
                 # when a child exists but the upgrade could not run.
                 return
+
+        credited = self._credit_returner(
+            request,
+            worker_name=worker_name,
+            completion=completion,
+            lookup=lookup,
+            bead=bead,
+        )
+        if credited.inconclusive:
+            return
+        completion, lookup, bead = credited.completion, credited.lookup, credited.bead
 
         if completion is None:
             agent = lookup.agent
@@ -3554,15 +3780,90 @@ def _plan_failure_reason(completion: HostCompletionRecord) -> str:
     return "run failed"
 
 
-def agent_matches_generation(request: Request, agent: NamedAgentRecord | None) -> bool:
+@dataclass(frozen=True)
+class _CreditedRun:
+    """The agent whose host completion decides the card for a bead."""
+
+    completion: HostCompletionRecord | None
+    lookup: AgentLookup
+    bead: BeadRecord | None
+    inconclusive: bool = False
+
+
+def _same_agent_session(name: str, other: str) -> bool:
+    """True when two agent names belong to the same agent session."""
+    left = name.strip()
+    right = other.strip()
+    if not left or not right:
+        return False
+    return left == right or left.partition("--")[0] == right.partition("--")[0]
+
+
+def _return_agent_name(bead: BeadRecord | None, *, exclude: str = "") -> str | None:
+    """Who recorded the bead's return during a SASE run, if another agent did."""
+    if bead is None or bead.return_record is None:
+        return None
+    recorded = bead.return_record
+    if not recorded.run or not recorded.recorded_by:
+        return None
+    name = recorded.recorded_by.strip()
+    if not name or (exclude and _same_agent_session(name, exclude)):
+        return None
+    return name
+
+
+def _is_research_lead(owner_name: str) -> bool:
+    """Whether a research bead's owner is its swarm's ``.final`` lead."""
+    return owner_name.strip().endswith(".final")
+
+
+def _is_planned_research(request: Request, bead: BeadRecord | None) -> bool:
+    """Whether a research request uses the plan path instead of the report path.
+
+    True whenever the swarm had a planner — from its block, its recorded owner,
+    or its bead's assignee — even after another agent without a ``.plan`` name
+    finishes the bead. Older swarms owned by ``.final`` keep the research path.
+    """
+    owner = research_owner_name(request, bead)
+    if is_research_planner(owner):
+        return True
+    if _is_research_lead(owner) or (
+        request.lead_agent is not None and _is_research_lead(request.lead_agent)
+    ):
+        return False
+    return bool(
+        request.planner_owned
+        or (request.lead_agent is not None and is_research_planner(request.lead_agent))
+        or (
+            request.worker_agent is not None
+            and is_research_planner(request.worker_agent)
+        )
+    )
+
+
+def agent_matches_bead(bead_id: str | None, agent: NamedAgentRecord | None) -> bool:
+    """True when ``agent``'s own run metadata names ``bead_id``."""
+    if not bead_id or agent is None or agent.artifacts_dir is None:
+        return False
+    return read_agent_meta(agent.artifacts_dir).get("bead_id") == bead_id
+
+
+def agent_matches_generation(
+    request: Request,
+    agent: NamedAgentRecord | None,
+    *,
+    require_bead: bool = False,
+) -> bool:
     """True when ``agent`` is this generation, not a later reuse of its name."""
+    if require_bead:
+        return agent_matches_bead(request.bead_id, agent)
     if request.worker_run is None:
         return True
     if agent is None or agent.artifacts_dir is None:
         return False
     if agent.artifacts_dir.name == request.worker_run:
         return True
-    return read_agent_meta(agent.artifacts_dir).get("bead_id") == request.bead_id
+    return agent_matches_bead(request.bead_id, agent)
 
 
 def _verified_skill_linker_report(
@@ -3898,13 +4199,16 @@ def agents_to_follow(
             continue
         project = request.destination.key
         names.update(_worker_names(request))
+        try:
+            bead = beads.bead(project, bead_id)
+        except SaseApiError:
+            bead = None
         if request.mode == "research":
-            try:
-                bead = beads.bead(project, bead_id)
-            except SaseApiError:
-                bead = None
             names.update(research_owner_names(request, bead))
             clans.update(research_clan_names(request, bead))
+        returner = _return_agent_name(bead, exclude=_worker_agent_for(request))
+        if returner is not None:
+            names.add(returner)
         names.update(child_plan_agents(read_issue_tree(beads, project), bead_id))
     return names, clans
 

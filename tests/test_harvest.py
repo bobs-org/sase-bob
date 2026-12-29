@@ -4557,3 +4557,503 @@ def test_replacement_child_does_not_inherit_old_pending_id(
     h.harvest()
     assert h.vault.claims[request.bead_id]["gate_id"] == "n-new"
     assert "n-old" not in (h._req(request.request_id).plan_question or "")
+
+
+# --------------------------------------------------------------------------- #
+# Returning-agent credit (Phase credit)
+# --------------------------------------------------------------------------- #
+
+
+def _agent_return(
+    agent: str,
+    *,
+    run: str | None = "20261229110000",
+    base: BeadReturnFacts = DONE_RETURN,
+) -> BeadReturnFacts:
+    return replace(base, recorded_by=agent, run=run)
+
+
+@pytest.mark.parametrize("mode", ["direct", "plan"])
+@pytest.mark.parametrize(
+    ("first_verdict", "first_outcome"),
+    [
+        ("failed", None),
+        ("failed", "killed"),
+        ("failed", "followup_failed"),
+        ("settled", None),
+    ],
+)
+@pytest.mark.parametrize("already_failed", [True, False])
+def test_second_agent_returning_work_reaches_review_once_settled(
+    h: Harness,
+    tmp_path: Path,
+    mode: str,
+    first_verdict: str,
+    first_outcome: str | None,
+    already_failed: bool,
+) -> None:
+    req = h.to_launching(h.claim_plan(), acked=True) if mode == "plan" else _enforced(h)
+    assert req.bead_id is not None
+    h.host_completion.seed(
+        req.bead_id, first_verdict, outcome=first_outcome, recovery="none"
+    )
+    if already_failed:
+        h.harvest()
+        assert h._req(req.request_id).state is S.FAILED
+    posts_before = len(h.notifier.posts)
+
+    arts = _meta(tmp_path / "rescue", bead_id=req.bead_id, model="gemini/pro")
+    h.agents.seed("rescue", is_live=True, artifacts_dir=arts)
+    h.host_completion.seed("rescue", "running", model="gemini/pro")
+    h.beads.close_done(req.bead_id, return_record=_agent_return("rescue"))
+
+    # Closed the bead while still running: never Review yet.
+    h.harvest()
+    if already_failed:
+        assert h._req(req.request_id).state is S.FAILED
+        assert h.vault.note(req.bead_id)[0] == "failed"
+    else:
+        assert h._req(req.request_id).state is S.LAUNCHED
+        assert h.vault.note(req.bead_id) == ("running", "")
+
+    # Once the returning agent settles, the card moves to Review silently.
+    h.agents.seed("rescue", is_done=True, artifacts_dir=arts)
+    h.host_completion.seed("rescue", "settled", outcome="completed", model="gemini/pro")
+    h.harvest()
+
+    assert h._req(req.request_id).state is S.REVIEW
+    assert h.vault.note(req.bead_id) == ("review", "")
+    assert h.vault.facts(req.bead_id)["model"] == "gemini/pro"
+    assert len(h.notifier.posts) == posts_before
+    assert h.ledger.active_trip() is None
+
+
+def test_correct_failed_from_host_credits_settled_returning_agent(
+    h: Harness, tmp_path: Path
+) -> None:
+    req = h.to_launching(h.claim("Water")[0], acked=True)
+    assert req.bead_id is not None and not req.enforced
+    h.ledger.transition(
+        req.request_id, expect=S.LAUNCHED, to=S.FAILED, reason="run failed"
+    )
+    h.vault.set_note_state(req.bead_id, "failed", "run failed")
+    h.ledger.annotate(
+        req.request_id,
+        expect=S.FAILED,
+        note_state="failed",
+        note_reason="run failed",
+    )
+    h.host_completion.seed(req.bead_id, "failed", recovery="none")
+
+    arts = _meta(tmp_path / "rescue", bead_id=req.bead_id)
+    h.agents.seed("rescue", is_live=True, artifacts_dir=arts)
+    h.host_completion.seed("rescue", "running")
+    h.beads.close_done(req.bead_id, return_record=_agent_return("rescue"))
+
+    h.harvest()
+    assert h._req(req.request_id).state is S.FAILED
+
+    h.agents.seed("rescue", is_done=True, artifacts_dir=arts)
+    h.host_completion.seed("rescue", "settled", outcome="completed")
+    h.harvest()
+    assert h._req(req.request_id).state is S.REVIEW
+    assert h.vault.note(req.bead_id) == ("review", "")
+
+
+@pytest.mark.parametrize("first_verdict", ["failed", "settled"])
+@pytest.mark.parametrize("already_failed", [True, False])
+@pytest.mark.parametrize("bad_meta", ["other-bead", "missing-bead", "missing-agent"])
+def test_returning_agent_not_bound_to_bead_is_rejected(
+    h: Harness,
+    tmp_path: Path,
+    first_verdict: str,
+    already_failed: bool,
+    bad_meta: str,
+) -> None:
+    req = _enforced(h)
+    assert req.bead_id is not None
+    h.host_completion.seed(req.bead_id, first_verdict, recovery="none")
+    if already_failed:
+        h.harvest()
+        assert h._req(req.request_id).state is S.FAILED
+
+    if bad_meta == "other-bead":
+        arts = _meta(tmp_path / "spoof", bead_id="other-1")
+        h.agents.seed("spoof", is_done=True, artifacts_dir=arts)
+    elif bad_meta == "missing-bead":
+        arts = _meta(tmp_path / "spoof")
+        h.agents.seed("spoof", is_done=True, artifacts_dir=arts)
+    h.host_completion.seed("spoof", "settled", outcome="completed")
+    h.beads.close_done(req.bead_id, return_record=_agent_return("spoof"))
+
+    h.harvest()
+    assert h._req(req.request_id).state is S.FAILED
+    assert h.vault.note(req.bead_id)[0] == "failed"
+
+
+def test_returning_agent_unavailable_lookup_writes_no_premature_review(
+    h: Harness,
+) -> None:
+    req = _enforced(h)
+    assert req.bead_id is not None
+    h.host_completion.seed(req.bead_id, "settled", recovery="none")
+    h.agents.seed("rescue", unavailable=True)
+    h.host_completion.seed("rescue", "settled")
+    h.beads.close_done(req.bead_id, return_record=_agent_return("rescue"))
+
+    h.harvest()
+    assert h._req(req.request_id).state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) != ("review", "")
+
+
+def test_hand_return_without_agent_run_stays_with_first_agent(
+    h: Harness, tmp_path: Path
+) -> None:
+    req = _enforced(h)
+    assert req.bead_id is not None
+    h.host_completion.seed(req.bead_id, "failed", recovery="none")
+    h.harvest()
+    assert h._req(req.request_id).state is S.FAILED
+
+    arts = _meta(tmp_path / "bryan", bead_id=req.bead_id)
+    h.agents.seed("bryan", is_done=True, artifacts_dir=arts)
+    h.host_completion.seed("bryan", "settled", outcome="completed")
+    h.beads.close_done(req.bead_id, return_record=_agent_return("bryan", run=None))
+
+    h.harvest()
+    assert h._req(req.request_id).state is S.FAILED
+    assert h.vault.note(req.bead_id) == ("failed", "run failed")
+
+
+@pytest.mark.parametrize("reassigned", [False, True])
+@pytest.mark.parametrize("already_failed", [True, False])
+def test_planning_swarm_planner_fails_and_non_plan_agent_finishes_review(
+    h: Harness,
+    tmp_path: Path,
+    swarm: _PlanningSwarm,
+    reassigned: bool,
+    already_failed: bool,
+) -> None:
+    swarm.research("settled", cdx="settled")
+    swarm.planner("failed", recovery="none")
+    if already_failed:
+        assert swarm.harvest() == ("failed", "run failed")
+        assert swarm.state() is S.FAILED
+
+    arts = _meta(tmp_path / "rescue", bead_id=swarm.bead_id)
+    if reassigned:
+        h.beads.get(swarm.bead_id).assignee = "rescue"
+    h.agents.seed("rescue", is_live=True, artifacts_dir=arts)
+    h.host_completion.seed("rescue", "running")
+    h.beads.close_done(swarm.bead_id, return_record=_agent_return("rescue"))
+
+    # Still running: never Review yet.
+    note = swarm.harvest()
+    assert note is not None and note[0] != "review"
+
+    # Once settled: Review via plan path (not report-not-registered!).
+    h.agents.seed("rescue", is_done=True, artifacts_dir=arts)
+    h.host_completion.seed("rescue", "settled", outcome="completed")
+    assert swarm.harvest() == ("review", "")
+    assert swarm.state() is S.REVIEW
+    assert h.request(swarm.bead_id).report_artifact is None
+
+
+def test_planning_swarm_rejects_spoof_reassigned_non_plan_agent(
+    h: Harness, tmp_path: Path, swarm: _PlanningSwarm
+) -> None:
+    swarm.research("settled", cdx="settled")
+    swarm.planner("failed", recovery="none")
+    assert swarm.harvest() == ("failed", "run failed")
+
+    spoof_arts = _meta(tmp_path / "spoof", bead_id="other-1")
+    h.beads.get(swarm.bead_id).assignee = "spoof"
+    h.agents.seed("spoof", is_done=True, artifacts_dir=spoof_arts)
+    h.host_completion.seed("spoof", "settled", outcome="completed")
+    h.beads.close_done(swarm.bead_id, return_record=_agent_return("spoof"))
+
+    assert swarm.harvest() == ("failed", "run failed")
+    assert swarm.state() is S.FAILED
+
+
+def test_hand_claimed_planning_swarm_keeps_plan_path_when_reassigned(
+    h: Harness, tmp_path: Path, swarm: _PlanningSwarm
+) -> None:
+    """A claimed planning swarm without a sase block still routes to plan."""
+    h.ledger._conn.execute(
+        "UPDATE requests SET sase_block_digest = NULL, lead_agent = ? "
+        "WHERE request_id = ?",
+        (swarm.owner, swarm.request.request_id),
+    )
+    h.ledger._conn.commit()
+    assert not h.request(swarm.bead_id).planner_owned
+    swarm.research("settled", cdx="settled")
+    swarm.planner("failed", recovery="none")
+    assert swarm.harvest() == ("failed", "run failed")
+
+    arts = _meta(tmp_path / "rescue", bead_id=swarm.bead_id)
+    h.beads.get(swarm.bead_id).assignee = "rescue"
+    h.agents.seed("rescue", is_done=True, artifacts_dir=arts)
+    h.host_completion.seed("rescue", "settled", outcome="completed")
+    h.beads.close_done(swarm.bead_id, return_record=_agent_return("rescue"))
+
+    assert swarm.harvest() == ("review", "")
+    assert swarm.state() is S.REVIEW
+
+
+@pytest.mark.parametrize("kind", ["dropped", "logged"])
+def test_dropped_and_logged_cards_ignore_settled_returning_agent(
+    h: Harness, tmp_path: Path, kind: str
+) -> None:
+    req = _enforced(h)
+    assert req.bead_id is not None
+    h.host_completion.seed(req.bead_id, "failed", recovery="none")
+    h.harvest()
+    assert h._req(req.request_id).state is S.FAILED
+
+    if kind == "dropped":
+        h.ledger.annotate(req.request_id, expect=S.FAILED, note_state="dropped")
+    else:
+        h.vault.log_run(req.bead_id)
+
+    arts = _meta(tmp_path / "rescue", bead_id=req.bead_id)
+    h.agents.seed("rescue", is_done=True, artifacts_dir=arts)
+    h.host_completion.seed("rescue", "settled", outcome="completed")
+    h.beads.close_done(req.bead_id, return_record=_agent_return("rescue"))
+
+    h.harvest()
+    assert h._req(req.request_id).state is S.FAILED
+    if kind == "logged":
+        assert h.vault.note(req.bead_id) == ("failed", "run failed")
+
+
+def test_returning_agent_keeps_thin_evidence_rule(h: Harness, tmp_path: Path) -> None:
+    req = _enforced(h)
+    assert req.bead_id is not None
+    h.host_completion.seed(req.bead_id, "failed", recovery="none")
+    h.harvest()
+    arts = _meta(tmp_path / "thin", bead_id=req.bead_id)
+    h.agents.seed("rescue-thin", is_done=True, artifacts_dir=arts)
+    h.host_completion.seed("rescue-thin", "settled", outcome="completed")
+    h.beads.close_done(
+        req.bead_id,
+        return_record=_agent_return("rescue-thin", base=THIN_RETURN),
+    )
+    h.harvest()
+    assert h._req(req.request_id).state is S.REVIEW_THIN
+
+
+def test_returning_agent_keeps_declined_rule_on_open_plan_bead(
+    h: Harness, tmp_path: Path
+) -> None:
+    plan_req = h.to_launching(h.claim_plan("Declined plan"), acked=True)
+    assert plan_req.bead_id is not None
+    h.host_completion.seed(plan_req.bead_id, "failed", recovery="none")
+    h.harvest()
+    dec_arts = _meta(tmp_path / "dec", bead_id=plan_req.bead_id)
+    h.agents.seed("rescue-dec", is_done=True, artifacts_dir=dec_arts)
+    h.host_completion.seed("rescue-dec", "settled", outcome="completed")
+    h.beads.get(plan_req.bead_id).return_record = _agent_return(
+        "rescue-dec", base=DECLINED_RETURN
+    )
+    h.harvest()
+    assert h._req(plan_req.request_id).state is S.DECLINED
+    assert h.vault.note(plan_req.bead_id) == ("declined", "out of scope")
+
+
+def test_returning_agent_keeps_question_answer_rule(h: Harness, tmp_path: Path) -> None:
+    q_req = _enforced(h, question=UNANSWERED)
+    assert q_req.bead_id is not None
+    h.host_completion.seed(q_req.bead_id, "failed", recovery="none")
+    h.harvest()
+    q_arts = _meta(tmp_path / "q", bead_id=q_req.bead_id)
+    h.agents.seed("rescue-q", is_done=True, artifacts_dir=q_arts)
+    h.host_completion.seed("rescue-q", "settled", outcome="completed")
+    h.beads.close_done(
+        q_req.bead_id,
+        return_record=_agent_return("rescue-q", base=THIN_RETURN),
+    )
+    h.harvest()
+    assert h._req(q_req.request_id).state is S.FAILED
+    _path, task = h.vault.resolve(q_req.anchor)
+    task.question = answered()
+    h.harvest()
+    assert h._req(q_req.request_id).state is S.REVIEW
+
+
+def test_returning_agent_keeps_seven_day_window(h: Harness, tmp_path: Path) -> None:
+    old_req = _enforced(h)
+    assert old_req.bead_id is not None
+    h.host_completion.seed(old_req.bead_id, "failed", recovery="none")
+    h.harvest()
+    old_arts = _meta(tmp_path / "old", bead_id=old_req.bead_id)
+    h.agents.seed("rescue-old", is_done=True, artifacts_dir=old_arts)
+    h.host_completion.seed("rescue-old", "settled", outcome="completed")
+    h.beads.close_done(old_req.bead_id, return_record=_agent_return("rescue-old"))
+    h.clock.advance(days=8)
+    h.harvest()
+    assert h._req(old_req.request_id).state is S.FAILED
+
+
+def test_attached_recycled_failed_worker_still_credits_returning_agent(
+    h: Harness, tmp_path: Path
+) -> None:
+    req = _enforced(h)
+    assert req.bead_id is not None
+    orig_arts = _meta(tmp_path / "20261215170000", bead_id=req.bead_id)
+    req = _stamp_attached(h, req, agent="1o3", run=orig_arts.name)
+    h.agents.seed("1o3", artifacts_dir=orig_arts)
+    h.host_completion.seed("1o3", "failed", recovery="none")
+    h.harvest()
+    assert h._req(req.request_id).state is S.FAILED
+
+    # Short name recycled by another bead; returning agent finished ours.
+    h.agents.seed("1o3", is_live=True, artifacts_dir=_meta(tmp_path / "x", bead_id="z"))
+    rescue_arts = _meta(tmp_path / "rescue", bead_id=req.bead_id)
+    h.agents.seed("rescue", is_done=True, artifacts_dir=rescue_arts)
+    h.host_completion.seed("rescue", "settled", outcome="completed")
+    h.beads.close_done(req.bead_id, return_record=_agent_return("rescue"))
+
+    h.harvest()
+    assert h._req(req.request_id).state is S.REVIEW
+    assert h.vault.note(req.bead_id) == ("review", "")
+
+
+def test_closed_epic_failed_land_credits_settled_returning_agent(
+    h: Harness, tmp_path: Path
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    epic = _seed_plan_epic(h, request, status="closed", resolution="done")
+    _seed_plan_phase(h, request, epic, status="closed", resolution="done")
+    h.host_completion.seed(f"{epic.id}.land", "failed", recovery="none")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.FAILED
+
+    arts = _meta(tmp_path / "rescue", bead_id=request.bead_id)
+    h.agents.seed("rescue", is_done=True, artifacts_dir=arts)
+    h.host_completion.seed("rescue", "settled", outcome="completed")
+    h.beads.close_done(request.bead_id, return_record=_agent_return("rescue"))
+
+    h.harvest()
+    assert h.request(request.bead_id).state is S.REVIEW
+    assert h.vault.note(request.bead_id) == ("review", "")
+    assert h.vault.claims[request.bead_id]["progress"] == "Epic · 1/1"
+
+
+def test_open_epic_failed_phase_credits_settled_returning_agent(
+    h: Harness, tmp_path: Path
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    h.host_completion.seed(phase.id, "failed")
+    h.host_completion.miss(f"{epic.id}.land")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.FAILED
+
+    arts = _meta(tmp_path / "rescue", bead_id=request.bead_id)
+    h.agents.seed("rescue", is_done=True, artifacts_dir=arts)
+    h.host_completion.seed("rescue", "settled", outcome="completed")
+    h.beads.close_done(request.bead_id, return_record=_agent_return("rescue"))
+
+    h.harvest()
+    assert h.request(request.bead_id).state is S.REVIEW
+    assert h.vault.note(request.bead_id) == ("review", "")
+    assert h.vault.claims[request.bead_id]["progress"] == "Epic · 0/1"
+
+
+def test_correct_failed_from_host_rejects_spoof_and_unavailable_returner(
+    h: Harness, tmp_path: Path
+) -> None:
+    req = h.to_launching(h.claim("Water")[0], acked=True)
+    assert req.bead_id is not None and not req.enforced
+    h.ledger.transition(
+        req.request_id, expect=S.LAUNCHED, to=S.FAILED, reason=REASON_NO_RETURN
+    )
+    h.vault.set_note_state(req.bead_id, "failed", REASON_NO_RETURN)
+    h.ledger.annotate(
+        req.request_id,
+        expect=S.FAILED,
+        note_state="failed",
+        note_reason=REASON_NO_RETURN,
+    )
+    h.host_completion.seed(req.bead_id, "settled", recovery="none")
+    h.agents.seed("spoof", unavailable=True)
+    h.host_completion.seed("spoof", "settled", outcome="completed")
+    h.beads.close_done(req.bead_id, return_record=_agent_return("spoof"))
+
+    # Unavailable returning agent: stays Failed (no premature Review).
+    h.harvest()
+    assert h._req(req.request_id).state is S.FAILED
+
+    # Spoof returning agent naming another bead: stays Failed (even though
+    # the first worker settled).
+    spoof_arts = _meta(tmp_path / "spoof", bead_id="other-1")
+    h.agents.seed("spoof", is_done=True, artifacts_dir=spoof_arts)
+    h.harvest()
+    assert h._req(req.request_id).state is S.FAILED
+
+
+@pytest.mark.parametrize("already_failed", [True, False])
+def test_returning_agent_that_fails_never_reaches_review(
+    h: Harness, tmp_path: Path, already_failed: bool
+) -> None:
+    req = _enforced(h)
+    assert req.bead_id is not None
+    h.host_completion.seed(req.bead_id, "settled", recovery="none")
+    if already_failed:
+        h.harvest()
+        assert h._req(req.request_id).state is S.FAILED
+    posts_before = len(h.notifier.posts)
+
+    arts = _meta(tmp_path / "rescue", bead_id=req.bead_id)
+    h.agents.seed("rescue", artifacts_dir=arts)
+    h.host_completion.seed("rescue", "failed", outcome="killed", recovery="none")
+    h.beads.close_done(req.bead_id, return_record=_agent_return("rescue"))
+
+    h.harvest()
+    assert h._req(req.request_id).state is S.FAILED
+    assert h.vault.note(req.bead_id)[0] == "failed"
+    if already_failed:
+        assert len(h.notifier.posts) == posts_before
+
+
+def test_live_original_worker_is_not_preempted_by_another_return(
+    h: Harness, tmp_path: Path
+) -> None:
+    req = _enforced(h)
+    assert req.bead_id is not None
+    h.host_completion.seed(req.bead_id, "running")
+    arts = _meta(tmp_path / "rescue", bead_id=req.bead_id)
+    h.agents.seed("rescue", is_done=True, artifacts_dir=arts)
+    h.host_completion.seed("rescue", "settled", outcome="completed")
+    h.beads.close_done(req.bead_id, return_record=_agent_return("rescue"))
+
+    h.harvest()
+    assert h._req(req.request_id).state is S.LAUNCHED
+    assert h.vault.note(req.bead_id) == ("running", "")
+
+
+def test_open_epic_failed_planner_before_phases_credits_returning_agent(
+    h: Harness, tmp_path: Path
+) -> None:
+    request = h.to_launching(h.claim_plan(), acked=True)
+    assert request.bead_id is not None
+    epic = _seed_plan_epic(h, request)
+    phase = _seed_plan_phase(h, request, epic)
+    h.host_completion.seed(request.bead_id, "failed", outcome="timeout")
+    h.host_completion.miss(phase.id)
+    h.host_completion.miss(f"{epic.id}.land")
+    h.harvest()
+    assert h.request(request.bead_id).state is S.FAILED
+
+    arts = _meta(tmp_path / "rescue", bead_id=request.bead_id)
+    h.agents.seed("rescue", is_done=True, artifacts_dir=arts)
+    h.host_completion.seed("rescue", "settled", outcome="completed")
+    h.beads.close_done(request.bead_id, return_record=_agent_return("rescue"))
+
+    h.harvest()
+    assert h.request(request.bead_id).state is S.REVIEW
+    assert h.vault.note(request.bead_id) == ("review", "")

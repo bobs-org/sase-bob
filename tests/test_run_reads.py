@@ -142,8 +142,28 @@ class Sase:
 
 
 def _issue(bead: StoredBead) -> Any:
-    from sase.bead.model import Issue, IssueType, Resolution, Status
+    from sase.bead.model import (
+        BeadReturn,
+        Issue,
+        IssueType,
+        Resolution,
+        ReturnOutcome,
+        Status,
+    )
 
+    recorded = None
+    if bead.return_record is not None:
+        recorded = BeadReturn(
+            outcome=ReturnOutcome(bead.return_record.outcome),
+            summary=bead.return_record.summary,
+            verify=bead.return_record.verify,
+            recorded_by=bead.return_record.recorded_by or "worker",
+            recorded_at="2026-12-29T11:00:00Z",
+            evidence=tuple(bead.return_record.evidence),
+            no_evidence=bead.return_record.no_evidence,
+            answer_digest=bead.return_record.answer_digest,
+            run=bead.return_record.run,
+        )
     return Issue(
         id=bead.id,
         title=bead.title,
@@ -157,6 +177,7 @@ def _issue(bead: StoredBead) -> Any:
         task_type_fields=dict(bead.fields),
         model=bead.model,
         resolution=Resolution(bead.resolution) if bead.resolution else None,
+        return_record=recorded,
     )
 
 
@@ -590,6 +611,106 @@ def test_only_requests_that_harvest_follows_are_read(
 
 def _notes(notes: list[Any]) -> list[AgentNote]:
     return notes
+
+
+def test_agents_to_follow_includes_returning_agent_from_run(
+    sase: Sase, tmp_path: Path
+) -> None:
+    from bob_sase.sase_api import BeadReturnFacts
+
+    h = sase.h
+    requests = _five_live(sase, tmp_path)
+    direct = [request for request in requests if request.mode != "plan"]
+    failed, hand, same_session, active = direct
+
+    h.ledger.transition(
+        failed.request_id, expect=S.LAUNCHED, to=S.FAILED, reason="run failed"
+    )
+    h.beads.get(str(failed.bead_id)).return_record = BeadReturnFacts(
+        outcome="done",
+        summary="Rescued",
+        verify="Checked",
+        evidence=("abc1234",),
+        recorded_by="rescue-failed",
+        run="20261229110000",
+    )
+    # Manual return without run is not followed.
+    h.beads.get(str(hand.bead_id)).return_record = BeadReturnFacts(
+        outcome="done",
+        summary="Manual",
+        verify="Checked",
+        evidence=("abc1234",),
+        recorded_by="bryan",
+        run=None,
+    )
+    # Same-session later turn is already covered by the recorded worker.
+    h.beads.get(str(same_session.bead_id)).return_record = BeadReturnFacts(
+        outcome="done",
+        summary="Same",
+        verify="Checked",
+        evidence=("abc1234",),
+        recorded_by=f"{same_session.bead_id}--3",
+        run="20261229110100",
+    )
+    # Active request returned by a second agent is followed too.
+    h.beads.get(str(active.bead_id)).return_record = BeadReturnFacts(
+        outcome="done",
+        summary="Rescued live",
+        verify="Checked",
+        evidence=("abc1234",),
+        recorded_by="rescue-active",
+        run="20261229110200",
+    )
+
+    names, _clans = agents_to_follow(h.ledger, h.beads)
+    assert "rescue-failed" in names
+    assert "rescue-active" in names
+    assert "bryan" not in names
+    assert f"{same_session.bead_id}--3" not in names
+
+
+def test_returning_agent_is_read_in_the_same_single_index_read(
+    sase: Sase, tmp_path: Path
+) -> None:
+    from bob_sase.sase_api import BeadReturnFacts
+
+    h = sase.h
+    requests = _five_live(sase, tmp_path)
+    direct = [request for request in requests if request.mode != "plan"]
+    failed = direct[0]
+    bead_id = str(failed.bead_id)
+
+    h.ledger.transition(
+        failed.request_id, expect=S.LAUNCHED, to=S.FAILED, reason="run failed"
+    )
+    h.vault.set_note_state(bead_id, "failed", "run failed")
+    h.ledger.annotate(
+        failed.request_id,
+        expect=S.FAILED,
+        note_state="failed",
+        note_reason="run failed",
+    )
+    h.host_completion.seed(bead_id, "failed", outcome="killed", recovery="none")
+    arts = _meta(tmp_path / "rescue", bead_id=bead_id)
+    h.agents.seed("rescue", is_done=True, artifacts_dir=arts)
+    h.host_completion.seed("rescue", "settled", outcome="completed")
+    h.beads.close_done(
+        bead_id,
+        return_record=BeadReturnFacts(
+            outcome="done",
+            summary="Rescued in one read",
+            verify="Checked",
+            evidence=("abc1234",),
+            recorded_by="rescue",
+            run="20261229110000",
+        ),
+    )
+
+    result = sase.tick()
+    assert result.errors == ()
+    assert result.reads[INDEX_READS] == 1
+    assert h._req(failed.request_id).state is S.REVIEW
+    assert h.vault.note(bead_id) == ("review", "")
 
 
 def test_a_forecast_that_fails_costs_reads_but_no_answer(sase: Sase) -> None:

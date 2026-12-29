@@ -2498,6 +2498,117 @@ def test_bead_record_reads_a_return_and_a_done_close() -> None:
     assert rec.return_record.evidence_payload() == ["abc1234"]
 
 
+def test_bead_record_keeps_return_recorded_by_and_run_when_present() -> None:
+    from bob_sase.sase_api import BeadReturnFacts
+
+    recorded = SimpleNamespace(
+        outcome="done",
+        summary="Fixed it",
+        verify="Look",
+        evidence=("abc1234",),
+        no_evidence=None,
+        recorded_by=" rescue ",
+        run=" 20261229110000 ",
+    )
+    issue = SimpleNamespace(
+        id="x",
+        status="closed",
+        task_type="bob",
+        external_ref="r",
+        task_type_fields={},
+        title="T",
+        size="medium",
+        description="",
+        close_provenance=None,
+        resolution="done",
+        return_record=recorded,
+    )
+    rec = BeadRecord.of(issue)
+    assert rec.return_record == BeadReturnFacts(
+        outcome="done",
+        summary="Fixed it",
+        verify="Look",
+        evidence=("abc1234",),
+        recorded_by="rescue",
+        run="20261229110000",
+    )
+
+    blank = SimpleNamespace(
+        outcome="done",
+        summary="Manual",
+        verify="Look",
+        evidence=("abc1234",),
+        no_evidence=None,
+        recorded_by="  ",
+        run="",
+    )
+    rec_blank = BeadRecord.of(
+        SimpleNamespace(**{**vars(issue), "return_record": blank})
+    )
+    assert rec_blank.return_record == BeadReturnFacts(
+        outcome="done",
+        summary="Manual",
+        verify="Look",
+        evidence=("abc1234",),
+        recorded_by=None,
+        run=None,
+    )
+
+
+@pytest.mark.contract
+def test_real_sase_return_populates_recorded_by_and_run_for_agent_runs(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sase.bead.cli_common import bead_store_mutation
+
+    created = draft_in_store(store, REF, _draft()).created
+    assert created is not None
+
+    # Inside a SASE agent run: both recorded_by and run are stored and read back.
+    arts = tmp_path / "20261229110000"
+    arts.mkdir()
+    monkeypatch.setenv("SASE_AGENT_NAME", "rescue")
+    monkeypatch.setenv("SASE_AGENT_TIMESTAMP", "20261229110000")
+    monkeypatch.setenv("SASE_ARTIFACTS_DIR", str(arts))
+    for var in (
+        "SASE_CLOSE_RECOVERY_RUN_ID",
+        "SASE_CLOSE_RECOVERY_AGENT_NAME",
+        "SASE_CLOSE_RECOVERY_ARTIFACTS_DIR",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        issue = mutation.project.record_return(
+            created.id,
+            outcome="done",
+            summary="Agent finished it",
+            verify="Look",
+            evidence=("abc1234",),
+        )
+        mutation.commit("chore(beads): agent return")
+    rec = BeadRecord.of(issue)
+    assert rec.return_record is not None
+    assert rec.return_record.recorded_by == "rescue"
+    assert rec.return_record.run == "20261229110000"
+
+    # Outside a SASE agent run (manual return): run is None.
+    monkeypatch.delenv("SASE_AGENT_NAME", raising=False)
+    monkeypatch.delenv("SASE_AGENT_TIMESTAMP", raising=False)
+    monkeypatch.delenv("SASE_ARTIFACTS_DIR", raising=False)
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        manual = mutation.project.record_return(
+            created.id,
+            outcome="done",
+            summary="Recorded by hand",
+            verify="Look",
+            evidence=("abc1234",),
+        )
+        mutation.commit("chore(beads): manual return")
+    manual_rec = BeadRecord.of(manual)
+    assert manual_rec.return_record is not None
+    assert manual_rec.return_record.recorded_by
+    assert manual_rec.return_record.run is None
+
+
 def test_sase_host_completion_copies_the_sase_record(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2996,12 +3107,16 @@ def test_attach_and_complete_verified_research(
             complete(name=original[1])
         closed = complete()
         assert closed.closed_done and closed.resolution == "done"
+        assert closed.return_record is not None
         assert closed.return_record == sase_api.BeadReturnFacts(
             outcome="done",
             summary="Lead summary",
             verify="Lead checks",
             evidence=(*original, report, label),
+            recorded_by=closed.return_record.recorded_by,
+            run=closed.return_record.run,
         )
+        assert closed.return_record.recorded_by
         assert beads.bead(project, created.id) == closed
         with pytest.raises(SaseApiError):
             complete()

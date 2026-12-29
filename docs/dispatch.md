@@ -1693,6 +1693,17 @@ fresh timestamp.
 | bare `unknown` or no session match, with a confirmed stop and no child plan | matching sponsor closed `canceled` | Dropped · bead canceled |
 | unavailable named lookup or other gaps without a current marker | any | Preserve the note without renewing `observed_at` |
 
+**Returns from a different agent.** When the recorded worker has failed or ended without
+a return and another agent recorded the bead's return during a SASE run (`recorded_by`
+and `run` present on the return), harvest judges the card by that agent's host
+completion instead, both during ordinary harvest and during the 7-day late correction of
+a Failed card. That agent is accepted only when its own run metadata names this bead,
+and the card waits until it has settled before moving to Review (closing the bead while
+still running never produces Review early). A return recorded without an agent run
+(such as a manual `sase bead return` outside a run) leaves the card with the first
+agent. The normal rules for evidence, answers to questions, declined returns, and the
+7-day window still apply, and dropped or logged cards stay untouched.
+
 **Questions.** The table's Review rows also depend on the answer when a
 [question's bead](#question-beads) finishes. Harvest asks bob for the task and reads
 whether it has one, never what it says:
@@ -1864,9 +1875,11 @@ Harvest maps such a request in two stages:
    above apply to the planner. A published report is never a delivery, so neither the
    lead nor the linker settling moves the note to Review or Failed.
 
-If the reads cannot tell what the planner is waiting for, harvest writes nothing. A
-planning swarm launched before planners owned beads is still assigned to `.final` and
-keeps the research mapping.
+If the reads cannot tell what the planner is waiting for, harvest writes nothing.
+Harvest routes a planning swarm down this plan path whenever the swarm had a planner —
+including after another agent without a `.plan` suffix finishes the bead. A planning
+swarm launched before planners owned beads is still assigned to `.final` and keeps the
+research mapping.
 
 **Swarm names.** A swarm's clan has the name of its bead, and older swarms are called
 `research.<bead-id>` with the dots as underscores. The assignee, then the ledger, says

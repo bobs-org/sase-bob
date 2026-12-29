@@ -173,6 +173,9 @@ class BeadReturnFacts:
     no_evidence: str | None = None
     #: The answer receipt a question bead needs: a digest, never the answer.
     answer_digest: str | None = None
+    #: Who recorded the return and in which run, when sase stored them.
+    recorded_by: str | None = None
+    run: str | None = None
 
     @property
     def has_evidence(self) -> bool:
@@ -519,6 +522,8 @@ def _return_facts(value: object) -> BeadReturnFacts | None:
     evidence = getattr(value, "evidence", ()) or ()
     no_evidence = getattr(value, "no_evidence", None)
     answer_digest = getattr(value, "answer_digest", None)
+    recorded_by = _optional_text(getattr(value, "recorded_by", None))
+    run = _optional_text(getattr(value, "run", None))
     return BeadReturnFacts(
         outcome=outcome.strip(),
         summary=str(getattr(value, "summary", "") or ""),
@@ -526,6 +531,8 @@ def _return_facts(value: object) -> BeadReturnFacts | None:
         evidence=tuple(str(item) for item in evidence if item is not None),
         no_evidence=None if no_evidence is None else str(no_evidence),
         answer_digest=None if answer_digest is None else str(answer_digest),
+        recorded_by=recorded_by,
+        run=run,
     )
 
 
