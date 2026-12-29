@@ -589,7 +589,7 @@ A title alone also gets a file if it can name a further task. The row names the 
 as `snapshot: linked-<block-id>.md`. A number distinguishes tasks with the same ID
 (`linked-beds-2.md`).
 
-For the design background, see [why further tasks share a file and the walk stops at beads](https://github.com/bbugyi200/dev--research/blob/main/202612/recursive_task_snapshots/recursive_task_snapshots__final.md).
+For the design background, see [why further tasks share a file and the walk stops at beads](https://github.com/bugyi-life/dev--research/blob/main/202612/recursive_task_snapshots/recursive_task_snapshots__final.md).
 
 ```text
 Context only. This is a copy of another task and may be out of date.
@@ -932,7 +932,7 @@ Run state never changes because of a link status.
 `bob_sase.evidence_links.enabled: false` keeps every evidence write plain
 strings.
 
-For design background, see the [host-resolved evidence link study](https://github.com/bbugyi200/dev--research/blob/main/202612/agent_evidence_link_resolution/agent_evidence_link_resolution.md).
+For design background, see the [host-resolved evidence link study](https://github.com/bugyi-life/dev--research/blob/main/202612/agent_evidence_link_resolution/agent_evidence_link_resolution.md).
 
 ### Dispatch updates
 
