@@ -66,6 +66,17 @@ dispatched it. The next tag on that task waits for a machine that is off, starts
 is settled, and its bead links and quotes the logged run. It skips when that bob has no
 `--log-settled`.
 
+`test_agent_log.py` needs only `BOB_E2E_BIN` too. Here `bob agents drop --log` itself files
+each run. Bob stops after each of its two writes, and the owner after each step of its
+settling, and a repeat has to finish the job with one log entry and one next run. Other
+cases edit the recipe while its run is at work, let the machine of the old run sleep for an
+hour, and move the logged task to another note before it runs again.
+
+`test_real_sase_agent_log.py` has the same loop with source SASE, real bead stores, and
+SASE's own stop pass: research, a build and a review on one task, a failed run with an agent
+that still works, and a task that goes from a private project to a public one and back. It
+runs with the other real-SASE cases.
+
 `test_real_sase_live.py` drills live updates with only the launch of the agent faked: two
 vault clones with a real `bob vault-sync` and note queue between them, a real bead store,
 and a real SASE session as the agent. The Mac tags a task and edits it while the server

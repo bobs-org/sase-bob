@@ -211,6 +211,8 @@ class Suite:
         self.modes: dict[str, bool] = {}
         #: Extra Bob config, such as a ``questions:`` block.
         self.bob_config: str = ""
+        #: Bob's switch for the Agent Log, ``agents.run_log``.
+        self.run_log: bool = False
         self.private_sources: list[str] = []
         #: Edited tasks reach their beads, if this sase lets them.
         self.live_updates: bool = False
@@ -255,6 +257,8 @@ class Suite:
         hosts: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
         text = f"agents:\n  writer: {writer}\n"
+        if self.run_log:
+            text += "  run_log: true\n"
         if machines:
             text += "  machines:\n"
         for name, color, key in zip(
@@ -563,6 +567,30 @@ class Suite:
             outcome="completed" if done else None,
         )
         return arts
+
+    def drop_and_log(
+        self, bead_id: str, *flags: str, fault: str | None = None
+    ) -> dict[str, Any]:
+        """Bryan presses ``d``: the real ``bob agents drop --log``.
+
+        Nothing in :attr:`env` says that an agent is asking. ``fault`` names a debug
+        fault point where bob stops, and the reply is then its error.
+        """
+        env = self.env | ({fault: "1"} if fault else {})
+        argv = [str(self.bob_bin), "agents", "drop", "-a", bead_id, "--log", *flags]
+        proc = subprocess.run(
+            [*argv, "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        reply: dict[str, Any] = json.loads(proc.stdout or proc.stderr)
+        assert reply["ok"] is (fault is None), reply
+        if fault:
+            assert reply["error"]["code"] == "fault_injected", reply
+        return reply
 
     # ------------------------------------------------------------------ #
     # Crashes
