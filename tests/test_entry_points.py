@@ -30,6 +30,7 @@ def test_pyproject_declares_the_plugin_entry_points() -> None:
         "sase_config": {"bob_sase": "bob_sase"},
         "sase_plugin_manifest": {"bob_sase": "bob_sase"},
         "sase_task_types": {"bob": "bob_sase.task_types:BOB_TASK_TYPES"},
+        "sase_standing_review": {"bob": "bob_sase.standing_review:StandingReview"},
     }
 
 
@@ -40,6 +41,7 @@ def test_installed_metadata_matches_pyproject() -> None:
         ("sase_config", "bob_sase", "bob_sase"),
         ("sase_plugin_manifest", "bob_sase", "bob_sase"),
         ("sase_task_types", "bob", "bob_sase.task_types:BOB_TASK_TYPES"),
+        ("sase_standing_review", "bob", "bob_sase.standing_review:StandingReview"),
     ):
         (ep,) = [ep for ep in entry_points(group=group) if ep.name == name]
         assert ep.value == value
@@ -212,6 +214,7 @@ def test_installed_sase_merges_the_plugin_defaults(tmp_path: Path) -> None:
         "evidence_links": {"enabled": True, "budget_seconds": 30},
         "linked_tasks": {"enabled": True},
         "live_updates": {"enabled": False},
+        "standing_tasks": {"agent": True},
         "issues": [],
     }
 

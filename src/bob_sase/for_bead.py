@@ -56,6 +56,8 @@ _BOOLS: Final = {
     **dict.fromkeys(("true", "1", "yes", "on"), True),
     **dict.fromkeys(("false", "0", "no", "off"), False),
 }
+#: The sase task type of a bead whose title should stay true.
+STANDING_TASK_TYPE: Final = "standing"
 #: Statuses of a bead that nobody works on.
 _FREE_STATUSES: Final = frozenset({"open", "ready", "snoozed"})
 
@@ -229,7 +231,7 @@ def check_bead(beads: NamedBeads, project: SaseProject, named: ForBead) -> Check
         return CheckedBead(None, lookup_failed(named.bead_id))
     if found is None:
         return CheckedBead(None, no_bead(named.bead_id))
-    return CheckedBead(found.record, _bead_refusal(found), _run_on(found))
+    return CheckedBead(found.record, _bead_refusal(found, named.close), _run_on(found))
 
 
 def _run_on(found: NamedBead) -> str | None:
@@ -254,7 +256,7 @@ def attach_refusal(
         b for b in found.blockers if b.id != run_id and b.id not in superseding
     )
     record = replace(found.record, status="ready") if reopening else found.record
-    return _bead_refusal(NamedBead(record, others))
+    return _bead_refusal(NamedBead(record, others), named.close)
 
 
 def lost_attachment(
@@ -316,7 +318,7 @@ def work_instructions(named: WorksOn) -> str:
     )
 
 
-def _bead_refusal(found: NamedBead) -> Refusal | None:
+def _bead_refusal(found: NamedBead, close: str) -> Refusal | None:
     bead = found.record
     kind = _other_kind(bead)
     if kind is not None:
@@ -328,6 +330,25 @@ def _bead_refusal(found: NamedBead) -> Refusal | None:
             "for_bob_bead",
             f"{bead.id} belongs to another Bob task · link the tasks instead",
         )
+    if bead.task_type == STANDING_TASK_TYPE:
+        # The core refuses the same when the run's bead is created.
+        if bead.is_closed:
+            return Refusal(
+                "for_standing_closed",
+                f"standing task {bead.id} is closed · reopen it, or remove #for",
+            )
+        if bead.fields.get("paused_at", "").strip():
+            return Refusal(
+                "for_standing_paused",
+                f"standing task {bead.id} is paused · "
+                f"run sase standing resume {bead.id}",
+            )
+        if close != CLOSE_NEVER:
+            return Refusal(
+                "for_standing_keep",
+                f"{bead.id} is a standing task and stays open · "
+                f"write #for({bead.id}, keep=true)",
+            )
     if bead.is_closed:
         return Refusal(
             "for_closed", f"{bead.id} is already closed · reopen it, or remove #for"
@@ -357,7 +378,7 @@ def _other_kind(bead: BeadRecord) -> str | None:
         return "an epic" if bead.tier == "epic" else "a plan"
     if bead.issue_type == "phase":
         return "a phase"
-    return "a flag" if bead.task_type == "flag" else None
+    return {"flag": "a flag", "run": "a run of a standing task"}.get(bead.task_type)
 
 
 # --------------------------------------------------------------------------- #

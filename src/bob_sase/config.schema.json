@@ -229,6 +229,18 @@
               "default": false
             }
           }
+        },
+        "standing_tasks": {
+          "type": "object",
+          "description": "The Bob tasks for runs of a standing SASE task.",
+          "additionalProperties": false,
+          "properties": {
+            "agent": {
+              "type": "boolean",
+              "description": "Add #agent to the task, so that dispatch starts the run; false waits until you tag it.",
+              "default": true
+            }
+          }
         }
       }
     }

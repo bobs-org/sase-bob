@@ -57,6 +57,8 @@ bob_sase:
     enabled: true # show the tasks a task links to on its bead, and link their beads
   live_updates:
     enabled: false # send an edited task's new text to its bead, and tell the agent
+  standing_tasks:
+    agent: true # start the runs of a standing task; false waits until you tag them
 ```
 
 | Key                            | Type                | Meaning                                                                    |
@@ -77,6 +79,7 @@ bob_sase:
 | `gateway.gate_id`              | `true` / `false`    | publish the pending SASE notification ID on `needs_you` notes               |
 | `linked_tasks.enabled`         | `true` / `false`    | the kill switch for [linked tasks](bob-contracts.md#linked-tasks): off writes no bead links, no Linked Tasks section, and no copies, never checks for later links, and shows links as Bob does |
 | `live_updates.enabled`         | `true` / `false`    | [live updates](#live-updates): an edited task updates its bead and tells the agent. Off, a bead keeps the text it was drafted with, and an edit before the claim starts a new generation if the request is unused |
+| `standing_tasks.agent`         | `true` / `false`    | whether the task for a [run of a standing task](#runs-of-a-standing-task) gets `#agent` |
 
 A bad value never crashes anything: that one key keeps its default and
 `sase bob doctor` names the problem. An unknown key under `dispatch:` is reported with
@@ -367,12 +370,40 @@ which clears once its cause is gone:
 | A run is on it | `sase-26a is already working on sase-lk · wait, or remove the tag` |
 | Someone else is on it | `sase-lk is in progress · wait, or remove the tag` |
 | It waits for other work | `sase-lk waits for sase-zz · finish that first, or remove the dependency` |
+| It is a run of a standing task | `sase-r7 is a run of a standing task · #for takes a task bead` |
+| It is a standing task, without `keep=true` | `sase-s1 is a standing task and stays open · write #for(sase-s1, keep=true)` |
+| The standing task is paused | `standing task sase-s1 is paused · run sase standing resume sase-s1` |
+| The standing task is closed | `standing task sase-s1 is closed · reopen it, or remove #for` |
 | `+project` names another project | `sase-lk is in sase, not bob-cli · remove +bob-cli` |
 | Two projects share its prefix, and neither has it | `x-lk could be in one, two · add +project to pick one` |
 | This sase cannot attach beads | `this sase can't attach beads · update sase` |
 
 The last row shows only when nothing else is wrong. When sase cannot read its own projects or
 the bead store, there is no row, and intake tries again on the next tick.
+
+### Runs of a standing task
+
+A [standing task](https://sase.sh/reference/work-units/standing-tasks/) is a bead whose title
+should stay true. When its scheduled job sets `runs.review: each`, sase asks sase-bob for a
+task in which you review the run (`bob_sase.standing_review`). sase-bob does what this
+command does:
+
+```bash
+sase bob add sase-s1 "<what is false>" --keep --agent --recipe "<the job's prompt>"
+```
+
+What the check found follows the recipe in a fenced block, as data. The task goes to the
+only area or project note that matches the bead's project.
+
+- **One at a time.** A tagged task, a draft and a task awaiting review all count, so the
+  next run waits until you finish the review.
+- **The Bob bead is the run.** It closes as usual, and the standing task stays open. The
+  job's next check then says whether the run helped. If the same thing is still false, that
+  counts as a miss, and sase sets it aside after two.
+- **Without `#agent`.** With `standing_tasks.agent: false` the task waits as a draft until
+  you tag it.
+- **Problems.** If the task can't be created, the job reports the reason and starts
+  nothing.
 
 ## The tick
 

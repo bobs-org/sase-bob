@@ -49,6 +49,12 @@ def test_add_reuses_an_untagged_task(scenario: Scenario) -> None:
     assert report["submits"] == []
 
 
+def test_a_scheduled_job_asks_for_a_reviewed_run(scenario: Scenario) -> None:
+    report = scenario("review")
+    assert report["verdict"] == "missed" and not report["closed"]
+    assert report["count"] == 1 and report["blockers"] == []
+
+
 def test_old_core_refuses_the_task(scenario: Scenario) -> None:
     assert scenario("unsupported")["submits"] == []
 

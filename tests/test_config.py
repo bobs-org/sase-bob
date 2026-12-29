@@ -22,6 +22,7 @@ from bob_sase.config import (
     LIVE_UPDATES_KEYS,
     MODES_KEYS,
     RESEARCH_KEYS,
+    STANDING_TASKS_KEYS,
     DispatchConfig,
     EnforcementConfig,
     EvidenceLinksConfig,
@@ -30,6 +31,7 @@ from bob_sase.config import (
     LiveUpdatesConfig,
     ModesConfig,
     ResearchConfig,
+    StandingTasksConfig,
     load_config,
     load_packaged_defaults,
     parse_config,
@@ -52,6 +54,7 @@ INERT_GATEWAY = {"gate_id": False}
 INERT_EVIDENCE_LINKS = {"enabled": True, "budget_seconds": 30}
 INERT_LINKED_TASKS = {"enabled": True}
 INERT_LIVE_UPDATES = {"enabled": False}
+STANDING_TASKS = {"agent": True}
 
 
 def test_packaged_defaults_are_clean_and_fail_closed() -> None:
@@ -86,6 +89,7 @@ def test_packaged_dispatch_defaults_are_inert() -> None:
     assert defaults.evidence_links.summary() == INERT_EVIDENCE_LINKS
     assert defaults.linked_tasks == LinkedTasksConfig(enabled=True)
     assert defaults.live_updates == LiveUpdatesConfig(enabled=False)
+    assert defaults.standing_tasks == StandingTasksConfig(agent=True)
 
 
 def test_default_config_declares_exactly_the_known_keys() -> None:
@@ -104,6 +108,7 @@ def test_default_config_declares_exactly_the_known_keys() -> None:
     assert tuple(raw["bob_sase"]["evidence_links"]) == EVIDENCE_LINKS_KEYS
     assert tuple(raw["bob_sase"]["linked_tasks"]) == LINKED_TASKS_KEYS
     assert tuple(raw["bob_sase"]["live_updates"]) == LIVE_UPDATES_KEYS
+    assert tuple(raw["bob_sase"]["standing_tasks"]) == STANDING_TASKS_KEYS
 
 
 def test_packaged_config_schema_matches_the_config_contract() -> None:
@@ -131,6 +136,7 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
     assert set(properties["evidence_links"]["properties"]) == set(EVIDENCE_LINKS_KEYS)
     assert set(properties["linked_tasks"]["properties"]) == set(LINKED_TASKS_KEYS)
     assert set(properties["live_updates"]["properties"]) == set(LIVE_UPDATES_KEYS)
+    assert set(properties["standing_tasks"]["properties"]) == set(STANDING_TASKS_KEYS)
     allow_description = properties["allow_public"]["description"].casefold()
     assert "public" in allow_description
     assert properties["allow_public"]["type"] == "boolean"
@@ -159,6 +165,7 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
             "evidence_links": {"enabled": False, "budget_seconds": 5},
             "linked_tasks": {"enabled": False},
             "live_updates": {"enabled": True},
+            "standing_tasks": {"agent": False},
         }
     )
     # Retired lists still validate when well-formed (back-compat).
@@ -198,6 +205,8 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
         (("linked_tasks", "enabled"), "yes"),
         (("live_updates",), True),
         (("live_updates", "enabled"), "yes"),
+        (("standing_tasks",), True),
+        (("standing_tasks", "agent"), "yes"),
     ],
 )
 def test_config_schema_rejects_invalid_plugin_values(
@@ -219,6 +228,7 @@ def test_config_schema_rejects_invalid_plugin_values(
         "evidence_links": dict(INERT_EVIDENCE_LINKS),
         "linked_tasks": dict(INERT_LINKED_TASKS),
         "live_updates": dict(INERT_LIVE_UPDATES),
+        "standing_tasks": dict(STANDING_TASKS),
     }
     target = config
     for key in path[:-1]:
@@ -257,6 +267,7 @@ def test_custom_values() -> None:
         "evidence_links": INERT_EVIDENCE_LINKS,
         "linked_tasks": INERT_LINKED_TASKS,
         "live_updates": INERT_LIVE_UPDATES,
+        "standing_tasks": STANDING_TASKS,
         "issues": [],
     }
 
@@ -430,6 +441,14 @@ def test_custom_gateway_values() -> None:
     assert flat.issues == (
         "bob_sase.gateway: expected a mapping, got bool; using the defaults",
     )
+
+
+def test_the_standing_tasks_block() -> None:
+    off = parse_config({"standing_tasks": {"agent": False}}, source="test")
+    assert off.standing_tasks.agent is False and off.issues == ()
+    for bad in (True, {"agnet": False}, {"agent": "no"}):
+        config = parse_config({"standing_tasks": bad}, source="test")
+        assert config.standing_tasks.agent is True and len(config.issues) == 1
 
 
 def test_the_linked_tasks_switch() -> None:

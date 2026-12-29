@@ -95,6 +95,11 @@ bob_sase:
     # false keeps the drafted text. An edit restarts an unlinked task or
     # holds a linked task that has yet to launch.
     enabled: false
+  # The Bob task for a run of a standing SASE task, for scheduled jobs with
+  # `runs.review: each`.
+  standing_tasks:
+    # false makes the task without #agent, so nothing starts until you tag it.
+    agent: true
 
 # The `#agent` dispatch tick, an axe routine for each machine in bob's
 # agents.machines. Its job ships disabled: that machine's own sase config

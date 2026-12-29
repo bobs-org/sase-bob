@@ -54,6 +54,9 @@ finds one, it prints the task locator and exits 0. Options such as `--agent`
 and `--keep` only affect new tasks. You can run the same daily check again.
 Overlapping calls on one host take turns.
 
+A scheduled SASE job with `runs.review: each` does the same without this command. See
+[Runs of a standing task](dispatch.md#runs-of-a-standing-task).
+
 By default the new task takes the bead's title and waits for you to tag it.
 If `bob capture-parse` would interpret part of the title, the command shows
 that part and asks for a plain title. The note must be the only non-inbox area
@@ -566,7 +569,7 @@ JSON lists them all.
 | `sase_block_unresolved_controls` / `sase_block_invalid_composition` / `sase_block_competing_workers` / `sase_block_forbidden_directive` / `sase_block_diagnostic` | the block fails Pass 2 semantic checks |
 | `sase_block_analyzer_unavailable` | the installed sase cannot analyze blocks (host readiness hold) |
 | `for_unreadable` / `for_no_bead` / `for_wrong_project` / `for_ambiguous_project` | the block's `#for` names no single bead of one project |
-| `for_not_a_task` / `for_bob_bead` / `for_closed` / `for_taken` / `for_in_progress` / `for_blocked` | no run may start on the bead that `#for` names, in the words of [its warning row](dispatch.md#working-on-an-existing-bead) |
+| `for_not_a_task` / `for_bob_bead` / `for_closed` / `for_taken` / `for_in_progress` / `for_blocked` / `for_standing_closed` / `for_standing_paused` / `for_standing_keep` | no run may start on the bead that `#for` names, in the words of [its warning row](dispatch.md#working-on-an-existing-bead) |
 | `for_lookup_failed` | sase could not say which project or state the bead has (host readiness hold) |
 | `for_cannot_attach` | `this sase can't attach beads · update sase` |
 | `wait_target_canceled` / `wait_target_missing` / `wait_target_ambiguous` / `wait_not_a_task` / `wait_loop` | a link that this task [can never stop waiting for](dispatch.md#waiting-for-another-task), in the words of its warning row |

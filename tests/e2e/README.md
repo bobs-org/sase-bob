@@ -138,7 +138,8 @@ commit for direct and delegated work, the outcomes that leave a bead open,
 finalizer recovery, redo, and both directions of cancellation. The stop pass
 targets a disposable process. The race uses two isolated homes and ledgers
 sharing one bare bead remote. The crash cases exit the driver during attachment
-and restart it on the same files. Other cases run `sase bob add` twice and
+and restart it on the same files. Other cases run `sase bob add` twice,
+follow a scheduled job with `runs.review: each` from its check to its verdict, and
 simulate an older core without the creation probe. Run these cases with the
 source environment above and `just e2e tests/e2e/test_real_sase_works_on.py`.
 

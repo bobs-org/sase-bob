@@ -68,6 +68,11 @@ bob_sase = "bob_sase"
 [project.entry-points."sase_task_types"]
 bob = "bob_sase.task_types:BOB_TASK_TYPES"
 
+# The hook behind `runs.review: each` (src/bob_sase/standing_review.py): sase asks
+# for the Bob task in which you review one run of a standing task.
+[project.entry-points."sase_standing_review"]
+bob = "bob_sase.standing_review:StandingReview"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/bob_sase"]
 

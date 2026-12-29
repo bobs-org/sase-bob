@@ -478,6 +478,11 @@ ROWS: list[tuple[str, tuple[StoredBead, ...], str | None]] = [
         "sase-lk is in progress · wait, or remove the tag",
     ),
     (
+        "a run of a standing task",
+        (_bead(task_type="run", works_on=WorksOn("sase-s1", "never")),),
+        "sase-lk is a run of a standing task · #for takes a task bead",
+    ),
+    (
         "claimed",
         (_bead(status="claimed"),),
         "sase-lk is in progress · wait, or remove the tag",
@@ -518,6 +523,51 @@ def test_the_bead_has_to_be_a_free_task(
     checked = check_bead(_beads(*beads), _project(SASE), ForBead("sase-lk"))
     assert (checked.refusal.message if checked.refusal else None) == row
     assert (checked.record is None) == (not beads)
+
+
+def _standing(**changes: Any) -> StoredBead:
+    return _bead("sase-s1", task_type="standing", **changes)
+
+
+@pytest.mark.parametrize(
+    ("bead", "keep", "row"),
+    [
+        (_standing(), True, None),
+        (_standing(fields={"resumed_at": "2026-12-28"}), True, None),
+        (
+            _standing(),
+            False,
+            "sase-s1 is a standing task and stays open · "
+            "write #for(sase-s1, keep=true)",
+        ),
+        (
+            _standing(fields={"paused_at": "2026-12-28", "paused_reason": "secret"}),
+            True,
+            "standing task sase-s1 is paused · run sase standing resume sase-s1",
+        ),
+        (
+            _standing(status="closed", fields={"paused_at": "2026-12-28"}),
+            True,
+            "standing task sase-s1 is closed · reopen it, or remove #for",
+        ),
+    ],
+)
+def test_a_standing_task_says_why_no_run_may_start(
+    bead: StoredBead, keep: bool, row: str | None
+) -> None:
+    checked = check_bead(_beads(bead), _project(SASE), ForBead("sase-s1", keep))
+    assert (checked.refusal.message if checked.refusal else None) == row
+
+
+def test_a_standing_task_with_an_open_run_is_taken() -> None:
+    run = _bead("sase-r7", task_type="run", works_on=WorksOn("sase-s1", "never"))
+    bead = _standing(dependencies=[("sase-s1", "sase-r7")])
+    named = ForBead("sase-s1", keep=True)
+    checked = check_bead(_beads(bead, run), _project(SASE), named)
+    assert checked.refusal is not None
+    assert checked.refusal.message == (
+        "sase-r7 is already working on sase-s1 · wait, or remove the tag"
+    )
 
 
 def test_an_unreadable_store_says_nothing_about_the_bead() -> None:

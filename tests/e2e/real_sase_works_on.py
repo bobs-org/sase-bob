@@ -32,7 +32,7 @@ from e2e.real_sase_plans import (
 )
 from e2e.real_sase_redo import _redo_command
 from e2e.real_sase_research import _sync_sase_beads
-from e2e.real_sase_sandbox import SASE_KEY, MixedSaseWorld
+from e2e.real_sase_sandbox import SASE_KEY, SASE_SLUG, MixedSaseWorld
 
 
 def _create_target(w: MixedSaseWorld) -> str:
@@ -196,6 +196,8 @@ def run_works_on(
         return {"run": run, "submits": w.submit_attempts}, w
     w = _setup_plans_world(root, bob_bin)["mixed"]
     w.cancels = SaseBeadCancels()
+    if case == "review":
+        return _review(w), w
     target = _create_target(w)
     if case == "add":
         return _add(w, target), w
@@ -253,12 +255,7 @@ def run_works_on(
 
 
 def _add(w: MixedSaseWorld, target: str) -> dict[str, Any]:
-    # Capture lists top-level notes of active projects.
-    note = w.vault / "timers.md"
-    note.write_text(
-        '---\ntype: "[[project]]"\nstatus: wip\n'
-        f"sase_project: {w.sase_name}\n---\n# Timers\n\n## Tasks\n\n"
-    )
+    note = _timers_note(w)
 
     def add() -> dict[str, Any]:
         proc = w.cli("bob", "add", target, "-f", "json", cwd=w.sase_root, check=True)
@@ -278,6 +275,114 @@ def _add(w: MixedSaseWorld, target: str) -> dict[str, Any]:
     assert matches[0].mode is None
     _settle(w, "untagged")
     return {"submits": w.submit_attempts, "count": len(matches)}
+
+
+def _timers_note(w: MixedSaseWorld) -> Path:
+    # Capture lists top-level notes of active projects.
+    note = w.vault / "timers.md"
+    note.write_text(
+        '---\ntype: "[[project]]"\nstatus: wip\n'
+        f"sase_project: {w.sase_name}\n---\n# Timers\n\n## Tasks\n\n"
+    )
+    return note
+
+
+def _timers_job(w: MixedSaseWorld) -> None:
+    """Configure a scheduled job whose check never comes out true."""
+    from sase.config.core import clear_config_cache
+
+    finding = {"item": "timer", "evidence": "late by 3 #hours"}
+    launch = {
+        "id": "repair",
+        "prompt": "Repair the timer.",
+        "workspace": f"gh:{SASE_SLUG}",
+        "agent_name": "repair",
+        "item": "timer",
+    }
+    result = {
+        "schema_version": 1,
+        "status": "ok",
+        "summary": "1 timer is late",
+        "findings": [finding],
+        "proposed_launches": [launch],
+    }
+    script = w.root / "check-timers"
+    script.write_text(
+        f"#!{sys.executable}\nimport os\n"
+        f"open(os.environ['SASE_JOB_RESULT_FILE'], 'w').write({json.dumps(result)!r})\n"
+    )
+    script.chmod(0o755)
+    config_path = w.home / ".config" / "sase" / "sase.yml"
+    raw = json.loads(config_path.read_text())
+    job = {
+        "description": "Check the timers",
+        "script": script.name,
+        "standing": "timers",
+        "runs": {"review": "each"},
+        "for_each": [{"project": SASE_KEY}],
+    }
+    routine = {"description": "Timers", "interval": 60, "jobs": {"watch": job}}
+    raw["axe"] = {"job_script_dirs": [str(w.root)], "routines": {"timers": routine}}
+    config_path.write_text(json.dumps(raw) + "\n")
+    clear_config_cache()
+
+
+def _review(w: MixedSaseWorld) -> dict[str, Any]:
+    """A scheduled job with ``runs.review: each``, from its check to its verdict."""
+    from sase.axe.config import load_axe_config
+    from sase.axe.standing_reviewed import read_verdicts, verdict_key
+    from sase.axe.standing_settle import tend_open_runs
+    from sase.bead.store_locator import open_bead_project_for_beads_dir
+
+    note = _timers_note(w)
+    _timers_job(w)
+    axe = load_axe_config()
+    (chop,) = axe.lumberjacks["timers"].chops
+    title = ("-t", "Timers are on time")
+    w.cli("standing", "new", chop.name, *title, "-y", cwd=w.sase_root, check=True)
+    _sync_sase_beads(w, "push")
+    with open_bead_project_for_beads_dir(w.sase_beads_dir) as store:
+        (standing,) = store.list_issues()
+    target, call = standing.id, f"#for({standing.id}, keep=true)"
+    assert standing.task_type == "standing"
+
+    def check() -> str:
+        proc = w.cli("axe", "job", "run", chop.name, "-L", "timers", cwd=w.sase_root)
+        return proc.stdout + proc.stderr
+
+    said = check()
+    assert "asked for a run" in said, said
+    text = note.read_text()
+    assert call in text and "late by 3 #hours" in text
+    said = check()
+    assert "still in review" in said and note.read_text() == text, said
+
+    _settle(w, "reviewed run")
+    run, artifacts = _launch(w, target, "keep")
+    said = check()
+    assert "already open" in said, said
+    _finish(w, target, run, "keep")
+    _harvest(w, target, run, artifacts, expected="open")
+    # A turn that only just ended could still hand over to another one.
+    os.utime(artifacts / "done.json", (0, 0))
+    with open_bead_project_for_beads_dir(w.sase_beads_dir) as store:
+        ended = store.show(run)
+
+    context = w.root / "context.json"
+    context.write_text(json.dumps({"lumberjack_name": "timers"}))
+    tend_open_runs("timers", chop, axe, context_file=str(context), timeout=60, due=True)
+    verdicts = read_verdicts(SASE_KEY, "timers")
+    # Bob still shows the task for review, so nothing else starts.
+    said = check()
+    assert "still in review" in said, said
+    named = w.beads.named_bead(SASE_KEY, target)
+    assert named
+    return {
+        "verdict": verdicts.get(verdict_key(ended), {}).get("verdict"),
+        "closed": named.record.is_closed,
+        "blockers": [blocker.id for blocker in named.blockers],
+        "count": note.read_text().count(call),
+    }
 
 
 def _cancel(

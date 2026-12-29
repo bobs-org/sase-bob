@@ -37,6 +37,7 @@ KNOWN_KEYS = (
     "evidence_links",
     "linked_tasks",
     "live_updates",
+    "standing_tasks",
 )
 #: Retired enrollment lists: accepted for back-compat, ignored, one issue each.
 RETIRED_KEYS: tuple[str, ...] = (
@@ -73,6 +74,8 @@ EVIDENCE_LINKS_KEYS = ("enabled", "budget_seconds")
 LINKED_TASKS_KEYS = ("enabled",)
 #: Keys of the ``bob_sase.live_updates:`` block, in ``default_config.yml`` order.
 LIVE_UPDATES_KEYS = ("enabled",)
+#: Keys of the ``bob_sase.standing_tasks:`` block, in ``default_config.yml`` order.
+STANDING_TASKS_KEYS = ("agent",)
 
 
 def _empty_routes() -> Mapping[str, str]:
@@ -202,6 +205,18 @@ class LiveUpdatesConfig:
 
 
 @dataclass(frozen=True)
+class StandingTasksConfig:
+    """The ``bob_sase.standing_tasks:`` block: tasks for runs that Bryan reviews."""
+
+    #: ``False`` makes the task without ``#agent``, so nothing starts until it is
+    #: tagged.
+    agent: bool = True
+
+    def summary(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class BobSaseConfig:
     """Effective ``bob_sase:`` settings plus any problems found reading them."""
 
@@ -217,6 +232,7 @@ class BobSaseConfig:
     evidence_links: EvidenceLinksConfig = field(default_factory=EvidenceLinksConfig)
     linked_tasks: LinkedTasksConfig = field(default_factory=LinkedTasksConfig)
     live_updates: LiveUpdatesConfig = field(default_factory=LiveUpdatesConfig)
+    standing_tasks: StandingTasksConfig = field(default_factory=StandingTasksConfig)
     source: str = "defaults"
     issues: tuple[str, ...] = ()
 
@@ -236,6 +252,7 @@ class BobSaseConfig:
             "evidence_links": self.evidence_links.summary(),
             "linked_tasks": self.linked_tasks.summary(),
             "live_updates": self.live_updates.summary(),
+            "standing_tasks": self.standing_tasks.summary(),
             "issues": list(self.issues),
         }
 
@@ -275,6 +292,7 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
     evidence_links = _read_evidence_links(block.get("evidence_links"), issues)
     linked_tasks = _read_linked_tasks(block.get("linked_tasks"), issues)
     live_updates = _read_live_updates(block.get("live_updates"), issues)
+    standing_tasks = _read_standing_tasks(block.get("standing_tasks"), issues)
     return BobSaseConfig(
         bob_bin=bob_bin,
         allow_public=allow_public,
@@ -288,6 +306,7 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
         evidence_links=evidence_links,
         linked_tasks=linked_tasks,
         live_updates=live_updates,
+        standing_tasks=standing_tasks,
         source=source,
         issues=tuple(issues),
     )
@@ -432,6 +451,24 @@ def _read_live_updates(block: object, issues: list[str]) -> LiveUpdatesConfig:
             issues.append(_unknown_key_issue(str(key), LIVE_UPDATES_KEYS, where))
     enabled = _read(block, "enabled", defaults.enabled, _as_bool, issues, where=where)
     return replace(defaults, enabled=enabled)
+
+
+def _read_standing_tasks(block: object, issues: list[str]) -> StandingTasksConfig:
+    """Validate ``bob_sase.standing_tasks:``; a bad key keeps its default."""
+    defaults = StandingTasksConfig()
+    if block is None:
+        return defaults
+    where = f"{CONFIG_KEY}.standing_tasks"
+    if not isinstance(block, Mapping):
+        issues.append(
+            f"{where}: expected a mapping, got {_type_name(block)}; using the defaults"
+        )
+        return defaults
+    for key in block:
+        if key not in STANDING_TASKS_KEYS:
+            issues.append(_unknown_key_issue(str(key), STANDING_TASKS_KEYS, where))
+    agent = _read(block, "agent", defaults.agent, _as_bool, issues, where=where)
+    return replace(defaults, agent=agent)
 
 
 def _read_evidence_links(block: object, issues: list[str]) -> EvidenceLinksConfig:
