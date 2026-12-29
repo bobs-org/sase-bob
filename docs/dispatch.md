@@ -392,6 +392,18 @@ An agent note's `dispatch_host` is that name, and its `host` stays the real host
 a computer gets a new hostname, add it to `hosts`. Until then bob does not know the
 computer, and its tasks wait.
 
+`hosts` also takes a machine's old names. When a row is renamed, its old name goes there,
+and a `sase @<old name>` fence or an older note's `dispatch_host` still means that machine:
+
+```yaml
+- name: hypnos
+  hosts: [mac, hypnos-local]
+```
+
+bob resolves the old name, and sase-bob only reads the result in the request's `machine`.
+So every machine needs a bob that knows old names before the row is renamed. An older one
+on the default machine reports the name as unknown, and intake refuses the task there.
+
 bob refuses a dispatch write in one of two ways:
 
 - `not_writer`: this host is not a configured machine, or the default is unset. No
