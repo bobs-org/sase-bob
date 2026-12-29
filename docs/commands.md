@@ -349,8 +349,9 @@ uploaded, so a file the store would refuse can still appear in the preview.
 
 [Report rows](bob-contracts.md#linked-research-reports), and links to the same reports in
 the text, show which project to read from. To omit reports written for this bead, `mirror` uses the current ledger
-generation, then the newest agent note linked on the task line. Without a bead it
-assumes no report is its own. If the installed reader lacks `sase artifact read -p`,
+generation, then the newest agent note linked on the task line. A run in the task's
+Agent Log is over, so its reports appear as they will on the next bead. Without a bead
+it assumes no report is its own. If the installed reader lacks `sase artifact read -p`,
 `sase bob doctor` warns and the preview keeps ordinary rows.
 
 JSON follows the claim `--dry-run` privacy rules: the sanitized bead render is

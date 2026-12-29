@@ -413,7 +413,11 @@ class LinkedTaskFinder:
         )
 
     def preview_authors(self, line: AgentRequest) -> Authors:
-        """A mirror has no dispatch request in hand. Prefer the current ledger row."""
+        """A mirror has no dispatch request in hand. Prefer the current ledger row.
+
+        A run in the task's Agent Log is over. The preview is of the next run's bead,
+        which may name the reports of that one.
+        """
         if not self._config.linked_tasks.enabled or not any(
             link.target.report or link.target.kind == "task"
             for link in _every_link(line, held_only=False)
@@ -424,7 +428,8 @@ class LinkedTaskFinder:
                 current = self._ledger.current_request(line.locator)
             except Exception:
                 current = None
-            if current and current.bead_id:
+            logged = {run.bead for run in line.logged_runs}
+            if current and current.bead_id and current.bead_id not in logged:
                 return Authors.for_request(current)
         for stem in reversed(line.link_stems):
             note = _newest(self._agent_notes(), stem)

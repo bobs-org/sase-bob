@@ -1016,6 +1016,22 @@ def test_preview_prefers_ledger_and_redo_keeps_earlier_work(
     assert all(authors.includes(n) for n in ("helper", "study.final", "study.image"))
 
 
+def test_preview_after_a_logged_run_names_its_report(world: LateWorld) -> None:
+    from bob_sase.linked_tasks import task_links
+    from fakes.reports import note
+
+    bead = world.dispatch("ended")
+    world.link(text=[note(agent=bead.id)])
+    finder = world.finder(ledger=world.ledger)
+    line = world.request()
+    assert not task_links(line, authors=finder.preview_authors(line))
+    world.vault.file_run(world.holder, bead.id)
+    # The ledger still has the old run. The next bead shows what it wrote.
+    line = world.request()
+    assert line.logged_runs and not line.link_stems
+    assert task_links(line, authors=finder.preview_authors(line))
+
+
 def test_a_run_starting_during_the_write_defers_only_the_report_note(
     world: LateWorld,
     monkeypatch: pytest.MonkeyPatch,
