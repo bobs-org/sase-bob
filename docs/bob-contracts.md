@@ -262,7 +262,8 @@ Beads keep inline link display text, with one exception. Bob labels a link that 
 alias with its note's name, which does not say which task inside that note it means. Such
 a link shows the task's title instead, as `“title”`, when
 [this bead may show that task](#linked-tasks). An alias Bryan wrote always wins. A shown
-task that has a bead is followed by `(bead:<id>)` either way.
+task that has a bead is followed by `(bead:<id>)` either way. A link to a confirmed
+research report [says where the report is](#linked-research-reports).
 
 Vetted `https://` URLs (no userinfo, not an IP literal,
 not `localhost` / `*.local` / `*.ts.net`, no credential-like query keys) are
@@ -278,7 +279,8 @@ Managed lines never enter the mirror text. They become rows of the bead's
 makes the same task render differently. `tests/test_mirror.py` fails until you do, because
 a bead keeps the old text and the difference would otherwise look like Bryan's edit.
 Version 2 gave each drawer a section of its own. A task without drawers has the same text
-and the same digest in both versions.
+and the same digest in both versions. Version 3 says where a linked report is. The digest
+leaves those words out, so it is the same in versions 2 and 3.
 
 #### Sections of a task
 
@@ -367,6 +369,8 @@ is on.
 | Date, priority, type, tag, lane, block ID, or the note the task lives in | no | no |
 | A row that only moved, a note's stamp, a code block's language | no | no |
 | Another task's new title or bead ID, shown in a link (`task_links`) | no | no |
+| Where a linked report is, or its title: the words came, went, or changed | no | no |
+| A link that leads to another report now | yes | yes |
 
 - **When neither is set,** the texts can still differ. That difference waits for the next
   real change.
@@ -382,6 +386,11 @@ is on.
   names itself carry no name.
 - **Which of two twins.** When a row matches several others equally well, the one in the same
   drawer is taken, even if that drawer was renamed.
+- **Which report a link means.** Its saved path decides, even when the lookup failed this
+  time. A renamed project is no change, and neither is a report that went from its words to
+  `[private link]` or back. Two projects can have a report at the same path, so a new
+  project name and a new title together count as another report. With an alias there is no
+  title to compare, and such a switch goes unnoticed.
 - **Text in another shape,** as from a much older renderer or with a heading that comes twice,
   is compared as a whole. The note then says only that the text was replaced.
 
@@ -403,7 +412,9 @@ The Bob Task section is the current version.
 
 It shows whole changes up to 20 lines, then `and N more`, and up to 6 lines of code on each
 side. The fence is longer than any backtick run inside it. New files follow the last line as
-`@attachment:` references. An epic has no such section, so `note_for_epic` names the bead:
+`@attachment:` references. If the text names a report and nothing has told the agent how to
+open one, [live updates](dispatch.md#live-updates) end the note with the
+[reading rule](dispatch.md#linked-tasks). An epic has no such section, so `note_for_epic` names the bead:
 `The Bob Task section of <bead> is the current version.`
 
 #### Linked tasks
@@ -536,6 +547,16 @@ this task — mentions → “How long the cache lasts”
   report in atlas · research:202611/cache_age/cache_age.md · bead:atlas-42
 ```
 
+A link to the same report inside the task's own text says it too:
+
+```text
+- Check “Where the cache goes stale” (report in atlas · research:202611/cache_age/cache_age.md) first.
+```
+
+- **In the text.** Only a report that has such a row gets these words, so the rules below
+  hold for both. A link to the note shows the report's title in place of a bare note name,
+  as a link to a task does. Bryan's alias stays. The words stand before any `(bead:<id>)`.
+  The bead's own title leaves them out, and so do inherited instructions and copied tasks.
 - **Source.** The saved `repo.remote` must identify exactly one `research` sidecar
   in `sase repo list`. The bridge matches GitHub owner and repository without regard
   to case and checks `nameWithOwner` for a rename if needed. It never searches by
@@ -556,7 +577,9 @@ this task — mentions → “How long the cache lasts”
 - **Later links.** A new report waits while an agent runs. Before or after the run
   it goes into the usual note. If the draft lacked the reading rule, the note puts
   it after the quoted rows. The ledger uses a digest to recognize the same report
-  through either link without storing its title or path.
+  through either link without storing its title or path. If a
+  [live update](dispatch.md#live-updates) told the agent about the report first, no other
+  note follows.
 
 ##### Copies of linked tasks
 

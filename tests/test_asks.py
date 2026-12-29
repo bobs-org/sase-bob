@@ -27,8 +27,9 @@ from bob_sase.mirror import (
     TaskLinkText,
     render_task_mirror,
 )
-from bob_sase.models import AgentRequest
+from bob_sase.models import AgentRequest, Report
 from fakes.fake_bob import fixture_json
+from fakes.reports import FACTS, PATH, TITLE, report
 
 MINE = "bob-cli-7"
 PEER = "garden.md#^beds"
@@ -158,7 +159,13 @@ def request(
 def rendered(*rows: Any, **task: Any) -> MirrorRender:
     names = {
         key: task.pop(key)
-        for key in ("bound_beads", "linked_titles", "attachment_labels")
+        for key in (
+            "bound_beads",
+            "linked_titles",
+            "attachment_labels",
+            "public_reports",
+            "report_facts",
+        )
         if key in task
     }
     mirror = render_task_mirror(request(*rows, **task), MirrorPolicy.bead, **names)
@@ -1268,6 +1275,122 @@ def test_a_link_to_another_bead_counts() -> None:
     old = _after(peer(), linked_titles={PEER: "Dig"}, bound_beads={PEER: "k3"})
     new = _after(peer(), linked_titles={PEER: "Sow"}, bound_beads={PEER: "k4"})
     assert compare_asks(old.text, new.text, task_links=new.task_links).remind
+
+
+# --------------------------------------------------------------------------- #
+# Links to reports
+# --------------------------------------------------------------------------- #
+
+
+def study(
+    display: str = "cache", *, task: bool = False, **changes: Any
+) -> dict[str, Any]:
+    """A link to a report's note, or to its reading task."""
+    link = peer(display)
+    link["target"] |= {"stem": "cache", "report": report(**changes)}
+    if not task:
+        link["target"] |= {"kind": "note", "locator": None}
+    return link
+
+
+def says(facts: str = FACTS, **changes: Any) -> dict[Report, str]:
+    found = Report.from_json(report(**changes))
+    assert found is not None
+    return {found: facts}
+
+
+#: Every way the words of one and the same report can read on a bead.
+READINGS: dict[str, dict[str, Any]] = {
+    "plain": {},
+    "withheld": {"public_reports": frozenset()},
+    "title": {"linked_titles": {PEER: "Read it"}},
+    "bead": {"linked_titles": {PEER: "Read it"}, "bound_beads": {PEER: "k3"}},
+    "words": {"report_facts": says()},
+    "renamed": {"report_facts": says(f"report in basalt · research:{PATH}")},
+    "all": {
+        "linked_titles": {PEER: "Read it now"},
+        "bound_beads": {PEER: "k3"},
+        "report_facts": says(),
+    },
+}
+
+
+@pytest.mark.parametrize("task", [False, True])
+@pytest.mark.parametrize("display", ["cache", "the study"])
+@pytest.mark.parametrize("before", READINGS)
+@pytest.mark.parametrize("now", READINGS)
+def test_where_a_report_is_never_counts_as_an_edit(
+    before: str, now: str, display: str, task: bool
+) -> None:
+    link = study(display, task=task)
+    old, new = _after(link, **READINGS[before]), _after(link, **READINGS[now])
+    assert compare_asks(old.text, new.text, task_links=new.task_links) == AskChanges()
+
+
+def test_a_report_with_a_new_title_or_a_new_address_is_no_change() -> None:
+    old = _after(study(), report_facts=says())
+    new = _after(
+        study(title="Why the cache goes stale"),
+        report_facts=says(title="Why the cache goes stale"),
+    )
+    assert TITLE in old.text and "Why the cache" in new.text
+    assert compare_asks(old.text, new.text, task_links=new.task_links) == AskChanges()
+    # Bob had no address for it when the bead was drafted.
+    before = _after(study(repo=None))
+    assert "research:" not in before.text
+    assert compare_asks(before.text, new.text, task_links=new.task_links) == (
+        AskChanges()
+    )
+
+
+OTHER = {"repo": {**report()["repo"], "path": "202611/heap/heap.md"}}
+
+
+@pytest.mark.parametrize("task", [False, True])
+@pytest.mark.parametrize("display", ["cache", "the study"])
+@pytest.mark.parametrize("found", [True, False])
+def test_another_report_counts(display: str, task: bool, found: bool) -> None:
+    """Even when the lookup of the new one failed: Bob has its address anyway."""
+    old = _after(study(display, task=task), report_facts=says())
+    facts = says("report in atlas · research:202611/heap/heap.md", **OTHER)
+    new = _after(
+        study(display, task=task, **OTHER), report_facts=facts if found else {}
+    )
+    assert compare_asks(old.text, new.text, task_links=new.task_links).remind
+
+
+def test_the_same_path_in_another_project_is_another_report() -> None:
+    changes = {"title": "How big the heap gets"}
+    old = _after(study(), report_facts=says())
+    new = _after(
+        study(**changes),
+        report_facts=says(f"report in basalt · research:{PATH}", **changes),
+    )
+    assert compare_asks(old.text, new.text, task_links=new.task_links).remind
+
+
+def test_a_link_that_leaves_the_report_counts() -> None:
+    old = _after(study(), report_facts=says())
+    note_link = study()
+    del note_link["target"]["report"]
+    for link in (note_link, peer()):
+        new = _after(link, linked_titles={PEER: "Dig the beds"})
+        assert compare_asks(old.text, new.text, task_links=new.task_links).remind
+    # Words that only look like a title were Bryan's own.
+    new = _after(study())
+    changes = compare_asks(text(note("After “x” and tea")), new.text)
+    assert changes.remind
+    assert compare_asks(
+        text(note("After “x” and tea")), new.text, task_links=new.task_links
+    ).remind
+
+
+def test_a_report_title_with_quotes_can_still_be_told_apart() -> None:
+    changes = {"title": "What “stale” means"}
+    old = _after(study(**changes), report_facts=says(**changes))
+    new = _after(study(**changes))
+    assert "“What ‘stale’ means” (report in" in old.text  # noqa: RUF001
+    assert compare_asks(old.text, new.text, task_links=new.task_links) == AskChanges()
 
 
 # --------------------------------------------------------------------------- #

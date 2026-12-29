@@ -347,8 +347,8 @@ numbered sections and names their beads where available. JSON gives each file's
 `name`, `size_bytes`, `audience`, and `text` in `linked_tasks.files[]`. Nothing is
 uploaded, so a file the store would refuse can still appear in the preview.
 
-[Report rows](bob-contracts.md#linked-research-reports) show which project to
-read from. To omit reports written for this bead, `mirror` uses the current ledger
+[Report rows](bob-contracts.md#linked-research-reports), and links to the same reports in
+the text, show which project to read from. To omit reports written for this bead, `mirror` uses the current ledger
 generation, then the newest agent note linked on the task line. Without a bead it
 assumes no report is its own. If the installed reader lacks `sase artifact read -p`,
 `sase bob doctor` warns and the preview keeps ordinary rows.

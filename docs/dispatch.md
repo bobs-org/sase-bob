@@ -770,6 +770,10 @@ starts with `Bob task updated` and lists what changed.
   returned keeps its text.
 - `description`, `agent_instructions`, `linked_tasks`, and the stored recipe stay as they
   were drafted. New links have [their own check](#late-links).
+- A link to a [research report](bob-contracts.md#linked-research-reports) that Bryan types
+  while the agent works is part of this note and says where the report is. If the bead was
+  drafted without the rule for reading one, the note ends with that rule, after the quoted
+  part. The check for late links then sends no note about the same report.
 
 **Checks before every write.** The task and its destination pass the checks of a draft
 again. If one fails, the bead stays as it is and the ledger records a reason. Nothing is
@@ -1160,7 +1164,8 @@ What those parts contain:
   Linked-from lines are not part of it: they become [linked tasks](#linked-tasks). The
   header is omitted if the residence or any ancestor is listed in `private_sources`. Inline
   links keep their display text, except that a bare note name gives way to the title of the
-  linked task it means, and a linked bead adds `(bead:<id>)`
+  linked task or report it means, a confirmed report adds
+  `(report in <project> · research:<path>)`, and a linked bead adds `(bead:<id>)`
   ([the rule](bob-contracts.md#task-mirrors)). Vetted `https://` URLs are kept as autolinks; every other
   scheme, private-source target, and mail link is a labelled placeholder
   (`[link withheld]` or `[private link]`). Media embeds are represented by names
@@ -1235,8 +1240,8 @@ When a link names a [confirmed report](bob-contracts.md#linked-research-reports)
 the row shows the project and research reference in place of the lane. A link to the
 note and a link to its reading task share one row. The bead omits its own agents'
 reports. A public bead counts reports from private or unknown repositories without
-naming them. When a row names a report, the description also tells the worker how
-to open it.
+naming them. A link inside the task's own text gains the same words. When a row or the
+text names a report, the description also tells the worker how to open it.
 
 > Some linked tasks name a research report. Read one when it bears on the work:
 > `sase artifact read -p <project> <research ref> "<why>"`. If you write a plan, name

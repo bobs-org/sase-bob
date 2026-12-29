@@ -33,7 +33,7 @@ class MirrorPolicy(StrEnum):
 
 #: Raise this whenever the same task renders as different text on a bead. Beads then get
 #: the new text without a note, because nobody changed the task.
-RENDERER_VERSION: Final = 2
+RENDERER_VERSION: Final = 3
 
 #: The sections that the renderer names itself, in the order a task shows them. All
 #: other drawers of the task follow, each as a section of its own.
@@ -60,14 +60,19 @@ class MirrorAttachment:
 
 @dataclass(frozen=True)
 class TaskLinkText:
-    """One link to another task: what the render shows, and the link's own words.
+    """One link to another task or report: what the render shows, and its own words.
 
-    ``shown`` can hold the other task's title and bead ID, so it can change while this
-    task stays as it is. ``name`` is the alias Bryan wrote, else the note's name.
+    ``shown`` can hold the other task's title and bead ID, or where its report is, so it
+    can change while this task stays as it is. ``name`` is the alias Bryan wrote, else
+    the note's name.
     """
 
     shown: str
     name: str
+    #: The report behind the link, even when ``shown`` does not name it.
+    report: Report | None = None
+    #: The link leads to the report's whole note, not to a task.
+    is_note: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,8 +113,10 @@ class MirrorRender:
     #: ``text`` with every link as Bob displays it, when linked tasks changed it. The
     #: digest covers this one, so another task never moves it.
     plain_text: str | None = field(default=None, repr=False)
-    #: The links to other tasks in ``text``, once each.
+    #: The links to other tasks and to reports in ``text``, once each.
     task_links: tuple[TaskLinkText, ...] = field(default=(), repr=False)
+    #: The reports that ``text`` says how to open.
+    reports: tuple[Report, ...] = field(default=(), repr=False)
     #: What ``text`` is made of. The digest leaves it out, because it says nothing more.
     parts: tuple[MirrorPart, ...] = field(default=(), repr=False)
 
@@ -119,6 +126,11 @@ _CREDENTIAL_QUERY_KEYS: Final = frozenset(
 )
 #: Bounds a title that stands outside its own task's mirror. The mirror never cuts one.
 TITLE_CHARS: Final = 160
+#: What can follow a link's words: where its report is, then its bead.
+REPORT_WORDS: Final = r" \(report in ([^()]+) · (research:[^()\s]+)\)"
+BEAD_WORDS: Final = r" \(bead:([^()\s]+)\)"
+#: A title stands in double quotes, so quotes inside it become single ones.
+_NESTED_QUOTES: Final = str.maketrans("“”", "‘’")  # noqa: RUF001
 
 
 def is_public_https(url: str) -> bool:
@@ -212,6 +224,8 @@ class SurgicalLinks:
     #: Task locator to the title a link to it shows instead of a bare note name.
     titles: Mapping[str, str] = field(default_factory=dict)
     public_reports: frozenset[Report] | None = None
+    #: Each report a link may name, to the words that say where it is.
+    report_facts: Mapping[Report, str] = field(default_factory=dict)
 
     def __call__(self, part: InlinePart, policy: MirrorPolicy) -> str:
         if policy == MirrorPolicy.local_prompt:
@@ -230,14 +244,18 @@ class SurgicalLinks:
         return f"{display} [link withheld]".strip()
 
     def _name(self, display: str, target: LinkTarget) -> str:
-        """The words Bryan gave the link, else the task's title, else its note's name.
+        """The words Bryan gave the link, else a title, else its note's name.
 
         Bob labels a link without an alias with its note's stem, which does not say
-        which task inside that note it means.
+        which task inside that note it means, nor what a report is about.
         """
-        title = self.titles.get(target.locator or "") if target.kind == "task" else None
+        title = None
+        if target.kind == "task":
+            title = self.titles.get(target.locator or "")
+        elif target.report in self.report_facts:
+            title = report_title(target.report)
         if title and display.strip() in {"", (target.stem or "").strip()}:
-            return f"“{title}”"
+            return f"“{title.translate(_NESTED_QUOTES)}”"
         return display or target.stem or ""
 
     def render_target(self, display: str, target: LinkTarget) -> str:
@@ -251,10 +269,20 @@ class SurgicalLinks:
         if target.kind in {"missing", "ambiguous"}:
             return display or target.kind
         body = self._name(display, target)
+        facts = self.report_facts.get(target.report) if target.report else None
+        if facts:
+            body = f"{body} ({facts})".strip()
         bead_id = _bound_bead_id(target, self.bound_beads)
         if bead_id:
             body = f"{body} (bead:{bead_id})".strip()
         return body or "[link withheld]"
+
+
+def report_title(report: Report | None) -> str:
+    """A report's own title as a bead may show it, or nothing if that is unsafe."""
+    words = " ".join((report.title if report and report.title else "").split())
+    title = unlinked(title_of(words))
+    return "" if leaks_links(title) else title
 
 
 def _link(part: InlinePart, policy: MirrorPolicy) -> str:
@@ -394,6 +422,7 @@ class _Renderer:
         attachment_labels: Mapping[int, str],
         private_sources: frozenset[str],
         extra_parts: Iterable[tuple[InlinePart, ...]] = (),
+        report_facts: Mapping[Report, str] | None = None,
     ):
         self.policy = policy
         self.links = links
@@ -403,7 +432,9 @@ class _Renderer:
         self.labels: dict[int, str] = {}
         self.attachment_states: dict[int, Disposition] = {}
         self.row_states: dict[str, Disposition] = {}
+        self.report_facts = report_facts or {}
         self.task_links: dict[TaskLinkText, None] = {}
+        self.reports: dict[Report, None] = {}
         snap = request.snapshot
         paths = {request.residence, *snap.images}
         paths.update(item.path for item in snap.attachments or () if item.path)
@@ -508,14 +539,25 @@ class _Renderer:
     def _note_task_link(self, part: InlinePart, shown: str) -> None:
         target = part.target
         if (
-            shown
-            and shown != PRIVATE_LINK
-            and target is not None
-            and target.kind == "task"
-            and not is_private_target(target, self.private_sources)
+            not shown
+            or target is None
+            or is_private_target(target, self.private_sources)
         ):
-            name = part.display.strip() or target.stem or ""
-            self.task_links[TaskLinkText(shown, name)] = None
+            return
+        report = target.report
+        # A report can be withheld only because nobody could tell who may read it.
+        if target.kind == "task":
+            follow = shown != PRIVATE_LINK or report is not None
+        else:
+            follow = target.kind == "note" and report is not None
+        if not follow:
+            return
+        name = part.display.strip() or target.stem or ""
+        link = TaskLinkText(shown, name, report, is_note=target.kind == "note")
+        self.task_links[link] = None
+        facts = self.report_facts.get(report) if report else None
+        if report and facts and f"({facts})" in shown:
+            self.reports[report] = None
 
     def render(self, request: AgentRequest) -> MirrorRender:
         snap = request.snapshot
@@ -545,6 +587,7 @@ class _Renderer:
             holds=tuple(dict.fromkeys(self.holds)),
             parity=MirrorParity(self.row_states, self.attachment_states),
             task_links=tuple(self.task_links),
+            reports=tuple(self.reports),
             parts=parts,
         )
 
@@ -624,12 +667,14 @@ def render_task_mirror(
     bound_beads: Mapping[str, str] | None = None,
     linked_titles: Mapping[str, str] | None = None,
     public_reports: frozenset[Report] | None = None,
+    report_facts: Mapping[Report, str] | None = None,
 ) -> MirrorRender:
     """Render without IO. Holds veto the entire bead before attachment export.
 
     ``bound_beads`` and ``linked_titles`` map a linked task's locator to the bead and
-    the title a link to it shows. Another task's title can never put a raw link in this
-    one's text: when it would, every link keeps what Bob displays.
+    the title a link to it shows. ``report_facts`` maps a confirmed report to the words
+    that say where it is. Another task's title can never put a raw link in this one's
+    text: when it would, every link keeps what Bob displays.
     """
     if policy not in (MirrorPolicy.bead, MirrorPolicy.local_prompt):
         raise ValueError("unknown task mirror policy")
@@ -647,14 +692,25 @@ def render_task_mirror(
 
     def rendered(surgical: SurgicalLinks) -> MirrorRender:
         hook = links if links is not None else surgical
-        return _Renderer(request, policy, hook, labels or {}, private).render(request)
+        return _Renderer(
+            request,
+            policy,
+            hook,
+            labels or {},
+            private,
+            report_facts=surgical.report_facts,
+        ).render(request)
 
     plain = rendered(SurgicalLinks(private, public_reports=public_reports))
-    if not bound_beads and not linked_titles:
+    if not bound_beads and not linked_titles and not report_facts:
         return plain
     named = rendered(
         SurgicalLinks(
-            private, dict(bound_beads or {}), dict(linked_titles or {}), public_reports
+            private,
+            dict(bound_beads or {}),
+            dict(linked_titles or {}),
+            public_reports,
+            dict(report_facts or {}),
         )
     )
     if leaks_links(named.text) and not leaks_links(plain.text):
@@ -682,8 +738,11 @@ def email_title(block_id: str | None) -> str:
 
 
 def title_of(text: str) -> str:
-    """The title in a rendered task, cut to :data:`TITLE_CHARS`."""
-    title = text.split("\n", 1)[0]
+    """The title in a rendered task, cut to :data:`TITLE_CHARS`.
+
+    It leaves out where a report is: the task's text says it, and here it could be cut.
+    """
+    title = re.sub(REPORT_WORDS, "", text.split("\n", 1)[0])
     if len(title) <= TITLE_CHARS:
         return title
     return title[: TITLE_CHARS - 1].rstrip() + "…"
@@ -802,7 +861,8 @@ def canonical_mirror_payload(
     """Canonical JSON payload behind a mirror digest (no paths, no bytes).
 
     It holds the task's own words only: links read as Bob displays them, so a linked
-    task that is renamed, or gets a bead, never changes this one's digest.
+    task that is renamed, or gets a bead, never changes this one's digest. Neither does
+    a report that gains an address.
     """
     known = dict(content_digests or {})
     attachments: list[dict[str, object]] = []

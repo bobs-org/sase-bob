@@ -14,6 +14,8 @@ request of this machine that has a bead, from the draft until the run returns:
    draft again. One failure and the bead stays as it is. The ledger keeps a reason code.
 4. **Write.** New files go up first. Text, title, and one note then go into one commit
    (:func:`bob_sase.sase_api.update_task_in_store`). Before a launch there is no note.
+   A report that the text names has reached the agent then, so the check for late links
+   (:mod:`bob_sase.late_links`) sends no second note about it.
 
 A task that is canceled, missing, or another machine's is left alone. The ledger holds
 digests, times, and counts, never vault text, and nothing here holds or fails a request.
@@ -44,8 +46,9 @@ from bob_sase.draft import (
 )
 from bob_sase.errors import BobCommandError, BobImageUnavailableError, BobSaseError
 from bob_sase.intake import Directory
-from bob_sase.ledger import Ledger, LedgerState, LiveText, Request
-from bob_sase.linked_reports import Authors
+from bob_sase.ledger import Ledger, LedgerState, LinkedTarget, LiveText, Request
+from bob_sase.linked_reports import Authors, report_key
+from bob_sase.linked_section import REPORT_RULE
 from bob_sase.linked_tasks import LinkBob, LinkedTaskFinder, TimeBudget
 from bob_sase.mirror import (
     RENDERER_VERSION,
@@ -543,6 +546,8 @@ class UpdateDesk:
         fresh = projection.without_files(bead.files)
         title = self._title(request, line, bead, projection)
         note = update_note(changes, [item.name for item in fresh.manifest]) or ""
+        if note and self._needs_reading_rule(request, bead, projection):
+            note = f"{note}\n\n{REPORT_RULE}"
         if any(leaks_links(words) for words in (text, title or "", note)):
             raise _Refused("private_link")
         with _draft_rules():
@@ -563,6 +568,17 @@ class UpdateDesk:
             note=note,
             attachments=prepared.wires,
         )
+
+    def _needs_reading_rule(
+        self, request: Request, bead: BeadRecord, projection: TaskProjection
+    ) -> bool:
+        """Whether the text names a report that no draft or note has explained yet."""
+        if REPORT_RULE in bead.description:
+            return False
+        known = {
+            target.locator for target in self.ledger.linked_targets(request.request_id)
+        }
+        return not known.issuperset(_report_keys(projection))
 
     def _write(
         self,
@@ -601,6 +617,10 @@ class UpdateDesk:
         if projection is not None and update.text == projection.worker.text:
             digest = projection.digest()
             self.ledger.record_mirror_digest(request.request_id, digest)
+            if result.note_ids:
+                self.ledger.record_linked_targets(
+                    request.request_id, map(LinkedTarget, _report_keys(projection))
+                )
         self.ledger.record_live_notes(request.request_id, result.note_ids)
         self.counts["update_notes"] += len(result.note_ids)
         if written or result.note_ids:
@@ -672,6 +692,11 @@ class UpdateDesk:
         }
         title = short_title(line, projection.worker, request.block_id)
         return title if bead.title in written and title != bead.title else None
+
+
+def _report_keys(projection: TaskProjection) -> list[str]:
+    """What the ledger calls each report that the text says how to open."""
+    return [report_key(report, "") for report in projection.worker.reports]
 
 
 def is_followed(request: Request) -> bool:

@@ -1340,6 +1340,7 @@ def run_mirror(
         bound_beads=bound,
         linked_titles=linked.titles,
         public_reports=linked.public_reports,
+        report_facts=linked.report_facts,
     )
     if render.attachments and not render.holds and retired is None:
         from bob_sase.draft import load_task_attachments, prepare_bead_projection

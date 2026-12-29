@@ -13,6 +13,7 @@ from bob_sase.linked_reports import Authors
 from bob_sase.linked_section import render_linked_tasks
 from bob_sase.linked_tasks import LINKED_TASK_LIMIT, LinkedTasks, TimeBudget, task_links
 from bob_sase.mirror import PRIVATE_LINK
+from bob_sase.models import NoteInstructions
 from bob_sase.sase_client import SaseClient
 from fakes.fake_bob import FakeCli
 from fakes.fake_vault import link_mirror
@@ -319,3 +320,94 @@ def test_report_note_on_a_nested_title_only_task(
     world.link(("links", world.vault.target(root)))
     (copy,) = world.copies()
     assert FACTS in copy.data.decode()
+
+
+# --------------------------------------------------------------------------- #
+# The same words inside the task's text
+# --------------------------------------------------------------------------- #
+
+
+def _worker(world: LinkWorld) -> str:
+    return prepare_bead_projection(world.request(), linked=world.find()).worker.text
+
+
+def test_the_text_and_the_row_say_the_same(
+    world: LinkWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolver(monkeypatch, world, repo(), repo("dale"))
+    task = world.vault.target(world.peer(bead="app-8"), report=report())
+    bare = {**note("dale"), "display": "cache"}
+    world.link(text=[bare, note("dale"), task, {**task, "display": "the task"}])
+    dale = f"report in dale · research:{PATH}"
+    assert _worker(world).split("\n")[0] == (
+        f"Ship the notes “{TITLE}” ({dale})the study ({dale})"
+        f"“The peer task” ({FACTS}) (bead:app-8)the task ({FACTS}) (bead:app-8)"
+    )
+
+
+def test_a_note_beside_its_reading_task_keeps_the_reports_title(
+    world: LinkWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolver(monkeypatch, world)
+    task = world.vault.target(world.peer(), report=report())
+    world.link(("links", task), text=[{**note(), "display": "cache"}])
+    assert len(world.find().items) == 1
+    assert _worker(world).startswith(f"Ship the notes “{TITLE}” ({FACTS})\n")
+
+
+@pytest.mark.parametrize("reason", ["own", "no address", "not found", "past the limit"])
+def test_a_report_without_a_report_row_reads_as_before(
+    world: LinkWorld, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    resolver(monkeypatch, world)
+    link = {**note(), "display": "cache"}
+    before: list[Any] = []
+    if reason == "own":
+        world.holder.links.append("agents/2026/atlas-42")
+        world.vault.claimed_elsewhere("atlas-42", "private")
+    elif reason == "no address":
+        link["report"] = report(repo=None)
+    elif reason == "not found":
+        monkeypatch.setattr(SaseClient, "resolve_evidence", lambda *a, **k: None)
+    else:
+        before = [
+            note(repo={**report()["repo"], "path": f"202612/{i}.md"})
+            for i in range(LINKED_TASK_LIMIT)
+        ]
+    world.link(text=[*before, link])
+    line, finder = world.request(), world.finder()
+    found = finder.find(
+        line,
+        project=world.projects_list[0],
+        visibility="private",
+        authors=finder.preview_authors(line),
+    )
+    text = prepare_bead_projection(line, linked=found).worker.text.split("\n")[0]
+    assert text.endswith("cache") and TITLE not in text and PATH not in text
+
+
+def test_an_unsafe_report_title_keeps_the_notes_name(
+    world: LinkWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolver(monkeypatch, world)
+    world.link(text=[{**note(title="See [x](y.md)"), "display": "cache"}])
+    assert _worker(world).startswith(f"Ship the notes cache ({FACTS})\n")
+    assert FACTS in text(world.find()) and "y.md" not in text(world.find())
+
+
+def test_inherited_instructions_keep_their_links(
+    world: LinkWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolver(monkeypatch, world)
+    world.link(text=[note()])
+    line = world.request()
+    link = line.snapshot.title_parts[-1]  # type: ignore[index]
+    held = replace(
+        line.parent_chain[0],
+        instructions=NoteInstructions(items=((link,),)),
+    )
+    line = replace(line, parent_chain=(held, *line.parent_chain[1:]))
+    projection = prepare_bead_projection(line, linked=world.find())
+    assert FACTS in projection.worker.text
+    assert projection.instructions is not None
+    assert projection.instructions.endswith("- the study")

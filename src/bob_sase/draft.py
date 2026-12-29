@@ -452,6 +452,7 @@ def prepare_bead_projection(
             bound_beads=bound_beads,
             linked_titles=linked.titles,
             public_reports=linked.public_reports,
+            report_facts=linked.report_facts,
         )
     )
     if attachments and [item.index for item in attachments] != [
@@ -474,6 +475,7 @@ def prepare_bead_projection(
                 bound_beads=bound_beads,
                 linked_titles=linked.titles,
                 public_reports=linked.public_reports,
+                report_facts=linked.report_facts,
             )
         )
     instructions = render_instructions(
@@ -698,6 +700,7 @@ def project_task(
             bound_beads=bound_beads,
             linked_titles=linked.titles,
             public_reports=linked.public_reports,
+            report_facts=linked.report_facts,
         )
     )
     if render.attachments and image_uploader is None:
@@ -1329,7 +1332,7 @@ def _bead_draft(
             instructions=instructions,
             linked_tasks=linked,
         )
-    if section.has_report:
+    if section.has_report or snapshot.reports:
         description += f"\n{REPORT_RULE}\n"
     return BeadDraft(
         title=short_title(line, snapshot, request.block_id),

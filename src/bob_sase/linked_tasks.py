@@ -39,6 +39,7 @@ from bob_sase.mirror import (
     is_private_target,
     leaks_links,
     render_task_mirror,
+    report_title,
     short_title,
     title_of,
     unlinked,
@@ -217,7 +218,7 @@ class LinkedTasks:
             if not facts or not report:
                 return note
             return replace(
-                note, report_facts=facts, name=title_of(report.title or note.name)
+                note, report_facts=facts, name=report_title(report) or note.name
             )
 
         return replace(
@@ -244,6 +245,18 @@ class LinkedTasks:
             task.link.target.locator: task.title
             for task in self.tasks
             if task.link.target.locator and task.title
+        }
+
+    @property
+    def report_facts(self) -> dict[Report, str]:
+        """Each confirmed report with a row, for links in the task's own text."""
+        return {
+            item.link.target.report: item.report_facts
+            for item in self.items
+            if item.link.target.report
+            and item.report_facts
+            and (name := item.title if isinstance(item, LinkedTask) else item.name)
+            and not leaks_links(name)
         }
 
 
@@ -496,7 +509,12 @@ class LinkedTaskFinder:
                     self._walking.step() if further else nullcontext(),
                 ):
                     if report is not None and link.target.kind == "note":
-                        name = link.display or report.title or link.target.stem or ""
+                        name = (
+                            link.display
+                            or report_title(report)
+                            or link.target.stem
+                            or ""
+                        )
                         found: LinkedTask | LinkedNote | None = LinkedNote(
                             link, title_of(" ".join(name.split()))
                         )

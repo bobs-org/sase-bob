@@ -7,8 +7,8 @@ the vault.
 
 Only a change to what the task asks for reminds an agent: its title, requirements,
 notes, checklist items, code, subtasks, and files. Dates, priority, tags, lanes, the
-note the task lives in, a row that only moved, and another task's new title or bead ID
-do not.
+note the task lives in, a row that only moved, another task's new title or bead ID, and
+the words that say where a linked report is do not.
 """
 
 from __future__ import annotations
@@ -21,7 +21,10 @@ from itertools import chain
 from typing import Final, Literal
 
 from bob_sase.mirror import (
+    BEAD_WORDS,
     BUILT_IN_SECTIONS,
+    PRIVATE_LINK,
+    REPORT_WORDS,
     TaskLinkText,
     drawer_key,
     longest_backticks,
@@ -76,7 +79,9 @@ _KIND: Final = r"(?:image|video|audio|pdf|text|file)-\d+\."
 _FILE: Final = re.compile(rf"{_KIND}[A-Za-z0-9]+?(?={_KIND}|\b)")
 #: Two embeds without a space between them render as one word.
 _FILES: Final = re.compile(rf"\b(?:{_FILE.pattern})+")
-_BEAD: Final = r"(?: \(bead:([^()\s]+)\))?"
+#: What may follow the words of a link: its report's project and reference, its bead.
+_FACTS: Final = f"(?:{REPORT_WORDS})?(?:{BEAD_WORDS})?"
+_LINK_FACTS: Final = re.compile(rf"(?:“([^”]*)”|.*?){_FACTS}", re.DOTALL)
 
 
 # --------------------------------------------------------------------------- #
@@ -390,7 +395,8 @@ def compare_asks(
 
     ``task_links`` are those of the new render
     (:attr:`~bob_sase.mirror.MirrorRender.task_links`). A link shows another task's
-    title and bead, so its words can change when nobody touched this task.
+    title and bead, or where a report is, so its words can change when nobody touched
+    this task.
 
     ``own_agents`` names the agents that work on this bead. Bob signs a note with the
     machine's name in front (``athena.dev-7.2.final``), and either form matches.
@@ -434,14 +440,18 @@ def compare_asks(
 
 
 class _SameWords:
-    """Whether two rows say the same, whatever the tasks they link to are called now."""
+    """Whether two rows say the same, whatever the tasks they link to are called now.
+
+    The words that say where a report is count as little as a title does.
+    """
 
     def __init__(self, links: Iterable[TaskLinkText]) -> None:
-        #: What a link shows now, to the words it has without the other task's help.
-        self._names = {
-            shown: _words(link.name) for link in links if (shown := _words(link.shown))
-        }
-        longest_first = sorted(self._names, key=len, reverse=True)
+        #: What a link shows now, to every link that shows it.
+        self._links: dict[str, list[TaskLinkText]] = {}
+        for link in links:
+            if shown := _words(link.shown):
+                self._links.setdefault(shown, []).append(link)
+        longest_first = sorted(self._links, key=len, reverse=True)
         self._shown = (
             re.compile("|".join(map(re.escape, longest_first)))
             if longest_first
@@ -454,20 +464,51 @@ class _SameWords:
         if self._shown is None:
             return False
         pattern, at = "", 0
-        beads: list[str | None] = []
+        shown: list[str] = []
         for link in self._shown.finditer(new):
-            name = re.escape(self._names[link[0]])
+            names = {re.escape(_words(item.name)) for item in self._links[link[0]]}
+            if any(item.report for item in self._links[link[0]]):
+                names.add(re.escape(PRIVATE_LINK))
+            either = "|".join(sorted(names, key=len, reverse=True))
             pattern += re.escape(new[at : link.start()])
-            pattern += f"(?:“[^”]*”|{name}){_BEAD}"
-            named = re.search(rf"{_BEAD}$", link[0])
-            beads.append(named[1] if named else None)
+            pattern += f"(?:“([^”]*)”|{either}){_FACTS}"
+            shown.append(link[0])
             at = link.end()
         found = re.fullmatch(pattern + re.escape(new[at:]), old)
-        # Two different beads are two tasks, so the link leads somewhere else now.
-        return found is not None and all(
-            was is None or now is None or was == now
-            for was, now in zip(found.groups(), beads, strict=True)
+        if found is None:
+            return False
+        facts = [found.groups()[n * 4 : n * 4 + 4] for n in range(len(shown))]
+        return all(
+            any(_one_target(was, now, link) for link in self._links[now])
+            for was, now in zip(facts, shown, strict=True)
         )
+
+
+def _one_target(was: Sequence[str | None], shown: str, link: TaskLinkText) -> bool:
+    """Whether a link that showed ``was`` may lead where ``link`` does now.
+
+    ``was`` holds the title, the report's project and reference, and the bead, each only
+    if the old text had it. What one of the two texts does not say proves nothing.
+    """
+    found = _LINK_FACTS.fullmatch(shown)
+    title, project, ref, bead = found.groups() if found else (None,) * 4
+    old_title, old_project, old_ref, old_bead = was
+    if old_title is not None and old_ref is None and link.is_note:
+        # A note never shows its title without these words, so Bryan wrote that text.
+        return False
+    if link.report and link.report.path:
+        # Bob knows the address even when the lookup failed this time.
+        ref = f"research:{link.report.path}"
+
+    def differ(one: str | None, other: str | None) -> bool:
+        return one is not None and other is not None and one != other
+
+    # A project can get a new name, and so can a report. Both at once are two reports
+    # that have the same path. A new title without any report is another task.
+    moved = differ(old_title, title) and (
+        differ(old_project, project) or (old_ref is not None and link.report is None)
+    )
+    return not (moved or differ(old_ref, ref) or differ(old_bead, bead))
 
 
 def _pair_all(

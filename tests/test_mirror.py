@@ -17,12 +17,14 @@ from bob_sase.mirror import (
     mirror_digest,
     render_instructions,
     render_task_mirror,
+    short_title,
 )
-from bob_sase.models import AgentRequest
+from bob_sase.models import AgentRequest, Report
 from bob_sase.prompt import snapshot_text
 from bob_sase.scan import unreadable_instruction_refusals
 from fakes.fake_bob import fixture_json
 from fakes.fake_vault import told, untellable
+from fakes.reports import FACTS, TITLE, report
 
 HEADER = "Task: project.md#^item · in project"
 
@@ -894,7 +896,7 @@ def test_a_real_bobs_unreadable_value_refuses_the_task() -> None:
 # --------------------------------------------------------------------------- #
 
 #: What each version makes of :func:`_fixed_tasks`. Never edit an entry: add one.
-RENDERED = {1: "d259360ae90f40c0", 2: "371d518a17fb0129"}
+RENDERED = {1: "d259360ae90f40c0", 2: "371d518a17fb0129", 3: "ca65f62df2e041c1"}
 #: What version 1 made of the same tasks without their drawers: their texts, and the
 #: digests that the ledger keeps. Every later version has to make the same.
 WITHOUT_DRAWERS = ("a3e59e7689d66c5f", "aa371362fb18531e")
@@ -1013,9 +1015,61 @@ def _short_digest(texts: list[str]) -> str:
     return hashlib.sha256("\0".join(texts).encode()).hexdigest()[:16]
 
 
+def _fixed_reports() -> list[MirrorRender]:
+    """A report's note and its reading task, each with and without an alias."""
+    found = Report.from_json(report())
+    assert found is not None
+    facts = {
+        "bound_beads": {PEER: "k3"},
+        "linked_titles": {PEER: "Read it"},
+        "report_facts": {found: FACTS},
+    }
+    links = [
+        _peer(display, kind=kind, report=report())
+        for kind in ("note", "task")
+        for display in ("bob", "the study")
+    ]
+    full = _capable(rows=_placed(*(_row("note", link) for link in links)))
+    return [
+        render_task_mirror(full, MirrorPolicy.bead),
+        render_task_mirror(full, MirrorPolicy.bead, **facts),
+        render_task_mirror(full, MirrorPolicy.bead, public_reports=frozenset()),
+    ]
+
+
+def test_a_report_link_says_how_to_open_it() -> None:
+    plain, named, withheld = _fixed_reports()
+    shown = [mirror.text.split("Notes:\n")[1] for mirror in (plain, named, withheld)]
+    assert shown == [
+        "- bob\n- the study\n- bob\n- the study",
+        f"- “{TITLE}” ({FACTS})\n- the study ({FACTS})\n"
+        f"- “Read it” ({FACTS}) (bead:k3)\n- the study ({FACTS}) (bead:k3)",
+        "\n".join(["- [private link]"] * 4),
+    ]
+    assert [len(item.reports) for item in (plain, named, withheld)] == [0, 1, 0]
+    assert mirror_digest(named) == mirror_digest(plain)
+    assert not leaks_links(named.text) and TITLE not in repr(named)
+
+
+def test_a_bead_title_leaves_out_where_the_report_is() -> None:
+    found = Report.from_json(report())
+    assert found is not None
+    task = _capable(title_parts=[_text("Compare "), _peer("bob", report=report())])
+    mirror = render_task_mirror(
+        task,
+        MirrorPolicy.bead,
+        bound_beads={PEER: "k3"},
+        linked_titles={PEER: "Read it"},
+        report_facts={found: FACTS},
+    )
+    assert mirror.text.startswith(f"Compare “Read it” ({FACTS}) (bead:k3)\n")
+    assert short_title(task, mirror, None) == "Compare “Read it” (bead:k3)"
+
+
 def test_new_output_needs_a_new_renderer_version() -> None:
     """Beads keep rendered text. A silent change would look like Bryan's edit."""
-    digest = _short_digest([render.text for render in _fixed_tasks()])
+    made = [*_fixed_tasks(), *_fixed_reports()]
+    digest = _short_digest([render.text for render in made])
     assert RENDERED.get(RENDERER_VERSION) == digest, (
         "The same tasks render as other text. If that is intended, raise "
         f"mirror.RENDERER_VERSION and add its entry to RENDERED: {digest!r}"

@@ -298,9 +298,15 @@ def test_report_note_and_reading_task_share_one_row(
     bead = _dispatch(
         world,
         "- [ ] #task Compare [[cache]] #agent ^ship\n"
+        "  - Ask about [[reading#^ref-cache]] and [[cache|the study]]\n"
         "  - 🪢 **LINKS:** tested by [[reading#^ref-cache]]",
     )
     rows = bead.fields["linked_tasks"]
     assert rows.count(FACTS) == 1 and "tested by" in rows
     assert REPORT_RULE in bead.description and "private annotation" not in rows
     assert calls == [[f"atlas research:{PATH}"]]
+    # The text says the same, by a note link, a task link, and an alias.
+    text = bead.fields["bob_task"]
+    assert text.startswith(f"Compare “Cache age” ({FACTS})\n")
+    assert f"({FACTS}) and the study ({FACTS})" in text and text.count(FACTS) == 3
+    assert bead.title == "Compare “Cache age”" and not leaks_links(text)

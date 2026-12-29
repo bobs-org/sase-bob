@@ -20,8 +20,10 @@ from bob_sase.config import parse_config
 from bob_sase.draft import CHANGED
 from bob_sase.harvest import dispatch_status
 from bob_sase.health import _live_updates_check
+from bob_sase.late_links import CHECK_EVERY
 from bob_sase.launch_gate import GateOutcome
 from bob_sase.ledger import Ledger, LedgerState, LiveText
+from bob_sase.linked_section import REPORT_RULE
 from bob_sase.live_updates import (
     PATIENCE,
     RETRY,
@@ -36,9 +38,12 @@ from bob_sase.sase_api import (
     SaseApiError,
     TaskUpdated,
 )
+from bob_sase.sase_client import SaseClient
 from bob_sase.task_types import BOB_TASK_FIELD
 from bob_sase.tick import CANCELS, DRAFT, INTAKE, UPDATES, TickResult
 from fakes.fake_vault import Task, mirror_fields, present_block, tagged
+from fakes.reports import FACTS, repo, resolver
+from fakes.reports import note as report_note
 from fakes.tick_world import BEAD, NOON, World
 
 S = LedgerState
@@ -1178,3 +1183,136 @@ def test_live_edits_read_direct_tasks_but_plan_no_copies(
     assert "Water the roses" in world.text
     assert ("requests", "--task", "garden.md#^beds") in world.vault.calls
     assert ("requests", "--task", "garden.md#^soil") not in world.vault.calls
+
+
+# --------------------------------------------------------------------------- #
+# Links to research reports
+# --------------------------------------------------------------------------- #
+
+
+def _asks(*links: dict[str, Any], more: str = "") -> dict[str, Any]:
+    """The task's record in bob's answer, with one note for each link."""
+    rows = [
+        {
+            "id": f"r{n}",
+            "role": "note",
+            "parent": None,
+            "depth": 1,
+            "parts": [
+                {"t": "text", "text": f"Read {n}: "},
+                {"t": "link", "display": link["display"], "target": link},
+            ],
+        }
+        for n, link in enumerate(links, 1)
+    ]
+    if more:
+        said = {"id": "r99", "role": "note", "parent": None, "depth": 1}
+        rows.append({**said, "parts": [{"t": "text", "text": more}]})
+    return {**mirror_fields(tagged("Water the plants")), "rows": rows}
+
+
+def _forget_words(world: LiveWorld, version: int | None) -> str:
+    """The bead as it was before its text said where a report is."""
+    old = world.text.replace(f" ({FACTS})", "")
+    assert old != world.text
+    world.bead.fields[BOB_TASK_FIELD] = old
+    if version is not None:
+        ledger = world.ledger()
+        known = ledger.live_text(world.request.request_id)
+        ledger.save_live_text(replace(known, renderer_version=version))
+        ledger.close()
+    return old
+
+
+def test_a_bead_of_version_2_gains_the_words_without_a_note(
+    world: LiveWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolver(monkeypatch, world.directory)
+    world.running(mirror=_asks(report_note()))
+    wanted = world.text
+    assert f"the study ({FACTS})" in wanted
+    _forget_words(world, version=2)
+    world.updated()
+    assert world.text == wanted and world.bead.update_notes == []
+    assert world.known.renderer_version == RENDERER_VERSION
+    world.ticks(3)
+    assert len(world.beads.updates) == 1
+
+
+def test_a_lookup_that_fails_or_recovers_writes_nothing(
+    world: LiveWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolver(monkeypatch, world.directory)
+    world.running(mirror=_asks(report_note()))
+    before = world.text
+    monkeypatch.setattr(SaseClient, "resolve_evidence", lambda *a, **k: None)
+    world.edit()
+    world.ticks(3)
+    world.assert_untouched()
+    assert world.text == before
+    old = _forget_words(world, version=None)
+    resolver(monkeypatch, world.directory)
+    world.edit()
+    world.ticks(3)
+    world.assert_untouched()
+    assert world.text == old
+
+
+def test_a_new_report_link_gives_one_note_that_ends_with_the_rule(
+    world: LiveWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = resolver(monkeypatch, world.directory, repo(), repo("dale"))
+    world.running()
+    assert REPORT_RULE not in world.bead.description
+    world.edit(mirror=_asks(report_note()))
+    world.updated()
+    (first,) = world.bead.update_notes
+    assert f"\n+ Note: Read 1: the study ({FACTS})\n```\n" in first
+    assert first.endswith(f"{UPDATE_CLOSING}\n\n{REPORT_RULE}")
+    assert f"the study ({FACTS})" in world.text and calls
+
+    # The rule comes once for a report, and again for one that nobody explained.
+    world.edit(mirror=_asks(report_note(), more="Mind the cactus."))
+    world.updated()
+    assert world.bead.update_notes[1].endswith(UPDATE_CLOSING)
+    world.edit(mirror=_asks(report_note(), report_note("dale")))
+    world.updated()
+    assert world.bead.update_notes[2].endswith(REPORT_RULE)
+    assert len(world.bead.update_notes) == 3
+
+    # Once the run is over, the check for late links has nothing to add.
+    world.finish_agent()
+    world.ticks(2)
+    world.now += CHECK_EVERY
+    world.ticks(2)
+    assert world.bead.late_notes == [] and len(world.bead.update_notes) == 3
+
+
+def test_a_bead_drafted_with_the_rule_is_not_told_again(
+    world: LiveWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolver(monkeypatch, world.directory, repo(), repo("dale"))
+    world.running(mirror=_asks(report_note()))
+    assert world.bead.description.count(REPORT_RULE) == 1
+    world.edit(mirror=_asks(report_note(), report_note("dale")))
+    world.updated()
+    (note,) = world.bead.update_notes
+    assert "report in dale" in note and note.endswith(UPDATE_CLOSING)
+
+
+def test_a_crash_in_the_write_still_leaves_one_note_about_a_report(
+    world: LiveWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolver(monkeypatch, world.directory)
+    world.running()
+    world.edit(mirror=_asks(report_note()))
+    world.tick()
+    world.beads.crash_after_update = True
+    world.tick(clean=False)
+    world.ticks(2)
+    assert len(world.bead.update_notes) == 1
+    world.finish_agent()
+    world.ticks(2)
+    world.now += CHECK_EVERY
+    world.ticks(2)
+    assert world.bead.late_notes == []
