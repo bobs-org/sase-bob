@@ -238,7 +238,7 @@ Four additive schema-2 fields on `snapshot` supply the task body.
 | `rows[]` | Authored rows in document order. Each carries `id`, `parent`, `depth`, and a role. Requirements, notes, drawers, checklists, continuations and subtask stubs use inline parts. Code carries `info` and `text`. |
 | `attachments[]` | One entry per distinct target with `n`, `kind`, `ext`, `status`, `owners`, and optional `path` and `size_bytes`. |
 | `metadata` | Type, priority, created, scheduled, start and due dates, and authored tags. Only populated fields appear. |
-| `relations[]` | Managed Depends-On, Blocks, Links, and Linked-from lines. Each entry has `kind`, `origin` (`authored` or `generated`), and `targets[]` (display plus the same facts as an inline link target, and optional `label`, `label_description` and `mention`, which [say how the tasks are linked](#linked-tasks)). Optional: older snapshots without the field stay mirror-capable. An unknown kind or origin holds the request. |
+| `relations[]` | Managed Depends-On, Blocks, Links, and Linked-from lines. Each entry has `kind`, `origin` (`authored` or `generated`), and `targets[]` (display plus the same facts as an inline link target, and optional `label`, `label_description`, `default_label` and `mention`, which [say how the tasks are linked](#linked-tasks)). Optional: older snapshots without the field stay mirror-capable. An unknown kind or origin holds the request. |
 
 `AgentRequest.mirror_capable` requires the four core fields and known row roles,
 requirement states, part types, link target kinds, attachment kinds and statuses.
@@ -437,7 +437,7 @@ join the same two tasks, the first row here that matches speaks for them:
 | Links or Linked-from line without a label | `A — links to → B` |
 | Inside the text, or a managed line with `mention: true` | `A — mentions → B` |
 
-An older bob sends none of the three label fields, so its managed links read as
+An older bob sends none of the label fields, so its managed links read as
 `links to`. A value of the wrong type reads as absent.
 
 **Whose bead.** The bridge looks up the current task's agent links in `bob agents list`,
@@ -572,8 +572,9 @@ A link to the same report inside the task's own text says it too:
   Neither the saved commit nor the contents of the report go on the bead.
 - **Authorship.** A report by this generation's worker, lead or clan gets no row
   and no count. A bead ID in the author's name must occupy whole segments separated
-  by `.` or `--`. With no author, only an unlabelled incoming link captured after
-  dispatch is presumed to be this bead's work. A redo may name the earlier report.
+  by `.` or `--`. With no author, only an incoming link captured after dispatch is
+  presumed to be this bead's work, and only if it has no label or the one that Bob gives
+  new reports itself (`default_label`). A redo may name the earlier report.
 - **Later links.** A new report waits while an agent runs. Before or after the run
   it goes into the usual note. If the draft lacked the reading rule, the note puts
   it after the quoted rows. The ledger uses a digest to recognize the same report

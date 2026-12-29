@@ -407,6 +407,8 @@ class RelationTarget:
     #: is the other task's label, read from that task's side.
     label: str | None = None
     label_description: str | None = None
+    #: Bob gives this label to new agent reports itself, so nobody chose it.
+    default_label: bool = False
     #: A generated ``💬 mentions`` entry, which never has a label.
     mention: bool = False
 
@@ -418,6 +420,7 @@ class RelationTarget:
             target=LinkTarget.from_json(data),
             label=_text_or_none(data, "label"),
             label_description=_text_or_none(data, "label_description"),
+            default_label=data.get("default_label") is True,
             mention=data.get("mention") is True,
         )
 

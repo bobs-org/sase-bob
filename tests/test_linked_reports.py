@@ -109,6 +109,29 @@ def test_authorless_incoming_link(
     assert task_links(world.request())
 
 
+@pytest.mark.parametrize(
+    ("default", "agent", "stamp", "hidden"),
+    [
+        (True, None, "2026-11-14T09:12-0500", True),
+        (True, None, "2026-11-14T09:00-0500", False),
+        (True, "dale-7", "2026-11-14T09:12-0500", False),
+        # A bob that does not send the field yet.
+        (None, None, "2026-11-14T09:12-0500", False),
+    ],
+)
+def test_a_label_bob_chose_itself_counts_as_none(
+    world: LinkWorld, default: bool | None, agent: str | None, stamp: str, hidden: bool
+) -> None:
+    link = {**note(agent=agent, captured=stamp), "label": "closed after"}
+    if default is not None:
+        link["default_label"] = default
+    world.link(("linked-from", link))
+    who = Authors(frozenset({"atlas-2"}), datetime(2026, 11, 14, 14, tzinfo=UTC))
+    shown = task_links(world.request(), authors=who)
+    assert bool(shown) != hidden
+    assert all(item.label == "closed after" for item in shown)
+
+
 def test_preview_uses_the_latest_note(world: LinkWorld) -> None:
     world.holder.links.append("agents/2026/atlas-41")
     world.vault.claimed_elsewhere("atlas-41", "private")

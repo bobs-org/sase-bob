@@ -128,6 +128,8 @@ class TaskLink:
     sentence: str = ""
     incoming: bool = False
     display: str = ""
+    #: Bob chose the label when it filed the report, so it says as little as none.
+    default_label: bool = False
 
     @property
     def key(self) -> str:
@@ -279,7 +281,7 @@ def task_links(
         if target.report and authors.wrote(
             target.report,
             incoming_unlabelled=link.incoming
-            and link.strength < LinkStrength.dependency,
+            and (link.default_label or link.strength < LinkStrength.dependency),
         ):
             continue
         key = link.key
@@ -361,6 +363,7 @@ def _managed_link(kind: str, item: RelationTarget) -> TaskLink:
         LinkStrength.labelled,
         sentence=item.label_description or "",
         incoming=incoming,
+        default_label=item.default_label,
     )
 
 
