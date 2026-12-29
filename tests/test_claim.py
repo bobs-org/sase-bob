@@ -26,6 +26,7 @@ from bob_sase.ledger.rows import merged_facts, when
 from bob_sase.models import AnchorResult
 from bob_sase.prompt import email_instructions
 from bob_sase.sase_api import (
+    NEXT_RUN_REASON,
     BeadDraftLink,
     SaseApiError,
     TurnBeadConflictError,
@@ -39,6 +40,7 @@ from fakes.fake_beads import FakeBeads, StoredBead
 from fakes.fake_vault import (
     UNANSWERED,
     FakeVault,
+    Task,
     invalid_block,
     link_mirror,
     present_block,
@@ -3057,3 +3059,105 @@ def test_claim_after_withdrawal_skips_the_unlinked_bead(
     attached = h.claim("bob.md#^t1")
     assert attached.status == "attached" and attached.bead_id
     assert h.beads.get(attached.bead_id).derives_from is None
+
+
+# --------------------------------------------------------------------------- #
+# A logged run
+# --------------------------------------------------------------------------- #
+
+
+def _ran(h: ClaimHarness) -> Task:
+    """A task whose first run, which an agent claimed by hand, is over."""
+    (task,) = h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    first = h.claim("bob.md#^t1")
+    assert first.request_id is not None
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        ledger.transition(first.request_id, expect=S.LAUNCHED, to=S.REVIEW)
+    return task
+
+
+def _second_worker(h: ClaimHarness) -> dict[str, str]:
+    artifacts = h.root / "artifacts" / "20261218130000"
+    artifacts.mkdir(parents=True)
+    (artifacts / "agent_meta.json").write_text('{"name": "worker-2"}')
+    h.agents.seed("worker-2", artifacts_dir=artifacts, is_live=True)
+    return {
+        **h.env,
+        "SASE_AGENT_NAME": "worker-2",
+        "SASE_ARTIFACTS_DIR": str(artifacts),
+    }
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("known", [True, False])
+def test_an_agent_cannot_attach_while_a_logged_run_may_still_work(
+    h: ClaimHarness, known: bool, dry_run: bool
+) -> None:
+    if known:
+        task = _ran(h)
+        env = _second_worker(h)
+    else:  # The run is of another machine, and no ledger is here yet.
+        (task,) = h.vault.add("bob.md", tagged("Task", block_id="t1"))
+        env = h.env
+    run = "bob-cli-1" if known else "bob-cli-9"
+    note = h.vault.file_run(task, run, settled=False, dispatch_host="apollo")
+    beads, writes = h.beads.creates(), h.vault.writes()
+    held = h.claim("bob.md#^t1", env=env, dry_run=dry_run)
+    assert (held.status, held.reason) == ("refused", "run_stopping")
+    assert held.message == f"waiting for {run} to stop on apollo"
+    assert h.beads.creates() == beads and h.vault.writes() == writes
+
+    note["log_settled_at"] = "2026-12-18T18:00:00+00:00"
+    done = h.claim("bob.md#^t1", env=env, dry_run=dry_run)
+    assert done.status == ("dry_run" if dry_run else "attached")
+
+
+@pytest.mark.parametrize("crash", [None, "reserved", "created", "drafted"])
+def test_an_agent_takes_the_task_of_a_logged_run(
+    h: ClaimHarness, monkeypatch: pytest.MonkeyPatch, crash: str | None
+) -> None:
+    task = _ran(h)
+    env = _second_worker(h)
+    h.vault.claims["bob-cli-1"]["returned"] = {"outcome": "done", "summary": "Fixed"}
+    h.vault.file_run(task, "bob-cli-1")
+    claim, superseded = h.vault.claim, []
+
+    def bind(**kwargs: Any) -> Any:
+        superseded.append(kwargs["supersedes"])
+        return claim(**kwargs)
+
+    monkeypatch.setattr(h.vault, "claim", bind)
+    if crash is not None:
+        if crash == "drafted":
+            h.vault.fail_next["claim"] = "lock_busy"
+        else:
+            h.beads.fail_next = crash == "reserved"
+            h.beads.crash_after_create = crash == "created"
+        with pytest.raises((SaseApiError, BobCommandError)):
+            h.claim("bob.md#^t1", env=env)
+    if crash == "created":
+        lost = h.beads.get("bob-cli-2")
+        lost.derives_from = None
+        lost.links.clear()
+    second = h.claim("bob.md#^t1", env=env)
+    assert second.status == "attached" and second.bead_id == "bob-cli-2"
+    bead = h.beads.get("bob-cli-2")
+    assert bead.links == [("derives-from", "bob-cli-1", NEXT_RUN_REASON)]
+    assert bead.fields["previous_run"] == (
+        "Bead: bob-cli-1\nOutcome: done\nSummary: Fixed"
+    )
+    # bob would refuse to replace a link that is not on the line.
+    assert set(superseded) == {None}
+    assert task.links == ["agents/2026/bob-cli-2"]
+
+
+def test_an_attached_agent_goes_on_unless_its_own_run_was_logged(
+    h: ClaimHarness,
+) -> None:
+    (task,) = h.vault.add("bob.md", tagged("Task", block_id="t1"))
+    first = h.claim("bob.md#^t1")
+    h.vault.file_run(task, "bob-cli-0", settled=False)
+    again = h.claim("bob.md#^t1")
+    assert again.status == "already_attached" and again.bead_id == first.bead_id
+    h.vault.file_run(task, "bob-cli-1", settled=False)
+    assert h.claim("bob.md#^t1").reason == "run_stopping"

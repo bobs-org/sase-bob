@@ -587,10 +587,12 @@ class BeadDraft:
     model: str = ""
     creation_reason: str = CREATION_REASON
     works_on: WorksOn | None = None
-    #: A prior generation's bead ID this generation derives from (a redo).
-    #: When set, the draft writes a ``derives-from`` bead link to it after
-    #: verifying the relation accepts a bead target.
+    #: The bead of the run before this one: a redo's prior generation, or with
+    #: ``follows`` the last run on the same task. The draft writes a ``derives-from``
+    #: bead link to it. A redo is not drafted without that link. A run that follows
+    #: another one is, and its last run can be in another project.
     derives_from: str | None = None
+    follows: bool = False
     #: The generated initial bead note with ``@attachment:<name>`` tokens.
     #: Empty for text-only tasks; the store phase sets it from the shared
     #: projection together with ``attachments`` below.
@@ -912,8 +914,10 @@ def bob_field_problems(fields: Mapping[str, str]) -> list[tuple[str, str]]:
 # Drafting
 # --------------------------------------------------------------------------- #
 
-#: The one bead-link relation a redo generation writes.
+#: The bead-link relation from a run to the one before it on the same task.
 DERIVES_FROM_RELATION: Final = "derives-from"
+#: Its description for a run that is no redo.
+NEXT_RUN_REASON: Final = "next run on the same Bob task"
 
 
 def _verify_derives_from_target(project: Any, target_ref: str) -> str:
@@ -965,6 +969,36 @@ def _ensure_derives_from_link(
         f"generation {generation} from requested changes",
         origin="derived",
     )
+    return True
+
+
+def _link_previous_run(project: Any, issue_id: str, previous: str) -> bool:
+    """Say which run this one follows, unless the bead says so already.
+
+    Returns whether it wrote the link. It cannot fail the draft: a run must not wait for
+    ever because the bead of the last one is gone. A bead of another project is not
+    looked up, because this store does not have it.
+    """
+    try:
+        issue = project.show(issue_id)
+        if any(
+            link.relation == DERIVES_FROM_RELATION and link.direction == "out"
+            for link in issue.links
+        ):
+            return False
+        other = _show_or_none(project, previous)
+        if other is None and _bead_prefix(previous) == _bead_prefix(str(issue.id)):
+            return False
+        target_id = previous if other is None else str(other.id)
+        project.add_link(
+            str(issue.id),
+            f"bead:{target_id}",
+            DERIVES_FROM_RELATION,
+            NEXT_RUN_REASON,
+            origin="derived",
+        )
+    except Exception:
+        return False
     return True
 
 
@@ -1144,8 +1178,8 @@ def draft_bead(
     """Find the beads carrying ``external_ref`` in ``project``, else create one.
 
     With ``draft=None`` this is a lookup only and never writes. With a draft,
-    a matching bead is normally returned unchanged; a redo draft repairs its
-    one missing lineage edge before the caller can adopt it. A draft with an
+    a matching bead is normally returned unchanged; one that derives from an earlier
+    run gets that link if it is missing, before the caller can adopt it. A draft with an
     attachment manifest creates the bead with that initial note in one
     commit; retries reuse the frozen manifest and never rewrite another
     generation.
@@ -1242,19 +1276,22 @@ def draft_in_store(
                 and matches[0].works_on == draft.works_on
                 and _bridge_facts(matches[0].fields) == _bridge_facts(draft.fields)
             ):
-                repair_target_id = _verify_derives_from_target(
-                    project, draft.derives_from
-                )
-                if _ensure_derives_from_link(
-                    project,
-                    matches[0].id,
-                    repair_target_id,
-                    generation=draft.fields.get("generation", "?"),
-                ):
+                if draft.follows:
+                    wrote = _link_previous_run(
+                        project, matches[0].id, draft.derives_from
+                    )
+                else:
+                    wrote = _ensure_derives_from_link(
+                        project,
+                        matches[0].id,
+                        _verify_derives_from_target(project, draft.derives_from),
+                        generation=draft.fields.get("generation", "?"),
+                    )
+                if wrote:
                     repaired = matches[0]
                     outcomes = _write_bob_links(project, repaired.id, draft.links)
                     mutation.commit(
-                        f"chore(beads): repair bob redo lineage {repaired.id}"
+                        f"chore(beads): repair bob run lineage {repaired.id}"
                     )
             if repaired is None:
                 return DraftResult(matches=matches)
@@ -1262,7 +1299,7 @@ def draft_in_store(
             return DraftResult(matches=matches)
         else:
             target_id: str | None = None
-            if draft.derives_from:
+            if draft.derives_from and not draft.follows:
                 target_id = _verify_derives_from_target(project, draft.derives_from)
             manifest = [dict(item) for item in draft.attachments]
             notes_text = draft.initial_note or ""
@@ -1292,6 +1329,8 @@ def draft_in_store(
                     target_id,
                     generation=draft.fields.get("generation", "?"),
                 )
+            elif draft.derives_from:
+                _link_previous_run(project, str(issue.id), draft.derives_from)
             outcomes = _write_bob_links(project, str(issue.id), draft.links)
             _attach_copies(project, str(issue.id), draft.copies)
             created = BeadRecord.of(issue)

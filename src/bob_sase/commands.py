@@ -68,6 +68,7 @@ from bob_sase.scan import (
     retired_tag_refusal,
     route_request,
     scan,
+    stopping_json,
     task_refusals,
     wait_refusal,
 )
@@ -78,7 +79,12 @@ from bob_sase.visibility import (
     VisibilityResolver,
     dispatch_mode,
 )
-from bob_sase.waits import early_start_note, unfinished
+from bob_sase.waits import (
+    early_start_note,
+    stopping_line,
+    stopping_text,
+    unfinished,
+)
 
 if TYPE_CHECKING:
     from bob_sase.for_bead import CheckedBead, ForBead, NamedBeads
@@ -729,7 +735,7 @@ def _route_cell(item: ScanItem) -> str:
 
 def _reason_cell(item: ScanItem) -> str:
     if item.waiting:
-        return _waits_text(item.request.waits_for)
+        return " · ".join(_held_lines(item.request))
     if not item.refusals:
         if item.requires_cmdsub_gate:
             return "✓ would launch · $(...) gate"
@@ -737,6 +743,16 @@ def _reason_cell(item: ScanItem) -> str:
     first = item.refusals[0].message
     more = len(item.refusals) - 1
     return f"{first} (+{more} more)" if more else first
+
+
+def _held_lines(request: AgentRequest) -> list[str]:
+    """Why the task's tag stays where it is: its last run, then other tasks."""
+    lines = []
+    if request.stopping_runs:
+        lines.append(f"⧗ {stopping_line(request.stopping_runs)}")
+    if unfinished(request.waits_for):
+        lines.append(_waits_text(request.waits_for))
+    return lines
 
 
 def _waits_text(waits: Sequence[TaskWait]) -> str:
@@ -829,7 +845,7 @@ def run_preview(
     if fmt == "json":
         _dump(report, out)
     else:
-        _print_preview(report, request.waits_for, out)
+        _print_preview(report, _held_lines(request), out)
     return 0
 
 
@@ -1000,6 +1016,7 @@ def _preview_request(
         "modes": mode_rows,
         "instructions_from": list(instruction_sources(request)),
         "waits_for": [wait.to_json() for wait in request.waits_for],
+        "stopping": stopping_json(request),
     }
     if resolved is not None:
         report["model"] = _preview_model(resolved, config)
@@ -1069,9 +1086,7 @@ def _live_request(
     return None
 
 
-def _print_preview(
-    report: Mapping[str, Any], waits: Sequence[TaskWait], out: TextIO
-) -> None:
+def _print_preview(report: Mapping[str, Any], held: Sequence[str], out: TextIO) -> None:
     destination = report.get("destination_label") or "No route"
     out.write(f"{destination}\n")
     route = report.get("route")
@@ -1117,8 +1132,8 @@ def _print_preview(
         out.write(f"  {_preview_model_line(model)}\n")
     if report["instructions_from"]:
         out.write(f"  instructions from {', '.join(report['instructions_from'])}\n")
-    if unfinished(waits):
-        out.write(f"  {_waits_text(waits)}\n")
+    for line in held:
+        out.write(f"  {line}\n")
     for mode in _PREVIEW_MODES:
         item = report["modes"][mode]
         status = "✓ allowed" if item["allowed"] else "✗ refused"
@@ -1955,18 +1970,23 @@ def _print_dispatch_status(status: DispatchStatus, out: TextIO) -> None:
     )
     out.write(f"  counts  {counts}\n")
     if status.waits:
-        out.write(f"  waits   {_waits_line(status.waits)}\n")
+        out.write(f"  waits   {_waits_line(status)}\n")
     out.write(f"  starts  {_start_times_line(status.start_times)}\n")
     out.write(f"  last    {_last_run_line(status.last_tick)}\n")
     if status.last_lane:
         out.write(f"  lane    {_last_run_line(status.last_lane)}\n")
 
 
-def _waits_line(waits: Mapping[str, int]) -> str:
-    """How many tags wait for another task. The scan says which, and for what."""
-    line = str(sum(waits.values()))
-    if waits.get("needs_you"):
-        line += f" · {waits['needs_you']} needs you"
+def _waits_line(status: DispatchStatus) -> str:
+    """How many tags wait. The scan says which, and for what.
+
+    A logged run that has to stop first is named here, too: its machine can be off.
+    """
+    line = str(sum(status.waits.values()))
+    if status.waits.get("needs_you"):
+        line += f" · {status.waits['needs_you']} needs you"
+    for agent, machine in status.stopping:
+        line += f" · {stopping_text(agent, machine)}"
     return f"{line} · `sase bob scan --dry-run` lists them"
 
 

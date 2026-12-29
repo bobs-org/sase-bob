@@ -851,6 +851,7 @@ def test_scan_json(
         "launchable": True,
         "waiting": False,
         "waits_for": [],
+        "stopping": [],
         "machine": {
             "name": "athena",
             "source": "default",

@@ -55,7 +55,7 @@ from bob_sase.prompt import email_reading_instructions, render_prompt_part
 from bob_sase.returns import read_return, settle
 from bob_sase.run_end import FAILED_EVENT
 from bob_sase.sase_client import SaseClient
-from bob_sase.waits import early_start_note, unfinished
+from bob_sase.waits import early_start_note, stopping_line, unfinished
 
 #: Each ``bob`` call a macro step makes gets this long before it gives up.
 BOB_TIMEOUT_SECONDS: Final = 30.0
@@ -544,6 +544,8 @@ def _bind_with_retry(
             return _Problem(
                 "for_unbound", "claim this task on its writer before working on it"
             )
+        if current.stopping_runs and facts.agent not in current.link_stems:
+            return _Problem("run_stopping", stopping_line(current.stopping_runs))
         try:
             return client.bind(
                 task=current.locator,

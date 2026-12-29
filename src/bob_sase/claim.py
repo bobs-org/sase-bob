@@ -19,10 +19,11 @@ the ``/bob_claim`` skill, and the upgraded ``#bob(<locator>)`` macro:
    ``gmail_private_required``, and ``public_store`` without requiring
    ``dispatch.enabled``.
 4. **Machine check & atomic attach:** under the ledger lock (or read-only on
-   ``--dry-run``), reject trips, foreign ``agent_links``, and active
-   generations; verify via ``bob agents anchor`` that this host owns the task
-   before any ledger or bead mutation; reserve without counting it for the
-   day, draft and assign the ``bob`` bead ``in_progress``, run
+   ``--dry-run``), reject trips, a logged run of the task that may still have
+   agents at work, foreign ``agent_links``, and active generations; verify via
+   ``bob agents anchor`` that this host owns the task before any ledger or bead
+   mutation; reserve without counting it for the day, draft and assign the
+   ``bob`` bead ``in_progress``, run
    ``bob agents bind`` in claim mode without digest-refresh retries, stamp
    ``agent_meta.json["bead_id"]`` for the owning worker, and flip the Agent
    Note to ``running``.
@@ -53,6 +54,7 @@ from bob_sase.draft import (
     bead_draft,
     prepare_task_mirror,
     record_linked_targets,
+    repair_lineage,
 )
 from bob_sase.errors import (
     BobCommandError,
@@ -78,6 +80,7 @@ from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
 from bob_sase.mirror import instruction_sources, unreadable_instructions
 from bob_sase.models import (
     AgentList,
+    AgentNote,
     AgentRequest,
     AnchorResult,
     BindResult,
@@ -86,6 +89,7 @@ from bob_sase.models import (
     normalize_locator,
     owner_of,
 )
+from bob_sase.previous_run import find_previous_run
 from bob_sase.prompt import (
     answer_instructions,
     email_instructions,
@@ -124,7 +128,7 @@ from bob_sase.visibility import (
     StoreVisibility,
     resolve_store_visibility,
 )
-from bob_sase.waits import unfinished
+from bob_sase.waits import stopping_line, unfinished
 
 if TYPE_CHECKING:
     from bob_sase.draft import TaskProjection
@@ -145,6 +149,8 @@ ClaimStatus = Literal[
     "refused",
 ]
 
+#: Claim refusal while a logged run of the task may still have agents at work.
+RUN_STOPPING: Final = "run_stopping"
 DEFAULT_LOCK_WAIT_SECONDS: Final = 15.0
 #: Under ``allow_scheduled_blocked = date_and_priority``, only these ``[?]``
 #: blocked reasons may be pulled forward manually.
@@ -197,6 +203,8 @@ class ClaimBob(Protocol):
     def request_for_task(self, locator: str) -> AgentRequest: ...
 
     def list_agents(self) -> AgentList: ...
+
+    def show_agent(self, stem: str) -> AgentNote: ...
 
     def anchor(
         self,
@@ -1056,6 +1064,23 @@ def _inspect_ledger_state(
                 and current.worker_agent == target.worker_agent
                 and current.worker_run == caller.facts.run
             )
+
+    # A run that is attached already goes on, unless it is the one that was logged.
+    own = current.bead_id if current is not None and same_caller else None
+    if line.stopping_runs and (
+        own is None or any(own in (run.bead, run.stem) for run in line.stopping_runs)
+    ):
+        return ClaimResult(
+            status="refused",
+            reason=RUN_STOPPING,
+            message=stopping_line(line.stopping_runs),
+            hint="claim the task again once its logged run has stopped",
+            mode=target.mode,
+            project=target.route.project.name,
+            visibility=target.store.visibility,
+        )
+
+    if current is not None and not current.is_terminal:
         if not same_caller:
             return ClaimResult(
                 status="conflict",
@@ -1702,9 +1727,12 @@ def _draft_or_recover_claim_bead(
                     "unpublished_bytes",
                     "existing bead attachment bytes are missing from destination store",
                 )
+            adopted_id = repair_lineage(beads, req, draft, str(adopted.id))[0]
             if adopted.works_on is not None:
-                return beads.confirm_run(req.destination.key, adopted)
-            return str(adopted.id)
+                return beads.confirm_run(
+                    req.destination.key, replace(adopted, id=adopted_id)
+                )
+            return adopted_id
 
         if prepared.wires:
             upload_all(prepared, uploader=uploader)
@@ -1789,6 +1817,9 @@ def _drive_attach_pipeline(
                 return checked_mirror
             mirror = checked_mirror
         projection, prepared, uploader = mirror
+        previous = find_previous_run(
+            claim_line, bob=bob, ledger=ledger, claimed=supersedes_stem
+        )
         try:
             base_draft = bead_draft(
                 req,
@@ -1797,7 +1828,7 @@ def _drive_attach_pipeline(
                 enforced=enforced,
                 research_linker=use_linker,
                 research_planner=caller.planner_owns,
-                derives_from=supersedes_stem,
+                previous=previous,
                 projection=projection,
             )
         except ValueError:
@@ -1879,7 +1910,10 @@ def _drive_attach_pipeline(
                 mode=req.mode,
                 size=req.effective_size,
                 visibility=req.visibility,
-                supersedes=supersedes_stem,
+                # A logged run has no link on the line that bob could replace.
+                supersedes=None
+                if claim_line.has_logged(supersedes_stem)
+                else supersedes_stem,
             )
         except BobCommandError as exc:
             refusal = _bob_refusal_result(

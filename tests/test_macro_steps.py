@@ -177,6 +177,39 @@ def test_bind_notes_that_the_task_still_waits_for_another(
     assert _run(bind_step, "bob:gkeep-images")["reason"] == "already bound (replay)"
 
 
+def test_bind_waits_for_a_logged_run_that_may_still_work(
+    fake_bob: FakeBob, launch: Launch
+) -> None:
+    from fakes.fake_bob import fixture_json, v4_envelope
+
+    wire = v4_envelope(fixture_json("agents_requests_task_v2.json"))
+    request = wire["request"]
+    request["logged_runs"] = [
+        {
+            "stem": "bob-cli-7",
+            "agent": "bob-cli-7",
+            "bead": "bob-cli-7",
+            "owner": "apollo",
+            "logged_at": "2026-12-24T17:30:00+00:00",
+            "log_settled_at": None,
+            "logged_state": "failed",
+            "evidence": [],
+        }
+    ]
+    fake_bob.modern().respond(["agents", "requests", "--task"], stdout=json.dumps(wire))
+    launch()
+    payload = _run(bind_step, "bob:gkeep-images")
+    assert payload["bound"] is False
+    assert "waiting for bob-cli-7 to stop on apollo" in payload["reason"]
+    assert _entries()[-1].code == "run_stopping"
+    assert not any(argv[:2] == ["agents", "bind"] for argv in fake_bob.argvs())
+
+    # An agent that is on the line already goes on.
+    request["agent_links"] = [{"target": "agents/2026/bob-cli-k3"}]
+    fake_bob.respond(["agents", "requests", "--task"], stdout=json.dumps(wire))
+    assert _run(bind_step, "bob:gkeep-images")["bound"] is True
+
+
 def test_bind_replay_is_reported(fake_bob: FakeBob, launch: Launch) -> None:
     fake_bob.modern().respond(["agents", "bind"], fixture="agents_bind_replay.json")
     launch()

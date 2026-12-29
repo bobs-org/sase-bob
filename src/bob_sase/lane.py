@@ -252,7 +252,7 @@ class _Lane:
         found = []
         for obs in ledger.observations(S.OBSERVED, S.SETTLED, S.ANCHORED):
             if obs.wait_state is not None:
-                continue  # Its task waits for another one, however often we look.
+                continue  # It waits for another task or its last run, look or not.
             if obs.state is S.OBSERVED:
                 found.append(
                     _Open(

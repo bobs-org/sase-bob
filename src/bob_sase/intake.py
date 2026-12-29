@@ -13,15 +13,17 @@ every tagged task bob reports through:
    apart. The first intake run ever only records a **baseline** of every tag
    present and fires none of them; a baselined tag fires only after it
    disappears for one tick and returns.
-3. **qualify**: epic 1's task refusals, then routing and exposure
+3. **hold**: while a run that was logged on the task may still have agents at work
+   (:mod:`bob_sase.logged_runs`), the tag stays where it is, whatever else is true.
+4. **qualify**: epic 1's task refusals, then routing and exposure
    (:mod:`bob_sase.scan`), then the bead that a ``#for`` names
    (:mod:`bob_sase.for_bead`). Each fresh reservation checks availability.
    Claim publishes the dependency before binding.
    Neither the day's request count nor the returns awaiting review ever refuse a task.
-4. **anchor**: ``bob agents anchor`` gives the line a block ID, guarded by
+5. **anchor**: ``bob agents anchor`` gives the line a block ID, guarded by
    its intent digest, note revision, and occurrence (twin-safe). A refusal
    row needs that stable locator too, so a refused line is anchored first.
-5. **refuse**, **wait** or **reserve**: a refused line gets one self-clearing
+6. **refuse**, **wait** or **reserve**: a refused line gets one self-clearing
    ``⚠️ AGENT: <reason> · <fix>`` row (rewritten only when the reason
    changes, cleared once the cause or the tag is gone). A line that qualifies but
    whose task has to wait for another one (:mod:`bob_sase.waits`) keeps its tag, and
@@ -29,8 +31,9 @@ every tagged task bob reports through:
    other line is reserved, which draws its request ID and counts it for the day.
 
 A live generation owns its anchor. Draft rechecks an unclaimed task for
-withdrawal. Intake holds a changed claim and requires the previous claim's
-link on a re-tag, looking past verified withdrawals once cleanup finishes.
+withdrawal. Intake holds a changed claim. On a re-tag it requires the previous
+claim's link, or that its run was logged, looking past verified withdrawals once
+cleanup finishes.
 
 Every write goes through bob, which accepts it only from the machine that owns
 the task. A ``not_writer`` refusal (this host is not a configured machine, or
@@ -72,7 +75,7 @@ from bob_sase.ledger import (
     Request,
     request_fingerprint,
 )
-from bob_sase.ledger.rows import CHANGED, WAITS, iso, when
+from bob_sase.ledger.rows import CHANGED, STOPS, WAITS, iso, when
 from bob_sase.ledger.states import HOLDABLE
 from bob_sase.models import (
     CLOSED_LANES,
@@ -82,7 +85,6 @@ from bob_sase.models import (
     RefuseResult,
     RequestsReport,
     VaultSync,
-    WaitState,
     owner_of,
 )
 from bob_sase.sase_api import Beads, SaseApiError, SaseBeads, live_updates_on
@@ -388,7 +390,7 @@ def row_text(reason: str, fix: str) -> str:
 def retag_refusal() -> Refusal:
     return Refusal(
         "retag_needs_link",
-        "this request already ran · keep its 🤖 link and tag again, or remove the tag",
+        "this request already ran · keep its 🤖 link or log the run, or remove the tag",
     )
 
 
@@ -559,8 +561,17 @@ class Intake:
                 else:
                     self._hold(owner)
                 return
+        stopping = next(iter(line.stopping_runs), None)
+        if stopping is not None:
+            # Even before the tag can join a request, which may be this very run's.
+            self._wait(obs, line, f"{STOPS}{stopping.agent}\t{stopping.owner or ''}")
+            return
         current = self.ledger.current_request(line.locator) if line.block_id else None
-        if current is not None and current.cleanup_pending:
+        if current is not None and (
+            current.cleanup_pending
+            # A crash can leave the end of a settled run for the next tick.
+            or (not current.is_terminal and line.has_logged(current.bead_id))
+        ):
             self._counts["deferred"] += 1
             return
         if current is not None and not current.is_terminal:
@@ -584,7 +595,7 @@ class Intake:
             return
         holding = unfinished(line.waits_for)
         if holding:
-            self._wait(obs, line, holding[0].state)
+            self._wait(obs, line, f"{WAITS}{holding[0].state}")
             return
         if obs.state is S.SETTLED and line.block_id is None:
             anchored = self._anchor(obs, line)
@@ -603,16 +614,16 @@ class Intake:
         if ready is not None:
             self._reserve(ready, line, decision)
 
-    def _wait(self, obs: Observation, line: AgentRequest, state: WaitState) -> None:
+    def _wait(self, obs: Observation, line: AgentRequest, reason: str) -> None:
         """Leave the tag where it is. bob is asked for nothing after the first time."""
         if obs.wait_state is None:
             ready = self._make_ready(obs, line)
             if ready is None:
                 return
             obs = ready
-        if obs.wait_state != state:
+        if obs.reason != reason:
             self.ledger.transition_observation(
-                obs.id, expect=S.ANCHORED, to=S.ANCHORED, reason=f"{WAITS}{state}"
+                obs.id, expect=S.ANCHORED, to=S.ANCHORED, reason=reason
             )
         self._counts["waiting"] += 1
 
@@ -637,7 +648,8 @@ class Intake:
         """Refusals first, then the route and exposure.
 
         A fresh reservation supersedes the current terminal generation, but
-        the link must name the latest generation that might have run.
+        the link must name the latest generation that might have run, unless that
+        run was logged.
         The scan preview uses the same :func:`bob_sase.scan.classify` checks.
         """
         item = classify(
@@ -665,8 +677,10 @@ class Intake:
         supersedes: str | None = None
         if current is not None:
             prior = preclaim.prior_claim(self.ledger, self.bob, self.beads, current)
-            if prior is not None and (
-                prior.bead_id is None or prior.bead_id not in line.link_stems
+            if (
+                prior is not None
+                and (prior.bead_id is None or prior.bead_id not in line.link_stems)
+                and not line.has_logged(prior.bead_id)
             ):
                 return retag_refusal()
             supersedes = current.request_id

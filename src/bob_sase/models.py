@@ -1228,6 +1228,78 @@ class TaskWait:
 
 
 @dataclass(frozen=True)
+class LoggedEvidence:
+    """One evidence item of a logged run, and the link that bob verified for it."""
+
+    text: str
+    url: str | None = None
+    #: How bob's host resolved the link: only ``linked`` stays in the run's own project.
+    status: str | None = None
+
+    @classmethod
+    def from_json(cls, value: object, context: str) -> LoggedEvidence:
+        data = require_mapping(value, context)
+        link = data.get("link")
+        facts = link if isinstance(link, Mapping) else {}
+        return cls(
+            text=_req_str(data, "text", context),
+            url=_opt_str(facts, "url", f"{context}.link"),
+            status=_opt_str(facts, "status", f"{context}.link"),
+        )
+
+
+@dataclass(frozen=True)
+class LoggedRun:
+    """One earlier run that a person filed in the task's Agent Log.
+
+    bob lists a run only when its entry and its agent note name each other, and also one
+    that nobody has settled and whose entry is gone (``entry`` is false).
+    """
+
+    stem: str
+    agent: str
+    bead: str | None
+    visibility: str | None
+    #: The machine that settles the run.
+    owner: str | None
+    log_settled_at: str | None
+    #: The state the run had when it was logged. By now its note says ``dropped``.
+    logged_state: str | None
+    outcome: str | None
+    summary: str | None
+    verify: str | None
+    evidence: tuple[LoggedEvidence, ...] = ()
+    entry: bool = True
+
+    @property
+    def is_settled(self) -> bool:
+        """Whether its owner said that nothing of the run is left."""
+        return self.log_settled_at is not None
+
+    @classmethod
+    def from_json(cls, value: object, context: str) -> LoggedRun:
+        data = require_mapping(value, context)
+        stem = _req_str(data, "stem", context)
+        return cls(
+            stem=stem,
+            agent=_opt_str(data, "agent", context) or stem,
+            bead=_opt_str(data, "bead", context),
+            visibility=_opt_str(data, "visibility", context),
+            owner=_opt_str(data, "owner", context),
+            log_settled_at=_opt_str(data, "log_settled_at", context),
+            logged_state=_opt_str(data, "logged_state", context),
+            outcome=_opt_str(data, "outcome", context),
+            summary=_opt_str(data, "summary", context),
+            verify=_opt_str(data, "verify", context),
+            evidence=tuple(
+                LoggedEvidence.from_json(item, f"{context}.evidence[{i}]")
+                for i, item in enumerate(_list(data, "evidence", context))
+            ),
+            entry=_opt_bool(data, "entry", context, True),
+        )
+
+
+@dataclass(frozen=True)
 class AgentRequest:
     """One task record from ``bob agents requests``."""
 
@@ -1272,6 +1344,20 @@ class AgentRequest:
     #: What the task's agent has to wait for, in the order of its links. Empty when
     #: nothing holds it, and on a bob whose ``relations.agent_wait_labels`` is empty.
     waits_for: tuple[TaskWait, ...] = ()
+    #: The task's logged runs, newest first. Empty on a bob that logs none.
+    logged_runs: tuple[LoggedRun, ...] = ()
+
+    @property
+    def stopping_runs(self) -> tuple[LoggedRun, ...]:
+        """The logged runs of which something may be left. They hold the next one."""
+        return tuple(run for run in self.logged_runs if not run.is_settled)
+
+    def has_logged(self, bead_id: str | None) -> bool:
+        """Whether the run of ``bead_id`` is filed in the task's Agent Log and over."""
+        return bead_id is not None and any(
+            run.entry and run.is_settled and bead_id in (run.bead, run.stem)
+            for run in self.logged_runs
+        )
 
     @property
     def mirror_capable(self) -> bool:
@@ -1374,6 +1460,10 @@ class AgentRequest:
                 data.get("question"), f"{context}.question"
             ),
             waits_for=_request_waits(data, context, schema_version),
+            logged_runs=tuple(
+                LoggedRun.from_json(item, f"{context}.logged_runs[{i}]")
+                for i, item in enumerate(_list(data, "logged_runs", context))
+            ),
         )
 
 
@@ -2037,6 +2127,8 @@ __all__ = [
     "ImagePosition",
     "InlinePart",
     "LinkTarget",
+    "LoggedEvidence",
+    "LoggedRun",
     "MachineOwnership",
     "MachinesRecord",
     "MailEntry",

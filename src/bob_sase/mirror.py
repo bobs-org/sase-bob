@@ -120,7 +120,7 @@ _CREDENTIAL_QUERY_KEYS: Final = frozenset(
 TITLE_CHARS: Final = 160
 
 
-def _public_https(url: str) -> bool:
+def is_public_https(url: str) -> bool:
     """True for an https URL a public bead may keep as an autolink."""
     try:
         parsed = urlsplit(url)
@@ -223,7 +223,7 @@ class SurgicalLinks:
         return part.display or ""
 
     def render_url(self, display: str, url: str) -> str:
-        if _public_https(url):
+        if is_public_https(url):
             return f"{display} <{url}>".strip()
         return f"{display} [link withheld]".strip()
 

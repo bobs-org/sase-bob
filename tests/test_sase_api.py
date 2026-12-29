@@ -42,6 +42,7 @@ from bob_sase.sase_api import (
     CREATION_REASON,
     DRAFT_WORKFLOW,
     LINK_REASON_CHARS,
+    NEXT_RUN_REASON,
     NOTIFY_SENDER,
     BeadDraft,
     BeadDraftLink,
@@ -1971,6 +1972,60 @@ def test_redo_lineage_rejects_bad_targets_and_conflicts() -> None:
 
     with pytest.raises(SaseApiError, match="bead_link"):
         _ensure_derives_from_link(_Conflict(), "bead:1", "2", generation="2")
+
+
+def _next_run(store: Path, number: int, previous: str) -> tuple[Any, BeadDraft]:
+    """The draft of a run that follows ``previous``, and what the store made of it."""
+    digest = request_digest(f"00000000-0000-4000-8000-{number:012d}")
+    draft = _draft(
+        "Next run",
+        external_ref=f"bob:req:{digest}",
+        fields=bob_task_fields(
+            request_digest=digest, generation=2, previous_run="Outcome: done"
+        ),
+        derives_from=previous,
+        follows=True,
+    )
+    return draft_in_store(store, draft.external_ref, draft), draft
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("where", ["this store", "another project"])
+def test_the_next_run_links_the_last_one(store: Path, where: str) -> None:
+    previous = _drafted(store, 2) if where == "this store" else "other-app-9k"
+    result, _ = _next_run(store, 3, previous)
+    assert result.created is not None
+    assert _links_of(store, result.created.id) == [
+        ("derives-from", f"bead:{previous}", NEXT_RUN_REASON, "derived")
+    ]
+
+
+@pytest.mark.contract
+def test_the_next_run_does_without_a_last_bead_that_is_gone(store: Path) -> None:
+    prefix = _drafted(store, 2).rpartition("-")[0]
+    result, _ = _next_run(store, 3, f"{prefix}-zzzz")
+    assert result.created is not None and _links_of(store, result.created.id) == []
+
+
+@pytest.mark.contract
+def test_a_retry_of_the_next_run_writes_the_link_that_a_crash_cost(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sase.bead.project import BeadProject
+
+    previous = _drafted(store, 2)
+    with monkeypatch.context() as fault:
+        fault.setattr(BeadProject, "add_link", _refuses)
+        result, draft = _next_run(store, 3, previous)
+    # A link never costs anybody a launch.
+    assert result.created is not None and _links_of(store, result.created.id) == []
+
+    again = draft_in_store(store, draft.external_ref, draft)
+    assert again.repaired and again.created is None
+    want = [("derives-from", f"bead:{previous}", NEXT_RUN_REASON, "derived")]
+    assert _links_of(store, result.created.id) == want
+    third = draft_in_store(store, draft.external_ref, draft)
+    assert not third.repaired and _links_of(store, result.created.id) == want
 
 
 def test_tests_never_lease_a_real_store() -> None:

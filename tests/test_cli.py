@@ -826,7 +826,32 @@ def test_dispatch_status_counts_the_tags_that_wait(
     assert status.to_json()["waits"] == {
         "total": sum(waits.values()),
         "by_state": waits,
+        "stopping": [],
     }
+
+
+def test_dispatch_status_names_the_runs_that_have_to_stop() -> None:
+    status = DispatchStatus(
+        intake="on",
+        trip_reason=None,
+        trip_at=None,
+        budget_day="2026-12-21",
+        budget_used=0,
+        counts={},
+        last_tick=None,
+        waits={"waiting": 1, "stopping": 2},
+        stopping=(("bob-cli-1", "apollo"), ("bob-cli-2", None)),
+    )
+    out = io.StringIO()
+    _print_dispatch_status(status, out)
+    assert (
+        "  waits   3 · waiting for bob-cli-1 to stop on apollo · waiting for bob-cli-2 "
+        "to stop · `sase bob scan --dry-run` lists them\n"
+    ) in out.getvalue()
+    assert status.to_json()["waits"]["stopping"] == [
+        {"agent": "bob-cli-1", "machine": "apollo"},
+        {"agent": "bob-cli-2", "machine": None},
+    ]
 
 
 def test_dispatch_status_prints_how_fast_tags_start() -> None:

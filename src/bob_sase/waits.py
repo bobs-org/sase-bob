@@ -1,5 +1,6 @@
 """What keeps a tagged task's agent from starting, from bob's own verdicts.
 
+**Another task.**
 A link whose label is in bob's ``relations.agent_wait_labels`` keeps the ``#agent`` tag
 of its task waiting until the linked task has landed. bob alone judges that task and
 reports a :class:`~bob_sase.models.TaskWait` for each link. This module only says which
@@ -7,6 +8,9 @@ of them still hold the task, and in which words:
 
 - ``refused``: the task can never start as it is linked. It gets a warning row.
 - Any other state but ``finished``: the tag stays where it is, and nothing else happens.
+
+**An earlier run of the same task** that a person logged. Until its owner has settled it
+(:mod:`bob_sase.logged_runs`), some of its agents may still work, so the tag stays, too.
 """
 
 from __future__ import annotations
@@ -14,7 +18,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Final
 
-from bob_sase.models import TaskWait, WaitState
+from bob_sase.models import LoggedRun, TaskWait, WaitState
 
 #: The states that hold a task, most urgent first. bob and Obsidian use this order, too.
 URGENCY: Final[tuple[WaitState, ...]] = (
@@ -54,9 +58,27 @@ def refused_row(wait: TaskWait) -> str:
     return _ROWS.get(wait.reason, _OTHER_ROW).format(label=wait.label)
 
 
+def stopping_text(agent: str, machine: str | None) -> str:
+    """What a tag waits for while a logged run may still have agents at work."""
+    where = f" on {machine}" if machine else ""
+    return f"waiting for {agent} to stop{where}"
+
+
+def stopping_line(runs: Sequence[LoggedRun]) -> str:
+    """The same for every run that holds one tag."""
+    return " · ".join(stopping_text(run.agent, run.owner) for run in runs)
+
+
 def early_start_note(count: int) -> str:
     """What a claim says when it starts a task that ``count`` others still hold."""
     return f"still waits for {count} other task{'' if count == 1 else 's'}"
 
 
-__all__ = ["URGENCY", "early_start_note", "refused_row", "unfinished"]
+__all__ = [
+    "URGENCY",
+    "early_start_note",
+    "refused_row",
+    "stopping_line",
+    "stopping_text",
+    "unfinished",
+]

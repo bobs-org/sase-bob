@@ -180,6 +180,11 @@ class ObservedLine:
 #: How the ``reason`` of an anchored line starts while its task waits for another one.
 #: The state of the most urgent wait follows, as in ``waits:needs_you``.
 WAITS: Final = "waits:"
+#: How it starts while a logged run of the same task may still have agents at work. The
+#: run's agent and its machine follow, with a tab between them.
+STOPS: Final = "stops:"
+#: What :attr:`Observation.wait_state` says then.
+STOPPING: Final = "stopping"
 
 
 @dataclass(frozen=True)
@@ -207,8 +212,20 @@ class Observation:
         """Why intake leaves this tag alone for now; ``None`` when it does not."""
         if self.state is not LedgerState.ANCHORED or self.reason is None:
             return None
+        if self.stopping_run is not None:
+            return STOPPING
         code = self.reason.removeprefix(WAITS)
         return None if code == self.reason else code
+
+    @property
+    def stopping_run(self) -> tuple[str, str | None] | None:
+        """The agent and machine of the logged run that holds this tag, if one does."""
+        if self.state is not LedgerState.ANCHORED or self.reason is None:
+            return None
+        if not self.reason.startswith(STOPS):
+            return None
+        agent, _, machine = self.reason.removeprefix(STOPS).partition("\t")
+        return agent, machine or None
 
     def is_confirmed(self, settle_seconds: int, synced_at: datetime | None) -> bool:
         """Whether the last sighting shows that the tag is meant.

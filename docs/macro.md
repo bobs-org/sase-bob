@@ -69,6 +69,9 @@ checks these forms against the installed sase's own parser.
    - Either way, a task that [waits for another one](dispatch.md#waiting-for-another-task)
      starts at once. The step's reason and the journal then end with `still waits for 1 other
      task`.
+   - While a [logged run](dispatch.md#the-next-run-on-a-task) of the task may still have
+     agents at work, neither path binds. The agent runs unbound, and the reason says which
+     run has to stop on which machine.
    - Any other claim refusal or conflict logs to the macro journal and falls back to an
      unbound quoted-task prompt without blocking launch or overwriting foreign links.
 2. **`task` (prompt part).** The macro reference becomes a `### Bob task` section: the

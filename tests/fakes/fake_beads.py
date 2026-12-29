@@ -30,6 +30,7 @@ from bob_sase.asks import note_for_epic
 from bob_sase.for_bead import attach_refusal
 from bob_sase.ledger import Request
 from bob_sase.sase_api import (
+    NEXT_RUN_REASON,
     BeadDraft,
     BeadDraftLink,
     BeadRecord,
@@ -226,6 +227,16 @@ class FakeBeads:
         matches = tuple(
             bead.record() for bead in store if bead.external_ref == external_ref
         )
+        why = NEXT_RUN_REASON if draft is not None and draft.follows else "redo"
+        if draft is not None and draft.follows and len(matches) == 1:
+            # As the real store does, a retry writes a link that a crash cost the bead.
+            found = next(bead for bead in store if bead.external_ref == external_ref)
+            if draft.derives_from and found.derives_from is None:
+                found.derives_from = draft.derives_from
+                found.links.append(("derives-from", draft.derives_from, why))
+                return DraftResult(
+                    matches=matches, repaired=True, published=self.published
+                )
         if matches or draft is None:
             return DraftResult(matches=matches)
         bead = StoredBead(
@@ -240,7 +251,7 @@ class FakeBeads:
             creation_reason=draft.creation_reason,
             derives_from=draft.derives_from,
             links=(
-                [("derives-from", draft.derives_from, "redo")]
+                [("derives-from", draft.derives_from, why)]
                 if draft.derives_from
                 else []
             ),

@@ -81,17 +81,24 @@ def test_section_support_adds_exactly_the_prose_fields() -> None:
         ("requested_changes", "Feedback"),
         ("agent_instructions", "Instructions"),
         ("linked_tasks", "Linked Tasks"),
+        ("previous_run", "Previous Run"),
     ]
     for field in added:
         assert field["type"] == "string" and field["required"] is False
         assert field["role"] == ["data", "section"]
         assert "pattern" not in field
     # Agents must follow the instructions, so those are not marked as quoted data.
-    assert [field.get("quoted_data") for field in added] == [True, True, None, True]
+    assert [field.get("quoted_data") for field in added] == [
+        True,
+        True,
+        None,
+        True,
+        True,
+    ]
     # Only the task itself is kept current after the draft.
-    assert [field.get("mutable") for field in added] == [True, None, None, None]
+    assert [field.get("mutable") for field in added] == [True, None, None, None, None]
     # And only the task has headings of its own, which sase reads as sections.
-    assert [field.get("headed") for field in added] == [True, None, None, None]
+    assert [field.get("headed") for field in added] == [True, None, None, None, None]
 
 
 def test_the_spec_follows_the_probe(no_section_fields: None) -> None:
@@ -103,7 +110,7 @@ def test_the_spec_follows_the_probe(no_section_fields: None) -> None:
 def test_each_call_returns_a_fresh_copy() -> None:
     spec = task_type_spec(enforcement=False)
     spec["fields"].clear()
-    assert len(task_type_spec(enforcement=False)["fields"]) == 11
+    assert len(task_type_spec(enforcement=False)["fields"]) == 12
 
 
 def test_the_hook_returns_the_spec() -> None:

@@ -4017,8 +4017,11 @@ class DispatchStatus:
     last_lane: Mapping[str, object] | None = None
     #: How fast tags became launches.
     start_times: StartTimes = field(default_factory=StartTimes)
-    #: The tags whose tasks wait for another one, by the state of the most urgent wait.
+    #: The tags whose tasks wait for another one, by the state of the most urgent wait,
+    #: and as ``stopping`` those that wait for a logged run of their own task.
     waits: Mapping[str, int] = field(default_factory=dict)
+    #: The agents and machines of those logged runs.
+    stopping: tuple[tuple[str, str | None], ...] = ()
     #: The logged runs that cannot be settled, because nobody finds their beads. Only
     #: the doctor names them.
     lost_runs: tuple[str, ...] = ()
@@ -4047,6 +4050,10 @@ class DispatchStatus:
             "waits": {
                 "total": sum(self.waits.values()),
                 "by_state": dict(self.waits),
+                "stopping": [
+                    {"agent": agent, "machine": machine}
+                    for agent, machine in self.stopping
+                ],
             },
             "lost_runs": len(self.lost_runs),
         }
@@ -4079,6 +4086,7 @@ def dispatch_status(
     try:
         trip = ledger.active_trip()
         day = new_york_day(ledger.now())
+        anchored = ledger.observations(S.ANCHORED)
         return DispatchStatus(
             intake=_intake_mode(config, tripped=trip is not None),
             trip_reason=trip.reason if trip else None,
@@ -4092,10 +4100,9 @@ def dispatch_status(
             last_lane=load_last_tick(ledger, key=LAST_LANE_KEY),
             start_times=load_start_times(ledger),
             waits=Counter(
-                obs.wait_state
-                for obs in ledger.observations(S.ANCHORED)
-                if obs.wait_state is not None
+                obs.wait_state for obs in anchored if obs.wait_state is not None
             ),
+            stopping=tuple(run for obs in anchored if (run := obs.stopping_run)),
             lost_runs=load_lost_runs(ledger),
         )
     finally:

@@ -152,8 +152,14 @@ class ScanItem:
 
     @property
     def waiting(self) -> bool:
-        """Nothing is wrong with the task, but another one has to land first."""
-        return not self.refusals and bool(unfinished(self.request.waits_for))
+        """Nothing is wrong with the task, but another one has to land first.
+
+        Or a run that was logged on this one has to stop first.
+        """
+        request = self.request
+        return not self.refusals and bool(
+            request.stopping_runs or unfinished(request.waits_for)
+        )
 
     @property
     def launchable(self) -> bool:
@@ -179,6 +185,7 @@ class ScanItem:
             "launchable": self.launchable,
             "waiting": self.waiting,
             "waits_for": [wait.to_json() for wait in request.waits_for],
+            "stopping": stopping_json(request),
             "machine": request.machine.to_json(),
             "refusal": self.refusals[0].to_json() if self.refusals else None,
             "refusals": [refusal.to_json() for refusal in self.refusals],
@@ -219,6 +226,11 @@ class ScanReport:
             "tasks": [item.to_json() for item in self.items],
             "warnings": list(self.warnings),
         }
+
+
+def stopping_json(request: AgentRequest) -> list[dict[str, str | None]]:
+    """The logged runs that hold the task's next one, for a report."""
+    return [{"agent": run.agent, "machine": run.owner} for run in request.stopping_runs]
 
 
 # --------------------------------------------------------------------------- #

@@ -280,6 +280,10 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
    whose recovered bead's stored block drifted, returns `status: "conflict"` with
    reason `reservation_changed` and creates or binds nothing; restoring the reserved
    block lets the same generation attach.
+   While a [logged run](dispatch.md#the-next-run-on-a-task) of the task may still have agents
+   at work, the claim is `refused` with reason `run_stopping`, and the message names the run
+   and its machine. Claim the task again once it has stopped. The bead then derives from the
+   last run and quotes it, as a dispatched one does.
 4. **Delivery instructions:** `attached` and `already_attached` give the bead's owner
    its instructions (`delivery_instructions` in the JSON): the
    [email rules](dispatch.md#email-tasks) for an email task, how to deliver in this mode,
@@ -425,12 +429,14 @@ and `failed`. `live_updates` has what [live updates](dispatch.md#live-updates) h
 `followed` and `behind` count beads now, `updates` and `notes` count what was ever sent,
 `unread` counts the notes that a followed bead's agents have yet to read, `missed` counts the
 changes that runs returned without, and `blocked` maps each reason code to its beads.
-`waits` counts the waiting tags: `total`, and `by_state` with the most urgent wait of each
-(`needs_you`, `not_started`, `waiting`). `lost_runs` counts the
+`waits` counts the waiting tags: `total`, `by_state` with the most urgent wait of each
+(`needs_you`, `not_started`, `waiting`, or `stopping` for a
+[logged run](dispatch.md#the-next-run-on-a-task) of the same task), and `stopping[]` with the
+`agent` and `machine` of each such run. `lost_runs` counts the
 [logged runs](dispatch.md#logged-runs) whose beads nobody finds. In text that is one line, only when a tag waits:
 
 ```text
-  waits   3 · 1 needs you · `sase bob scan --dry-run` lists them
+  waits   3 · 1 needs you · waiting for bob-cli-k3 to stop on apollo · `sase bob scan --dry-run` lists them
 ```
 
 `start_times` has the [start times](dispatch.md#start-times): `days`, `starts`,
@@ -581,7 +587,8 @@ modes.
 `sase_block_digest` (or `null`), `requires_cmdsub_gate`, `output_stores[]`,
 `machine` (`name`, `source`, `known`, `owner`, `owned`),
 `launchable`, `waiting`, `waits_for[]` ([as bob sends it](bob-contracts.md#waits), finished
-ones included), `refusal` (the first, or `null`), and `refusals[]` (`code`, `message`).
+ones included), `stopping[]` (the `agent` and `machine` of each
+[logged run](dispatch.md#the-next-run-on-a-task) the tag waits for), `refusal` (the first, or `null`), and `refusals[]` (`code`, `message`).
 
 ## `sase bob preview --task LOCATOR | --note PATH --line N [-f text|json]`
 
@@ -668,6 +675,10 @@ tasks, the only text of a task that preview shows. In text it is one line, as in
 and only while something is unfinished. A task that waits is still `allowed`: its tag is
 welcome, and its agent starts later. A link that can never be satisfied refuses every mode,
 and `arming` with it.
+
+`stopping[]` names the [logged runs](dispatch.md#the-next-run-on-a-task) that have to stop
+first, each with its `agent` and `machine`. In text each one adds `waiting for bob-cli-k3 to
+stop on apollo`. The task is still `allowed` then, too.
 
 Preview is static, so it cannot see a model set inside a macro's body. A block with
 `#m_opus` launches on Opus even though preview shows `default` or `size`.

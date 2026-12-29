@@ -6,9 +6,10 @@ import pytest
 
 from bob_sase import sase_api
 from bob_sase.cancel import FINISHED
+from bob_sase.harvest import dispatch_status
 from bob_sase.ledger import LedgerState, ledger_path
 from bob_sase.logged_runs import LOG_REASON
-from e2e.harness import OTHER_HOST, PROJECT_KEY, SETTLE, WRITER, Suite
+from e2e.harness import NOTE, OTHER_HOST, PROJECT_KEY, SETTLE, WRITER, Suite
 
 pytestmark = pytest.mark.e2e
 
@@ -115,3 +116,69 @@ def test_only_the_owner_settles_a_run_that_no_ledger_knows(
     assert e2e.cancels.cancels == [(bead_id, LOG_REASON)]
     note = _fields(e2e, bead_id)
     assert note["state"] == "dropped" and note["log_settled_at"]
+
+
+def _file(e2e: Suite, bead_id: str) -> None:
+    """The rest of ``bob agents drop --log``: the link leaves the line for the log."""
+    link = f"[[agents/{e2e.clock.now.year}/{bead_id}"
+    lines = []
+    for line in e2e.read_note().splitlines():
+        if line.startswith("- [") and link in line:
+            start, _, rest = line.partition(link)
+            line = f"{start.rstrip()} {rest.partition(']]')[2].lstrip()}"
+            lines += [
+                line,
+                "\t- 🤖 **AGENT LOG**",
+                f"\t\t- *2026-12-28 14:25* — ✓ Done · {link}|{bead_id}]] · Watered",
+            ]
+        else:
+            lines.append(line)
+    e2e.replace_note("\n".join(lines) + "\n")
+
+
+def _tag(e2e: Suite) -> None:
+    (line,) = [line for line in e2e.task_lines() if "^water" in line]
+    e2e.replace_note(e2e.read_note().replace(line, line.replace(" ^", " #agent ^")))
+
+
+def test_the_next_run_waits_for_the_logged_one_and_quotes_it(e2e: Suite) -> None:
+    first = _returned(e2e)
+    e2e.beads.close_done(first)
+    _log(e2e, first)
+    _file(e2e, first)
+    line = e2e.bob().request_for_task(f"{NOTE}#^water")
+    if not line.logged_runs:
+        pytest.skip("this bob names no logged runs")
+    (run,) = line.logged_runs
+    assert (run.stem, run.owner, run.is_settled) == (first, WRITER, False)
+
+    # Its owner is off, so nobody settles the run, and the tag stays.
+    path = next(note for note in e2e.agent_notes() if note.stem == first)
+    owned = path.read_text()
+    assert f"dispatch_host: {WRITER}" in owned
+    path.write_text(owned.replace(f"host: {WRITER}", f"host: {OTHER_HOST}"))
+    _tag(e2e)
+    for _ in range(3):
+        e2e.advance(SETTLE)
+        assert e2e.tick().errors == ()
+    assert len(e2e.requests()) == 1
+    assert "#agent" in e2e.read_note() and "⚠️" not in e2e.read_note()
+    status = dispatch_status(e2e.config(), env=e2e.env)
+    assert status.stopping == ((first, OTHER_HOST),)
+
+    # The owner is back. One tick settles the run and lets the tag go on.
+    path.write_text(owned)
+    e2e.advance(SETTLE)
+    assert e2e.tick().counts["log_settled"] == 1
+    e2e.advance(SETTLE)
+    assert e2e.tick().errors == ()
+    second = max(e2e.requests(), key=lambda row: row.generation)
+    assert second.generation == 2 and second.bead_id not in (None, first)
+    bead = e2e.beads.get(second.bead_id)
+    assert bead.derives_from == first
+    # A sase without section fields has the quote in the description.
+    quote = bead.fields.get("previous_run", bead.description)
+    assert f"Bead: {first}\nOutcome: done\nSummary: Watered" in quote
+    note = e2e.read_note()
+    assert f"|🤖 {second.bead_id}]]" in note and "#agent" not in note
+    assert note.count("**AGENT LOG**") == 1

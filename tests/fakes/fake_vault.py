@@ -118,6 +118,10 @@ class Task:
     #: Raise it with an edit that neither digest here reads by itself: bob's cover the
     #: whole task, and these only its first line.
     edits: int = 0
+    #: The agents in the task's Agent Log, newest first, and those of them whose entry
+    #: somebody deleted. Set them with ``FakeVault.file_run``.
+    logged: list[str] = field(default_factory=list)
+    lost_entries: set[str] = field(default_factory=set)
 
     @property
     def intent(self) -> str:
@@ -438,6 +442,8 @@ class FakeVault:
             wire["question"] = task.question
         if self.wait_labels:
             wire["waits_for"] = task.waits_for
+        if self.log_facts:
+            wire["logged_runs"] = self._logged_runs(task)
         return wire
 
     @property
@@ -610,8 +616,10 @@ class FakeVault:
                     "origin": "dispatch",
                     "bead": claimed["bead"],
                     "request": claimed["request"],
-                    "task": claimed["task"],
+                    "task": claimed.get("task"),
                     "ended_at": claimed.get("ended_at"),
+                    "visibility": claimed.get("visibility"),
+                    **self._returned(claimed),
                     **{key: claimed.get(key) for key in LOG_KEYS if self.log_facts},
                 },
                 "agent_note",
@@ -796,6 +804,74 @@ class FakeVault:
         except BobCommandError:
             return False
         return True
+
+    def file_run(
+        self, task: Task, agent: str, *, settled: bool = True, **facts: Any
+    ) -> dict[str, Any]:
+        """All of ``bob agents drop --log``: the run leaves the line for the log.
+
+        A ``settled`` run has its owner's stamp, too. ``facts`` change its note.
+        """
+        note = self.claims.setdefault(agent, {"request": f"run-{agent}", "bead": agent})
+        self.log_run(agent)
+        note |= facts
+        if settled:
+            note["log_settled_at"] = "2026-12-24T18:00:00+00:00"
+        link = f"{AGENTS_DIR}/{agent}"
+        if link in task.links:
+            task.links.remove(link)
+        task.logged.insert(0, agent)
+        return note
+
+    @staticmethod
+    def _returned(note: Mapping[str, Any]) -> dict[str, Any]:
+        """What the run of a claimed note returned, as ``show`` reports it."""
+        said = note.get("returned") or {}
+        evidence = said.get("evidence")
+        items = evidence if isinstance(evidence, list) else []
+        texts = [item if isinstance(item, str) else item["text"] for item in items]
+        return {
+            "outcome": said.get("outcome"),
+            "summary": said.get("summary"),
+            "verify": said.get("verify"),
+            "evidence_items": texts,
+            "evidence_links": [
+                {"index": index, **item["link"]}
+                for index, item in enumerate(items)
+                if isinstance(item, Mapping) and item.get("link")
+            ],
+        }
+
+    def _logged_runs(self, task: Task) -> list[dict[str, Any]]:
+        """The task's ``logged_runs[]``, newest first."""
+        runs = []
+        for agent in task.logged:
+            note = self.claims[agent]
+            said = note.get("returned") or {}
+            runs.append(
+                {
+                    "stem": agent,
+                    "path": f"{AGENTS_DIR}/{agent}.md",
+                    "agent": agent,
+                    "bead": note.get("bead"),
+                    "project": note.get("project"),
+                    "visibility": note.get("visibility"),
+                    "owner": note.get("dispatch_host") or self.default_machine,
+                    "logged_at": note["logged_at"],
+                    "log_settled_at": note.get("log_settled_at"),
+                    "state": note.get("state", "claimed"),
+                    "logged_state": note["logged_state"],
+                    "outcome": said.get("outcome"),
+                    "summary": said.get("summary"),
+                    "verify": said.get("verify"),
+                    "evidence": [
+                        {"text": item, "link": None} if isinstance(item, str) else item
+                        for item in said.get("evidence") or ()
+                    ],
+                    "entry": agent not in task.lost_entries,
+                }
+            )
+        return runs
 
     def set_change_request(self, agent: str, change_id: str, feedback: str) -> None:
         """Record a redo change request on a claimed note."""
@@ -1078,6 +1154,8 @@ class FakeVault:
             saved_facts.update({key: value for key, value in facts.items() if value})
             note["facts"] = saved_facts
             note["return"] = recorded
+            # The note keeps what an update leaves out.
+            note["returned"] = {**(note.get("returned") or {}), **recorded}
             for key, value in sparse.items():
                 if value is None:
                     note.pop(key, None)

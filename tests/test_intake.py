@@ -831,7 +831,7 @@ def test_refusal_row_copy() -> None:
         "unblock it, or remove the tag",
     )
     assert row_text(*refusal_row(retag_refusal())) == (
-        "this request already ran · keep its 🤖 link and tag again, or remove the tag"
+        "this request already ran · keep its 🤖 link or log the run, or remove the tag"
     )
     reason, fix = refusal_row(retag_refusal())
     assert "error" not in f"{reason} {fix}".lower()

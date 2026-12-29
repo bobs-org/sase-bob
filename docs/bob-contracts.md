@@ -154,6 +154,25 @@ for each such link (`models.TaskWait`):
 - A list with a mistake makes every `requests` call exit 2 with `agent_wait_labels_invalid`.
   This says nothing about any one task, so no task is taken for gone.
 
+### Logged runs of a task
+
+Every request, at any version, has `logged_runs[]`: the runs that a person filed in the
+task's Agent Log, newest first (`models.LoggedRun`). Bob reads them from the vault, so they
+are the same on every machine. A bob without the key logs no runs, and the list is empty.
+
+| Key | Meaning |
+| --- | ------- |
+| `stem`, `path`, `agent` | the agent note, and the agent's name |
+| `bead`, `project`, `visibility` | the run's bead, or `null` for one started by hand, its project, and how public it was |
+| `owner` | the machine that [settles the run](dispatch.md#logged-runs) |
+| `logged_at`, `log_settled_at` | when it was logged, and when its owner said that nothing of it is left, or `null` |
+| `state`, `logged_state` | the note's state now, and the one it had when it was logged |
+| `outcome`, `summary`, `verify`, `evidence[]` | what the run returned; each evidence item has its `text` and its `link` (`status`, `url`, `label`, `project`) or `null` |
+| `entry` | `false` for a run that is not settled and whose log entry is gone |
+
+A run without `log_settled_at` [holds the next one](dispatch.md#the-next-run-on-a-task). One
+with it, and with its entry, does what the 🤖 link on the line did.
+
 ## Request records (`requests`)
 
 One object per live task carrying `#agent` or a retired tag that needs a refusal.
