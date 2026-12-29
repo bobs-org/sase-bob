@@ -533,6 +533,9 @@ def test_a_question_bead_is_marked_and_says_how_to_answer(
     for old, new in zip(ordinary, drafts(), strict=True):
         assert "question" not in old.fields
         assert "sase bob answer" not in old.description
+        assert "`<foo>`" not in old.description
+        assert "command substitution" not in old.description
+        assert "`'\\''`" not in old.description
         assert old.description.count(contract) == 1
         assert new.fields == {**old.fields, "question": "true"}
 
@@ -541,6 +544,9 @@ def test_a_question_bead_is_marked_and_says_how_to_answer(
         assert contract not in text
         assert RUNNERS[mode, linker, planner] in text
         assert "one exception to never editing vault files" in text
+        assert "`<foo>`" in text and "`<model>`" in text
+        assert "single quotes" in text and "command substitution" in text
+        assert "`'\\''`" in text
         assert "Keep the answer out of this bead" in text
         # The only return it still teaches is the one for a missing answer.
         assert text.count("sase bead return <this-bead-id>") == 1

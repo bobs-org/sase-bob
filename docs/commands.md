@@ -151,6 +151,17 @@ Then close the bead as usual. sase
 
 Put `--` before a `TEXT` that starts with a dash.
 
+Always wrap angle-bracket tokens like `<foo>` in backticks in the answer and
+every `-n` detail. A bare tag can break Obsidian formatting. Keep the single
+quotes around the answer and each `-n` detail so the shell passes the backticks
+literally instead of running them as command substitution; write an apostrophe
+as `'\''`:
+
+```bash
+sase bob answer bob-cli-x7 'Replace `<model>` with the model ID.' \
+  -n 'Don'\''t use the display name for `<model>`.'
+```
+
 bob's refusals pass through with their own code, message, and exit code
 ([the list](https://github.com/bobs-org/bob-cli/blob/main/docs/questions.md#refusals)).
 After a refusal, no return is recorded. These codes are sase-bob's own:

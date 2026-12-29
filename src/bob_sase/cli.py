@@ -115,7 +115,17 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
             "    -n 'Pairing is per device.' -e abcdef1\n"
             "  sase bob answer bob-cli-x7 -r 3f9a0c1d2e4b 'Pair from the phone.'\n"
             "\n"
-            "Put -- before a TEXT that starts with a dash."
+            "Put -- before a TEXT that starts with a dash.\n"
+            "\n"
+            "Always wrap angle-bracket tokens like `<foo>` in backticks in the "
+            "answer and\n"
+            "every -n detail. A bare tag can break Obsidian formatting. Keep the "
+            "single\n"
+            "quotes so the shell passes the backticks literally.\n"
+            "\n"
+            "  sase bob answer bob-cli-x7 'Replace `<model>` with the model ID.' "
+            "\\\n"
+            "    -n 'Don'\\''t use the display name for `<model>`.'"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )

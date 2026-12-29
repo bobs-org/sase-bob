@@ -1413,6 +1413,13 @@ and says who runs it:
 | `research` | the lead after it registers the report, or the linker after it publishes one. They pass the report's two refs with `-e` |
 | `research` with a planner | the planner when the report settles the question, else the agent that finishes its plan |
 
+The description also tells the worker to wrap angle-bracket tokens like `<foo>` in
+backticks in the answer and every `-n` detail, and to keep the single quotes around each
+argument. Bob preserves code spans in answers and details, while passing a bare `<foo>`
+through as raw text that Obsidian can read as an HTML tag and break the rest of the
+note's formatting. Single quotes keep the shell from treating those backticks as command
+substitution (with `'\''` for an apostrophe).
+
 An agent that finds no answer records a `partial` or `declined` return as usual. With
 `enforcement.enabled` off, the worker still ends with its `bob-return` block, because
 harvest reads that and not the bead.

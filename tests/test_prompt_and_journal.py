@@ -207,6 +207,44 @@ def test_answer_instructions_give_the_exact_commands(bead: str | None) -> None:
     assert "bob-return" not in "\n".join(lines)
 
 
+@pytest.mark.parametrize("enforced", [False, True])
+def test_answer_instructions_require_backticks_and_single_quotes(
+    enforced: bool,
+) -> None:
+    answer_lines = answer_instructions("You run it.", enforced=enforced)
+    answer_text = "\n".join(answer_lines)
+    return_text = "\n".join(return_instructions(enforced=enforced))
+
+    backtick_lines = [
+        line
+        for line in answer_lines
+        if "`<foo>`" in line and "`<model>`" in line and "`-n`" in line
+    ]
+    quote_lines = [
+        line
+        for line in answer_lines
+        if "single quotes" in line
+        and "`-n`" in line
+        and "command substitution" in line
+        and "`'\\''`" in line
+    ]
+    assert len(backtick_lines) == 1
+    assert len(quote_lines) == 1
+    assert answer_text.count("`<foo>`") == 1
+    assert answer_text.count("`<model>`") == 1
+    assert answer_text.count("command substitution") == 1
+    assert answer_text.count("`'\\''`") == 1
+
+    for fragment in (
+        "`<foo>`",
+        "`<model>`",
+        "single quotes",
+        "command substitution",
+        "`'\\''`",
+    ):
+        assert fragment not in return_text
+
+
 def test_an_unbound_prompt_never_mentions_the_todo_count() -> None:
     text = render_prompt_part(
         locator="bob:gkeep-images",

@@ -747,6 +747,22 @@ def test_help_lists_both_commands(capsys: pytest.CaptureFixture[str]) -> None:
     assert "dispatch" in out
 
 
+def test_answer_help_teaches_backticks_and_single_quotes(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(["answer", "--help"], prog="sase bob")
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    flat = " ".join(out.split())
+    assert "`<foo>`" in flat and "every -n detail" in flat
+    assert "single quotes" in flat and "passes the backticks literally" in flat
+    assert (
+        "  sase bob answer bob-cli-x7 'Replace `<model>` with the model ID.' \\\n"
+        "    -n 'Don'\\''t use the display name for `<model>`.'"
+    ) in out
+
+
 # --------------------------------------------------------------------------- #
 # dispatch
 # --------------------------------------------------------------------------- #

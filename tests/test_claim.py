@@ -1097,6 +1097,9 @@ def test_a_claimed_question_is_told_to_answer_on_every_replay(
     text = first.delivery_instructions
     assert text is not None and replay.delivery_instructions == text
     assert "\nsase bob answer bob-cli-1 '<the answer, in one line>' " in text
+    assert "`<foo>`" in text and "`<model>`" in text
+    assert "single quotes" in text and "command substitution" in text
+    assert "`'\\''`" in text
     if mode == "plan":
         assert "The agent that finishes the approved plan runs it" in text
     else:

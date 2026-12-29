@@ -215,6 +215,12 @@ def answer_instructions(
         "- This is the one exception to never editing vault files: bob writes the "
         "answer.",
         "- Repeat `-n` and `-e` as needed, or leave them out.",
+        "- Always wrap angle-bracket tokens like `<foo>` and `<model>` in backticks "
+        "in the answer and every `-n` detail. Obsidian can read a bare token as "
+        "an HTML tag and break the rest of the note's formatting.",
+        "- Keep the single quotes around the answer and each `-n` detail. Inside "
+        "double quotes, the shell treats backticks as command substitution. "
+        "Write an apostrophe as `'\\''`.",
         "- It also records this bead's return, so do not run `sase bead return` "
         "after it. If it fails, fix what it reports and run the same command again.",
         "- If the task already has another answer, bob says how to read it. Read it, "
