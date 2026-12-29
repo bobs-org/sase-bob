@@ -100,6 +100,7 @@ from bob_sase.visibility import (
     StoreVisibility,
     Visibility,
     VisibilityLookup,
+    VisibilityResolver,
     dispatch_mode,
     resolve_store_visibility,
 )
@@ -1018,6 +1019,16 @@ class SaseDirectory:
         if self._visibility is None:
             self._visibility = self._load_visibility()
         return resolve_store_visibility(self._visibility, project, mode, stores=stores)
+
+    def report_stores(self) -> VisibilityResolver | None:
+        """Reuse the tick's repository inventory and GitHub cache for reports."""
+        if self._visibility is None:
+            self._visibility = self._load_visibility()
+        return (
+            self._visibility
+            if isinstance(self._visibility, VisibilityResolver)
+            else None
+        )
 
     def beads_store(
         self, project: SaseProject, *, fresh: bool = True

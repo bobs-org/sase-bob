@@ -521,6 +521,43 @@ this task — links to → release_plan (note)
 - **The mirror digest ignores linked tasks.** It covers the task's text with every link as
   Bob displays it, so renaming a linked task, or giving it a bead, never changes the digest.
 
+##### Linked research reports
+
+Bob can include a `report` object on a link to an agent report's note or its reading
+task. Both links count as one of the 20 targets. The strongest link supplies the label.
+The reading task still has to pass all the checks above and keeps its bead or snapshot.
+Even a note mentioned only in the task text gets a row. Embeds do not count.
+
+When the report is confirmed, its project and reference take the place of the lane.
+A note uses the report title. For example, a link to a reading task might appear as
+
+```text
+this task — mentions → “How long the cache lasts”
+  report in atlas · research:202611/cache_age/cache_age.md · bead:atlas-42
+```
+
+- **Source.** The saved `repo.remote` must identify exactly one `research` sidecar
+  in `sase repo list`. The bridge matches GitHub owner and repository without regard
+  to case and checks `nameWithOwner` for a rename if needed. It never searches by
+  filename. A single `sase artifact resolve` batch checks the saved `repo.path` for
+  each project, including reports in copied tasks. Only `linked` with the expected
+  project key and reference counts. The bridge caches confirmations for this pass.
+- **Availability.** The batch gets up to 10 seconds within the 30-second read budget.
+  A missing address, failed check, or reader without `-p` leaves an ordinary row.
+  Older Bob versions without `report` retain the usual task and note behavior.
+- **Privacy.** On a public bead, a saved repository must be known public. A private
+  or unknown one adds to the private count and its inline label becomes
+  `[private link]`. A private bead can name another project's private report.
+  Neither the saved commit nor the contents of the report go on the bead.
+- **Authorship.** A report by this generation's worker, lead or clan gets no row
+  and no count. A bead ID in the author's name must occupy whole segments separated
+  by `.` or `--`. With no author, only an unlabelled incoming link captured after
+  dispatch is presumed to be this bead's work. A redo may name the earlier report.
+- **Later links.** A new report waits while an agent runs. Before or after the run
+  it goes into the usual note. If the draft lacked the reading rule, the note puts
+  it after the quoted rows. The ledger uses a digest to recognize the same report
+  through either link without storing its title or path.
+
 ##### Copies of linked tasks
 
 A direct link to a task without a bead gets a file when the task has rows or media.
@@ -577,7 +614,7 @@ a plain row such as `- links to → release_plan (note)` if the note may be show
 **How far to follow.** Visit tasks breadth first, once per file. Each task has its own
 rows and counts. The same privacy checks apply at every step. A hidden task counts as
 private, its link in the text keeps only what Bob displays, and the walk stops there.
-A bead also ends that path. The label `recurred from` shows the previous occurrence
+A bead or a research report also ends that path. The label `recurred from` shows the previous occurrence
 without copying it or following the chain back through older occurrences.
 
 | After the lane | Meaning |

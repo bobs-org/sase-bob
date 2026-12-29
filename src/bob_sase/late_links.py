@@ -35,7 +35,8 @@ from bob_sase.errors import BobCommandError, BobSaseError
 from bob_sase.intake import Directory
 from bob_sase.ledger import Ledger, LedgerState, LinkedTarget, Request
 from bob_sase.ledger.rows import iso
-from bob_sase.linked_section import late_note, task_row
+from bob_sase.linked_reports import Authors
+from bob_sase.linked_section import REPORT_RULE, late_note, note_row, task_row
 from bob_sase.linked_tasks import (
     LINKED_TASK_LIMIT,
     LinkedTaskFinder,
@@ -97,8 +98,8 @@ class Deadline(TimeBudget):
         self._end = clock() + seconds
 
     @property
-    def spent(self) -> bool:
-        return self._clock() >= self._end
+    def remaining(self) -> float:
+        return max(0.0, self._end - self._clock())
 
 
 @dataclass(frozen=True)
@@ -318,7 +319,10 @@ class _Pass:
                 self._count(failed=1)
                 return "checked"
             found = self.finder.read(
-                links, project=project, visibility=request.visibility
+                links,
+                project=project,
+                visibility=request.visibility,
+                authors=Authors.for_request(request),
             )
             if self.deadline.spent and not first:
                 return "cut"
@@ -329,14 +333,14 @@ class _Pass:
                 for task in found.tasks
                 if _wanted(request, phase, links[task.link], task.bead_id)
             )
-            if current:
+            if current or found.notes:
                 self._add(
                     request,
                     project,
-                    LinkedTasks(current),
+                    replace(found, tasks=current),
                     phase,
                     line.locator,
-                    len(links),
+                    links,
                 )
         return "checked"
 
@@ -382,8 +386,8 @@ class _Pass:
         A linked task keeps its block ID when it is archived or moved. So one that is
         new here, with the ID of one that is gone, is that same task.
         """
-        links = [link for link in task_links(line) if link.target.locator is not None]
-        here = {link.target.locator for link in links}
+        links = task_links(line, authors=Authors.for_request(request))
+        here = {link.key for link in links}
         known = {
             target.locator: target
             for target in self.ledger.linked_targets(request.request_id)
@@ -396,15 +400,25 @@ class _Pass:
         room = LINKED_TASK_LIMIT - len(known)
         news = {}
         for link in links:
-            locator = cast(str, link.target.locator)
+            locator = link.key
+            if not locator or (link.target.report and phase == "running"):
+                continue
             target = known.get(locator)
+            if target is None and link.target.report and link.target.locator in known:
+                # A draft made with an older Bob only knew the reading task.
+                target = known[link.target.locator]
+                self.ledger.move_linked_target(
+                    request.request_id, target.locator, locator
+                )
             if target is None:
                 target = gone.pop(LinkedTarget(locator).block_id, None)
                 if target is not None:
                     self.ledger.move_linked_target(
                         request.request_id, target.locator, locator
                     )
-            bead = self.finder.bead_of(link.target)
+            bead = (
+                self.finder.bead_of(link.target) if link.target.kind == "task" else None
+            )
             if not _wanted(request, phase, target, bead):
                 continue
             if target is None:
@@ -421,30 +435,53 @@ class _Pass:
         found: LinkedTasks,
         phase: Phase,
         owner: str,
-        direct_reads: int,
+        candidates: Mapping[TaskLink, LinkedTarget | None],
     ) -> None:
         """Write the links and the note, then remember what the bead has now."""
+        found = walk_copies(
+            found,
+            finder=self.finder,
+            owner=owner,
+            direct_reads=len(candidates),
+            project=project,
+            visibility=request.visibility,
+            existing=[
+                target.file
+                for target in self.ledger.linked_targets(request.request_id)
+                if target.file is not None
+            ],
+        )
         links = _draft_links(found)
         rows = tuple(
             task
             for task in found.tasks
-            if task.bead_id is None and task_row(task) is not None
+            if (
+                task.bead_id is None
+                or (
+                    task.report_facts
+                    and candidates[task.link] is None
+                    and request.links_recorded
+                )
+            )
+            and task_row(task) is not None
         )
-        if not links and not rows:
+        notes = tuple(note for note in found.notes if note_row(note))
+        shown = LinkedTasks(rows, notes)
+        if not links and not rows and not notes:
             return
         audience = self._audience(request, project)
         if audience is None:
-            self._count(failed=len(links) + bool(rows))
+            self._count(failed=len(links) + bool(rows or notes))
             return
-        wires = (
-            self._copies(request, project, found, audience, owner, direct_reads)
-            if rows
-            else {}
-        )
+        wires = self._copies(project, found, audience) if rows else {}
         files = {locator: str(wire["name"]) for locator, wire in wires.items()}
+        reading_rule = False
+        if any(item.report_facts for item in shown.items):
+            bead = self.beads.bead(project.key, cast(str, request.bead_id))
+            reading_rule = bead is None or REPORT_RULE not in bead.description
         late = LateLinks(
             links=links,
-            note=late_note(rows, files),
+            note=late_note(rows, files, notes=notes, reading_rule=reading_rule),
             attachments=tuple(wires.values()),
             before_run=phase == "waiting",
         )
@@ -453,21 +490,25 @@ class _Pass:
                 project.key, cast(str, request.bead_id), late
             )
         except SaseApiError:
-            self._count(failed=len(links) + bool(rows))
+            self._count(failed=len(links) + bool(rows or notes))
             return
         self._count(
             links=result.links_added, notes=result.notes_added, failed=result.failed
         )
         has = [
-            LinkedTarget(cast(str, task.link.target.locator), task.bead_id)
+            LinkedTarget(task.link.key, task.bead_id)
             for task in found.tasks
             if task.bead_id in result.linked
+            # A run can start between our check and the write. Retry the
+            # report row after it ends, even if SASE already added the link.
+            and (result.noted or task not in rows)
         ]
         if result.noted:
             has += [
-                LinkedTarget(locator, file=files.get(locator))
-                for task in rows
-                if (locator := task.link.target.locator) is not None
+                LinkedTarget(
+                    item.link.key, file=files.get(item.link.target.locator or "")
+                )
+                for item in shown.items
             ]
         self.ledger.record_linked_targets(request.request_id, has)
 
@@ -490,12 +531,9 @@ class _Pass:
 
     def _copies(
         self,
-        request: Request,
         project: SaseProject,
         linked: LinkedTasks,
         audience: str,
-        owner: str,
-        direct_reads: int,
     ) -> dict[str, Mapping[str, Any]]:
         """The uploaded file of each task that needs one, by its locator."""
 
@@ -504,19 +542,7 @@ class _Pass:
                 return cast(Uploader, self.image_uploader)
             return host_uploader_for(project, self.config, audience)
 
-        copies = walk_copies(
-            linked,
-            finder=self.finder,
-            owner=owner,
-            direct_reads=direct_reads,
-            project=project,
-            visibility=request.visibility,
-            existing=[
-                target.file
-                for target in self.ledger.linked_targets(request.request_id)
-                if target.file is not None
-            ],
-        )
+        copies = linked.copies
         if not copies:
             return {}
         return upload_copies(

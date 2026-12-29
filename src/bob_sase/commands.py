@@ -44,7 +44,6 @@ from bob_sase.harvest import DispatchStatus, pause_dispatch, resume_dispatch
 from bob_sase.linked_copies import LinkedCopy
 from bob_sase.linked_section import render_linked_tasks
 from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
-from bob_sase.linked_walk import walk_copies
 from bob_sase.mail import mail_json, mail_text, read_mail
 from bob_sase.mirror import (
     HOLD_MESSAGES,
@@ -1239,20 +1238,18 @@ def _mirror_linked_tasks(
             ledger=ledger,
         )
         audience = visibility if isinstance(visibility, str) else None
-        linked = finder.find(request, project=project, visibility=audience)
-        if not request.mirror_capable:
-            return linked, ()
-        return linked, walk_copies(
-            linked,
-            finder=finder,
-            owner=request.locator,
+        linked = finder.find(
+            request,
             project=project,
             visibility=audience,
+            authors=finder.preview_authors(request),
+            copies=request.mirror_capable,
         )
+        return linked, linked.copies
 
 
 def _mirror_instructions(
-    request: AgentRequest, *, private_sources: frozenset[str], bound: dict[str, str]
+    request: AgentRequest, *, private_sources: frozenset[str], linked: LinkedTasks
 ) -> dict[str, Any]:
     """The bead's Instructions section exactly as drafted now, and its warnings."""
     text = (
@@ -1260,7 +1257,8 @@ def _mirror_instructions(
             request,
             MirrorPolicy.bead,
             private_sources=private_sources,
-            bound_beads=bound,
+            bound_beads=linked.bound_beads,
+            public_reports=linked.public_reports,
         )
         if request.mirror_capable
         else None
@@ -1341,6 +1339,7 @@ def run_mirror(
         private_sources=private_sources,
         bound_beads=bound,
         linked_titles=linked.titles,
+        public_reports=linked.public_reports,
     )
     if render.attachments and not render.holds and retired is None:
         from bob_sase.draft import load_task_attachments, prepare_bead_projection
@@ -1363,7 +1362,7 @@ def run_mirror(
         digest = mirror_digest(render)
     stored = _read_only_stored_digest(request, env)
     instructions = _mirror_instructions(
-        request, private_sources=private_sources, bound=bound
+        request, private_sources=private_sources, linked=linked
     )
     shown = linked if request.mirror_capable else LinkedTasks()
     section = render_linked_tasks(shown, {copy.locator: copy.name for copy in copies})

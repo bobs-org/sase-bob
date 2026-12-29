@@ -33,6 +33,7 @@ from bob_sase.enforcement import (
     ResearchSupport,
     detect_enforcement_support,
     detect_plan_support,
+    detect_project_read,
     detect_research_support,
     detect_research_swarm_macro,
 )
@@ -238,6 +239,15 @@ def collect(
     if deep:
         checks.append(_sase_block_analyzer_check(sase_block_support))
         checks.append(_bead_attach_check(bead_attach))
+        if config.linked_tasks.enabled and not detect_project_read():
+            checks.append(
+                Check(
+                    "linked_tasks.reports",
+                    "warn",
+                    "This sase lacks `sase artifact read -p`.",
+                    hint="Update sase to show research references on linked tasks.",
+                )
+            )
         if config.dispatch.default_model:
             checks.append(_default_model_check(config.dispatch.default_model))
 

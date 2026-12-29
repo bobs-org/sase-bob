@@ -898,3 +898,142 @@ def test_a_stale_bead_link_cannot_duplicate_a_copy(world: LateWorld) -> None:
     assert world.check() == NOTE
     assert [wire["name"] for wire in bead.late_files] == ["linked-new.md"]
     assert "changed" not in bead.late_notes[0]
+
+
+@pytest.mark.parametrize("phase", PHASES)
+def test_report_added_once_outside_a_run(
+    world: LateWorld,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    from bob_sase.linked_section import REPORT_RULE
+    from fakes.reports import FACTS, note, report, resolver
+
+    calls = resolver(monkeypatch, world)
+    bead = world.dispatch(phase)
+    world.link(text=[note()])
+    if phase == "running":
+        assert world.check() == {} and not calls
+        world.end()
+    assert world.check() == NOTE
+    (added,) = bead.late_notes
+    assert FACTS in added and added.endswith("```\n\n" + REPORT_RULE)
+    world.link(("links", world.vault.target(world.peer(), report=report())))
+    assert world.check() == {}
+    assert len(calls) == 1 and len(world.known()) == 1
+
+
+def test_own_reports_never_trigger_a_late_note(
+    world: LateWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fakes.reports import note, resolver
+
+    calls = resolver(monkeypatch, world)
+    bead = world.dispatch("ended")
+    world.link(
+        ("linked-from", note(agent=f"research.{bead.id}.final")),
+        ("linked-from", note("dale", agent=None, captured=world.now.isoformat())),
+    )
+    assert world.check() == {} and not calls and world.writes == 0
+
+
+@pytest.mark.parametrize("sections", [True, False])
+def test_reading_rule_only_once_in_both_draft_forms(
+    world: LateWorld,
+    monkeypatch: pytest.MonkeyPatch,
+    sections: bool,
+) -> None:
+    from bob_sase.linked_section import REPORT_RULE
+    from fakes.reports import FACTS, note, repo, report, resolver
+
+    monkeypatch.setattr(
+        "bob_sase.sase_api.task_type_sections_available", lambda: sections
+    )
+    resolver(monkeypatch, world, repo(), repo("dale"))
+    reading = world.peer("read", **_said())
+    world.link(("links", world.vault.target(reading, report=report())), text=[note()])
+    bead = world.dispatch()
+    assert bead.description.count(REPORT_RULE) == 1
+    if sections:
+        assert f"{FACTS} · snapshot: linked-read.md" in bead.fields["linked_tasks"]
+    else:
+        assert FACTS in bead.description and bead.description.endswith(
+            REPORT_RULE + "\n"
+        )
+    world.link(text=[note(), note("dale")])
+    assert world.check() == NOTE
+    (added,) = bead.late_notes
+    assert "report in dale" in added and FACTS not in added and REPORT_RULE not in added
+    assert world.check() == {}
+
+
+def test_no_private_report_words_anywhere_on_a_public_draft(
+    world: LateWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bob_sase.linked_section import REPORT_RULE
+    from fakes.reports import PATH, TITLE, note, repo, report, resolver
+
+    world.public.add(world.project)
+    resolver(monkeypatch, world, repo(visibility="private"))
+    target = world.vault.target(world.peer(), display=TITLE, report=report())
+    world.link(("links", target), text=[target, {**note(), "display": TITLE}])
+    bead = world.dispatch()
+    assert "1 linked task is private" in bead.fields["linked_tasks"]
+    for secret in (TITLE, PATH, REPORT_RULE):
+        assert secret not in "\n".join(
+            [bead.title, bead.description, *bead.fields.values()]
+        )
+    assert world.check() == {} and not bead.copies
+
+
+def test_preview_prefers_ledger_and_redo_keeps_earlier_work(
+    world: LateWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from bob_sase.linked_reports import Authors
+    from bob_sase.linked_tasks import task_links
+    from fakes.reports import note
+
+    bead = world.dispatch()
+    world.link(text=[note(agent=bead.id)])
+    world.vault.claims[bead.id]["bead"] = "atlas-9"
+    line = world.request()
+    finder = world.finder(ledger=world.ledger)
+    assert not task_links(line, authors=finder.preview_authors(line))
+    redo = replace(
+        world.request_row,
+        bead_id="atlas-9",
+        mode="research",
+        worker_agent="helper",
+        lead_agent="study.final",
+    )
+    authors = Authors.for_request(redo)
+    assert task_links(line, authors=authors)
+    assert all(authors.includes(n) for n in ("helper", "study.final", "study.image"))
+
+
+def test_a_run_starting_during_the_write_defers_only_the_report_note(
+    world: LateWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fakes.reports import FACTS, report, resolver
+
+    resolver(monkeypatch, world)
+    bead = world.dispatch()
+    reading = world.peer(bead="sase-8")
+    world.link(("links", world.vault.target(reading, report=report())))
+    # The store sees the launch before the ledger or agent note does.
+    bead.status = "in_progress"
+    assert world.check() == LINK
+    assert not bead.late_notes
+    world.launch()
+    assert world.check() == {}
+    world.end()
+    assert world.check() == NOTE
+    assert FACTS in bead.late_notes[0] and "bead:sase-8" in bead.late_notes[0]
+    assert world.check() == {}
+    assert len(bead.late_notes) == 1 and world.linked() == ["sase-8"]

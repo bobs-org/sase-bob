@@ -83,7 +83,7 @@ def plan_copies(
         if len(copies) >= room:
             break
         try:
-            body = _body(task, private, LinkedTasks())
+            body = _body(task, private, LinkedTasks(public=linked.public))
             text = f"{COPY_INTRO}\n\n{body.text}\n"
             data = _safe_bytes(text)
         except Exception:
@@ -110,7 +110,7 @@ def expand_copy(
     A title-only task has no original. Its file must name a further task.
     """
     links = graph[task.request.locator]
-    if links == LinkedTasks() or (original is None and not links.tasks):
+    if links == LinkedTasks() or (original is None and not links.has_copy_links):
         return original
     try:
         data = _expanded(task, private_sources, graph)
@@ -145,6 +145,7 @@ def _body(task: LinkedTask, private: Iterable[str], links: LinkedTasks) -> _Bloc
         attachment_labels=_media_labels(task.request.snapshot),
         bound_beads=links.bound_beads,
         linked_titles=links.titles,
+        public_reports=links.public_reports,
     )
     taken = {drawer_key(part.heading) for part in render.parts if part.heading}
     return _Block(unlinked(render.text), free_heading("Links", taken), links)
@@ -176,9 +177,10 @@ def _expanded(
             target = other.request.locator
             if (
                 target not in seen
+                and not other.link.target.report
                 and other.link.label != "recurred from"
                 and target in graph
-                and (other.needs_copy or graph[target].tasks)
+                and (other.needs_copy or graph[target].has_copy_links)
             ):
                 seen.add(target)
                 queue.append(other)
@@ -225,7 +227,7 @@ def _rows(
                 named.add(target)
         elif (
             task.needs_copy
-            or (target in graph and graph[target].tasks)
+            or (target in graph and graph[target].has_copy_links)
             or (
                 task.link.label == "recurred from"
                 and task_links(task.request, held_only=True)
@@ -237,6 +239,8 @@ def _rows(
         )
     for note in links.notes:
         row = f"- {note.link.label} → {note.name} (note)"
+        if note.report_facts:
+            row = f"- {note.link.label} → “{note.name}”\n  {note.report_facts}"
         if leaks_links(row):
             unreadable += 1
         else:

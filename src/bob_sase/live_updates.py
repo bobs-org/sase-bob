@@ -45,6 +45,7 @@ from bob_sase.draft import (
 from bob_sase.errors import BobCommandError, BobImageUnavailableError, BobSaseError
 from bob_sase.intake import Directory
 from bob_sase.ledger import Ledger, LedgerState, LiveText, Request
+from bob_sase.linked_reports import Authors
 from bob_sase.linked_tasks import LinkBob, LinkedTaskFinder, TimeBudget
 from bob_sase.mirror import (
     RENDERER_VERSION,
@@ -70,7 +71,6 @@ from bob_sase.sase_api import (
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import chain_of, classify, private_source, qualify_exposure
 from bob_sase.store import StoreError, upload_all
-from bob_sase.swarm_owner import research_clan_names
 from bob_sase.task_types import BOB_TASK_FIELD
 
 S = LedgerState
@@ -447,6 +447,7 @@ class UpdateDesk:
                 image_uploader=self.image_uploader,
                 visibility=request.visibility,
                 existing_files=bead.files,
+                authors=Authors.for_request(request, bead),
             )
         old, new = bead.fields[BOB_TASK_FIELD], projection.worker.text
         if old == new:
@@ -741,20 +742,9 @@ def own_agents(
     """Who signed a note in ``texts`` and works on this very bead.
 
     That is the worker, whoever holds the bead, the rest of its swarm, and the agents of
-    the epic that its plan became. Their names all start with one of the first two.
+    the epic that its plan became. A machine name may come before the bead ID.
     """
-    roots = {
-        name.strip()
-        for name in (
-            request.bead_id,
-            request.worker_agent,
-            request.lead_agent,
-            bead.assignee,
-        )
-        if name and name.strip()
-    }
-    if request.mode == "research":
-        roots.update(research_clan_names(request, bead))
+    authors = Authors.for_request(request, bead)
     signers = {
         part.signer
         for text in texts
@@ -762,10 +752,7 @@ def own_agents(
         for part in task.parts
         if part.signer
     }
-    # Bob puts the machine's name in front: ``athena.dev-7.2.final``.
-    names = signers | {signer.partition(".")[2] for signer in signers}
-    below = tuple(f"{root}{mark}" for root in roots for mark in (".", "--"))
-    return frozenset(name for name in names if name in roots or name.startswith(below))
+    return frozenset(name for name in signers if authors.includes(name))
 
 
 __all__ = [

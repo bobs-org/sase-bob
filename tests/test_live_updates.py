@@ -1158,7 +1158,7 @@ def test_orphan_note_is_retired_even_if_the_note_write_fails_once(
 def test_live_edits_read_direct_tasks_but_plan_no_copies(
     world: LiveWorld, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from bob_sase import draft
+    from bob_sase import linked_walk
     from fakes.fake_vault import link_mirror
 
     world.running()
@@ -1172,7 +1172,7 @@ def test_live_edits_read_direct_tasks_but_plan_no_copies(
     def unexpected(*args: Any, **kwargs: Any) -> None:
         pytest.fail("an edit must not plan copies")
 
-    monkeypatch.setattr(draft, "walk_copies", unexpected)
+    monkeypatch.setattr(linked_walk, "walk_copies", unexpected)
     world.vault.calls.clear()
     world.ticks(2, stages=(UPDATES,))
     assert "Water the roses" in world.text

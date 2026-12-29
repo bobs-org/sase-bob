@@ -146,6 +146,15 @@ def detect_enforcement_support(
     )
 
 
+def detect_project_read() -> bool:
+    """Whether the installed artifact reader takes a project."""
+    try:
+        from sase.artifact_cli.project_query import query_project
+    except ImportError:
+        return False
+    return callable(query_project)
+
+
 def detect_research_support(
     *,
     has_lookup_clan: Callable[[], bool] | None = None,
@@ -552,6 +561,7 @@ __all__ = [
     "detect_epic4_support",
     "detect_mode_capabilities",
     "detect_plan_support",
+    "detect_project_read",
     "detect_research_support",
     "detect_research_swarm_macro",
     "inert_reason",

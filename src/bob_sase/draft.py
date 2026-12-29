@@ -89,9 +89,9 @@ from bob_sase.intake import (
 )
 from bob_sase.ledger import Ledger, LedgerState, LinkedTarget, Request
 from bob_sase.ledger.states import HOLDABLE
-from bob_sase.linked_section import render_linked_tasks, task_row
+from bob_sase.linked_reports import NO_AUTHORS, Authors
+from bob_sase.linked_section import REPORT_RULE, note_row, render_linked_tasks, task_row
 from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
-from bob_sase.linked_walk import walk_copies
 from bob_sase.mirror import (
     HOLD_MESSAGES,
     RENDERER_VERSION,
@@ -451,6 +451,7 @@ def prepare_bead_projection(
             private_sources=private_sources,
             bound_beads=bound_beads,
             linked_titles=linked.titles,
+            public_reports=linked.public_reports,
         )
     )
     if attachments and [item.index for item in attachments] != [
@@ -472,6 +473,7 @@ def prepare_bead_projection(
                 private_sources=private_sources,
                 bound_beads=bound_beads,
                 linked_titles=linked.titles,
+                public_reports=linked.public_reports,
             )
         )
     instructions = render_instructions(
@@ -479,6 +481,7 @@ def prepare_bead_projection(
         MirrorPolicy.bead,
         private_sources=private_sources,
         bound_beads=bound_beads,
+        public_reports=linked.public_reports,
     )
     return TaskProjection(
         worker, _initial_bead_note(manifest), manifest, instructions, linked
@@ -613,6 +616,7 @@ def prepare_task_mirror(
     image_uploader: Any = None,
     caller: Literal["host", "agent"] = "host",
     authorized_visibility: str | None = None,
+    authors: Authors = NO_AUTHORS,
 ) -> tuple[TaskProjection, PreparedMirror, Uploader]:
     """Export and validate the current snapshot without uploading bytes.
 
@@ -641,13 +645,15 @@ def prepare_task_mirror(
         image_uploader=image_uploader,
         caller=caller,
         visibility=authorized_visibility,
+        authors=authors,
+        copies=True,
     )
     prepared, uploader = prepare_projection(
         projection,
         project=project,
         directory=directory,
         config=config,
-        copy_source=(finder, line.locator),
+        copy_source=finder,
         image_uploader=image_uploader,
         caller=caller,
         authorized_visibility=authorized_visibility,
@@ -665,6 +671,8 @@ def project_task(
     image_uploader: Any = None,
     caller: Literal["host", "agent"] = "host",
     visibility: str | None = None,
+    authors: Authors = NO_AUTHORS,
+    copies: bool = False,
     existing_files: Mapping[str, str] | None = None,
 ) -> TaskProjection:
     """The task as its bead in ``project`` would show it now. Nothing is written.
@@ -678,7 +686,9 @@ def project_task(
     private_sources = frozenset(
         stem.casefold() for stem in (getattr(config, "private_sources", ()) or ())
     )
-    linked = finder.find(line, project=project, visibility=visibility)
+    linked = finder.find(
+        line, project=project, visibility=visibility, authors=authors, copies=copies
+    )
     bound_beads = linked.bound_beads
     render = _require_complete(
         render_task_mirror(
@@ -687,6 +697,7 @@ def project_task(
             private_sources=private_sources,
             bound_beads=bound_beads,
             linked_titles=linked.titles,
+            public_reports=linked.public_reports,
         )
     )
     if render.attachments and image_uploader is None:
@@ -725,7 +736,7 @@ def prepare_projection(
     project: SaseProject | None,
     directory: Directory,
     config: BobSaseConfig,
-    copy_source: tuple[LinkedTaskFinder, str] | None = None,
+    copy_source: LinkedTaskFinder | None = None,
     image_uploader: Any = None,
     caller: Literal["host", "agent"] = "host",
     authorized_visibility: str | None = None,
@@ -784,19 +795,12 @@ def prepare_projection(
     # Live edits only replace the task's own text and attachments.
     if copy_source is None:
         return prepared, uploader
-    finder, owner = copy_source
-    copies = walk_copies(
-        projection.linked,
-        finder=finder,
-        owner=owner,
-        project=project,
-        visibility=authorized_visibility,
-    )
+    copies = projection.linked.copies
     if copies:
         plan = CopyPlan(
             linked=projection.linked,
             copies=copies,
-            budget=finder.copying,
+            budget=copy_source.copying,
             uploader=store_uploader,
             audience=lambda: str(beads_store_fresh(directory, project).visibility),
         )
@@ -824,6 +828,7 @@ def prepare_dispatch_mirror(
         finder=finder,
         image_uploader=image_uploader,
         authorized_visibility=request.visibility,
+        authors=Authors.for_request(request),
     )
 
 
@@ -1248,7 +1253,8 @@ def _bead_draft(
         projection = prepare_bead_projection(line)
     snapshot = _require_complete(projection.worker)
     instructions = projection.instructions
-    linked = render_linked_tasks(projection.linked).text
+    section = render_linked_tasks(projection.linked)
+    linked = section.text
     quoted_run = previous.render() if previous else None
     mode = request.mode
     use_linker = mode == "research" and (
@@ -1323,6 +1329,8 @@ def _bead_draft(
             instructions=instructions,
             linked_tasks=linked,
         )
+    if section.has_report:
+        description += f"\n{REPORT_RULE}\n"
     return BeadDraft(
         title=short_title(line, snapshot, request.block_id),
         works_on=works_on,
@@ -2197,12 +2205,16 @@ def record_linked_targets(
         for copy in (() if plan is None else plan.copies)
         if copy.name in attached
     }
-    targets = []
+    targets = [
+        LinkedTarget(note.link.key)
+        for note in linked.notes
+        if note.link.target.report and note_row(note)
+    ]
     for task in linked.tasks:
         locator = task.link.target.locator
         bead = None if task.bead_id in found.unlinked else task.bead_id
         if locator is not None and (bead is not None or task_row(task) is not None):
-            targets.append(LinkedTarget(locator, bead, files.get(locator)))
+            targets.append(LinkedTarget(task.link.key, bead, files.get(locator)))
     ledger.record_linked_targets(request.request_id, targets, drafted=True)
 
 

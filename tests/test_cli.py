@@ -246,6 +246,17 @@ def test_status_shows_configured_values(
 # --------------------------------------------------------------------------- #
 
 
+def test_doctor_warns_about_an_old_artifact_reader(
+    fake_bob: FakeBob,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("bob_sase.health.detect_project_read", lambda: False)
+    fake_bob.modern().requests_v3()
+    code, out = _run(capsys, "doctor")
+    assert code == 0 and "sase artifact read -p" in out
+
+
 def test_doctor_all_clear(
     fake_bob: FakeBob, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -13,7 +13,6 @@ from bob_sase.draft import bead_rules_description
 from bob_sase.late_links import LATE_COUNT_KEYS
 from bob_sase.linked_copies import COPY_INTRO
 from bob_sase.linked_tasks import LinkedTaskFinder
-from bob_sase.linked_walk import walk_copies
 from bob_sase.mirror import leaks_links
 from bob_sase.visibility import StoreVisibility
 from e2e.harness import NOTE, SETTLE, Suite
@@ -122,13 +121,9 @@ def test_a_linked_task_that_says_more_is_copied(world: Suite) -> None:
     )
     line = world.bob().request_for_task(f"{NOTE}#^ship")
     project = world.directory.project
-    copy, short = walk_copies(
-        finder.find(line, project=project, visibility="private"),
-        finder=finder,
-        owner=line.locator,
-        project=project,
-        visibility="private",
-    )
+    copy, short = finder.find(
+        line, project=project, visibility="private", copies=True
+    ).copies
     assert (copy.sha256, short.sha256) == (mix["sha256"], prove["sha256"])
     assert "- links to → “Plan the beds”" in short.data.decode()
     text = copy.data.decode()
@@ -274,3 +269,38 @@ def _archive(world: Suite) -> None:
         check=False,
     )
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_report_note_and_reading_task_share_one_row(
+    world: Suite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bob_sase.linked_section import REPORT_RULE
+    from fakes.reports import FACTS, PATH, report, resolver
+
+    calls = resolver(monkeypatch, world.directory)
+    folder = world.vault / "ref/chat"
+    folder.mkdir(parents=True)
+    store = ".bob/ref-sources/chat/cache--aaaaaaaaaaaa"
+    (folder / "cache.md").write_text(
+        '---\ntype: "[[ref]]"\ntitle: Cache age\n'
+        "captured: 2026-11-14T09:12-0500\nagent: atlas-42\n"
+        f"source_markdown: {store}/source.md\n"
+        "---\n# Cache age\n\n![[reading#^ref-cache]]\n\n"
+        "## Highlights\n\nA private annotation.\n"
+    )
+    catalog = world.vault / store / "code.json"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text(json.dumps({"source": {"repo": report()["repo"]}}))
+    (world.vault / "reading.md").write_text(
+        "- [ ] #task #ref [[ref/chat/cache|Read this]] ^ref-cache\n"
+    )
+    bead = _dispatch(
+        world,
+        "- [ ] #task Compare [[cache]] #agent ^ship\n"
+        "  - 🪢 **LINKS:** tested by [[reading#^ref-cache]]",
+    )
+    rows = bead.fields["linked_tasks"]
+    assert rows.count(FACTS) == 1 and "tested by" in rows
+    assert REPORT_RULE in bead.description and "private annotation" not in rows
+    assert calls == [[f"atlas research:{PATH}"]]

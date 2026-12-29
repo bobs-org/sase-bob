@@ -33,6 +33,7 @@ class LinkedSection:
     private: int = 0
     unreadable: int = 0
     over_limit: int = 0
+    has_report: bool = False
 
 
 def render_linked_tasks(
@@ -47,7 +48,10 @@ def render_linked_tasks(
     left out and counted as unreadable.
     """
     rows = [task_row(task, files) for task in linked.tasks]
-    rows += [_note_row(note) for note in linked.notes]
+    rows += [note_row(note) for note in linked.notes]
+    has_report = any(
+        row and item.report_facts for row, item in zip(rows, linked.items, strict=True)
+    )
     shown = [row for row in rows if row is not None]
     unreadable = linked.unreadable + len(rows) - len(shown)
     left_out = omission_counts(linked, unreadable, shown=bool(shown))
@@ -55,7 +59,11 @@ def render_linked_tasks(
     if left_out:
         blocks.append("\n".join(left_out))
     return LinkedSection(
-        "\n\n".join(blocks) or None, linked.private, unreadable, linked.over_limit
+        "\n\n".join(blocks) or None,
+        linked.private,
+        unreadable,
+        linked.over_limit,
+        has_report,
     )
 
 
@@ -80,18 +88,34 @@ def omission_counts(linked: LinkedTasks, unreadable: int, *, shown: bool) -> lis
     ]
 
 
-def late_note(tasks: Iterable[LinkedTask], files: Mapping[str, str]) -> str:
+REPORT_RULE: Final = (
+    "Some linked tasks name a research report. Read one when it bears on the work: "
+    '`sase artifact read -p <project> <research ref> "<why>"`. '
+    "If you write a plan, name the reports its workers need."
+)
+
+
+def late_note(
+    tasks: Iterable[LinkedTask],
+    files: Mapping[str, str],
+    *,
+    notes: Iterable[LinkedNote] = (),
+    reading_rule: bool = False,
+) -> str:
     """The note that adds ``tasks`` to a bead after its dispatch, or nothing to add.
 
     Its rows read as the section's do. They stand in a fence, so words in a title that
     look like a macro or an attachment stay words.
     """
     rows = [row for task in tasks if (row := task_row(task, files)) is not None]
+    rows.extend(row for note in notes if (row := note_row(note)) is not None)
     if not rows:
         return ""
     names = "\n".join(f"@attachment:{name}" for name in files.values())
     text = "\n".join([LATE_LINKS_LEAD, "", *quote("\n\n".join([LINKED_INTRO, *rows]))])
-    return f"{text}\n\n{names}" if names else text
+    if names:
+        text += f"\n\n{names}"
+    return f"{text}\n\n{REPORT_RULE}" if reading_rule else text
 
 
 def task_row(task: LinkedTask, files: Mapping[str, str] | None = None) -> str | None:
@@ -110,7 +134,7 @@ def task_row(task: LinkedTask, files: Mapping[str, str] | None = None) -> str | 
 
 def task_facts(task: LinkedTask, ending: str = "") -> str:
     """The lane and bead of a task, or its copy information without a bead."""
-    facts = [task.request.lane.replace("_", " ")]
+    facts = [task.report_facts or task.request.lane.replace("_", " ")]
     if task.bead_id is not None:
         facts.append(f"bead:{task.bead_id}")
     elif ending:
@@ -118,7 +142,14 @@ def task_facts(task: LinkedTask, ending: str = "") -> str:
     return " · ".join(facts)
 
 
-def _note_row(note: LinkedNote) -> str | None:
+def note_row(note: LinkedNote) -> str | None:
+    if not note.name:
+        return None
+    if note.report_facts:
+        lines = [_reads(note.link, f"“{note.name}”")]
+        if note.link.sentence:
+            lines.append(note.link.sentence)
+        return _safe("\n  ".join([*lines, note.report_facts]))
     return _safe(_reads(note.link, f"{note.name} (note)"))
 
 
@@ -139,8 +170,10 @@ def _left_out(count: int, one: str, many: str, *, more: bool) -> str:
 
 __all__ = [
     "LINKED_INTRO",
+    "REPORT_RULE",
     "LinkedSection",
     "late_note",
+    "note_row",
     "omission_counts",
     "render_linked_tasks",
     "task_facts",

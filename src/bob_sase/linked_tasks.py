@@ -21,17 +21,26 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from enum import IntEnum
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from bob_sase.config import BobSaseConfig
+from bob_sase.linked_reports import (
+    NO_AUTHORS,
+    Authors,
+    ReportAddress,
+    ReportLookup,
+    report_key,
+)
 from bob_sase.mirror import (
     MirrorPolicy,
     is_private_target,
     leaks_links,
     render_task_mirror,
     short_title,
+    title_of,
     unlinked,
 )
 from bob_sase.models import (
@@ -40,6 +49,7 @@ from bob_sase.models import (
     AgentRequest,
     LinkTarget,
     RelationTarget,
+    Report,
 )
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import Refusal, Route, qualify_exposure, route_request
@@ -48,6 +58,7 @@ from bob_sase.visibility import StoreVisibility
 if TYPE_CHECKING:
     from bob_sase.intake import Directory
     from bob_sase.ledger import Ledger
+    from bob_sase.linked_copies import LinkedCopy
 
 #: Linked tasks read for one bead. The rest are only counted.
 LINKED_TASK_LIMIT: Final = 20
@@ -77,8 +88,12 @@ class TimeBudget:
         self._clock = clock
 
     @property
+    def remaining(self) -> float:
+        return max(0.0, self._left)
+
+    @property
     def spent(self) -> bool:
-        return self._left <= 0
+        return self.remaining <= 0
 
     @contextmanager
     def step(self) -> Iterator[None]:
@@ -111,6 +126,17 @@ class TaskLink:
     strength: LinkStrength
     sentence: str = ""
     incoming: bool = False
+    display: str = ""
+
+    @property
+    def key(self) -> str:
+        """Stable across links to the same report's note and its reading task."""
+        target = self.target
+        if target.report is not None:
+            return report_key(
+                target.report, target.locator or target.path or target.stem or ""
+            )
+        return target.locator or ""
 
 
 @dataclass(frozen=True, repr=False)
@@ -122,6 +148,8 @@ class LinkedTask:
     #: Its title, safe to show on the bead. Empty when it has none that is.
     title: str
     bead_id: str | None = None
+    report_facts: str | None = None
+    address: ReportAddress | None = None
 
     @property
     def needs_copy(self) -> bool:
@@ -140,6 +168,8 @@ class LinkedNote:
 
     link: TaskLink
     name: str
+    report_facts: str | None = None
+    address: ReportAddress | None = None
 
 
 @dataclass(frozen=True)
@@ -154,6 +184,49 @@ class LinkedTasks:
     unreadable: int = 0
     #: Past :data:`LINKED_TASK_LIMIT`.
     over_limit: int = 0
+    authors: Authors = field(default_factory=Authors, repr=False, compare=False)
+    copies: tuple[LinkedCopy, ...] = field(default=(), repr=False, compare=False)
+    public: bool = field(default=False, repr=False, compare=False)
+
+    @property
+    def has_copy_links(self) -> bool:
+        """A task or report is enough to give a title-only task a copy."""
+        return bool(self.tasks) or any(n.link.target.report for n in self.notes)
+
+    @property
+    def public_reports(self) -> frozenset[Report] | None:
+        """Only these addressed reports may keep their labels on public beads."""
+        if not self.public:
+            return None
+        return frozenset(
+            item.link.target.report for item in self.items if item.link.target.report
+        )
+
+    @property
+    def items(self) -> tuple[LinkedTask | LinkedNote, ...]:
+        return (*self.tasks, *self.notes)
+
+    def confirmed(self, reports: ReportLookup) -> LinkedTasks:
+        """Render only answers for addresses this bead may show."""
+        if not any(item.address for item in self.items):
+            return self
+
+        def confirmed_note(note: LinkedNote) -> LinkedNote:
+            facts = reports.facts(note.address)
+            report = note.link.target.report
+            if not facts or not report:
+                return note
+            return replace(
+                note, report_facts=facts, name=title_of(report.title or note.name)
+            )
+
+        return replace(
+            self,
+            tasks=tuple(
+                replace(t, report_facts=reports.facts(t.address)) for t in self.tasks
+            ),
+            notes=tuple(confirmed_note(note) for note in self.notes),
+        )
 
     @property
     def bound_beads(self) -> dict[str, str]:
@@ -175,21 +248,38 @@ class LinkedTasks:
 
 
 def task_links(
-    request: AgentRequest, *, held_only: bool = False
+    request: AgentRequest, *, held_only: bool = False, authors: Authors = NO_AUTHORS
 ) -> tuple[TaskLink, ...]:
     """Each task ``request`` links to, once, by its strongest link.
 
     Managed lines come first, then the task's own text. A link to the task itself is
-    skipped, and so is one to a whole note, a heading, or a block that is no task.
+    skipped. A report note and its reading task count together, even in prose.
     """
     found: dict[str, TaskLink] = {}
     for link in _every_link(request, held_only=held_only):
         target = link.target
-        if target.kind != "task" or target.locator == request.locator:
+        if target.kind == "task":
+            if target.locator == request.locator:
+                continue
+        elif target.kind != "note" or target.report is None:
             continue
-        key = target.locator or ""
-        if key not in found or link.strength > found[key].strength:
+        if target.report and authors.wrote(
+            target.report,
+            incoming_unlabelled=link.incoming
+            and link.strength < LinkStrength.dependency,
+        ):
+            continue
+        key = link.key
+        previous = found.get(key)
+        if previous is None:
             found[key] = link
+            continue
+        strongest = link if link.strength > previous.strength else previous
+        # Keep the reading task's privacy checks, bead and file whichever link won.
+        task = target if target.kind == "task" else previous.target
+        found[key] = (
+            replace(strongest, target=task) if task.kind == "task" else strongest
+        )
     return tuple(found.values())
 
 
@@ -208,6 +298,7 @@ def linked_notes(
         name = " ".join((item.display or target.stem or "").split())
         if (
             target.kind != "note"
+            or target.report is not None
             or target.fragment_kind
             or not name
             or is_private_target(target, private_sources)
@@ -230,7 +321,7 @@ def _every_link(request: AgentRequest, *, held_only: bool) -> Iterator[TaskLink]
     snapshot = request.snapshot
     for kind, item in _managed_targets(request):
         if not held_only or kind in {"depends-on", "links"}:
-            yield _managed_link(kind, item)
+            yield replace(_managed_link(kind, item), display=item.display)
     for parts in chain(
         [snapshot.title_parts or ()], (row.parts for row in snapshot.rows or ())
     ):
@@ -294,6 +385,7 @@ class LinkedTaskFinder:
         self._analyzer = analyzer
         self._gathering = gathering or TimeBudget(GATHER_SECONDS, clock)
         self._walking = TimeBudget(WALK_SECONDS, clock)
+        self.reports = ReportLookup(directory, self._gathering)
         self._records: dict[str, AgentRequest] = {}
         #: What the beads of this pass may spend uploading copies of linked tasks.
         self.copying = TimeBudget(COPY_SECONDS, clock)
@@ -304,12 +396,39 @@ class LinkedTaskFinder:
             stem.casefold() for stem in config.private_sources or ()
         )
 
+    def preview_authors(self, line: AgentRequest) -> Authors:
+        """A mirror has no dispatch request in hand. Prefer the current ledger row."""
+        if not self._config.linked_tasks.enabled or not any(
+            link.target.report or link.target.kind == "task"
+            for link in _every_link(line, held_only=False)
+        ):
+            return NO_AUTHORS
+        if self._ledger is not None:
+            try:
+                current = self._ledger.current_request(line.locator)
+            except Exception:
+                current = None
+            if current and current.bead_id:
+                return Authors.for_request(current)
+        for stem in reversed(line.link_stems):
+            note = _newest(self._agent_notes(), stem)
+            if note and note.bead:
+                names = frozenset(n for n in (note.bead, note.agent) if n)
+                try:
+                    stamp = datetime.fromisoformat(note.launched_at or "")
+                except ValueError:
+                    stamp = None
+                return Authors(names, stamp)
+        return Authors()
+
     def find(
         self,
         request: AgentRequest,
         *,
         project: SaseProject | None,
         visibility: str | None,
+        authors: Authors = NO_AUTHORS,
+        copies: bool = False,
     ) -> LinkedTasks:
         """The tasks ``request`` links to, for its bead in ``project``.
 
@@ -317,16 +436,34 @@ class LinkedTaskFinder:
         ``private`` hides every linked task.
         """
         if not self._config.linked_tasks.enabled or project is None:
-            return LinkedTasks()
-        links = task_links(request)
+            # Without lookups no addressed report has cleared the public check.
+            return LinkedTasks(public=visibility != "private")
+        links = task_links(request, authors=authors)
         found = self.read(
-            links[:LINKED_TASK_LIMIT], project=project, visibility=visibility
+            links[:LINKED_TASK_LIMIT],
+            project=project,
+            visibility=visibility,
+            authors=authors,
         )
-        return replace(
+        found = replace(
             found,
-            notes=linked_notes(request, self.private_sources),
+            notes=found.notes + linked_notes(request, self.private_sources),
             over_limit=max(0, len(links) - LINKED_TASK_LIMIT),
         )
+        if copies:
+            from bob_sase.linked_walk import walk_copies
+
+            return walk_copies(
+                found,
+                finder=self,
+                owner=request.locator,
+                project=project,
+                visibility=visibility,
+            )
+        self.reports.confirm(
+            project, (item.address for item in found.items if item.address)
+        )
+        return found.confirmed(self.reports)
 
     def read(
         self,
@@ -335,20 +472,36 @@ class LinkedTaskFinder:
         project: SaseProject,
         visibility: str | None,
         further: bool = False,
+        authors: Authors = NO_AUTHORS,
     ) -> LinkedTasks:
         """The tasks at the other end of ``links``, under the rules of :meth:`find`."""
         tasks: list[LinkedTask] = []
+        notes: list[LinkedNote] = []
+        public = visibility != "private"
         private = unreadable = 0
         for link in links:
             if self._gathering.spent or (further and self._walking.spent):
                 unreadable += 1
                 continue
+            report = link.target.report
+            address = None
+            if report is not None:
+                allowed, address = self.reports.locate(report, public=public)
+                if not allowed or is_private_target(link.target, self.private_sources):
+                    private += 1
+                    continue
             try:
                 with (
                     self._gathering.step(),
                     self._walking.step() if further else nullcontext(),
                 ):
-                    found = self._read(link, project, visibility)
+                    if report is not None and link.target.kind == "note":
+                        name = link.display or report.title or link.target.stem or ""
+                        found: LinkedTask | LinkedNote | None = LinkedNote(
+                            link, title_of(" ".join(name.split()))
+                        )
+                    else:
+                        found = self._read(link, project, visibility)
             except Exception:
                 # A linked task never holds or fails its bead, whatever went wrong.
                 unreadable += 1
@@ -358,8 +511,19 @@ class LinkedTaskFinder:
             elif leaks_links(f"{link.label}\n{link.sentence}"):
                 unreadable += 1
             else:
-                tasks.append(found)
-        return LinkedTasks(tuple(tasks), private=private, unreadable=unreadable)
+                if isinstance(found, LinkedNote):
+                    notes.append(replace(found, address=address) if address else found)
+                else:
+                    tasks.append(replace(found, address=address) if address else found)
+
+        return LinkedTasks(
+            tuple(tasks),
+            tuple(notes),
+            private=private,
+            unreadable=unreadable,
+            authors=authors,
+            public=public,
+        )
 
     def bead_of(self, target: LinkTarget) -> str | None:
         """The bead of ``target``'s newest generation, whoever may see it."""
@@ -387,17 +551,29 @@ class LinkedTaskFinder:
         if not self._may_show(linked, bead, project, visibility):
             return None
         return LinkedTask(
-            link, linked, self._title(linked), None if bead is None else bead.id
+            link,
+            linked,
+            self._title(
+                linked, public=visibility != "private", report=link.target.report
+            ),
+            None if bead is None else bead.id,
         )
 
-    def _title(self, linked: AgentRequest) -> str:
+    def _title(
+        self, linked: AgentRequest, *, public: bool, report: Report | None
+    ) -> str:
         """Its title as its own bead would show it, or nothing if that is unsafe.
 
         Links inside it read as Bob displays them: those tasks are a second step away,
         so nothing has checked whether this bead may name them.
         """
         render = render_task_mirror(
-            linked, MirrorPolicy.bead, private_sources=self.private_sources
+            linked,
+            MirrorPolicy.bead,
+            private_sources=self.private_sources,
+            public_reports=(frozenset([report]) if report else frozenset())
+            if public
+            else None,
         )
         title = unlinked(short_title(linked, render, linked.block_id))
         return "" if leaks_links(title) else title

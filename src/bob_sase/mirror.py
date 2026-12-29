@@ -19,6 +19,7 @@ from bob_sase.models import (
     AgentRequest,
     InlinePart,
     LinkTarget,
+    Report,
     TaskAttachment,
     TaskMetadata,
     TaskRow,
@@ -210,6 +211,7 @@ class SurgicalLinks:
     bound_beads: Mapping[str, str] = field(default_factory=dict)
     #: Task locator to the title a link to it shows instead of a bare note name.
     titles: Mapping[str, str] = field(default_factory=dict)
+    public_reports: frozenset[Report] | None = None
 
     def __call__(self, part: InlinePart, policy: MirrorPolicy) -> str:
         if policy == MirrorPolicy.local_prompt:
@@ -239,7 +241,12 @@ class SurgicalLinks:
         return display or target.stem or ""
 
     def render_target(self, display: str, target: LinkTarget) -> str:
-        if is_private_target(target, self.private_sources):
+        if is_private_target(target, self.private_sources) or (
+            self.public_reports is not None
+            and target.report
+            and target.report.remote
+            and target.report not in self.public_reports
+        ):
             return PRIVATE_LINK
         if target.kind in {"missing", "ambiguous"}:
             return display or target.kind
@@ -502,6 +509,7 @@ class _Renderer:
         target = part.target
         if (
             shown
+            and shown != PRIVATE_LINK
             and target is not None
             and target.kind == "task"
             and not is_private_target(target, self.private_sources)
@@ -615,6 +623,7 @@ def render_task_mirror(
     private_sources: Iterable[str] = (),
     bound_beads: Mapping[str, str] | None = None,
     linked_titles: Mapping[str, str] | None = None,
+    public_reports: frozenset[Report] | None = None,
 ) -> MirrorRender:
     """Render without IO. Holds veto the entire bead before attachment export.
 
@@ -640,11 +649,13 @@ def render_task_mirror(
         hook = links if links is not None else surgical
         return _Renderer(request, policy, hook, labels or {}, private).render(request)
 
-    plain = rendered(SurgicalLinks(private))
+    plain = rendered(SurgicalLinks(private, public_reports=public_reports))
     if not bound_beads and not linked_titles:
         return plain
     named = rendered(
-        SurgicalLinks(private, dict(bound_beads or {}), dict(linked_titles or {}))
+        SurgicalLinks(
+            private, dict(bound_beads or {}), dict(linked_titles or {}), public_reports
+        )
     )
     if leaks_links(named.text) and not leaks_links(plain.text):
         return plain
@@ -720,6 +731,7 @@ def render_instructions(
     *,
     private_sources: Iterable[str] = (),
     bound_beads: Mapping[str, str] | None = None,
+    public_reports: frozenset[Report] | None = None,
 ) -> str | None:
     """The standing instructions a task inherits, or ``None`` without any.
 
@@ -738,7 +750,9 @@ def render_instructions(
     if not notes:
         return None
     private = frozenset(stem.casefold() for stem in private_sources)
-    surgical = SurgicalLinks(private, dict(bound_beads or {}))
+    surgical = SurgicalLinks(
+        private, dict(bound_beads or {}), public_reports=public_reports
+    )
     renderer = _Renderer(
         request,
         policy,

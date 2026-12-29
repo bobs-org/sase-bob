@@ -329,6 +329,31 @@ class TaskNote:
 
 
 @dataclass(frozen=True, repr=False)
+class Report:
+    """A linked report's optional facts. Only its saved repository gives an address."""
+
+    title: str | None
+    captured: str | None
+    agent: str | None
+    remote: str | None
+    path: str | None
+
+    @classmethod
+    def from_json(cls, value: object) -> Report | None:
+        if not isinstance(value, Mapping):
+            return None
+        repo = value.get("repo")
+        address = repo if isinstance(repo, Mapping) else {}
+        return cls(
+            _text_or_none(value, "title"),
+            _text_or_none(value, "captured"),
+            _text_or_none(value, "agent"),
+            _text_or_none(address, "remote"),
+            _text_or_none(address, "path"),
+        )
+
+
+@dataclass(frozen=True, repr=False)
 class LinkTarget:
     """Local resolution facts. Paths and target names stay off beads."""
 
@@ -342,6 +367,7 @@ class LinkTarget:
     chain_stems: tuple[str, ...]
     agent_stems: tuple[str, ...]
     mail: bool
+    report: Report | None = None
 
     @classmethod
     def from_json(cls, value: object) -> LinkTarget:
@@ -357,6 +383,7 @@ class LinkTarget:
             chain_stems=_str_list(data, "chain_stems", "target"),
             agent_stems=_str_list(data, "agent_stems", "target"),
             mail=_opt_bool(data, "mail", "target", False),
+            report=Report.from_json(data.get("report")),
         )
 
     @property

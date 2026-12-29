@@ -511,3 +511,25 @@ def test_further_links_change_the_file_only(
     (file,) = after["linked_tasks"]["files"]
     assert "§1 · The dig task" in file["text"] and file["text"] in text
     assert "shovel" in file["text"] and "dig" not in after["linked_tasks"]["text"]
+
+
+@pytest.mark.usefixtures("use_config")
+def test_mirror_confirms_only_another_agents_report(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fake_sase: Any
+) -> None:
+    from bob_sase.sase_client import SaseClient
+    from fakes.reports import FACTS, PATH, linked, note, repo
+
+    world = LinkWorld(project="project")
+    world.holder.links.append("agents/2026/project-9")
+    world.vault.claimed_elsewhere("project-9", "private")
+    world.link(text=[note(), note("dale", agent="research.project-9.final")])
+    _preview_world(monkeypatch, world)
+    monkeypatch.setattr(SaseClient, "repos", lambda self: (repo(), repo("dale")))
+    monkeypatch.setattr("bob_sase.enforcement.detect_project_read", lambda: True)
+    item = f"atlas research:{PATH}"
+    fake_sase.respond(["artifact", "resolve"], json_data=linked([item]))
+    text, data = _mirror(capsys, "work.md#^ship")
+    assert FACTS in text and FACTS in data["linked_tasks"]["text"]
+    assert data["linked_tasks"]["text"].count("report in") == 1
+    assert [args[8:] for args in fake_sase.argvs()] == [[item], [item]]

@@ -71,7 +71,8 @@ def dispatch_mode(mode: str | None) -> str:
 
 _GITHUB_REMOTE = re.compile(
     r"^(?:git@github\.com:|ssh://git@github\.com/|https?://github\.com/)"
-    r"(?P<slug>[\w.-]+/[\w.-]+?)(?:\.git)?/?$"
+    r"(?P<slug>[\w.-]+/[\w.-]+?)(?:\.git)?/?$",
+    re.IGNORECASE,
 )
 _GH_PROJECT_KEY = re.compile(r"^gh_(?P<owner>[\w.-]+?)__(?P<repo>[\w.-]+)$")
 
@@ -130,6 +131,7 @@ class VisibilityResolver:
         self.ttl = ttl
         self.cache_path = state_dir(self.env) / CACHE_FILE
         self._expired: set[str] = set()
+        self._canonical: dict[str, str] = {}
         self._cache = self._load_cache()
         self._resolved: dict[str, StoreVisibility] = {}
         self._resolved_stores: dict[tuple[str, str], StoreVisibility] = {}
@@ -293,19 +295,59 @@ class VisibilityResolver:
                 return repo
         return None
 
-    def _lookup(self, slug: str, *, fresh: bool = False) -> StoreVisibility:
+    def report_repo(
+        self, slug: str, *, public_bead: bool, timeout: float
+    ) -> tuple[SaseRepo | None, Visibility]:
+        """Match only a research sidecar. Retry a missing name after a rename."""
+
+        def matches(name: str) -> list[SaseRepo]:
+            return [
+                repo
+                for repo in self.repos
+                if repo.kind == "sidecar"
+                and repo.name == "research"
+                and (github_slug(repo.remote_url) or "").casefold() == name.casefold()
+            ]
+
+        found = matches(slug)
+        visibility: Visibility = "unknown"
+        if not found:
+            # Old cache entries know visibility alone.
+            visibility = self._lookup(
+                slug,
+                fresh=slug not in self._canonical,
+                timeout=timeout,
+                resolve_name=True,
+            ).visibility
+            if slug in self._canonical:
+                found = matches(self._canonical[slug])
+        elif public_bead:
+            visibility = (
+                _declared(found[0].raw) if len(found) == 1 else None
+            ) or self._lookup(slug, timeout=timeout).visibility
+        return (found[0] if len(found) == 1 else None), visibility
+
+    def _lookup(
+        self,
+        slug: str,
+        *,
+        fresh: bool = False,
+        timeout: float = GH_TIMEOUT_SECONDS,
+        resolve_name: bool = False,
+    ) -> StoreVisibility:
         cached = None if fresh else self._cache.get(slug)
         if cached is not None:
             return StoreVisibility(slug, cached, "cache")
         gh = shutil.which(self.gh_bin, path=self.env.get("PATH"))
         if gh is None:
             return StoreVisibility(slug, "unknown", "none", "`gh` is not installed")
+        fields = "visibility,nameWithOwner" if resolve_name else "visibility"
         try:
             proc = subprocess.run(
-                [gh, "repo", "view", slug, "--json", "visibility"],
+                [gh, "repo", "view", slug, "--json", fields],
                 capture_output=True,
                 text=True,
-                timeout=GH_TIMEOUT_SECONDS,
+                timeout=timeout,
                 env=self.env,
                 stdin=subprocess.DEVNULL,
                 check=False,
@@ -314,7 +356,9 @@ class VisibilityResolver:
             return StoreVisibility(
                 slug, "unknown", "gh", f"`gh repo view` failed: {exc}"
             )
-        visibility = _from_gh(proc.stdout) if proc.returncode == 0 else None
+        visibility, canonical = (
+            _from_gh(proc.stdout) if proc.returncode == 0 else (None, None)
+        )
         if visibility is None:
             lines = [line for line in proc.stderr.splitlines() if line.strip()]
             detail = lines[-1].strip() if lines else "no visibility in its answer"
@@ -322,6 +366,9 @@ class VisibilityResolver:
             if slug in self._expired:
                 why = "the cached answer expired and `gh repo view` failed"
             return StoreVisibility(slug, "unknown", "gh", f"{why}: {detail}")
+        self._canonical.pop(slug, None)
+        if canonical:
+            self._canonical[slug] = canonical
         self._remember(slug, visibility)
         return StoreVisibility(slug, visibility, "gh")
 
@@ -347,6 +394,9 @@ class VisibilityResolver:
                 continue
             if self.now - checked <= self.ttl:
                 fresh[str(slug)] = visibility
+                canonical = entry.get("nameWithOwner")
+                if isinstance(canonical, str) and canonical:
+                    self._canonical[str(slug)] = canonical
             else:
                 self._expired.add(str(slug))
         return fresh
@@ -363,6 +413,8 @@ class VisibilityResolver:
             "visibility": visibility,
             "checked_at": self.now.isoformat(timespec="seconds"),
         }
+        if slug in self._canonical:
+            entries[slug]["nameWithOwner"] = self._canonical[slug]
         payload = {"schema_version": CACHE_SCHEMA_VERSION, "repos": entries}
         try:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -387,14 +439,15 @@ def _declared(raw: Mapping[str, Any]) -> Visibility | None:
     return None
 
 
-def _from_gh(stdout: str) -> Visibility | None:
+def _from_gh(stdout: str) -> tuple[Visibility | None, str | None]:
     try:
         data = json.loads(stdout)
     except json.JSONDecodeError:
-        return None
+        return None, None
     if not isinstance(data, Mapping):
-        return None
-    return _declared({"visibility": data.get("visibility")})
+        return None, None
+    canonical = data.get("nameWithOwner")
+    return _declared(data), canonical if isinstance(canonical, str) else None
 
 
 def _slug_from_key(key: str) -> str | None:
