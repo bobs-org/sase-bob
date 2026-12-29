@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Literal, cast
 
 from bob_sase.bob_client import BobClient
-from bob_sase.cancel import CANCEL_COUNT_KEYS, CancelBob, CancelDesk
+from bob_sase.cancel import CANCEL_COUNT_KEYS, CancelBob, CancelDesk, record_stops
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import DRAFT_COUNT_KEYS, run_claim, run_draft
 from bob_sase.enforcement import PlanSupport, ResearchSupport
@@ -237,7 +237,9 @@ def _cancels_stage(ctx: TickContext) -> Mapping[str, int]:
         cancels=ctx.cancels,
         research_clan=ctx.research_clan,
     )
-    return Counter(ctx.cancels.run()) + Counter(logged.run())
+    counts = Counter(ctx.cancels.run()) + Counter(logged.run())
+    record_stops(ctx.ledger)
+    return counts
 
 
 def _updates_stage(ctx: TickContext) -> Mapping[str, int]:

@@ -375,6 +375,9 @@ class FakeBeads:
             found.resolution = "canceled"
         return found.record()
 
+    def commit_canceled_draft(self, project: str, request: Request) -> None:
+        self._op("commit_cancel", project, request.bead_id or "")
+
     def assign_in_progress(
         self, project: str, bead_id: str, *, assignee: str
     ) -> BeadRecord:

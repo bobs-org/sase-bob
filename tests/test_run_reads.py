@@ -86,6 +86,7 @@ class Sase:
         *,
         reason: str,
         withdrawal: Request | None = None,
+        operation_context: Any | None = None,
     ) -> Any:
         return self.h.beads.close(
             checkout.name, bead_id, reason=reason, withdrawal=withdrawal
@@ -776,7 +777,9 @@ def test_late_links_that_add_nothing_keep_what_was_read(
     result = LateResult(
         linked=frozenset(), noted=True, links_added=added, notes_added=0
     )
-    monkeypatch.setattr(sase_api, "add_late_links_in_store", lambda *_args: result)
+    monkeypatch.setattr(
+        sase_api, "add_late_links_in_store", lambda *_args, **_kwargs: result
+    )
     beads = SaseBeads(open_store=sase.open_store).for_run(RunReads())
     _read(beads)
     beads.add_late_links(BOB_CLI, "bob-cli-1", LateLinks())

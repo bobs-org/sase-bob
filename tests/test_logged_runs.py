@@ -7,18 +7,28 @@ point is that one stage finishes a logged run and all the others leave it alone.
 from __future__ import annotations
 
 import copy
-from datetime import timedelta
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from bob_sase import sase_api
-from bob_sase.cancel import CANCELING, FINISHED, STAGE_SECONDS, CancelDesk
+from bob_sase.cancel import (
+    CANCELING,
+    FINISHED,
+    STAGE_SECONDS,
+    STOPS_KEY,
+    CancelDesk,
+    Stop,
+)
 from bob_sase.enforcement import REASON_NO_RETURN
 from bob_sase.harvest import dispatch_status
-from bob_sase.health import _logged_runs_check
-from bob_sase.ledger import Ledger, LedgerState, Request
+from bob_sase.health import _logged_runs_check, _stopping_check
+from bob_sase.ledger import Ledger, LedgerError, LedgerState, Request, ledger_path
+from bob_sase.ledger.schema import MIGRATIONS, migrate, schema_version
 from bob_sase.logged_runs import LOG_REASON, LogDesk
 from bob_sase.sase_api import BeadReturnFacts, HostCompletionRecord, WorksOn
 from bob_sase.tick import REACTIONS
@@ -536,6 +546,116 @@ def test_another_machines_run_is_left_to_it(
     assert world.sase.cancels == [] and world.bead.status == "in_progress"
     assert "log_settled_at" not in world.vault.claims[BEAD]
     assert dispatch_status(world.config).lost_runs == ()
+
+
+# --------------------------------------------------------------------------- #
+# The doctor names a run that will not stop
+# --------------------------------------------------------------------------- #
+
+
+def _stopping(world: World, kind: str) -> datetime:
+    """A stop that never ends, and when the first pass saw it."""
+    if kind == "logged":
+        _ended(world)
+        world.vault.log_run(BEAD)
+    else:
+        world.running()
+        world.cancel_task()
+        for _ in range(2):  # Seen, and not confirmed yet.
+            world.tick()
+        assert world.request.bead_settled is None
+    world.sase.rounds[BEAD] = 99
+    world.tick()
+    assert world.request.bead_settled == CANCELING
+    assert world.request.is_terminal is (kind == "logged")
+    return world.now
+
+
+def _slow(world: World) -> tuple[Stop, ...]:
+    return dispatch_status(world.config, clock=world.clock).slow_stops
+
+
+@pytest.mark.parametrize("kind", ["logged", "canceled"])
+def test_the_doctor_names_a_run_that_will_not_stop(world: World, kind: str) -> None:
+    since = _stopping(world, kind)
+    for minutes in (5, 15):
+        world.now = since + timedelta(minutes=minutes)
+        assert _slow(world) == ()
+        assert _stopping_check(()).status == "ok"
+    world.tick()  # 16 minutes, and still at it
+    # A write that has nothing to do with the stop moves ``updated_at``.
+    row = world.request
+    with closing(world.ledger()) as ledger:
+        ledger.annotate(row.request_id, expect=row.state, grant_state="retired")
+    assert world.request.updated_at == world.now
+    assert _slow(world) == (Stop(BEAD, since),)
+    check = _stopping_check(_slow(world))
+    assert (check.id, check.status) == ("dispatch.stopping", "warn")
+    assert f"{BEAD} since {since:%Y-%m-%d %H:%M} UTC" in check.summary
+    assert "bob_dispatch" in (check.hint or "")
+    status = dispatch_status(world.config, clock=world.clock)
+    assert status.stopping == () and "slow_stops" not in status.to_json()
+
+    world.sase.rounds[BEAD] = 0
+    world.tick()
+    assert world.request.bead_settled == "closed" and _slow(world) == ()
+    with closing(world.ledger()) as ledger:
+        assert ledger.get_meta(STOPS_KEY) == "{}"
+
+
+def test_a_stop_that_began_before_this_version_counts_from_its_first_sighting(
+    world: World,
+) -> None:
+    _stopping(world, "logged")
+    with closing(world.ledger()) as ledger:
+        ledger.set_meta(STOPS_KEY, "not json")
+    world.now += timedelta(hours=3)
+    assert _slow(world) == ()  # No pass has seen it yet.
+    world.tick()
+    since = world.now
+    world.now += timedelta(minutes=16)
+    assert _slow(world) == (Stop(BEAD, since),)
+
+
+def test_a_pass_that_learns_nothing_writes_no_times(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stopping(world, "logged")
+    written: list[str] = []
+    set_meta = Ledger.set_meta
+
+    def spy(ledger: Ledger, key: str, value: str) -> None:
+        written.append(key)
+        set_meta(ledger, key, value)
+
+    monkeypatch.setattr(Ledger, "set_meta", spy)
+    world.tick()
+    assert written and STOPS_KEY not in written
+
+
+def test_a_look_never_makes_or_migrates_a_ledger(world: World) -> None:
+    path = ledger_path()
+    assert not path.exists()
+    assert dispatch_status(world.config).counts == {}
+    assert not path.exists()
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        migrate(conn, MIGRATIONS[:4])
+    before = path.read_bytes()
+    status = dispatch_status(world.config)
+    assert status.counts == {} and status.slow_stops == ()
+    assert path.read_bytes() == before
+    with closing(sqlite3.connect(path)) as conn:
+        assert schema_version(conn) == 4
+
+
+def test_a_ledger_that_cannot_be_read_is_not_an_empty_one(world: World) -> None:
+    path = ledger_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("this is no database, and it is longer than a header " * 9)
+    with pytest.raises(LedgerError):
+        dispatch_status(world.config)
 
 
 # --------------------------------------------------------------------------- #

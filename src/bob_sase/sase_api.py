@@ -26,6 +26,8 @@ sidecar-convergence hint.
 
 from __future__ import annotations
 
+import json
+import subprocess
 import time
 from collections import Counter
 from collections.abc import (
@@ -754,6 +756,8 @@ class Beads(Protocol):
         reason: str,
         withdrawal: Request | None = None,
     ) -> BeadRecord: ...
+
+    def commit_canceled_draft(self, project: str, request: Request) -> None: ...
 
     def assign_in_progress(
         self, project: str, bead_id: str, *, assignee: str
@@ -1682,13 +1686,21 @@ def withdrawal_target(request: Request, matches: Sequence[BeadRecord]) -> BeadRe
 
 
 def close_in_store(
-    checkout: Path, bead_id: str, *, reason: str, withdrawal: Request | None = None
+    checkout: Path,
+    bead_id: str,
+    *,
+    reason: str,
+    withdrawal: Request | None = None,
+    operation_context: Any | None = None,
 ) -> BeadRecord:
     """Cancel a bead. A withdrawal follows only the unique unused draft."""
     from sase.bead.cli_common import bead_store_mutation
 
     with bead_store_mutation(
-        cwd=checkout, no_push=True, mutation_origin="machine"
+        cwd=checkout,
+        no_push=True,
+        mutation_origin="machine",
+        operation_context=operation_context,
     ) as mutation:
         project = mutation.project
         if withdrawal is not None:
@@ -1718,7 +1730,11 @@ def close_in_store(
 
 
 def add_late_links_in_store(
-    checkout: Path, bead_id: str, late: LateLinks
+    checkout: Path,
+    bead_id: str,
+    late: LateLinks,
+    *,
+    operation_context: Any | None = None,
 ) -> LateResult:
     """Add links, and at most one note, to a bead that was drafted earlier.
 
@@ -1734,7 +1750,10 @@ def add_late_links_in_store(
     with (
         bead_event_origin("bridge"),
         bead_store_mutation(
-            cwd=checkout, no_push=True, mutation_origin="machine"
+            cwd=checkout,
+            no_push=True,
+            mutation_origin="machine",
+            operation_context=operation_context,
         ) as mutation,
     ):
         project = mutation.project
@@ -2040,13 +2059,20 @@ def _has_started(issue: Any) -> bool:
 
 
 def assign_in_progress_in_store(
-    checkout: Path, bead_id: str, *, assignee: str
+    checkout: Path,
+    bead_id: str,
+    *,
+    assignee: str,
+    operation_context: Any | None = None,
 ) -> BeadRecord:
     """Assign a fresh Bob draft to the running worker without launching it."""
     from sase.bead.cli_common import bead_store_mutation
 
     with bead_store_mutation(
-        cwd=checkout, no_push=True, mutation_origin="machine"
+        cwd=checkout,
+        no_push=True,
+        mutation_origin="machine",
+        operation_context=operation_context,
     ) as mutation:
         project = mutation.project
         record = BeadRecord.of(project.show(bead_id))
@@ -2066,7 +2092,12 @@ def assign_in_progress_in_store(
 
 
 def complete_verified_research_in_store(
-    checkout: Path, bead_id: str, *, canonical_ref: str, canonical_label: str
+    checkout: Path,
+    bead_id: str,
+    *,
+    canonical_ref: str,
+    canonical_label: str,
+    operation_context: Any | None = None,
 ) -> BeadRecord:
     """Add the verified publisher's evidence to the lead's return and close.
 
@@ -2081,7 +2112,10 @@ def complete_verified_research_in_store(
     )
 
     with bead_store_mutation(
-        cwd=checkout, no_push=True, mutation_origin="machine"
+        cwd=checkout,
+        no_push=True,
+        mutation_origin="machine",
+        operation_context=operation_context,
     ) as mutation:
         project = mutation.project
         record = BeadRecord.of(project.show(bead_id))
@@ -2123,12 +2157,17 @@ def complete_verified_research_in_store(
     return record
 
 
-def ready_in_store(checkout: Path, bead_id: str) -> BeadRecord:
+def ready_in_store(
+    checkout: Path, bead_id: str, *, operation_context: Any | None = None
+) -> BeadRecord:
     """Move an ``open`` bead to ``ready`` (TaskTriage); any other is left as is."""
     from sase.bead.cli_common import bead_store_mutation
 
     with bead_store_mutation(
-        cwd=checkout, no_push=True, mutation_origin="machine"
+        cwd=checkout,
+        no_push=True,
+        mutation_origin="machine",
+        operation_context=operation_context,
     ) as mutation:
         project = mutation.project
         record = BeadRecord.of(project.show(bead_id))
@@ -2148,6 +2187,11 @@ def _in_project_store(
     *,
     open_store: StoreOpener,
 ) -> Any:
+    """Read from the project's store.
+
+    Never write here: this drops the context of the store's lease, and without that SASE
+    refuses the commit. A write goes through :meth:`SaseBeads._changing`.
+    """
     try:
         with open_store(project) as (checkout, _beads_dir, _context):
             return act(checkout)
@@ -2580,76 +2624,84 @@ class SaseBeads:
         reason: str,
         withdrawal: Request | None = None,
     ) -> BeadRecord:
-        with self._writing(project):
-            closed: BeadRecord = _in_project_store(
-                "bead_close",
-                project,
-                lambda checkout: close_in_store(
-                    checkout,
-                    bead_id,
-                    reason=reason,
-                    withdrawal=withdrawal,
-                ),
-                open_store=self._open_store,
-            )
+        closed = self._changing(
+            "bead_close",
+            project,
+            lambda checkout, context: close_in_store(
+                checkout,
+                bead_id,
+                reason=reason,
+                withdrawal=withdrawal,
+                operation_context=context,
+            ),
+        )
         _schedule_convergence(project)
         return closed
+
+    def commit_canceled_draft(self, project: str, request: Request) -> None:
+        self._changing(
+            "bead_commit_cancel",
+            project,
+            lambda checkout, context: commit_canceled_draft_in_store(
+                checkout, request, operation_context=context
+            ),
+        )
 
     def assign_in_progress(
         self, project: str, bead_id: str, *, assignee: str
     ) -> BeadRecord:
-        with self._writing(project):
-            assigned: BeadRecord = _in_project_store(
-                "bead_assign",
-                project,
-                lambda checkout: assign_in_progress_in_store(
-                    checkout, bead_id, assignee=assignee
-                ),
-                open_store=self._open_store,
-            )
+        assigned = self._changing(
+            "bead_assign",
+            project,
+            lambda checkout, context: assign_in_progress_in_store(
+                checkout, bead_id, assignee=assignee, operation_context=context
+            ),
+        )
         _schedule_convergence(project)
         return assigned
 
     def complete_verified_research(
         self, project: str, bead_id: str, *, canonical_ref: str, canonical_label: str
     ) -> BeadRecord:
-        with self._writing(project):
-            completed: BeadRecord = _in_project_store(
-                "bead_complete_research",
-                project,
-                lambda checkout: complete_verified_research_in_store(
-                    checkout,
-                    bead_id,
-                    canonical_ref=canonical_ref,
-                    canonical_label=canonical_label,
-                ),
-                open_store=self._open_store,
-            )
+        completed = self._changing(
+            "bead_complete_research",
+            project,
+            lambda checkout, context: complete_verified_research_in_store(
+                checkout,
+                bead_id,
+                canonical_ref=canonical_ref,
+                canonical_label=canonical_label,
+                operation_context=context,
+            ),
+        )
         _schedule_convergence(project)
         return completed
 
     def hand_to_triage(self, project: str, bead_id: str) -> BeadRecord:
         """Move the bead to ``ready``; the hint lets TaskTriage's checkout see it."""
-        with self._writing(project):
-            ready: BeadRecord = _in_project_store(
-                "bead_ready",
-                project,
-                lambda checkout: ready_in_store(checkout, bead_id),
-                open_store=self._open_store,
-            )
+        ready = self._changing(
+            "bead_ready",
+            project,
+            lambda checkout, context: ready_in_store(
+                checkout, bead_id, operation_context=context
+            ),
+        )
         _schedule_convergence(project)
         return ready
 
     def add_late_links(self, project: str, bead_id: str, late: LateLinks) -> LateResult:
+        # Not ``_changing``: a check that found nothing new keeps the run's reads.
         wrote = True  # until it says otherwise: a failure may have written
         try:
-            result: LateResult = _in_project_store(
-                "bead_late_links",
-                project,
-                lambda checkout: add_late_links_in_store(checkout, bead_id, late),
-                open_store=self._open_store,
-            )
+            with self._open_store(project) as (checkout, _beads_dir, context):
+                result = add_late_links_in_store(
+                    checkout, bead_id, late, operation_context=context
+                )
             wrote = bool(result.links_added or result.notes_added)
+        except SaseApiError:
+            raise
+        except Exception as exc:
+            raise SaseApiError("bead_late_links", exc) from exc
         finally:
             if wrote and self._reads is not None:
                 self._reads.forget_beads(project)
@@ -2895,22 +2947,35 @@ def bead_cancel_available() -> bool:
         return False
 
 
+def _cancel_message(bead_id: str) -> str:
+    return f"chore(beads): cancel bob bead {bead_id}"
+
+
 def cancel_in_store(
-    checkout: Path, bead_id: str, *, reason: str, withdrawal: Request | None = None
+    checkout: Path,
+    bead_id: str,
+    *,
+    reason: str,
+    withdrawal: Request | None = None,
+    operation_context: Any | None = None,
 ) -> bool | None:
     """Cancel one bead and everything open below it, for the person who asked.
 
-    A bead that is closed already stays as it is. Returns whether the cancel
-    reached the remote, or ``None`` when the bead was closed any other way.
+    A bead that is closed already stays as it is. A cancel that an earlier attempt left
+    without a commit is committed now. Returns whether the cancel reached the remote, or
+    ``None`` when the bead was closed any other way.
     """
     from sase.bead.changes.origin import bead_event_origin
-    from sase.bead.cli_common import bead_store_mutation
+    from sase.bead.cli_common import auto_commit_bead_store, bead_store_mutation
 
     # The scheduler's jobs hand down ``host``, whose cancels stop nobody.
     with (
         bead_event_origin("bridge"),
         bead_store_mutation(
-            cwd=checkout, no_push=True, mutation_origin="machine"
+            cwd=checkout,
+            no_push=True,
+            mutation_origin="machine",
+            operation_context=operation_context,
         ) as mutation,
     ):
         project = mutation.project
@@ -2932,11 +2997,111 @@ def cancel_in_store(
                 author=DRAFT_AUTHOR,
                 force=withdrawal is None,
             )
-            mutation.commit(f"chore(beads): cancel bob bead {bead_id}")
+            mutation.commit(_cancel_message(bead_id))
         beads_dir = Path(project.beads_dir)
+    if record.is_closed:
+        # The mutation commits only what it changed itself.
+        auto_commit_bead_store(
+            _cancel_message(bead_id),
+            cwd=checkout,
+            push_after_commit=False,
+            mutation_origin="machine",
+            operation_context=operation_context,
+        )
     # Again after a crash or a failed push: the cancel may be only here.
+    return _publish_cancel(beads_dir, bead_id)
+
+
+def _publish_cancel(beads_dir: Path, bead_id: str) -> bool:
+    """Push the cancel. Whether it is out, and not only what was committed before it.
+
+    A failed commit raises nothing, and a push that found another one at work reports
+    success when the remote has the last commit. So a store with a remote must have
+    nothing left to commit. One without has nothing to wait for.
+    """
+    from sase.bead.sync import bead_state_is_clean, verify_bead_store_published
+
     published, _ = _publish(beads_dir, bead_id)
-    return published
+    if not published or not verify_bead_store_published(beads_dir).applicable:
+        return published
+    return bool(bead_state_is_clean(beads_dir))
+
+
+def commit_canceled_draft_in_store(
+    checkout: Path, request: Request, *, operation_context: Any | None = None
+) -> None:
+    """Commit the cancel of the request's draft that an earlier attempt left behind.
+
+    A store with uncommitted changes cannot be refreshed, so nobody could look at the
+    draft again. This closes nothing. It refuses unless the unused draft of this very
+    request is canceled already, and that close is all there is to commit.
+    """
+    from sase.bead.cli_common import auto_commit_bead_store, bead_store_mutation
+    from sase.bead.sync import bead_state_is_clean
+
+    with bead_store_mutation(
+        cwd=checkout,
+        no_push=True,
+        mutation_origin="machine",
+        operation_context=operation_context,
+    ) as mutation:
+        project = mutation.project
+        draft = withdrawal_target(
+            request, _matching_beads(project.list_issues(), request.external_ref)
+        )
+        if draft.id != request.bead_id or draft.resolution != CANCELED_RESOLUTION:
+            raise SaseApiError("withdrawal_conflict")
+        beads_dir = Path(project.beads_dir)
+        if bead_state_is_clean(beads_dir):
+            return
+        if not _only_cancel_is_uncommitted(beads_dir, draft.id):
+            raise SaseApiError("withdrawal_conflict")
+        auto_commit_bead_store(
+            _cancel_message(draft.id),
+            cwd=checkout,
+            push_after_commit=False,
+            already_locked=True,
+            mutation_origin="machine",
+            operation_context=operation_context,
+        )
+        if not bead_state_is_clean(beads_dir):
+            raise SaseApiError("withdrawal_uncommitted")
+
+
+def _only_cancel_is_uncommitted(beads_dir: Path, bead_id: str) -> bool:
+    """Whether one cancel at the end of the bead's own events is all that changed."""
+
+    def git(*args: str) -> bytes:
+        return subprocess.run(
+            ["git", *args],
+            cwd=beads_dir,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        ).stdout
+
+    stream = f"events/streams/{bead_id}.jsonl"
+    prefix = git("rev-parse", "--show-prefix").decode().strip()
+    status = git("status", "--porcelain", "-z", "--untracked-files=all", "--", ".")
+    changes = [entry.decode() for entry in status.split(b"\0") if entry]
+    if [(entry[:2].strip(), entry[3:]) for entry in changes] != [
+        ("M", f"{prefix}{stream}")
+    ]:
+        return False
+    before = git("show", f"HEAD:./{stream}")
+    after = (beads_dir / stream).read_bytes()
+    if not after.startswith(before):
+        return False
+    try:
+        (event,) = map(json.loads, after[len(before) :].splitlines())
+        return bool(
+            event["operation"] == "issue_closed"
+            and event["issue_id"] == bead_id
+            and event["payload"]["resolution"] == CANCELED_RESOLUTION
+        )
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 def canceled_work(
@@ -3000,9 +3165,13 @@ class SaseBeadCancels:
     ) -> CanceledWork | None:
         """Cancel the bead, then stop its agents; repeat it until nothing remains."""
         try:
-            with self._open_store(project) as (checkout, beads_dir, _context):
+            with self._open_store(project) as (checkout, beads_dir, context):
                 published = cancel_in_store(
-                    checkout, bead_id, reason=reason, withdrawal=withdrawal
+                    checkout,
+                    bead_id,
+                    reason=reason,
+                    withdrawal=withdrawal,
+                    operation_context=context,
                 )
                 if published is None:
                     return None

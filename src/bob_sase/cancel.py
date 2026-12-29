@@ -32,6 +32,7 @@ agents carry on would be worse.
 
 from __future__ import annotations
 
+import json
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -53,6 +54,7 @@ from bob_sase.launch_gate import (
     read_admission_status,
 )
 from bob_sase.ledger import Ledger, LedgerError, LedgerState, Request
+from bob_sase.ledger.rows import iso, when
 from bob_sase.models import (
     CANCELED_LANE,
     CLOSED_LANES,
@@ -83,6 +85,10 @@ FINISHED: Final = "finished"
 #: Closing a child epic that was created too late takes SASE 20 seconds.
 STOP_SECONDS: Final = 25.0
 STAGE_SECONDS: Final = 60.0
+#: How long a stop may take before the doctor names it.
+SLOW_STOP: Final = timedelta(minutes=15)
+#: Ledger ``meta``: when each request that reads :data:`CANCELING` was first seen so.
+STOPS_KEY: Final = "canceling_since"
 
 CANCEL_COUNT_KEYS: Final = ("cancel_seen", "canceling", "canceled")
 
@@ -379,7 +385,9 @@ class CancelDesk:
                 if exc.error_code not in GONE_CODES:
                     raise
                 line = None
-            found = preclaim.recover(self.ledger, self.bob, self.beads, request, line)
+            found = preclaim.recover(
+                self.ledger, self.bob, self.beads, request, line, canceling=True
+            )
             if found.linked:
                 request = preclaim.record_claim(self.ledger, request)
                 found = None
@@ -508,6 +516,53 @@ class CancelDesk:
         return self.ledger.annotate(request.request_id, expect=request.state, **values)
 
 
+@dataclass(frozen=True)
+class Stop:
+    """A canceled or logged run that something still keeps from ending."""
+
+    #: Its bead, or its request while it has none.
+    name: str
+    since: datetime
+
+
+def record_stops(ledger: Ledger) -> None:
+    """Remember when each stop under way was first seen.
+
+    No column of the request says that: every other write moves ``updated_at``, and a
+    logged run may have no ``cancel_seen_at``.
+    """
+    before = _stop_times(ledger)
+    now = ledger.now()
+    after = {
+        request.request_id: before.get(request.request_id, now)
+        for request in ledger.requests()
+        if request.bead_settled == CANCELING
+    }
+    if after != before:
+        times = {request_id: iso(since) for request_id, since in after.items()}
+        ledger.set_meta(STOPS_KEY, json.dumps(times, sort_keys=True))
+
+
+def slow_stops(ledger: Ledger) -> tuple[Stop, ...]:
+    """The stops that take longer than :data:`SLOW_STOP`, the oldest first."""
+    times, now = _stop_times(ledger), ledger.now()
+    found = [
+        Stop(request.bead_id or request.request_id, times[request.request_id])
+        for request in ledger.requests()
+        if request.bead_settled == CANCELING and request.request_id in times
+    ]
+    slow = [stop for stop in found if now - stop.since > SLOW_STOP]
+    return tuple(sorted(slow, key=lambda stop: (stop.since, stop.name)))
+
+
+def _stop_times(ledger: Ledger) -> dict[str, datetime]:
+    try:
+        found = json.loads(ledger.get_meta(STOPS_KEY) or "{}")
+        return {str(key): when(since) for key, since in found.items()}
+    except (ValueError, TypeError, AttributeError):
+        return {}
+
+
 def _reason(work: CanceledWork | None, canceled: str) -> str:
     """What the note says: that it was canceled, or what landed in spite of that."""
     commits = 0 if work is None else work.commits
@@ -523,10 +578,15 @@ __all__ = [
     "CANCEL_COUNT_KEYS",
     "FINISHED",
     "SETTLE",
+    "SLOW_STOP",
     "STAGE_SECONDS",
+    "STOPS_KEY",
     "STOP_SECONDS",
     "TASK_CANCELED",
     "CancelBob",
     "CancelDesk",
+    "Stop",
     "TaskReads",
+    "record_stops",
+    "slow_stops",
 ]

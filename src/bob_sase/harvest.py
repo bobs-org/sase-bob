@@ -48,7 +48,7 @@ from typing import Any, Final, Protocol
 from bob_sase import preclaim
 from bob_sase.bob_client import WAIT_LABELS_INVALID
 from bob_sase.bridge import refresh
-from bob_sase.cancel import BEAD_CANCELED, CancelDesk
+from bob_sase.cancel import BEAD_CANCELED, CancelDesk, Stop, slow_stops
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import leaks_links
 from bob_sase.enforcement import (
@@ -4329,6 +4329,9 @@ class DispatchStatus:
     #: The logged runs that cannot be settled, because nobody finds their beads. Only
     #: the doctor names them.
     lost_runs: tuple[str, ...] = ()
+    #: The canceled and logged runs that have been stopping for too long. Only the
+    #: doctor names them, too.
+    slow_stops: tuple[Stop, ...] = ()
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -4369,25 +4372,23 @@ def dispatch_status(
     env: Mapping[str, str] | None = None,
     clock: Clock | None = None,
 ) -> DispatchStatus:
-    """Read-only dispatch snapshot (no writer lock)."""
+    """Read-only dispatch snapshot: it never creates, migrates, or writes the ledger."""
     from bob_sase.ledger import ledger_path
-    from bob_sase.ledger.store import Ledger
+    from bob_sase.ledger.store import snapshot_ledger
     from bob_sase.logged_runs import load_lost_runs
 
-    path = ledger_path(env)
-    if not path.is_file():
-        day = new_york_day((clock or _utc_now)())
-        return DispatchStatus(
-            intake=_intake_mode(config, tripped=False),
-            trip_reason=None,
-            trip_at=None,
-            budget_day=day.isoformat(),
-            budget_used=0,
-            counts={},
-            last_tick=None,
-        )
-    ledger = Ledger.connect(path, clock=clock, synchronous="NORMAL")
-    try:
+    with snapshot_ledger(ledger_path(env), clock=clock) as ledger:
+        if ledger is None:
+            day = new_york_day((clock or _utc_now)())
+            return DispatchStatus(
+                intake=_intake_mode(config, tripped=False),
+                trip_reason=None,
+                trip_at=None,
+                budget_day=day.isoformat(),
+                budget_used=0,
+                counts={},
+                last_tick=None,
+            )
         trip = ledger.active_trip()
         day = new_york_day(ledger.now())
         anchored = ledger.observations(S.ANCHORED)
@@ -4408,9 +4409,8 @@ def dispatch_status(
             ),
             stopping=tuple(run for obs in anchored if (run := obs.stopping_run)),
             lost_runs=load_lost_runs(ledger),
+            slow_stops=slow_stops(ledger),
         )
-    finally:
-        ledger.close()
 
 
 def pause_dispatch(

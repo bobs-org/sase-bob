@@ -648,12 +648,21 @@ there. Opening the task again changes nothing from here on.
 1. It closes the bead `canceled`, with its child epic and everything else open below it.
    SASE treats this as the person's own cancel. The reason is always
    `task canceled in Bob`: a bead store can be public, so the Cancel Log is never copied.
+   A repeat also commits a close that an earlier attempt left uncommitted, and pushes one
+   that never reached the remote. For a draft that no agent note names yet, it does so only
+   if that close is the only change in the store and nothing has used the draft.
 2. SASE stops the agents and keeps their uncommitted work. One request gets 25 seconds
    per tick for this, and a tick begins no new request after 60.
 3. Once SASE says that nothing is left, the note reads `Dropped · task canceled`, or
    `Dropped · 1 commit landed` when work landed first. Then the request ends. Until then
    the note keeps its last state, and no killed agent, swarm, or child epic makes it
    read Failed.
+
+The cancel is not over until the remote has the close and the store has nothing left to
+commit, even if no agent is left. `sase bob doctor` names a request that has read
+`canceling` for more than 15 minutes as `dispatch.stopping`, with the time in UTC when a
+tick first saw it. The `bob_dispatch` log (`~/.sase/axe/logs/lumberjack-bob_dispatch.log`)
+says what keeps it.
 
 If the agent closed the bead before the cancel counted, the bead keeps its result.
 [Harvest](#harvest) says how the run ended, as it does for a done task.
@@ -690,9 +699,11 @@ act, so nothing has to settle first.
 
 Then the note reads `dropped` with the reason it already had, and gets `log_settled_at`.
 Its outcome, summary, and evidence stay. The ledger's request ends as `dropped` last. Each
-tick repeats all of this until it is done, so a crash at any point resumes there. While it
-is under way, `bead_settled` reads `canceling`, and the [short lane](#the-short-lane)
-follows it.
+tick repeats all of this until it is done, so a crash at any point resumes there. A repeat
+also commits a close that an earlier attempt left uncommitted. While it is under way,
+`bead_settled` reads `canceling`, and the [short lane](#the-short-lane) follows it. After
+15 minutes `sase bob doctor` names the run as `dispatch.stopping`, as for a
+[canceled task](#canceled-tasks).
 
 **Everything else leaves a logged run alone**: harvest with its late correction from Failed
 to Review, live updates, late links, launch gates, and the [card reactions](#card-reactions).
@@ -1773,6 +1784,7 @@ counts by ledger state, the [start times](#start-times), that last tick, and the
 the [short lane](#the-short-lane). `sase bob doctor` adds
 `dispatch.ledger`, `dispatch.trip`, `dispatch.intake`, `dispatch.routine`,
 `dispatch.writer`, [`dispatch.logged_runs`](#logged-runs),
+[`dispatch.stopping`](#canceled-tasks),
 [`dispatch.late_links`](#late-links),
 [`dispatch.live_updates`](#live-updates),
 [`dispatch.start_times`](#start-times), `enforcement.sase`, and `gateway.gate_id` checks.

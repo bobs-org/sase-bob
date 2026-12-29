@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -25,6 +26,7 @@ from bob_sase.bob_client import (
     BobVersion,
     parse_agents_verbs,
 )
+from bob_sase.cancel import SLOW_STOP, Stop
 from bob_sase.config import BobSaseConfig
 from bob_sase.enforcement import (
     EnforcementSupport,
@@ -613,6 +615,7 @@ def _dispatch_checks(
     checks.append(_live_updates_check(config, status.live_updates))
     checks.append(_start_times_check(status.start_times))
     checks.append(_logged_runs_check(status.lost_runs))
+    checks.append(_stopping_check(status.slow_stops))
     checks.append(
         Check(
             "dispatch.routine",
@@ -666,6 +669,25 @@ def _logged_runs_check(lost: Sequence[str]) -> Check:
         f"nobody finds the bead of {_count(len(lost), 'logged run')}, so nobody can "
         f"say that it is over: {', '.join(lost)}",
         hint="enable the project of that bead in sase again, or restore the bead",
+    )
+
+
+def _stopping_check(slow: Sequence[Stop]) -> Check:
+    """Name the canceled and logged runs that do not come to an end."""
+    name = "dispatch.stopping"
+    minutes = int(SLOW_STOP.total_seconds() // 60)
+    if not slow:
+        return Check(name, "ok", f"no run has been stopping for over {minutes} minutes")
+    runs = ", ".join(
+        f"{stop.name} since {stop.since.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
+        for stop in slow
+    )
+    return Check(
+        name,
+        "warn",
+        f"{_count(len(slow), 'run')} still stopping after {minutes} minutes: {runs}",
+        hint="the log of the bob_dispatch routine says what keeps it; the next run on "
+        "its task may be waiting for it",
     )
 
 

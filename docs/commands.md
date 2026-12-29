@@ -709,7 +709,9 @@ is blocked. `dispatch.start_times` warns when tags take
 [longer than they should](dispatch.md#start-times) to become launches, and names the slowest
 step. `dispatch.logged_runs` warns when nobody finds the bead of a
 [logged run](dispatch.md#logged-runs), and names the run, because the next run on its task
-waits for it. `bob.agent_wait_labels` names the labels that
+waits for it. `dispatch.stopping` warns when a [canceled task](dispatch.md#canceled-tasks)
+or a [logged run](dispatch.md#logged-runs) has been stopping for more than 15 minutes, and
+names its bead. `bob.agent_wait_labels` names the labels that
 [keep an agent waiting](dispatch.md#waiting-for-another-task). It warns when this bob does not
 know that setting, because it would launch a waiting task at once. `bob.task_changes` warns
 when live updates are on but this bob's agent notes cannot say what became of an edit.

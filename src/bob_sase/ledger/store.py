@@ -10,7 +10,7 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -42,7 +42,7 @@ from bob_sase.ledger.rows import (
     utc_now,
     when,
 )
-from bob_sase.ledger.schema import migrate, schema_version
+from bob_sase.ledger.schema import SCHEMA_VERSION, migrate, schema_version
 from bob_sase.ledger.states import (
     LAUNCH_FAILURES,
     OBSERVATION_FLOW,
@@ -1587,7 +1587,9 @@ def open_ledger(
 
 
 @contextmanager
-def readonly_ledger(path: Path) -> Iterator[Ledger | None]:
+def readonly_ledger(
+    path: Path, *, clock: Clock | None = None
+) -> Iterator[Ledger | None]:
     """The ledger at ``path`` without the writer lock, or ``None`` without a usable one.
 
     It never creates, migrates, or writes the file.
@@ -1602,11 +1604,35 @@ def readonly_ledger(path: Path) -> Iterator[Ledger | None]:
                 )
                 conn.row_factory = sqlite3.Row
                 if schema_version(conn) >= 1:
-                    ledger = Ledger(conn)
+                    ledger = Ledger(conn, clock=clock)
         yield ledger
     finally:
         if conn is not None:
             conn.close()
+
+
+@contextmanager
+def snapshot_ledger(
+    path: Path, *, clock: Clock | None = None
+) -> Iterator[Ledger | None]:
+    """:func:`readonly_ledger` in the schema of this sase-bob, for reports.
+
+    A ledger with an older one is copied into memory and migrated there. ``None`` means
+    that there is no ledger yet; one that cannot be read raises :class:`LedgerError`.
+    """
+    with readonly_ledger(path, clock=clock) as ledger:
+        if ledger is None:
+            if path.is_file() and path.stat().st_size:
+                raise LedgerError("the dispatch ledger cannot be read")
+            yield None
+        elif ledger.schema_version == SCHEMA_VERSION:
+            yield ledger
+        else:
+            with closing(sqlite3.connect(":memory:", isolation_level=None)) as copy:
+                ledger._conn.backup(copy)
+                copy.row_factory = sqlite3.Row
+                migrate(copy)
+                yield Ledger(copy, clock=clock)
 
 
 __all__ = [
@@ -1626,5 +1652,6 @@ __all__ = [
     "only_run",
     "open_ledger",
     "readonly_ledger",
+    "snapshot_ledger",
     "writer_lock",
 ]

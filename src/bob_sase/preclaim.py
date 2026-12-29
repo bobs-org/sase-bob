@@ -138,8 +138,14 @@ def recover(
     beads: Beads,
     request: Request,
     line: AgentRequest | None,
+    *,
+    canceling: bool = False,
 ) -> Recovery:
-    """Resolve the draft at its original destination, even after an edit."""
+    """Resolve the draft at its original destination, even after an edit.
+
+    Only a cancel that counts (``canceling``) may commit a close of the draft that an
+    earlier attempt left in the store. For everyone else this writes nothing there.
+    """
     if not request.digest_ok:
         raise Conflict
     project = request.destination.key
@@ -154,7 +160,14 @@ def recover(
         if request.bead_id:
             # The lookup by external ref can use a snapshot from early in
             # the tick. Recheck the recorded draft before retiring its owner.
-            fresh = beads.bead(project, request.bead_id, fresh=True)
+            try:
+                fresh = beads.bead(project, request.bead_id, fresh=True)
+            except SaseApiError:
+                if not canceling or not bead.is_closed:
+                    raise
+                # A store with an uncommitted close refuses every refresh.
+                beads.commit_canceled_draft(project, request)
+                fresh = beads.bead(project, request.bead_id, fresh=True)
             if fresh is None or fresh.id != bead.id or not unused(request, fresh):
                 raise Conflict
             bead = fresh

@@ -14,7 +14,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -26,6 +26,7 @@ import pytest
 from bob_sase import sase_api
 from bob_sase.answer import answer_bead
 from bob_sase.asks import DONE_NOTE, UPDATE_CLOSING, UPDATE_LEAD
+from bob_sase.cancel import CANCELING
 from bob_sase.config import parse_config
 from bob_sase.draft import VAULT_INSTRUCTIONS, bead_description
 from bob_sase.launch_gate import (
@@ -34,7 +35,7 @@ from bob_sase.launch_gate import (
     command_body,
     gate_spec,
 )
-from bob_sase.ledger import request_digest
+from bob_sase.ledger import LedgerState, Request, request_digest
 from bob_sase.linked_section import late_note
 from bob_sase.mirror import MirrorRender
 from bob_sase.returns import FENCE_INFO
@@ -54,6 +55,7 @@ from bob_sase.sase_api import (
     LaunchAck,
     SaseAgents,
     SaseApiError,
+    SaseBeadCancels,
     SaseBeads,
     SaseGates,
     SaseLauncher,
@@ -73,7 +75,10 @@ from bob_sase.sase_api import (
 from bob_sase.sase_api import task_type_sections_available as section_probe
 from bob_sase.sase_client import SaseClient
 from bob_sase.task_types import bob_task_fields
+from bob_sase.tick import CANCELS
+from fakes.fake_vault import tagged
 from fakes.linked_world import LinkWorld
+from fakes.tick_world import World
 
 DIGEST = request_digest("00000000-0000-4000-8000-000000000001")
 REF = f"bob:req:{DIGEST}"
@@ -685,12 +690,12 @@ class _Machine:
         assert created is not None
         return created.id
 
-    def beads(self) -> SaseBeads:
-        @contextmanager
-        def opener(project: str) -> Iterator[tuple[Path, Path, Any]]:
-            yield self.root, self.clone / "beads", self.context
+    @contextmanager
+    def open_store(self, project: str) -> Iterator[tuple[Path, Path, Any]]:
+        yield self.root, self.clone / "beads", self.context
 
-        return SaseBeads(open_store=opener)
+    def beads(self) -> SaseBeads:
+        return SaseBeads(open_store=self.open_store)
 
     def update(self, bead_id: str, update: TaskUpdate) -> TaskUpdated:
         return sase_api.update_task_in_store(
@@ -1730,6 +1735,383 @@ def test_a_store_that_cannot_say_who_read_a_note_raises(store: Path) -> None:
             beads.note_reads("gh_o__p", {"nobody-1": ["gone"]})
     assert excinfo.value.operation == "bead_note_reads"
     assert calls == ["gh_o__p", "gh_o__p"]
+
+
+# --------------------------------------------------------------------------- #
+# A leased store: what the bridge writes has to land
+# --------------------------------------------------------------------------- #
+
+
+def _dirty(machine: _Machine) -> str:
+    return _run(["git", "status", "--porcelain"], machine.clone).stdout
+
+
+def _returned(machine: _Machine, bead_id: str) -> None:
+    """The lead of a research swarm works on the bead and has recorded its return."""
+    from sase.bead.cli_common import bead_store_mutation
+
+    with bead_store_mutation(
+        cwd=machine.root,
+        no_push=True,
+        mutation_origin="machine",
+        operation_context=machine.context,
+    ) as mutation:
+        mutation.project.update(bead_id, status="in_progress", assignee="worker")
+        mutation.project.record_return(
+            bead_id,
+            outcome="done",
+            summary="Found it",
+            verify="Read it",
+            evidence=["abc1234"],
+        )
+        mutation.commit("work on it")
+    machine.push()
+
+
+def _cancels(machine: _Machine) -> SaseBeadCancels:
+    return SaseBeadCancels(open_store=machine.open_store)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(
+    "writer", ["cancel", "close", "assign", "research", "triage", "late links"]
+)
+def test_every_writer_commits_under_its_lease(
+    machines: tuple[_Machine, _Machine], writer: str
+) -> None:
+    """SASE refuses a machine's commit that does not name the lease it is made under."""
+    ours, theirs = machines
+    own, other = ours.drafted(1), ours.drafted(2)
+    if writer == "research":
+        _returned(ours, own)
+    before, beads = ours.commits(), ours.beads()
+    if writer == "cancel":
+        work = _cancels(ours).cancel("demo", own, reason="not needed", seconds=1)
+        assert work is not None and not work.remaining
+    elif writer == "close":
+        beads.close("demo", own, reason="not needed")
+    elif writer == "assign":
+        beads.assign_in_progress("demo", own, assignee="worker")
+    elif writer == "research":
+        beads.complete_verified_research(
+            "demo",
+            own,
+            canonical_ref="file:explicit:0123456789abcdef01234567",
+            canonical_label="research:202612/ferns/ferns.md",
+        )
+    elif writer == "triage":
+        beads.hand_to_triage("demo", own)
+    else:
+        late = LateLinks(links=_bob_links("links", other))
+        assert beads.add_late_links("demo", own, late).links_added == 1
+    assert _dirty(ours) == "" and ours.commits() == before + 1
+
+    theirs.pull()
+    assert theirs.commits() == ours.commits()
+    if writer == "late links":
+        assert own in theirs.links()
+        return
+    bead = _record(theirs.root, own)
+    assert (bead.status, bead.resolution) == {
+        "cancel": ("closed", "canceled"),
+        "close": ("closed", "canceled"),
+        "assign": ("in_progress", None),
+        "research": ("closed", "done"),
+        "triage": ("ready", None),
+    }[writer]
+
+
+def _leave_uncommitted(machine: _Machine, bead_id: str, **changes: Any) -> None:
+    """A cancel whose commit was refused, which is all that the lost context left."""
+    from sase.bead.changes.origin import bead_event_origin
+    from sase.bead.cli_common import bead_store_mutation
+
+    close = {"reason": "not needed", "resolution": "canceled", "author": "bob-sase"}
+    with (
+        bead_event_origin("bridge"),
+        bead_store_mutation(cwd=machine.root, no_push=True) as mutation,
+    ):
+        mutation.project.close([bead_id], **(close | changes))
+    assert _dirty(machine) == f" M beads/events/streams/{bead_id}.jsonl\n"
+
+
+def _closes(machine: _Machine, bead_id: str) -> int:
+    stream = machine.clone / "beads" / "events" / "streams" / f"{bead_id}.jsonl"
+    events = [json.loads(line) for line in stream.read_text().splitlines()]
+    return sum(event["operation"] == "issue_closed" for event in events)
+
+
+def _cancel(machine: _Machine, bead_id: str) -> sase_api.CanceledWork | None:
+    return _cancels(machine).cancel("demo", bead_id, reason="not needed", seconds=1)
+
+
+@pytest.fixture
+def commits_fail(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """Every commit fails, and a busy sync worker still says that all is pushed."""
+    import sase.bead.sync as sync
+    import sase.sdd.files as files
+
+    @contextmanager
+    def broken() -> Iterator[None]:
+        pushed = SimpleNamespace(pushed=True, skipped_no_remote=False)
+        with monkeypatch.context() as faults:
+            faults.setattr(files, "commit_sdd_store_files", _refuses)
+            faults.setattr(sync, "publish_bead_claim", lambda *_: pushed)
+            yield
+
+    return broken
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("moved", [False, True], ids=["current", "behind"])
+def test_a_retry_commits_the_cancel_that_was_left_behind(
+    machines: tuple[_Machine, _Machine], moved: bool
+) -> None:
+    ours, theirs = machines
+    own = ours.drafted(1)
+    _leave_uncommitted(ours, own)
+    if moved:
+        theirs.pull()
+        other = theirs.drafted(2)
+    before = ours.commits()
+    work = _cancel(ours, own)
+    assert work is not None and not work.remaining
+    assert _dirty(ours) == "" and _closes(ours, own) == 1
+    theirs.pull()
+    bead = _record(theirs.root, own)
+    assert (bead.status, bead.resolution) == ("closed", "canceled")
+    if moved:
+        assert _record(ours.root, other).status == "open"
+    else:
+        assert ours.commits() == before + 1
+
+    # Nothing is left to commit or to push.
+    after = ours.commits()
+    work = _cancel(ours, own)
+    assert work is not None and not work.remaining
+    assert ours.commits() == after and _closes(ours, own) == 1
+
+
+@pytest.mark.contract
+def test_a_retry_pushes_a_cancel_that_is_committed_already(
+    machines: tuple[_Machine, _Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sase.bead.sync as sync
+
+    ours, theirs = machines
+    own = ours.drafted(1)
+    failed = SimpleNamespace(pushed=False, skipped_no_remote=False)
+    with monkeypatch.context() as faults:
+        faults.setattr(sync, "publish_bead_claim", lambda *_: failed)
+        work = _cancel(ours, own)
+        assert work is not None and work.remaining
+    before = ours.commits()
+    work = _cancel(ours, own)
+    assert work is not None and not work.remaining
+    assert ours.commits() == before and _closes(ours, own) == 1
+    theirs.pull()
+    assert _record(theirs.root, own).is_closed
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("left", [False, True], ids=["new", "left behind"])
+def test_a_cancel_that_was_not_committed_is_not_over(
+    machines: tuple[_Machine, _Machine], commits_fail: Any, left: bool
+) -> None:
+    ours, theirs = machines
+    own = ours.drafted(1)
+    if left:
+        _leave_uncommitted(ours, own)
+    before = ours.commits()
+    for _ in range(2):
+        with commits_fail():
+            work = _cancel(ours, own)
+        assert work is not None and work.remaining
+        assert ours.commits() == before and _closes(ours, own) == 1
+    work = _cancel(ours, own)
+    assert work is not None and not work.remaining
+    assert ours.commits() == before + 1 and _closes(ours, own) == 1
+    theirs.pull()
+    assert _record(theirs.root, own).resolution == "canceled"
+
+
+@pytest.mark.contract
+def test_a_retry_leaves_another_close_alone(
+    machines: tuple[_Machine, _Machine],
+) -> None:
+    """An agent's own close is not the bridge's to commit."""
+    ours, _ = machines
+    own = ours.drafted(1)
+    _leave_uncommitted(ours, own, resolution="superseded")
+    before = ours.commits()
+    assert _cancel(ours, own) is None
+    assert ours.commits() == before and _dirty(ours) != ""
+
+
+# --------------------------------------------------------------------------- #
+# Both desks over a real store
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class _LeasedWorld:
+    """A canceled task whose draft nobody claimed, on the first of two machines."""
+
+    world: World
+    ours: _Machine
+    theirs: _Machine
+    bead_id: str
+
+    def tick(self) -> Request:
+        """One pass of the canceled tasks and logged runs."""
+        self.world.tick(stages=(CANCELS,))
+        return self.world.request
+
+    @property
+    def note(self) -> dict[str, Any]:
+        return self.world.vault.claims[self.bead_id]
+
+
+def _leased_world(
+    machines: tuple[_Machine, _Machine], tmp_path: Path, *, state: str
+) -> _LeasedWorld:
+    ours, theirs = machines
+    world = World(tmp_path)
+    world.tick()
+    world.vault.add("bob.md", tagged("Water the plants"))
+    world.tick()
+    if state == "held":
+        world.vault.fail_next["claim"] = "lock_busy"
+    # The world's stores belong to one project, so this is the store of all of them.
+    world.beads, world.sase = ours.beads(), _cancels(ours)  # type: ignore[assignment]
+    world.tick()
+    bead_id = world.request.bead_id
+    assert bead_id is not None and _dirty(ours) == ""
+    if state == "held":
+        with closing(world.ledger()) as ledger:
+            ledger.transition(
+                world.request.request_id,
+                expect=LedgerState.DRAFTED,
+                to=LedgerState.HELD,
+                reason="task changed",
+            )
+    return _LeasedWorld(world, ours, theirs, bead_id)
+
+
+def _confirm_cancel(leased: _LeasedWorld) -> None:
+    """The cancel counts already, and its close was never committed."""
+    leased.world.cancel_task()
+    request = leased.world.request
+    with closing(leased.world.ledger()) as ledger:
+        ledger.annotate(
+            request.request_id,
+            expect=request.state,
+            cancel_seen_at=leased.world.now,
+            bead_settled=CANCELING,
+        )
+    _leave_uncommitted(leased.ours, leased.bead_id)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("moved", [False, True], ids=["current", "behind"])
+def test_a_canceled_draft_is_withdrawn_once_its_close_is_out(
+    machines: tuple[_Machine, _Machine], tmp_path: Path, moved: bool
+) -> None:
+    leased = _leased_world(machines, tmp_path, state="held")
+    _confirm_cancel(leased)
+    if moved:
+        leased.theirs.pull()
+        leased.theirs.drafted(2)
+    request = leased.tick()
+    assert request.withdrawn and request.state is LedgerState.DROPPED
+    assert request.bead_settled == "closed"
+    assert _dirty(leased.ours) == "" and _closes(leased.ours, leased.bead_id) == 1
+    assert _run(["git", "stash", "list"], leased.ours.clone).stdout == ""
+    leased.theirs.pull()
+    assert _record(leased.theirs.root, leased.bead_id).resolution == "canceled"
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("left", [False, True], ids=["new", "left behind"])
+def test_a_canceled_draft_waits_for_its_commit(
+    machines: tuple[_Machine, _Machine], tmp_path: Path, commits_fail: Any, left: bool
+) -> None:
+    leased = _leased_world(machines, tmp_path, state="held")
+    _confirm_cancel(leased)
+    if not left:
+        _run(["git", "checkout", "-q", "--", "."], leased.ours.clone)
+    with commits_fail():
+        for _ in range(2):
+            request = leased.tick()
+            assert not request.is_terminal and request.bead_settled == CANCELING
+    assert _dirty(leased.ours) != ""
+    assert leased.tick().withdrawn
+    assert _dirty(leased.ours) == "" and _closes(leased.ours, leased.bead_id) == 1
+    leased.theirs.pull()
+    assert _record(leased.theirs.root, leased.bead_id).is_closed
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("why", ["used", "another edit", "another bead"])
+def test_a_draft_that_no_longer_matches_is_left_alone(
+    machines: tuple[_Machine, _Machine], tmp_path: Path, why: str
+) -> None:
+    from sase.bead.cli_common import bead_store_mutation
+
+    leased = _leased_world(machines, tmp_path, state="held")
+    other = leased.ours.drafted(2)
+    _confirm_cancel(leased)
+    with bead_store_mutation(cwd=leased.ours.root, no_push=True) as mutation:
+        if why == "used":
+            mutation.project.update(leased.bead_id, assignee="worker")
+        elif why == "another edit":
+            mutation.project.append_note(leased.bead_id, "Mine", author="bryan")
+        else:
+            mutation.project.append_note(other, "Mine", author="bryan")
+    before, dirty = leased.ours.commits(), _dirty(leased.ours)
+    request = leased.tick()
+    assert not request.is_terminal and request.bead_settled == CANCELING
+    assert (leased.ours.commits(), _dirty(leased.ours)) == (before, dirty)
+
+
+@pytest.mark.contract
+def test_only_a_cancel_that_counts_repairs_the_store(
+    machines: tuple[_Machine, _Machine], tmp_path: Path
+) -> None:
+    from bob_sase import preclaim
+
+    leased = _leased_world(machines, tmp_path, state="held")
+    _confirm_cancel(leased)
+    world, beads = leased.world, leased.ours.beads()
+    dirty = _dirty(leased.ours)
+    with pytest.raises(SaseApiError, match="bead_show"):
+        beads.bead("demo", leased.bead_id, fresh=True)
+    with closing(world.ledger()) as ledger, pytest.raises(SaseApiError):
+        preclaim.recover(ledger, world.vault, beads, world.request, None)
+    assert _dirty(leased.ours) == dirty
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("left", [False, True], ids=["new", "left behind"])
+def test_a_logged_run_is_settled_once_its_close_is_out(
+    machines: tuple[_Machine, _Machine], tmp_path: Path, commits_fail: Any, left: bool
+) -> None:
+    leased = _leased_world(machines, tmp_path, state="claimed")
+    request = leased.world.request
+    assert request.state is not LedgerState.DRAFTED
+    if left:
+        _leave_uncommitted(leased.ours, leased.bead_id)
+    leased.world.vault.log_run(leased.bead_id)
+    with commits_fail():
+        for _ in range(2):
+            assert leased.tick().bead_settled == CANCELING
+            assert "log_settled_at" not in leased.note
+    request = leased.tick()
+    assert request.state is LedgerState.DROPPED and request.bead_settled == "closed"
+    assert leased.note["log_settled_at"]
+    assert _dirty(leased.ours) == "" and _closes(leased.ours, leased.bead_id) == 1
+    leased.theirs.pull()
+    assert _record(leased.theirs.root, leased.bead_id).resolution == "canceled"
 
 
 @pytest.fixture
