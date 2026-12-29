@@ -372,6 +372,9 @@ class Request:
     admitted_at: datetime | None = None
     #: A proven unused intake generation retired before claim (v19).
     withdrawn: bool = False
+    #: Who worked on the request before another run took it over (v20). ``worker_agent``
+    #: and ``worker_run`` are then the new one. ``None`` until that happens.
+    first_worker: str | None = None
 
     @property
     def preclaim(self) -> bool:
@@ -578,6 +581,7 @@ class Request:
             tag_arrived_at=maybe_when(_maybe_column(row, "tag_arrived_at")),
             withdrawn=bool(_maybe_column_int(row, "withdrawn")),
             admitted_at=maybe_when(_maybe_column(row, "admitted_at")),
+            first_worker=_maybe_column(row, "first_worker"),
         )
 
 

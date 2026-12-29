@@ -85,6 +85,7 @@ from bob_sase.for_bead import bead_note_facts
 from bob_sase.gateway import (
     ForBeadSupport,
     GatewaySupport,
+    bob_supports_resume,
     detect_for_bead_support,
     detect_gateway_support,
     resolve_pending_gate_id,
@@ -287,6 +288,7 @@ class HarvestBob(GateBob, Protocol):
         gate_id: str | None = None,
         for_bead: str | None = None,
         for_bead_state: str | None = None,
+        resume: str | None = None,
     ) -> UpdateResult: ...
 
 
@@ -326,12 +328,18 @@ class Harvest:
     _linked_runs: dict[str, BeadRecord] = field(default_factory=dict, init=False)
     #: The notes of the runs that a person had logged when this pass began.
     _logged: frozenset[str] = field(default=frozenset(), init=False)
+    #: The notes that said their run was at work then.
+    _at_work: frozenset[str] = field(default=frozenset(), init=False)
 
     @cached_property
     def _for_bead_support(self) -> ForBeadSupport:
         if self.cancels is not None:
             return self.cancels.for_bead_support
         return detect_for_bead_support(self.bob)
+
+    @cached_property
+    def _resume_support(self) -> bool:
+        return bob_supports_resume(self.bob)
 
     def run(self) -> Mapping[str, int]:
         self._enrichment_budget = EnrichmentBudget(
@@ -349,17 +357,19 @@ class Harvest:
             if self.reads is not None:
                 self.reads.read_ahead()
         with suppress(BobSaseError):
-            self._logged = _logged_stems(self.bob.list_agents().agents)
+            notes = self.bob.list_agents().agents
+            self._logged = _logged_stems(notes)
+            self._at_work = frozenset(note.stem for note in notes if note.is_active)
         self._notify_stale_refusals()
         self._recover_owned_grants()
         self._grant_decisions = self._evaluate_waiting_grants()
         for request in self.ledger.requests():
-            if request.is_terminal and not self._failed_card_correction_due(request):
+            if not self._is_followed(request):
                 continue
             with self._others_may_write():
                 pass
             request = self._fresh(request)
-            if request.is_terminal and not self._failed_card_correction_due(request):
+            if not self._is_followed(request):
                 continue
             try:
                 self._harvest_one(request)
@@ -415,9 +425,11 @@ class Harvest:
 
         bead: BeadRecord | None = None
         if correcting_failed:
+            bead = self.beads.bead(request.destination.key, bead_id)
+            if self._follow_new_worker(request, bead):
+                return
             if not self._failed_card_correction_due(request):
                 return
-            bead = self.beads.bead(request.destination.key, bead_id)
             if not _has_correctable_failed_return(bead):
                 return
 
@@ -549,6 +561,80 @@ class Harvest:
 
     def _failed_card_correction_due(self, request: Request) -> bool:
         return _correction_due(self.ledger, request)
+
+    def _is_followed(self, request: Request) -> bool:
+        """Whether this pass has to look at the request at all.
+
+        A new agent may take over a failed run at any age. So an old Failed card costs
+        one look at its bead, and nothing more while nobody works on that.
+        """
+        if not request.is_terminal or self._failed_card_correction_due(request):
+            return True
+        if request.bead_id in self._logged or not _may_resume(self.ledger, request):
+            return False
+        try:
+            bead = self.beads.bead(request.destination.key, request.bead_id or "")
+        except SaseApiError:
+            return False
+        return bead is not None and bead.in_progress
+
+    def _follow_new_worker(self, request: Request, bead: BeadRecord | None) -> bool:
+        """Say Running again on a Failed card whose bead a new run works on now.
+
+        The run belongs to another agent that holds the bead, or to the same agent
+        session after a restart. Its own record has to name the bead. ``True`` means
+        that this tick is done with the request.
+
+        The card comes first: bob knows best whether it was dropped, logged or replaced
+        meanwhile, and a refusal leaves the ledger alone. A crash between the two leaves
+        a card that says it is at work on a failed request. The next tick then finishes
+        the job, even if the new run has ended by that time.
+        """
+        assert request.bead_id is not None
+        if bead is None or not bead.in_progress or not bead.assignee:
+            return False
+        if not _may_resume(self.ledger, request):
+            return False
+        name = bead.assignee.strip()
+        lookup = self.agents.lookup(name)
+        agent = lookup.agent
+        if (
+            lookup.unavailable
+            or agent is None
+            or agent.artifacts_dir is None
+            or not agent_matches_bead(request.bead_id, agent)
+            or not _is_new_run(request, name, agent)
+        ):
+            return False
+        interrupted = request.bead_id in self._at_work
+        if not interrupted and (
+            not agent.is_live or lookup.live_count > 1 or not self._resume_support
+        ):
+            return False
+        facts = _completion_facts(
+            self._host().lookup(name),
+            agent,
+            host=host_slug(),
+            now=iso(self.ledger.now()),
+            include_terminal=False,
+        )
+        written = self._write_note(
+            request,
+            "running",
+            None,
+            facts=facts,
+            progress="" if request.note_progress else None,
+            resume=None if interrupted else name,
+        )
+        if not written or not self._fresh(request).has_note:
+            return True
+        self.ledger.take_over(
+            request.request_id,
+            worker_agent=name,
+            worker_run=agent.artifacts_dir.name,
+        )
+        self.counts["harvested"] += 1
+        return True
 
     def _credit_returner(
         self,
@@ -1310,6 +1396,9 @@ class Harvest:
             completion = parent_completion if worker_matched else None
         else:
             completion = self._host().lookup(worker_name) if worker_matched else None
+        if _new_worker_decides(request, worker_name, completion, bead):
+            # The epic is what the replaced worker left behind.
+            child_epic = None
 
         if child_epic is None:
             if _stopped_cancellation(request, lookup, bead, completion):
@@ -2169,6 +2258,8 @@ class Harvest:
             child_plan(rows, request.bead_id) is None
             and not bead.is_closed
             and request.state is not S.FAILED
+            # An agent that took over from the planner never waits for the research.
+            and (request.first_worker is None or is_research_planner(owner))
         ):
             clan_name = research_clan_names(request, bead)[0]
             awaits = _awaits_research(owner, f"{clan_name}.final", lookup, completion)
@@ -2525,6 +2616,13 @@ class Harvest:
         linker_expected = bool(
             bead is not None and bead.fields.get("research_linker") == "true"
         )
+        if request.first_worker is not None and not _is_research_lead(lead_name):
+            # An agent from outside the swarm took over, and has to register the report
+            # itself. Nothing that the swarm did or failed to do counts any more.
+            clan = ResearchClanRecord(
+                clan=clan_name, lead_name=lead_name, lead=self._host().lookup(lead_name)
+            )
+            linker_expected = False
         use_linker = bool(
             linker_expected
             or (
@@ -2862,8 +2960,12 @@ class Harvest:
         return 0 <= age <= 30 * 60
 
     def _notify_failed_card(self, request: Request, reason: str) -> None:
+        """Say once that a run failed, and once more for each run that took it over."""
+        key = f"launch_failed:{request.request_id}"
+        if request.first_worker is not None:
+            key = f"{key}:{request.worker_run}"
         self._notify(
-            f"launch_failed:{request.request_id}",
+            key,
             f"{request.bead_id} failed: {reason}",
             f"Agent Card: {request.bead_id}",
             request_id=request.request_id,
@@ -3090,6 +3192,7 @@ class Harvest:
         completion: HostCompletionRecord | None = None,
         unique_ids: Sequence[str] | None = None,
         publish_gate: bool = True,
+        resume: str | None = None,
     ) -> bool:
         if request.bead_id is None or not request.has_note:
             return True
@@ -3177,9 +3280,14 @@ class Harvest:
             kwargs["report_artifact"] = report_artifact
         if gate_id is not None:
             kwargs["gate_id"] = gate_id
+        if resume is not None:
+            kwargs["resume"] = resume
         try:
             result = self.bob.dispatch_update(**kwargs)  # type: ignore[arg-type]
         except TypeError:
+            if resume is not None:
+                self.counts["deferred"] += 1
+                return False
             result = self.bob.dispatch_update(
                 agent=request.bead_id,
                 request=request.request_id,
@@ -3204,7 +3312,9 @@ class Harvest:
             self._trip(TRIP_SETTLEMENT)
             return False
         if payload:
-            annotations["note_facts"] = merged_facts(request.note_facts, payload)
+            # A resumed note no longer says how the failed run ended.
+            known = request.note_facts if resume is None else None
+            annotations["note_facts"] = merged_facts(known, payload)
             if "observed_at" in payload:
                 annotations["note_observed_at"] = payload["observed_at"]
         self.ledger.annotate(
@@ -3723,6 +3833,67 @@ def _correction_due(ledger: Ledger, request: Request) -> bool:
     return current is not None and current.request_id == request.request_id
 
 
+def _may_resume(ledger: Ledger, request: Request) -> bool:
+    """Whether a new run may still move this Failed card, as far as the ledger knows."""
+    if (
+        request.state is not S.FAILED
+        or request.bead_id is None
+        or not request.has_note
+        or request.note_state == "dropped"
+        or request.cancel_seen_at is not None
+    ):
+        return False
+    current = ledger.current_request(request.anchor)
+    return current is not None and current.request_id == request.request_id
+
+
+def _is_new_run(request: Request, name: str, agent: NamedAgentRecord) -> bool:
+    """Whether ``agent``, found as ``name``, is not the run that failed.
+
+    An intake launch records no run of its first worker. A restart of that agent session
+    is then told by its start, which is after the end of the failed run.
+    """
+    assert agent.artifacts_dir is not None
+    run = agent.artifacts_dir.name
+    if request.worker_run is not None:
+        return run != request.worker_run
+    first = _worker_agent_for(request)
+    if not any(_same_agent_session(first, found) for found in (name, agent.name)):
+        return True
+    started = _rfc3339(run) or _rfc3339(
+        read_agent_meta(agent.artifacts_dir).get("started_at")
+    )
+    if started is None:
+        return False
+    facts = json.loads(request.note_facts or "{}")
+    ended = _rfc3339(facts.get("ended_at"))
+    failed_at = request.state_since if ended is None else datetime.fromisoformat(ended)
+    return datetime.fromisoformat(started) >= failed_at
+
+
+def _new_worker_decides(
+    request: Request,
+    worker_name: str,
+    completion: HostCompletionRecord | None,
+    bead: BeadRecord,
+) -> bool:
+    """Whether the run that took over says how the work stands, and not a child epic.
+
+    It does while it works, and once it has returned the work itself. Until then an epic
+    that it started is followed like any other.
+    """
+    if request.first_worker is None or completion is None:
+        return False
+    if completion.verdict in {"running", "needs_you"}:
+        return True
+    recorded = bead.return_record
+    return (
+        completion.verdict == "settled"
+        and recorded is not None
+        and _same_agent_session(recorded.recorded_by or "", worker_name)
+    )
+
+
 def _worker_agent_for(request: Request) -> str:
     """The named SASE agent harvest should look up for this generation.
 
@@ -3825,7 +3996,7 @@ def _is_planned_research(request: Request, bead: BeadRecord | None) -> bool:
     finishes the bead. Older swarms owned by ``.final`` keep the research path.
     """
     owner = research_owner_name(request, bead)
-    if is_research_planner(owner):
+    if is_research_planner(owner) or is_research_planner(request.first_worker or ""):
         return True
     if _is_research_lead(owner) or (
         request.lead_agent is not None and _is_research_lead(request.lead_agent)
@@ -4193,16 +4364,21 @@ def agents_to_follow(
         bead_id = request.bead_id
         if bead_id is None or bead_id in logged or request.note_state == "dropped":
             continue
-        if request.is_terminal and not _correction_due(ledger, request):
+        ended = request.is_terminal and not _correction_due(ledger, request)
+        if ended and not _may_resume(ledger, request):
             continue
         if _is_interrupted_attach(request):
             continue
         project = request.destination.key
-        names.update(_worker_names(request))
         try:
             bead = beads.bead(project, bead_id)
         except SaseApiError:
             bead = None
+        if ended and (bead is None or not bead.in_progress):
+            continue
+        names.update(_worker_names(request))
+        if request.state is S.FAILED and bead is not None and bead.in_progress:
+            names.update(filter(None, (bead.assignee,)))
         if request.mode == "research":
             names.update(research_owner_names(request, bead))
             clans.update(research_clan_names(request, bead))

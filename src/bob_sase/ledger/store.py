@@ -1098,6 +1098,50 @@ class Ledger:
             assert updated is not None
             return updated
 
+    def take_over(
+        self, request_id: str, *, worker_agent: str, worker_run: str
+    ) -> Request:
+        """Give a failed request to the run that finishes it, and call it launched.
+
+        This is the only way from ``failed`` back to ``launched``. The caller has proved
+        that the new run works on the request's bead. A swarm's lead changes with the
+        worker. ``first_worker`` keeps the name of the one who had the request first.
+        """
+        agent, run = worker_agent.strip(), worker_run.strip()
+        if not agent or not run:
+            raise LedgerError("a takeover needs the new worker and its run")
+        with self._write() as conn:
+            req = self.request(request_id)
+            if req is None or req.state is not S.FAILED:
+                raise StaleStateError(f"request {request_id} is no longer failed")
+            current = self.current_request(req.anchor)
+            if current is None or current.request_id != request_id:
+                raise StaleStateError(f"request {request_id} was replaced")
+            if req.worker_run == run:
+                raise IllegalTransitionError(f"run {run} already had the request")
+            at = iso(self.now())
+            first = req.first_worker or req.lead_agent or req.worker_agent
+            self._update(
+                conn,
+                "requests",
+                "request_id",
+                request_id,
+                S.FAILED,
+                {
+                    "state": S.LAUNCHED,
+                    "reason": None,
+                    "state_since": at,
+                    "updated_at": at,
+                    "worker_agent": agent,
+                    "worker_run": run,
+                    "lead_agent": agent if req.mode == "research" else req.lead_agent,
+                    "first_worker": first or req.bead_id,
+                },
+            )
+            taken = self.request(request_id)
+            assert taken is not None
+            return taken
+
     def annotate(
         self, request_id: str, *, expect: LedgerState, **values: object
     ) -> Request:

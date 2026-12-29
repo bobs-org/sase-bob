@@ -66,6 +66,11 @@ dispatched it. The next tag on that task waits for a machine that is off, starts
 is settled, and its bead links and quotes the logged run. It skips when that bob has no
 `--log-settled`.
 
+`test_takeover.py` needs only `BOB_E2E_BIN` too. A run fails and another agent takes its bead:
+the card goes to Running and then to Review, or to Failed again with a second alert. A dropped
+or logged card stays as it is, and a tick that stops after the card is finished by the next
+one. It skips when that bob has no `--resume`.
+
 `test_agent_log.py` needs only `BOB_E2E_BIN` too. Here `bob agents drop --log` itself files
 each run. Bob stops after each of its two writes, and the owner after each step of its
 settling, and a repeat has to finish the job with one log entry and one next run. Other

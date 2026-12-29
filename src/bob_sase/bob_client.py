@@ -729,6 +729,7 @@ class BobClient:
         for_bead: str | None = None,
         for_bead_state: str | None = None,
         log_settled: bool = False,
+        resume: str | None = None,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch``: one dispatch-state write.
 
@@ -739,7 +740,9 @@ class BobClient:
         verify, evidence) when one was recorded. bob accepts it only from the
         note's ``dispatch_host``, wherever the task points now; an update for
         another request is an older generation and never regresses the note.
-        ``log_settled`` confirms that nothing is left of a logged run.
+        ``log_settled`` confirms that nothing is left of a logged run. ``resume`` names
+        the agent that took over a failed run, and is the only way to move its card back
+        to an active state.
         """
         args = ["--agent", agent, "--run", request, "--state", state]
         args += ["--reason", reason or "", "--request", request]
@@ -763,6 +766,7 @@ class BobClient:
             ("--gate-id", gate_id),
             ("--for-bead", for_bead),
             ("--for-bead-state", for_bead_state),
+            ("--resume", resume),
         )
         if log_settled:
             args.append("--log-settled")

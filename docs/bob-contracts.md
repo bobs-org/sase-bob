@@ -981,6 +981,15 @@ No view of a note names its `dispatch_host`. `BobClient.owns_note` therefore sen
 dispatch update without any facts. Bob checks the owner first and then changes nothing:
 `wrong_machine` or `not_writer` means that the run is another machine's.
 
+#### Resumed runs
+
+Bob refuses to move a failed run back to an active state (`state_regression`). With
+`resume=<agent>`, `BobClient.dispatch_update` adds `--resume <agent>`, which allows it for the
+same request. Bob then clears the old end time, reason and result, and names the agent in the
+timeline. It refuses a note that is dropped, logged, replaced, or in any other state.
+`gateway.bob_supports_resume` looks for the flag in `bob agents update --help`.
+[A new agent takes over](dispatch.md#a-new-agent-takes-over) says when harvest uses it.
+
 #### Task changes
 
 [Live updates](dispatch.md#sent-read-and-missed) write what became of the edits to a task

@@ -39,6 +39,7 @@ from typing import Any
 
 from bob_sase.errors import BobCommandError
 from bob_sase.models import (
+    ACTIVE_AGENT_STATES,
     AgentList,
     AgentNote,
     AgentRequest,
@@ -271,6 +272,10 @@ class FakeVault:
         self.task_facts = True
         #: False plays a bob that knows nothing of logged runs.
         self.log_facts = True
+        #: False plays a bob whose update help has no ``--resume``.
+        self.resumes = True
+        #: Each card that went from failed back to work, and the agent it names.
+        self.resumed: list[tuple[str, str]] = []
         #: Claimed agent notes by agent (bead) name: request, bead, and task.
         self.claims: dict[str, dict[str, Any]] = claims if claims is not None else {}
         #: Standalone agent notes for relink tests, by stem: full note rows
@@ -771,6 +776,7 @@ class FakeVault:
     def agents_update_help(self) -> str | None:
         """Supports bead outcomes. Tests inject GatewaySupport for gate IDs."""
         return (
+            f"{'--resume <AGENT>' if self.resumes else ''}\n"
             "--for-bead <ID>\n--for-bead-state <STATE>\n"
             "[possible values: closed, closed_elsewhere, open, working]"
         )
@@ -1095,6 +1101,7 @@ class FakeVault:
         for_bead: str | None = None,
         for_bead_state: str | None = None,
         log_settled: bool = False,
+        resume: str | None = None,
     ) -> UpdateResult:
         """``bob agents update --origin dispatch`` on a claimed note."""
         facts = {
@@ -1122,6 +1129,8 @@ class FakeVault:
         self._note_writer("update", note)
         before = (note.get("state", "claimed"), note.get("reason", ""))
         older = note["request"] != request
+        if not older:
+            self._check_resume(agent, note, state, resume)
         if log_settled and not older:
             if "logged_at" not in note:
                 raise self._error("update", "invalid_value", "the note is not logged")
@@ -1151,6 +1160,12 @@ class FakeVault:
         if not older:
             note["state"], note["reason"] = state, reason or ""
             saved_facts = dict(note.get("facts") or {})
+            if resume is not None and before[0] == "failed":
+                self.resumed.append((agent, resume))
+                note["returned"] = {}
+                for key in ("ended_at", "host_outcome", "host_commits"):
+                    saved_facts.pop(key, None)
+                saved_facts.pop("host_artifacts", None)
             saved_facts.update({key: value for key, value in facts.items() if value})
             note["facts"] = saved_facts
             note["return"] = recorded
@@ -1185,6 +1200,25 @@ class FakeVault:
         if getattr(self, "closed_lane", False):
             data["lane"] = "done"
         return UpdateResult.from_json(data, 1)
+
+    def _check_resume(
+        self, agent: str, note: dict[str, Any], state: str, resume: str | None
+    ) -> None:
+        """bob never moves a failed run back to work, unless an update resumes it."""
+        before = note.get("state", "claimed")
+        if resume is None:
+            if before == "failed" and state in ACTIVE_AGENT_STATES:
+                raise self._error("update", "state_regression", "the run has ended")
+            return
+        if not self.resumes:
+            message = "unexpected argument '--resume' found"
+            raise self._error("update", "usage", message)
+        if "logged_at" in note:
+            raise self._error("update", "run_logged", "the run was logged")
+        if note.get("next"):
+            raise self._error("update", "state_conflict", "the run was replaced")
+        if before != "failed" and (agent, resume) not in self.resumed:
+            raise self._error("update", "state_conflict", f"the note is {before}")
 
     def record_task_changes(
         self, *, agent: str, request: str, changes: TaskChanges

@@ -14,6 +14,7 @@ from bob_sase.gateway import (
     GatewaySupport,
     bob_supports_for_bead,
     bob_supports_gate_id,
+    bob_supports_resume,
     detect_for_bead_support,
     detect_gateway_support,
     opaque_notification_id,
@@ -136,6 +137,23 @@ def test_bob_supports_gate_id_fails_closed() -> None:
         raise RuntimeError("help failed")
 
     assert bob_supports_gate_id(SimpleNamespace(agents_update_help=boom)) is False
+
+
+@pytest.mark.parametrize(
+    ("text", "known"),
+    [
+        ("  -U, --resume <AGENT>\n", True),
+        ("  -L, --log-settled\n", False),
+        ("  --resume-later\n", False),
+        (None, False),
+    ],
+)
+def test_bob_supports_resume_reads_the_update_help(
+    text: str | None, known: bool
+) -> None:
+    bob = SimpleNamespace(agents_update_help=lambda: text)
+    assert bob_supports_resume(bob) is known
+    assert bob_supports_resume(None) is False
 
 
 def test_for_bead_probe_reads_flags_and_state_choices_together() -> None:

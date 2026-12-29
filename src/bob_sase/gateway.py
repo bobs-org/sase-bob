@@ -77,6 +77,11 @@ def bob_supports_gate_id(bob: object | None) -> bool:
     return "--gate-id" in _update_help(bob).split()
 
 
+def bob_supports_resume(bob: object | None) -> bool:
+    """True when this Bob can move a failed card back to an active state."""
+    return "--resume" in _update_help(bob).split()
+
+
 @dataclass(frozen=True)
 class ForBeadSupport:
     """Which facts about a named bead this Bob can store."""
@@ -138,6 +143,7 @@ __all__ = [
     "GatewaySupport",
     "bob_supports_for_bead",
     "bob_supports_gate_id",
+    "bob_supports_resume",
     "detect_for_bead_support",
     "detect_gateway_support",
     "opaque_notification_id",

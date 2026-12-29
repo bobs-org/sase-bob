@@ -1277,6 +1277,17 @@ def test_dispatch_update_settles_a_logged_run(fake_bob: FakeBob) -> None:
     assert argv[argv.index("--reason") + 1] == "ended"
 
 
+def test_dispatch_update_names_the_agent_that_resumes_a_run(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
+    _client().dispatch_update(
+        agent="sase-q1", request=CLAIM_REQUEST, state="running", resume="coder-2"
+    )
+    _client().dispatch_update(agent="sase-q1", request=CLAIM_REQUEST, state="running")
+    resumed, plain = fake_bob.argvs()
+    assert resumed[resumed.index("--resume") + 1] == "coder-2"
+    assert "--resume" not in plain
+
+
 @pytest.mark.parametrize(
     ("code", "owned"), [(None, True), ("wrong_machine", False), ("not_writer", False)]
 )

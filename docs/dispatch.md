@@ -1715,6 +1715,36 @@ still running never produces Review early). A return recorded without an agent r
 agent. The normal rules for evidence, answers to questions, declined returns, and the
 7-day window still apply, and dropped or logged cards stay untouched.
 
+<a id="a-new-agent-takes-over"></a>**A new agent takes over.** A Failed card goes back to
+Running when a new run works on its bead. It then follows that run as it would any other: to
+Review, or to Failed again. All of this has to hold:
+
+- The card is Failed and is the task's current one. It was not dropped, logged or replaced,
+  and its task was not seen canceled.
+- The bead is `in_progress`.
+- Its assignee is another agent, or the same agent session with a newer run. The run's own
+  metadata names this bead.
+- That agent is running now.
+
+How long ago the first run failed does not matter. For a Failed card older than 7 days,
+harvest first reads the bead, and it goes on only when that is `in_progress`.
+
+Harvest writes the card first, with `bob agents update --resume <agent>`. Bob refuses that
+for a dropped, logged or replaced card, and then the ledger stays as it is. Next the ledger
+gives the request to the new run and moves it to `launched`. If harvest stops between the
+two, the next tick finishes the job. A bob without `--resume` in its update help leaves the
+card and the ledger Failed. The return of the new agent still corrects the card, as described
+above.
+
+From then on, the new run decides:
+
+- A child epic that the replaced worker left behind no longer counts while the new agent
+  works, or once it has returned the work itself. An epic that the new agent starts is
+  followed as usual.
+- An agent that takes over a [planning swarm](#plan-requests) delivers its plan and does not wait for
+  the research. One from outside a swarm that takes over a research report has to register the
+  report itself.
+
 **Questions.** The table's Review rows also depend on the answer when a
 [question's bead](#question-beads) finishes. Harvest asks bob for the task and reads
 whether it has one, never what it says:
@@ -1763,7 +1793,8 @@ the other run's end; `sase bob refresh` by hand still matches its own run while 
 lists it. Dispatch-owned notes are skipped there: harvest already owns them.
 
 **Notifications.** One per failure, deduped in the ledger `notifications` table:
-`<bead> failed: <reason>`, with one detail line pointing to the bead's Agent Card;
+`<bead> failed: <reason>`, with one detail line pointing to the bead's Agent Card, and one
+more for each run that [took the work over](#a-new-agent-takes-over) and failed too;
 launch unproven, revoked, a refusal held more than a day, and `not_writer` while
 intake is enabled. A held strand-recovery failure and a late correction from Failed to
 Review, Review · thin, or Declined post nothing. Successes stay quiet.
@@ -2085,7 +2116,7 @@ refuses to open rather than be written by code that does not know its shape.
 | --------------- | --------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state, and its reason (a refusal, the last warning written for a reservation, or a code such as `waits:waiting`); since v18 when the tag came to this machine |
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
-| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only`; since v13 `links_recorded` (the draft recorded its linked tasks) and `links_checked_at`; since v14 `cancel_seen_at`; since v17 `note_observed_at` and `note_facts`, what the agent note last got from harvest (times, host, model, and counts); since v18 `tag_arrived_at` and `admitted_at` ([start times](#start-times)). Since v19, `withdrawn` records a verified pre-claim drop |
+| `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only`; since v13 `links_recorded` (the draft recorded its linked tasks) and `links_checked_at`; since v14 `cancel_seen_at`; since v17 `note_observed_at` and `note_facts`, what the agent note last got from harvest (times, host, model, and counts); since v18 `tag_arrived_at` and `admitted_at` ([start times](#start-times)). Since v19, `withdrawn` records a verified pre-claim drop. Since v20, `first_worker` keeps who had the request before [a new agent took over](#a-new-agent-takes-over) |
 | `linked_targets` | linked task a request's bead has (since v13) | its locator or report digest, the bead it is linked to, the name of the file that copies it, when it was recorded; [the late check](#late-links) adds only what is missing here |
 | `live_texts`    | request with a followed bead (since v15)      | how far [live updates](#live-updates) are: the renderer that wrote the bead's text, a digest of the task and its parent notes when it was last compared, the digest of a text that waits and since when, whether a write is unfinished, texts sent and when, and the reason code of a refusal; since v16 when the task was first seen done, whether its `sase` block changed, and how many changes the run missed |
 | `live_notes`    | note that told an agent of an edit (since v15) | its ID on the bead, and when it was sent; since v16 when it was read, and whether it says that the task was marked done |
@@ -2123,6 +2154,7 @@ stateDiagram-v2
   failed --> review
   failed --> review_thin
   failed --> declined
+  failed --> launched: a new agent took over
 ```
 
 _The main path of one request, from a tag's first sighting to its return. Every request
@@ -2146,7 +2178,7 @@ legal move._
 | `review`    | `accepted`, `dropped`                                                         |
 | `review_thin` | `accepted`, `dropped`                                                       |
 | `declined`  | `dropped`                                                                    |
-| `failed`    | `review`, `review_thin`, `declined` (late return correction), `dropped`      |
+| `failed`    | `review`, `review_thin`, `declined` (late return correction), `dropped`, `launched` (only through `take_over`) |
 | terminal    | nothing: `dropped`, `accepted`                                               |
 
 The rules the moves enforce:
@@ -2159,6 +2191,9 @@ The rules the moves enforce:
   resumes it.
 - Entering `launching` counts a launch attempt. Leaving it for `gated`, `revoked`, or
   `failed` counts a failed launch.
+- Only `take_over` moves `failed` to `launched`, and only for the current request of its
+  task. In the same transaction it replaces `worker_agent`, `worker_run` and a swarm's
+  `lead_agent`. It refuses the run that the request already had.
 - A new intent restarts the settle clock unless the line is reserved. Withdrawal
   atomically drops the unclaimed request and resets only its own observations.
   A tagged open task keeps its anchor and starts with one fresh sighting. A

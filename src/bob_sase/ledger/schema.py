@@ -312,6 +312,10 @@ _V18: Final = (
 #: v19: only an explicit withdrawal can vouch for a drop with no claim.
 _V19: Final = ("ALTER TABLE requests ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0",)
 
+#: v20 (a new agent finishes a failed run): who worked on the request before the first
+#: takeover. NULL while its first worker still has it.
+_V20: Final = ("ALTER TABLE requests ADD COLUMN first_worker TEXT",)
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     (1, _V1),
     (2, _V2),
@@ -332,6 +336,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (17, _V17),
     (18, _V18),
     (19, _V19),
+    (20, _V20),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 
