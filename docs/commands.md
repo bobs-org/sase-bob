@@ -9,7 +9,7 @@ Commands that work alongside the [`#bob` macro](macro.md) and the
 | `sase bob answer <bead> <text>` | Answers a question task, then records its bead's return             | the answer + the bead's return |
 | `sase bob mail <bead>`         | Prints the saved emails a bead's task links                          | nothing                     |
 | `sase bob bind <loc> <agent>`  | Binds an agent that already launched to a Bob task                   | the task line + agent note  |
-| `sase bob claim <loc>`         | Attaches the running root agent through the guarded dispatch engine  | task line + `bob` bead + note |
+| `sase bob claim <target>`      | Attaches the running root agent to a Bob task, Bob bead, or plan     | task line / `bob` bead + note |
 | `sase bob refresh [<agent>…]`  | Records the end of agents that never reported back                   | agent notes only            |
 | `sase bob preview --task …`    | Previews one task's route, privacy, and mode eligibility             | visibility cache only       |
 | `sase bob area-check <area>…`  | Verifies life-area stores and synthetic private routing              | visibility cache only       |
@@ -242,30 +242,69 @@ project key first, and any resolver or bob refusal falls back to plain strings.
 `lane_before`, `lane`, `lane_raised`, `block_id`, `block_id_minted`, `work_log`), and
 `record` (`state`, `state_before`, `event`, `changed`, or `null` while running).
 
-## `sase bob claim <locator> [--mode auto|direct|plan|research] [--source cli|skill] [--dry-run] [--if-writer] [-f json]`
+## `sase bob claim <target> [--mode auto|direct|plan|research] [--source cli|skill] [--dry-run] [--if-writer] [-f json]`
 
-Attach an already-running root SASE worker to a Bob task through the same guarded
-dispatch engine used by `#bob(<locator>)` on a dispatch machine — drafting one `bob` bead
-assigned `in_progress` to the live worker, binding an `origin: dispatch` Agent Note,
-stamping `agent_meta.json["bead_id"]`, and flipping the note to `running` without
-scheduling a second worker or adding to the day's request count. The bead also becomes the
-one the agent counts as launched for, so [canceling the task](dispatch.md#canceled-tasks)
-stops the agent.
+Attach an already-running root SASE worker to a Bob task, an existing Bob bead, or a
+plan through the same guarded engine used by `#bob(<locator>)` and `#coder:<plan>`.
+
+- **Bob task locator** (`note:id`, `[[note#^id]]`, `path#^id`, or stable key): drafts
+  one `bob` bead assigned `in_progress` to the live worker, binds an `origin: dispatch`
+  Agent Note, stamps `agent_meta.json["bead_id"]`, and flips the note to `running`
+  without scheduling a second worker or adding to the day's request count.
+- **Bob bead ID** (for example `bob-cli-1`) or **plan** (`plan:202612/my_plan.md`, path,
+  or name): resolves a plan through SASE (`sase.plan_target.resolve_plan_target`),
+  applies SASE's takeover rule (`claim_bead_for_running_agent`), binds the running turn
+  to that bead, resumes a Failed Agent Card through `bob agents update --resume` (skipped
+  when `bob` lacks `--resume`) and points the ledger at the new run through
+  `Ledger.take_over`, and prints the same return instructions a fresh claim prints.
+
+The bead also becomes the one the agent counts as launched for, so
+[canceling the task](dispatch.md#canceled-tasks) stops the agent.
 
 ```bash
 sase bob claim bob:gkeep-images --mode auto --if-writer -f json
 sase bob claim '[[bob#^gkeep-images]]' --dry-run
+sase bob claim bob-cli-1
+sase bob claim plan:202612/fix_images.md
 ```
 
 1. **Caller checks:** requires a live local root SASE agent (`SASE_AGENT_NAME` +
    `SASE_ARTIFACTS_DIR/agent_meta.json`), refuses native subagent helpers
-   (`SASE_NATIVE_HELPER`) and conflicting bead bindings, and resolves which
-   `#research_swarm` member owns the bead: the `.plan` planner when the swarm has one,
-   else the `.final` lead. With `--source skill` (used by the `/bob_claim` fallback
+   (`SASE_NATIVE_HELPER`) and conflicting bead bindings (`already_bound`), and resolves
+   which `#research_swarm` member owns the bead: the `.plan` planner when the swarm has
+   one, else the `.final` lead. With `--source skill` (used by the `/bob_claim` fallback
    skill), every other member skips cleanly (`research_swarm_non_lead`). If the planner
    cannot be looked up on a SASE that does not record swarm members, the claim refuses
    with `agent_lookup_unavailable`.
-2. **Task, route & privacy checks:** refuses closed lanes, `^prj`, recurring, and
+2. **Existing Bob bead or plan target:**
+   - **Plan resolution:** refuses plans that still wait for approval
+     (`plan_awaiting_approval`, pointing to `sase plan approve <name>`), epic or legend
+     plans (`epic_plan`, pointing to `sase bead work <plan>`), plans with no project or
+     bead (`plan_no_project`, `plan_no_bead`), missing or ambiguous plans
+     (`plan_not_found`, `ambiguous_plan`), and missing or unreadable beads
+     (`bead_not_found`, `bead_unreadable`).
+   - **Bead checks:** refuses any bead that is not a `bob` task (`not_a_bob_bead`) and
+     says what to do instead (`sase bead work <id>` or `%id(bead=<id>)`); refuses a bead
+     belonging to another project (`project_mismatch`); refuses a declined run
+     (`declined`) and points to **Request changes** on the Agent Card in Bob; and refuses
+     a closed bead (`bead_closed`), showing how it ended and suggesting
+     `sase bead open <id>`.
+   - **Takeover rule:** applies SASE's rule under its machine-wide bead lock. Live
+     owners, pending gates, monitors, handoffs, automatic recoveries, relaunches, parked
+     hijacks, open child epics, unfinished closes, turns still inside the two-minute
+     settle window, remote owners, and unproven ends are refused (`takeover_refused`)
+     with the holder and next command. Only a free bead, the claimer's own bead, or a
+     bead whose earlier agent is proven dead is claimed.
+   - **Turn binding, card resume & replay:** after a claim or takeover, binds
+     `agent_meta.json["bead_id"]` and, when the local ledger holds a Failed current
+     request whose card is not dropped, logged, or replaced and `bob` supports
+     `--resume`, moves the card back to `running` and points the ledger at the new worker
+     via `Ledger.take_over`. Without `--resume`, card and ledger stay Failed until the
+     return corrects the card. A takeover also surfaces SASE's takeover notice (`notice`
+     in JSON) naming the earlier agent and any saved work. Repeating the command after
+     success prints the return instructions again (`already_attached`) and changes
+     nothing.
+3. **Fresh task locator — route & privacy checks:** refuses closed lanes, `^prj`, recurring, and
    blocked tasks (permitting `[?]` tasks blocked only by `date` or `priority`), and an
    [email task](dispatch.md#email-tasks) when this bob cannot read its email (`gmail`).
    It verifies `route.project.key == LaunchFacts.project_key` (never comparing display
@@ -275,7 +314,7 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
    enforcement, research lookup, and delegated parent close. Without a `sase` block it
    checks the stores of both modes. A block that disagrees with the running swarm about
    having a planner is refused (`swarm_recipe_conflict`).
-3. **Machine check, task mirroring & atomic attach:** verifies via `bob agents anchor`
+4. **Fresh task locator — machine check, task mirroring & atomic attach:** verifies via `bob agents anchor`
    that this host owns the task before mutating the ledger or bead store (`not_writer`
    and `wrong_machine` return `status: "skipped"`, exit 0 with `--if-writer` and exit 2
    otherwise), mirrors the complete cleaned task mirror and validated attachments onto
@@ -298,7 +337,7 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
    at work, the claim is `refused` with reason `run_stopping`, and the message names the run
    and its machine. Claim the task again once it has stopped. The bead then derives from the
    last run and quotes it, as a dispatched one does.
-4. **Delivery instructions:** `attached` and `already_attached` give the bead's owner
+5. **Delivery instructions:** `attached` and `already_attached` give the bead's owner
    its instructions (`delivery_instructions` in the JSON): the
    [email rules](dispatch.md#email-tasks) for an email task, how to deliver in this mode,
    one line with the number of [unfinished TODOs](dispatch.md#draft) when the task has
@@ -307,17 +346,19 @@ sase bob claim '[[bob#^gkeep-images]]' --dry-run
    its Instructions section. When bob cannot read a note's instructions, one more gives
    the number of such notes. Neither names a note or repeats its text. Any other agent
    gets `null`.
-5. **`--dry-run`:** read-only preview that never calls `bob agents anchor`, acquires no
-   ledger writer lock, and writes nothing.
-6. **A task that [waits for another one](dispatch.md#waiting-for-another-task)** starts at
+6. **`--dry-run`:** read-only preview that never calls `bob agents anchor`, acquires no
+   ledger writer lock, evaluates the takeover rule read-only for bead/plan targets, and
+   writes nothing.
+7. **A task that [waits for another one](dispatch.md#waiting-for-another-task)** starts at
    once, because whoever names the agent wants that. The output adds `waits  the task still
    waits for 1 other task; a claim starts it anyway`, and `waits` in the JSON is that number.
    It is 0 for every answer but `attached` and a dry run that would attach.
 
 **Exit codes:** `0` on `attached`, `already_attached`, `dry_run`, or `skipped` with
 `--if-writer`; `3` on `digest_mismatch`; `2` on `skipped` (without `--if-writer`),
-`conflict`, or `refused`; `1` on host errors. JSON output never includes raw vault
-task text or canonical project keys.
+`conflict`, or `refused`; `1` on host errors. JSON output includes `notice` (the
+takeover notice when an existing bead was taken over, else `null`) and never includes
+raw vault task text or canonical project keys.
 
 ## `sase bob mirror <locator> [-f json]`
 

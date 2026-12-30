@@ -649,7 +649,7 @@ Canceling a Bob task (`[-]`) cancels its bead, and SASE stops the agents that wo
 it. The `cancels` stage reads the task of every unfinished request on each tick, through
 the `task:` link of its agent note, because bob updates that link when the task moves.
 Requests that a running agent made with
-[`sase bob claim`](commands.md#sase-bob-claim-locator---mode-autodirectplanresearch---source-cliskill---dry-run---if-writer--f-json)
+[`sase bob claim`](commands.md#sase-bob-claim-target---mode-autodirectplanresearch---source-cliskill---dry-run---if-writer--f-json)
 count too.
 
 | The task | What happens |
@@ -1081,7 +1081,7 @@ finishes does not count yet, and neither does a partial, failed, or declined run
 
 `sase bob dispatch status` counts the waiting tags. `sase bob scan --dry-run` lists each of
 them with what it waits for, and so does `sase bob preview` for one task. An agent that is
-[attached by hand](commands.md#sase-bob-claim-locator---mode-autodirectplanresearch---source-cliskill---dry-run---if-writer--f-json)
+[attached by hand](commands.md#sase-bob-claim-target---mode-autodirectplanresearch---source-cliskill---dry-run---if-writer--f-json)
 starts at once, and the claim says that the task still waited.
 
 **How soon.** An agent that lands releases B on the next tick. Checking A off releases it
@@ -1184,7 +1184,7 @@ the TODOs themselves stay where Bryan wrote them, in the quoted task or recipe. 
 never changes whether a task is dispatched, its launch gate, its digests, or its ledger
 row. At zero, or when bob sends no count, there is no line. A `#bob` launch gets the
 [same line](macro.md#the-prompt-part), and so does an agent that
-[claims the task](commands.md#sase-bob-claim-locator---mode-autodirectplanresearch---source-cliskill---dry-run---if-writer--f-json) with `sase bob claim`.
+[claims the task](commands.md#sase-bob-claim-target---mode-autodirectplanresearch---source-cliskill---dry-run---if-writer--f-json) with `sase bob claim`.
 
 The five fields are **sections**: sase shows them as **Bob Task**, **Feedback**,
 **Instructions**, **Linked Tasks**, and **Previous Run** above the description on every bead surface. People

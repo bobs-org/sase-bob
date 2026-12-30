@@ -437,8 +437,11 @@ def _print_claim(result: ClaimResult, *, code: int, out: TextIO, err: TextIO) ->
             f"Attached {result.worker_agent} to {result.bead_id} "
             f"(mode {result.mode}{dest})\n"
         )
-        out.write(f"  note   agents/…/{result.note_stem}.md\n")
+        if result.note_stem:
+            out.write(f"  note   agents/…/{result.note_stem}.md\n")
         _print_early_start(result, out)
+        if result.notice:
+            out.write(f"\n{result.notice}\n")
         if result.delivery_instructions:
             out.write(f"\n{result.delivery_instructions}\n")
         return
@@ -451,9 +454,14 @@ def _print_claim(result: ClaimResult, *, code: int, out: TextIO, err: TextIO) ->
             out.write(f"\n{result.delivery_instructions}\n")
         return
     if result.status == "dry_run":
-        if result.bead_id:
+        if result.bead_id and result.reason == "already_attached":
             out.write(
                 f"Dry run: already attached to {result.bead_id} "
+                f"(mode {result.mode}{dest})\n"
+            )
+        elif result.bead_id:
+            out.write(
+                f"Dry run: would attach {result.worker_agent} to {result.bead_id} "
                 f"(mode {result.mode}{dest})\n"
             )
         else:

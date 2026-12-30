@@ -102,6 +102,8 @@ from bob_sase.sase_api import (
     BeadDraft,
     BeadRecord,
     Beads,
+    PlanResolver,
+    RunningBeadClaimer,
     SaseAgents,
     SaseApiError,
     SaseBeads,
@@ -253,6 +255,7 @@ class ClaimBob(Protocol):
         progress: str | None = None,
         report_artifact: str | None = None,
         gate_id: str | None = None,
+        resume: str | None = None,
     ) -> UpdateResult: ...
 
 
@@ -285,6 +288,8 @@ class ClaimResult:
     worker_agent: str | None = None
     lead_agent: str | None = None
     delivery_instructions: str | None = None
+    #: Takeover notice naming the earlier agent and any saved work.
+    notice: str | None = None
     #: How many other tasks this one still waits for. A claim starts it all the same.
     waits: int = 0
     locator: str | None = field(default=None, repr=False)
@@ -305,6 +310,7 @@ class ClaimResult:
             "worker_agent": self.worker_agent,
             "lead_agent": self.lead_agent,
             "delivery_instructions": self.delivery_instructions,
+            "notice": self.notice,
             "waits": self.waits,
         }
 
@@ -387,11 +393,14 @@ def claim_for_running_agent(
     new_request_id: Callable[[], str] | None = None,
     wait_seconds: float = DEFAULT_LOCK_WAIT_SECONDS,
     analyzer: Any | None = None,
+    plans: PlanResolver | None = None,
+    bead_claim: RunningBeadClaimer | None = None,
 ) -> ClaimResult:
     """Validate and attach an already-running root SASE worker to a Bob task.
 
-    A task that waits for another one starts at once, because whoever named the agent
-    wants that. ``waits`` says so in the result.
+    Accepts a Bob task locator, a Bob bead ID, or a plan. A task that waits for
+    another one starts at once, because whoever named the agent wants that.
+    ``waits`` says so in the result.
     """
     if source not in CLAIM_SOURCES:
         raise ValueError(f"unknown claim source {source!r}")
@@ -411,7 +420,39 @@ def claim_for_running_agent(
         return caller
 
     bob_client = bob or BobClient(cfg.bob_bin, env=source_env)
-    line = _read_and_check_task(locator, bob_client)
+    normalized = normalize_locator(locator)
+    if not normalized:
+        return ClaimResult(
+            status="refused",
+            reason="invalid_locator",
+            message="task locator, bead ID, or plan is empty or invalid",
+        )
+
+    from bob_sase.claim_bead import (
+        claim_existing_for_running_agent,
+        is_task_locator,
+    )
+
+    if not is_task_locator(normalized):
+        return claim_existing_for_running_agent(
+            normalized,
+            requested_mode=mode,
+            dry_run=dry_run,
+            caller=caller,
+            config=cfg,
+            env=source_env,
+            bob=bob_client,
+            directory=directory or default_directory(source_env),
+            beads=beads or SaseBeads(),
+            binder=bind_bead or bind_turn_bead,
+            plans=plans,
+            bead_claim=bead_claim,
+            clock=clock,
+            new_request_id=new_request_id,
+            wait_seconds=wait_seconds,
+        )
+
+    line = _read_and_check_task(normalized, bob_client)
     if isinstance(line, ClaimResult):
         return line
 
@@ -1052,15 +1093,18 @@ def _inspect_ledger_state(
     )
     same_caller = False
     if current is not None and not current.is_terminal:
+        claimed_or_taken = (
+            current.claim_source != "intake" or current.first_worker is not None
+        )
         if target.mode == "research":
             same_caller = (
-                current.claim_source != "intake"
+                claimed_or_taken
                 and current.mode == "research"
                 and current.lead_agent == caller.lead_agent
             )
         else:
             same_caller = (
-                current.claim_source != "intake"
+                claimed_or_taken
                 and current.worker_agent == target.worker_agent
                 and current.worker_run == caller.facts.run
             )

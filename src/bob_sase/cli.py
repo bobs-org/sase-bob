@@ -189,17 +189,27 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
 
     claim = commands.add_parser(
         "claim",
-        help="Attach the running SASE agent to a Bob task through the guarded engine",
+        help=(
+            "Attach the running SASE agent to a Bob task, Bob bead, or plan "
+            "through the guarded engine"
+        ),
         description=(
-            "Claim a Bob task for an already-running root SASE agent without "
-            "launching a second worker. Enforces routing, same-project, privacy, "
-            "writer-pin, and conflict checks before any mutation. Pass --dry-run "
-            "for a read-only preview."
+            "Claim a Bob task locator, an existing Bob bead ID, or a plan for an "
+            "already-running root SASE agent without launching a second worker. "
+            "Fresh task locators enforce routing, same-project, privacy, "
+            "writer-pin, and conflict checks before any mutation; existing Bob "
+            "beads and plans apply SASE's takeover rule, bind this turn, and "
+            "resume a Failed card and ledger row. Pass --dry-run for a read-only "
+            "preview."
         ),
     )
     claim.add_argument(
         "locator",
-        help="the Bob task: note:block-id, [[note#^block-id]], or a stable key",
+        metavar="target",
+        help=(
+            "a Bob task locator (note:block-id, [[note#^block-id]], stable key), "
+            "a Bob bead ID, or a plan"
+        ),
     )
     claim.add_argument(
         "-m",

@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
@@ -4568,3 +4569,265 @@ def test_an_older_sase_cannot_stop_anyone(
     assert not cancels.ready()
     monkeypatch.undo()
     assert not cancels.ready()  # One tick asks once.
+
+
+# --------------------------------------------------------------------------- #
+# Running-agent bead takeover & plan-target contracts
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.contract
+def test_assign_in_progress_still_refuses_a_held_bead(store: Path) -> None:
+    bead = _drafted(store, 1)
+    assigned = sase_api.assign_in_progress_in_store(store, bead, assignee="worker-1")
+    assert assigned.status == "in_progress" and assigned.assignee == "worker-1"
+    with pytest.raises(SaseApiError, match="bead_assign"):
+        sase_api.assign_in_progress_in_store(store, bead, assignee="worker-2")
+
+
+@pytest.mark.contract
+def test_sase_plan_resolver_reads_real_plan_target(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sase.bead import store_locator
+    from sase.bead.cross_project import BeadStoreOrigin
+
+    bead_id = _drafted(store, 1)
+    beads_dir = _beads_dir(store)
+    plan_file = tmp_path / "202612" / "rescue_plan.md"
+    plan_file.parent.mkdir(parents=True)
+    plan_file.write_text(
+        f"---\ntier: tale\nproject: bob-cli\nbead: {bead_id}\n---\n\n# Plan\n",
+        encoding="utf-8",
+    )
+
+    origin = BeadStoreOrigin(
+        project_key=PROJECT,
+        project_label="bob-cli",
+        primary_workspace=store,
+        beads_dir=beads_dir,
+    )
+    monkeypatch.setattr(
+        "sase.bead.cross_project.origin_for_project_ref",
+        lambda ref: origin if ref in (PROJECT, "bob-cli") else None,
+    )
+    monkeypatch.setattr(
+        store_locator,
+        "canonical_beads_dir_for_project",
+        lambda project: beads_dir if project == PROJECT else None,
+    )
+
+    resolver = sase_api.SasePlanResolver()
+    assert resolver.locate(str(plan_file)) == (plan_file,)
+    resolved = resolver.resolve(plan_file)
+    assert resolved.tier == "tale"
+    assert resolved.project == PROJECT
+    assert resolved.awaiting_approval is None
+    assert resolved.bead is not None
+    assert resolved.bead.id == bead_id
+    assert resolved.bead.state == "open"
+    assert resolved.bead.bead is not None
+    assert resolved.bead.bead.task_type == "bob"
+
+
+@pytest.mark.contract
+def test_sase_running_bead_claimer_enforces_real_takeover_rule(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sase.bead import store_locator
+    from sase.bead.cli_common import bead_store_mutation
+    from sase.core.bead_mutation_facade import recover_failed_closes
+    from sase.core.stranded_work_facade import (
+        StrandedWorkReport,
+        StrandedWorkVerdict,
+    )
+
+    beads_dir = _beads_dir(store)
+
+    @contextmanager
+    def writable(project: str, **_kwargs: Any) -> Iterator[Any]:
+        assert project == PROJECT
+        yield SimpleNamespace(
+            context=SimpleNamespace(checkout_dir=store, workspace_num=0)
+        )
+
+    monkeypatch.setattr(
+        "sase.bead.background_store.writable_bead_store_for_machine", writable
+    )
+    monkeypatch.setattr(
+        "sase.sdd.store.resolve_sdd_store",
+        lambda *_a, **_kw: SimpleNamespace(
+            is_in_tree=False, kind_root=lambda _k: beads_dir
+        ),
+    )
+    monkeypatch.setattr("sase.sdd.store.ensure_sdd_kind_clone", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        "sase.sdd.files.commit_sdd_store_files", lambda *_a, **_kw: True
+    )
+    monkeypatch.setattr(
+        "sase.bead.sync.publish_bead_claim",
+        lambda *_a, **_kw: SimpleNamespace(pushed=True),
+    )
+    monkeypatch.setattr(
+        store_locator,
+        "canonical_beads_dir_for_project",
+        lambda project: beads_dir if project == PROJECT else None,
+    )
+
+    claimer = sase_api.SaseRunningBeadClaimer()
+
+    # 1. Ordinary claim on an open Bob bead.
+    open_bead = _drafted(store, 1)
+    art = tmp_path / "run-1"
+    art.mkdir()
+    first = claimer.claim(PROJECT, open_bead, agent_name="worker-1", artifacts_dir=art)
+    assert first.bead.status == "in_progress"
+    assert first.bead.assignee == "worker-1"
+    assert first.taken_over_from is None
+    assert first.notice is None
+
+    # 2. Refusals driven by real sase-core takeover rule verdicts.
+    def set_verdict(verdict: StrandedWorkVerdict | None) -> None:
+        verdicts = () if verdict is None else (verdict,)
+        monkeypatch.setattr(
+            "sase.bead.takeover.reduce_stranded_work",
+            lambda _facts: StrandedWorkReport(verdicts=verdicts),
+        )
+
+    # Live owner (running) -> refused both in dry-run check and in claim.
+    set_verdict(
+        StrandedWorkVerdict(
+            bead_id=open_bead,
+            kind="task",
+            state="owned",
+            reason="running",
+            owner="worker-1",
+        )
+    )
+    with pytest.raises(sase_api.BeadTakeoverRefused, match="worker-1 is working"):
+        claimer.check_takeover(PROJECT, open_bead, agent_name="worker-2")
+    with pytest.raises(sase_api.BeadTakeoverRefused, match="sase agent kill"):
+        claimer.claim(PROJECT, open_bead, agent_name="worker-2", artifacts_dir=art)
+
+    # Delegated to open child epic -> refused.
+    set_verdict(
+        StrandedWorkVerdict(
+            bead_id=open_bead,
+            kind="task",
+            state="delegated",
+            delegates=("bob-cli-99",),
+        )
+    )
+    with pytest.raises(sase_api.BeadTakeoverRefused, match="bob-cli-99"):
+        claimer.claim(PROJECT, open_bead, agent_name="worker-2", artifacts_dir=art)
+
+    # Blocked by unresumed descendant -> refused.
+    set_verdict(
+        StrandedWorkVerdict(
+            bead_id=open_bead,
+            kind="task",
+            state="blocked",
+            blocked_by=("bob-cli-88",),
+        )
+    )
+    with pytest.raises(sase_api.BeadTakeoverRefused, match="bob-cli-88"):
+        claimer.claim(PROJECT, open_bead, agent_name="worker-2", artifacts_dir=art)
+
+    # Settling within the two-minute grace window -> refused with seconds left.
+    set_verdict(
+        StrandedWorkVerdict(
+            bead_id=open_bead,
+            kind="task",
+            state="settling",
+            owner="worker-1",
+            since=time.time() - 30.0,
+        )
+    )
+    with pytest.raises(sase_api.BeadTakeoverRefused, match="less than two minutes"):
+        claimer.claim(PROJECT, open_bead, agent_name="worker-2", artifacts_dir=art)
+
+    # Unknown / unproven end -> refused.
+    set_verdict(None)
+    with pytest.raises(sase_api.BeadTakeoverRefused, match="nothing here proves"):
+        claimer.claim(PROJECT, open_bead, agent_name="worker-2", artifacts_dir=art)
+
+    # 3. Proven stranded (dead) -> takeover succeeds with notice.
+    set_verdict(
+        StrandedWorkVerdict(
+            bead_id=open_bead,
+            kind="task",
+            state="stranded",
+            reason="failed",
+            last_turn="worker-1",
+            since=time.time() - 600.0,
+        )
+    )
+    claimer.check_takeover(PROJECT, open_bead, agent_name="worker-2")
+    taken = claimer.claim(PROJECT, open_bead, agent_name="worker-2", artifacts_dir=art)
+    assert taken.bead.assignee == "worker-2"
+    assert taken.taken_over_from == "worker-1"
+    assert taken.notice is not None and "`worker-1`" in taken.notice
+
+    # 4. Unfinished close (completion_failure on an open bead) -> refused.
+    failed_close = _drafted(store, 2)
+    sase_api.assign_in_progress_in_store(store, failed_close, assignee="worker-1")
+    with monkeypatch.context() as patch:
+        patch.setenv("SASE_AGENT", "1")
+        patch.setenv("SASE_AGENT_NAME", "worker-1")
+        patch.setenv("SASE_ARTIFACTS_DIR", str(art))
+        patch.setenv("SASE_AGENT_TIMESTAMP", "run-1")
+        with bead_store_mutation(cwd=store, no_push=True) as mutation:
+            mutation.project.record_return(
+                failed_close,
+                outcome="done",
+                summary="Done",
+                verify="Checked",
+                no_evidence="local contract test",
+            )
+            mutation.project.close([failed_close], reason="done")
+            mutation.commit("close before stitch failure")
+    report = recover_failed_closes(
+        beads_dir,
+        {
+            "run_id": "run-1",
+            "failed_at": "2026-12-29T10:00:00Z",
+            "failure_code": "finalizer_failed",
+            "evidence_locations": [str(art / "work.patch")],
+            "note": "STITCH FAILED: hook failed",
+            "actor": "worker-1",
+        },
+    )
+    assert report["changed"], report
+    with pytest.raises(sase_api.BeadTakeoverRefused, match="could not be"):
+        claimer.claim(PROJECT, failed_close, agent_name="worker-2", artifacts_dir=art)
+
+    # 5. Remote owner on another machine -> refused.
+    from sase.core.agent_identity_facade import (
+        AgentIdentitySnapshot,
+        AgentOwnerIdentity,
+    )
+
+    monkeypatch.setattr(
+        "sase.bead.changes.session.local_identity",
+        lambda: AgentIdentitySnapshot(
+            owner=AgentOwnerIdentity(username="tester", machine_name="athena"),
+            sibling_machines=("remotehost",),
+            known_owner_roots=(),
+        ),
+    )
+    remote_bead = _drafted(store, 3)
+    sase_api.assign_in_progress_in_store(
+        store, remote_bead, assignee="remotehost.worker-9"
+    )
+    set_verdict(
+        StrandedWorkVerdict(
+            bead_id=remote_bead,
+            kind="task",
+            state="stranded",
+            reason="failed",
+            last_turn="remotehost.worker-9",
+            since=time.time() - 600.0,
+        )
+    )
+    with pytest.raises(sase_api.BeadTakeoverRefused, match="remotehost"):
+        claimer.claim(PROJECT, remote_bead, agent_name="worker-2", artifacts_dir=art)

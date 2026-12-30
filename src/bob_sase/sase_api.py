@@ -127,6 +127,220 @@ class TurnBeadConflictError(SaseApiError):
     """The turn cannot accept this bead because of a conflicting binding."""
 
 
+class BeadTakeoverRefused(SaseApiError):
+    """SASE's takeover rule refused to hand the bead to this agent."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        hint: str | None = None,
+        cause: BaseException | None = None,
+    ) -> None:
+        BobSaseError.__init__(self, message, hint=hint)
+        self.operation = "claim_running_bead"
+        self.code = "takeover_refused"
+        self.cause = cause
+
+
+PlanBeadState = Literal["open", "closed", "missing", "unreadable"]
+
+
+@dataclass(frozen=True)
+class PlanBeadTarget:
+    """The bead named by a plan file, as its store has it now."""
+
+    id: str
+    state: PlanBeadState
+    bead: BeadRecord | None = None
+
+
+@dataclass(frozen=True)
+class PlanTargetFacts:
+    """What a plan file belongs to: project, planner, tier, bead, approval."""
+
+    path: Path
+    tier: str | None
+    project: str | None
+    planner: str | None
+    bead: PlanBeadTarget | None
+    awaiting_approval: str | None = None
+
+
+@dataclass(frozen=True)
+class RunningClaimOutcome:
+    """Result of claiming an existing bead for a running agent through SASE."""
+
+    bead: BeadRecord
+    taken_over_from: str | None = None
+    notice: str | None = None
+
+
+class PlanResolver(Protocol):
+    """Locate and resolve SASE plan files (:class:`SasePlanResolver`)."""
+
+    def locate(self, selector: str) -> tuple[Path, ...]: ...
+
+    def resolve(self, path: Path) -> PlanTargetFacts: ...
+
+
+class RunningBeadClaimer(Protocol):
+    """Route and claim an existing bead for a running agent."""
+
+    def project_keys(self, bead_id: str) -> frozenset[str]: ...
+
+    def check_takeover(
+        self,
+        project: str,
+        bead_id: str,
+        *,
+        agent_name: str,
+        session: str | None = None,
+    ) -> None: ...
+
+    def claim(
+        self,
+        project: str,
+        bead_id: str,
+        *,
+        agent_name: str,
+        artifacts_dir: Path,
+        session: str | None = None,
+        run_id: str | None = None,
+    ) -> RunningClaimOutcome: ...
+
+
+def same_agent_owner(left: str, right: str) -> bool:
+    """Whether two spellings name the same current-owner SASE agent."""
+    left_s, right_s = left.strip(), right.strip()
+    if not left_s or not right_s:
+        return False
+    if left_s == right_s:
+        return True
+    try:
+        from sase.bead.force_reuse import same_current_owner_agent_name
+
+        return bool(same_current_owner_agent_name(left_s, right_s))
+    except Exception:
+        return False
+
+
+def _split_takeover_refusal(exc: BaseException) -> tuple[str, str | None]:
+    text = str(exc).strip()
+    if not text:
+        return ("bead takeover was refused", None)
+    first, sep, rest = text.partition("\n")
+    hint = rest.strip() if sep and rest.strip() else None
+    return (first.strip(), hint)
+
+
+class SasePlanResolver:
+    """Locate and inspect plans through SASE's plan-target helpers."""
+
+    def locate(self, selector: str) -> tuple[Path, ...]:
+        try:
+            from sase.main.plan_pending_diagnosis import locate_plan_candidates
+
+            return tuple(locate_plan_candidates(selector))
+        except Exception as exc:
+            raise SaseApiError("locate_plans", exc) from exc
+
+    def resolve(self, path: Path) -> PlanTargetFacts:
+        try:
+            from sase.plan_target import resolve_plan_target
+
+            target = resolve_plan_target(path)
+        except Exception as exc:
+            raise SaseApiError("resolve_plan", exc) from exc
+        bead = None
+        if target.bead is not None:
+            bead = PlanBeadTarget(
+                id=str(target.bead.id),
+                state=target.bead.state,
+                bead=(
+                    None
+                    if target.bead.issue is None
+                    else BeadRecord.of(target.bead.issue)
+                ),
+            )
+        return PlanTargetFacts(
+            path=Path(target.path),
+            tier=target.tier,
+            project=target.project,
+            planner=target.planner,
+            bead=bead,
+            awaiting_approval=target.awaiting_approval,
+        )
+
+
+class SaseRunningBeadClaimer:
+    """Claim an existing bead for a running agent through SASE's takeover rule."""
+
+    def project_keys(self, bead_id: str) -> frozenset[str]:
+        return bead_project_keys(bead_id)
+
+    def check_takeover(
+        self,
+        project: str,
+        bead_id: str,
+        *,
+        agent_name: str,
+        session: str | None = None,
+    ) -> None:
+        try:
+            from sase.agent.bead_takeover import (
+                BeadTakeoverRefusedError,
+                refuse_held_bead,
+            )
+        except ImportError as exc:
+            raise SaseApiError("check_takeover", exc) from exc
+        try:
+            refuse_held_bead(project, bead_id, session or agent_name)
+        except BeadTakeoverRefusedError as exc:
+            message, hint = _split_takeover_refusal(exc)
+            raise BeadTakeoverRefused(message, hint=hint, cause=exc) from exc
+        except Exception as exc:
+            raise SaseApiError("check_takeover", exc) from exc
+
+    def claim(
+        self,
+        project: str,
+        bead_id: str,
+        *,
+        agent_name: str,
+        artifacts_dir: Path,
+        session: str | None = None,
+        run_id: str | None = None,
+    ) -> RunningClaimOutcome:
+        try:
+            from sase.agent.bead_takeover import BeadTakeoverRefusedError
+            from sase.agent.running_bead_claim import (
+                RunningBeadClaim,
+                claim_bead_for_running_agent,
+            )
+        except ImportError as exc:
+            raise SaseApiError("claim_running_bead", exc) from exc
+        try:
+            claimed: RunningBeadClaim = claim_bead_for_running_agent(
+                project,
+                bead_id,
+                agent_name=agent_name,
+                artifacts_dir=artifacts_dir,
+                session=session,
+                run_id=run_id,
+            )
+        except BeadTakeoverRefusedError as exc:
+            message, hint = _split_takeover_refusal(exc)
+            raise BeadTakeoverRefused(message, hint=hint, cause=exc) from exc
+        except Exception as exc:
+            raise SaseApiError("claim_running_bead", exc) from exc
+        return RunningClaimOutcome(
+            bead=BeadRecord.of(claimed.issue),
+            taken_over_from=claimed.taken_over_from,
+            notice=claimed.notice,
+        )
+
+
 def bind_turn_bead(
     artifacts_dir: Path, bead_id: str, *, env: Mapping[str, str] | None = None
 ) -> bool:
@@ -5046,6 +5260,7 @@ __all__ = [
     "BeadDraftLink",
     "BeadRecord",
     "BeadReturnFacts",
+    "BeadTakeoverRefused",
     "Beads",
     "CanceledWork",
     "DraftResult",
@@ -5071,10 +5286,16 @@ __all__ = [
     "NotesByBead",
     "NotesCopied",
     "Notifier",
+    "PlanBeadState",
+    "PlanBeadTarget",
+    "PlanResolver",
+    "PlanTargetFacts",
     "ResearchClanLookup",
     "ResearchClanRecord",
     "ResearchReportFacts",
     "RunReads",
+    "RunningBeadClaimer",
+    "RunningClaimOutcome",
     "SaseAdmission",
     "SaseAgents",
     "SaseApiError",
@@ -5096,7 +5317,9 @@ __all__ = [
     "SaseHostCompletion",
     "SaseLauncher",
     "SaseNotifier",
+    "SasePlanResolver",
     "SaseResearchClan",
+    "SaseRunningBeadClaimer",
     "SeenAgent",
     "StoreOpener",
     "StoredAttachment",
@@ -5144,6 +5367,7 @@ __all__ = [
     "prepare_task_image_import",
     "ready_in_store",
     "remind_done_in_store",
+    "same_agent_owner",
     "task_attachment_import_available",
     "task_attachment_source_provenance",
     "task_image_errors",
