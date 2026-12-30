@@ -51,6 +51,7 @@ EMAIL_UNREADABLE: Final = "bob cannot read the email"
 EMAIL_NEEDS_PRIVATE: Final = "email needs a private project"
 INSTRUCTIONS_UNREADABLE: Final = "agent instructions unreadable"
 BEAD_CHANGED: Final = "bead changed"
+BEAD_UNAVAILABLE: Final = "bead unavailable"
 
 _REFUSAL_REASONS: Final = {
     "public_store": PUBLIC_OUTPUT_OFF,
@@ -326,6 +327,7 @@ def request_warning(request: Request) -> tuple[str, str] | None:
 
 __all__ = [
     "BEAD_CHANGED",
+    "BEAD_UNAVAILABLE",
     "CLAIM_FOUND",
     "DESTINATION_CHANGED",
     "EMAIL_NEEDS_PRIVATE",

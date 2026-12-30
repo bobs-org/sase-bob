@@ -48,6 +48,7 @@ from bob_sase.draft import (
     bead_redo_draft,
     persist_mirror_digest,
     prepare_dispatch_mirror,
+    publish_recorded_draft,
     record_linked_targets,
 )
 from bob_sase.errors import BobCommandError, BobImageUnavailableError, BobSaseError
@@ -71,6 +72,7 @@ from bob_sase.sase_api import (
     NamedAgentRecord,
     RunReads,
     SaseApiError,
+    find_bead,
     live_updates_on,
 )
 from bob_sase.sase_api import Agents as SaseAgents
@@ -818,11 +820,7 @@ class Reactor:
                 self._hold_redo(made, "manifest_mismatch")
                 return False
             try:
-                bead_id = (
-                    self.beads.confirm_run(made.destination.key, match)
-                    if match.works_on
-                    else match.id
-                )
+                bead_id = self.beads.confirm_run(made.destination.key, match)
             except SaseApiError:
                 self.counts["deferred"] += 1
                 return False
@@ -864,21 +862,22 @@ class Reactor:
     def _claim_redo(self, made: Request, prior: Request) -> bool:
         if made.bead_id is None or prior.bead_id is None:
             return False
-        if made.reason == UNPUBLISHED:
-            found = self.beads.draft(made.destination.key, made.external_ref, None)
-            ids = {item.id for item in found.matches}
-            if made.bead_id not in ids:
-                if ids:
-                    self._hold_redo(made, "conflicting_generation")
-                else:
-                    self.counts["deferred"] += 1
-                return False
         item = self._checked_redo(made)
-        if item is None:
+        if item is None or self.directory is None:
             return False
         line = item.request
         try:
-            bead = self.beads.bead(made.destination.key, made.bead_id)
+            if made.reason == UNPUBLISHED:
+                result = publish_recorded_draft(
+                    made, self.beads, self.directory, self.config
+                )
+                if result == "collision":
+                    self._hold_redo(made, "conflicting_generation")
+                    return False
+                if result == "missing":
+                    self.counts["deferred"] += 1
+                    return False
+            bead = find_bead(self.beads, made.destination.key, made.bead_id)
         except SaseApiError:
             self.counts["deferred"] += 1
             return False
@@ -894,7 +893,7 @@ class Reactor:
             # Removing #for in the live block must also release an earlier
             # failed run's dependency. Plain tasks keep their old claim path.
             previous = (
-                self.beads.bead(made.destination.key, prior.bead_id)
+                find_bead(self.beads, made.destination.key, prior.bead_id)
                 if bead.works_on is None and prior.sase_block_digest
                 else None
             )

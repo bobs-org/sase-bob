@@ -786,6 +786,24 @@ def machines(store: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[_Machine, _M
     return machine("ours"), machine("theirs")
 
 
+@pytest.mark.contract
+def test_confirm_run_publishes_a_local_draft_without_a_target(
+    machines: tuple[_Machine, _Machine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ours, theirs = machines
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(sase_api, "_publish", lambda *_: (False, str))
+        result = ours.draft(1)
+    run = result.created
+    assert run is not None and not result.published and run.works_on is None
+    theirs.pull()
+    assert theirs.beads().bead("demo", run.id) is None
+    assert ours.beads().confirm_run("demo", run) == run.id
+    theirs.pull()
+    assert theirs.beads().bead("demo", run.id) == run
+    assert ours.beads().confirm_run("demo", run) == run.id
+
+
 def _run_on(machine: _Machine, number: int, named: WorksOn) -> BeadRecord:
     result = machine.draft(number, works_on=named)
     assert result.published and result.created is not None

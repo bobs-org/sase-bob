@@ -105,6 +105,11 @@ class StoredBead:
     #: Evaluator edges ``(issue_id, depends_on_id)``; harvest lists them as-is.
     dependencies: list[tuple[str, str]] = field(default_factory=list)
 
+    #: Only the drafting clone sees the commit until a successful push.
+    local_only: bool = False
+    #: A cached lookup misses this bead, but a fresh one sees it.
+    stale: bool = False
+
     def record(self) -> BeadRecord:
         from bob_sase.sase_api import StoredAttachment
 
@@ -241,6 +246,7 @@ class FakeBeads:
             return DraftResult(matches=matches)
         bead = StoredBead(
             id=f"{project.rsplit('__', 1)[-1]}-{len(store) + 1}",
+            local_only=not self.published,
             title=draft.title,
             description=draft.description,
             external_ref=draft.external_ref,
@@ -270,9 +276,13 @@ class FakeBeads:
         return DraftResult(created=bead.record(), published=self.published)
 
     def confirm_run(self, project: str, run: BeadRecord) -> str:
-        if not self.published:
+        found = self._op("confirm", project, run.id)
+        if not self.published or found is None:
             raise SaseApiError("bead_confirm")
-        return run.id
+        found.local_only = False
+        if self.relocate is not None:
+            found.id, self.relocate = self.relocate, None
+        return found.id
 
     def attach(
         self,
@@ -325,14 +335,16 @@ class FakeBeads:
         self, project: str, bead_id: str, *, fresh: bool = False
     ) -> BeadRecord | None:
         found = self._op("bead", project, bead_id)
-        return None if found is None else found.record()
+        if found is None or found.local_only or (found.stale and not fresh):
+            return None
+        return found.record()
 
     def named_bead(self, project: str, bead_id: str) -> NamedBead | None:
         found = self._op("named", project, bead_id)
-        if found is None:
+        if found is None or found.local_only:
             return None
         record = found.record()
-        needed = [bead.record() for bead in self.stores[project]]
+        needed = [bead.record() for bead in self.stores[project] if not bead.local_only]
         return NamedBead(
             record,
             tuple(
@@ -347,7 +359,11 @@ class FakeBeads:
         self.ops.append(("list", project, ""))
         if self.fail_ops or project in self.fail_list:
             raise SaseApiError("bead_list", RuntimeError("injected"))
-        return [bead.evaluator_dict() for bead in self.stores.get(project, [])]
+        return [
+            bead.evaluator_dict()
+            for bead in self.stores.get(project, [])
+            if not bead.local_only
+        ]
 
     def issue_tree(self, project: str) -> list[dict[str, Any]]:
         self.ops.append(("tree", project, ""))

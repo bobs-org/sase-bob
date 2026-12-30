@@ -1193,8 +1193,10 @@ sase-bob's one adapter for sase's Python surface (`bob_sase.sase_api`):
    your primary checkout) and refreshed. Under the store's write lock, every bead in
    every status, closed included, is searched for `external_ref: bob:req:<digest12>`.
    - Exactly one match that is a `bob` bead with this request's `request_digest` and
-     `generation`, and that no other request owns, is **adopted** (this is how a crash
-     between the bead commit and the ledger write converges on one bead).
+     `generation`, and that no other request owns, is **adopted**. A crash may have
+     left the commit in just one copy of the store. If the task still passes its
+     checks, dispatch publishes the bead before recording its ID. A push can
+     rename it. If the push fails, the reservation waits for the next tick.
    - Anything else (two matches, another type, other fields, another request's bead)
      holds the request as `ID collision` and creates nothing.
 3. **Prepare and create.** For a task with attachments, Bob exports every indexed
@@ -1522,11 +1524,11 @@ destination store as `store_unknown`, and changed bytes or descriptors as
 held as `unpublished_bytes` and is not claimed. Transient store failures retry the same
 reservation.
 
-**Unpublished drafts.** A bead whose commit did not reach its store's remote is still
-recorded, with reason `unpublished`, so a retry never drafts a second one. Claim then
-waits until a lookup sees the bead under its recorded ID. A lookup that finds it under
-another ID (publication relocated it) holds the request as `ID collision`, because the
-bead ID becomes the agent's name.
+**Unpublished drafts.** If the first push of a new bead fails, dispatch records it
+as `unpublished` so a retry never drafts a second one. The copy that made the commit
+can already see it. Claim waits for the push to succeed. If the bead now has a
+different ID, the request is held as `ID collision` because the recorded ID becomes
+the agent's name. A `#for` run waits in `reserved` until it has its published ID.
 
 ### Claim
 
@@ -1595,7 +1597,12 @@ When one tick finds more than `dispatch.batch_gate_over` new claims, they share 
 The ledger records the gate **before** creating it (`claimed -> gated`), so a crash in
 between leaves a `gated` request whose gate is missing, and the next tick creates it.
 The agent note moves to `needs_you` with reason `launch` (the chip's **Needs you**).
-A claimed request whose bead is gone or closed is held `bead changed` instead.
+
+A closed bead holds the claim as `bead changed`. If a lookup misses the bead,
+dispatch refreshes the store and looks again. A claim still missing its bead waits
+as `Held · bead unavailable`. When the bead returns and the checks pass, the claim
+gets its gate automatically. If dispatch was repairing an existing gate, it keeps
+that gate and retries.
 
 ### Launch
 
@@ -1629,15 +1636,21 @@ a no-op. Then, for each, it **re-checks at execution**, cheap checks first:
 | destination exposure still passes                                                     | `public output off`, `store visibility unknown`, `private source`, or `not dispatchable: <code>` |
 | store visibility still matches the reservation                                         | `visibility changed` |
 | bob accepts dispatch writes from this host (a no-op `bob agents anchor` replay)        | `not writer`      |
+| the bead can be found after refreshing the store                                       | `bead unavailable` |
 | the bead is still open, `bob`, and this generation's (`external_ref`, `request_digest`, `generation`) | `bead changed` |
 
 A request that an older sase-bob held as `daily cap` or `review backlog` before its gate
 or grant resumes on its own, like the other temporary holds.
 
-A task that now belongs to another machine is the exception: its request is dropped, not
-held, as described under [Moved tasks](#moved-tasks).
+If the bead is missing when you click **Launch**, the command answers `ok` and
+queues the launch. Dispatch retries without another click. If the bead is still
+missing after `dispatch.held_revoke_hours` in `gated` or `launching`, dispatch holds
+the request as `bead unavailable`.
 
-Any failed check holds the request (`launching -> held`) and nothing launches. A check
+Dispatch drops a task that now belongs to another machine, as described under
+[Moved tasks](#moved-tasks).
+
+Other failed checks hold the request (`launching -> held`) and nothing launches. A check
 that bob or the bead store could not answer decides nothing: the request stays approved
 and the next tick re-checks it. The same goes for a task that reads canceled. Otherwise
 the command records that a launch is being handed off, calls
@@ -1676,6 +1689,10 @@ bead moves to `ready` so TaskTriage raises its normal gate. For an older
 handoff before claim, the task warning points to triage once the bead is
 ready. Intake clears the warning when that bead runs.
 
+If the bead stays missing for `dispatch.held_revoke_hours` from the first hold,
+the approval ends. There is no bead to send to triage, so the card still reads
+`Held · bead unavailable`.
+
 An approved grant revoked because its live task no longer passes a launch check stays
 held with the current reason and its original `held_since`. If the reason clears before
 the 24-hour handoff, and the launch was never submitted and has no reservation other
@@ -1703,6 +1720,7 @@ writing only when the state or reason changed:
 | `launching`  | `queued`                | Queued                 |
 | `held`       | `held`, its reason      | Held · reason          |
 | `revoked`    | `held`, `handed to triage` | Held · handed to triage |
+| `revoked` with a missing bead | `held`, `bead unavailable` | Held · bead unavailable |
 | `dropped`    | `dropped`, its reason   | Dropped                |
 
 `not_writer` stops the stage (outcome `refused`) and the write is retried later; a note
@@ -2059,6 +2077,13 @@ starts slower. One host-wide lock lets a single pass run at a time. The bridge r
 grant, reservation, and launch-proof facts during harvest. A flag change by itself never
 switches ledger authority. If the flag is off, grant admission pauses while harvest
 continues.
+
+If harvest cannot find the bead, it refreshes the store and checks again. A bead
+that turns up on the second read keeps its approval. If it is still missing, the
+card reads `Held · bead unavailable` and the grant stays in place. When the bead
+returns unchanged, the launch goes back to `Queued` on its own. A claim waiting
+for its first grant also resumes without a new tag. After `dispatch.held_revoke_hours`
+on hold (24 hours by default), dispatch [revokes the approval](#revoke).
 
 When harvest withdraws a grant after a non-transient refusal, the gate stage keeps
 checking the revoked request. Once its check passes and the journal has no unresolved

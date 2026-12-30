@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from bob_sase import preclaim
+from bob_sase.block_reservation import BEAD_UNAVAILABLE
 from bob_sase.bob_client import WAIT_LABELS_INVALID
 from bob_sase.bridge import refresh
 from bob_sase.cancel import BEAD_CANCELED, CancelDesk, Stop, slow_stops
@@ -172,6 +173,7 @@ from bob_sase.sase_api import (
     SaseApiError,
     SaseHostCompletion,
     SaseResearchClan,
+    find_bead,
 )
 from bob_sase.sase_client import SaseClient
 from bob_sase.start_times import StartTimes, load_start_times
@@ -472,10 +474,18 @@ class Harvest:
             return
 
         if request.state is S.REVOKED:
+            if request.reason == BEAD_UNAVAILABLE:
+                title = f"{bead_id} launch approval expired"
+                detail = "The bead was still unavailable when the hold expired."
+            else:
+                title = f"{bead_id} handed to triage"
+                detail = (
+                    "The bridge revoked this request after 24 h or two failed launches."
+                )
             self._notify(
                 f"revoked:{request.request_id}",
-                f"{bead_id} handed to triage",
-                "The bridge revoked this request after 24 h or two failed launches.",
+                title,
+                detail,
                 request_id=request.request_id,
             )
 
@@ -946,7 +956,8 @@ class Harvest:
     ) -> tuple[Request, AgentLookup, BeadRecord | None] | None:
         """Reconcile one grant-backed generation. ``None`` means this tick is done."""
         already_proven = request.acknowledged or request.state is S.LAUNCHED
-        if request.bead_id is None:
+        bead_id = request.bead_id
+        if bead_id is None:
             self.counts["deferred"] += 1
             return None
         reservation: Mapping[str, object] | None = None
@@ -1025,6 +1036,14 @@ class Harvest:
             self._write_note(request, QUEUED, None)
             return None
         if verdict == "hold":
+            # Core saw the list from the start of harvest. A later sighting
+            # makes that hold stale. A failed refresh defers in _run.
+            if (
+                decision.get("reason_code") == "bead_unknown"
+                and find_bead(self.beads, request.destination.key, bead_id) is not None
+            ):
+                self.counts["deferred"] += 1
+                return None
             reason = str(decision.get("reason_text") or "held").strip() or "held"
             self._reflect_core_hold(request, reason)
             return None
@@ -1403,13 +1422,13 @@ class Harvest:
                 return None
             self._drop_closed(self._fresh(request))
             return None
-        if reason not in TRANSIENT_HOLDS and reason != TASK_CLOSED:
+        if reason not in TRANSIENT_HOLDS:
             if not self._withdraw_grant(request):
                 return None
             request = self._fresh(request)
             self._reflect_core_hold(request, reason)
             return None
-        if reason == NOT_WRITER:
+        if reason in (NOT_WRITER, BEAD_UNAVAILABLE):
             self._reflect_core_hold(request, reason)
             return None
         return request

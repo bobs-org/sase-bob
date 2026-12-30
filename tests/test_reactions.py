@@ -1005,6 +1005,31 @@ def _prepare_redo(
     return request
 
 
+@pytest.mark.parametrize("crashed", [True, False])
+def test_a_redo_waits_for_publication_before_claiming(
+    h: Harness, crashed: bool
+) -> None:
+    prior = _prepare_redo(h)
+    h.beads.published = False
+    h.beads.crash_after_create = crashed
+    assert h.react()["deferred"] == 1
+    made = h.ledger.current_request(prior.anchor)
+    assert made is not None and made.generation == 2
+    assert made.state is (S.RESERVED if crashed else S.DRAFTED)
+    (bead,) = _beads_for(h, made)
+    assert bead.local_only and bead.works_on is None
+    assert h.react()["deferred"] == 1
+    assert h.ledger.current_request(prior.anchor).state is made.state
+
+    h.beads.published = True
+    bead.stale = True
+    assert h.react()["redo_claimed"] == 1
+    claimed = h.ledger.current_request(prior.anchor)
+    assert claimed is not None and claimed.state is S.CLAIMED
+    assert not bead.local_only and claimed.bead_id == bead.id
+    assert len(h.beads.all()) == 2
+
+
 def test_redo_holds_for_pause_and_trip(h: Harness) -> None:
     prior = _prepare_redo(h)
     h.block["dispatch"]["enabled"] = False

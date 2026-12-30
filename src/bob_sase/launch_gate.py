@@ -65,6 +65,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from bob_sase import preclaim
 from bob_sase.block_reservation import (
     BEAD_CHANGED,
+    BEAD_UNAVAILABLE,
     bead_recipe_matches,
     live_block_matches,
     recheck_mode,
@@ -116,6 +117,7 @@ from bob_sase.sase_api import (
     Launcher,
     RunReads,
     SaseApiError,
+    find_bead,
     live_updates_on,
 )
 from bob_sase.task_types import BOB_TASK_TYPE
@@ -161,7 +163,7 @@ GATE_CLOSED: Final = "gate closed"
 AUTHORITY: Final = "launch authority"
 #: Re-check holds that clear on their own: they resume without a new tag.
 TRANSIENT_HOLDS: Final = frozenset(
-    {PAUSED, REVIEW_BACKLOG, DAILY_CAP, AUTHORITY, NOT_WRITER}
+    {PAUSED, REVIEW_BACKLOG, DAILY_CAP, AUTHORITY, NOT_WRITER, BEAD_UNAVAILABLE}
 )
 #: Local grant intent recorded before the journal grant call.
 GRANT_INTENT: Final = "intent"
@@ -513,6 +515,7 @@ class LaunchDesk:
             else:
                 self._launch_approved()
                 self._resume_cmdsub_holds()
+                self._resume_grantable_holds()
                 self._stage_new()
                 self._repair_gated()
         self._cleanup_gates()
@@ -541,13 +544,17 @@ class LaunchDesk:
             ):
                 continue  # harvest drops it, or revokes it after another proof check
             if held_long or request.failure_count >= dispatch.max_failed_launches:
-                self.ledger.transition(
-                    request.request_id,
-                    expect=request.state,
-                    to=S.REVOKED,
-                    reason=TRIAGE_REASON,
-                )
-                self.counts["revoked"] += 1
+                self._record_revocation(request)
+
+    def _record_revocation(self, request: Request) -> None:
+        # A missing bead cannot be handed to triage.
+        reason = (
+            BEAD_UNAVAILABLE if request.reason == BEAD_UNAVAILABLE else TRIAGE_REASON
+        )
+        self.ledger.transition(
+            request.request_id, expect=request.state, to=S.REVOKED, reason=reason
+        )
+        self.counts["revoked"] += 1
 
     def _recover_grant_backed(self) -> None:
         """Persist matching journal grants before eligibility, timeout, or close."""
@@ -620,13 +627,7 @@ class LaunchDesk:
                 request.request_id, expect=request.state, grant_state="revoked"
             )
             request = self._fresh(request)
-        self.ledger.transition(
-            request.request_id,
-            expect=request.state,
-            to=S.REVOKED,
-            reason=TRIAGE_REASON,
-        )
-        self.counts["revoked"] += 1
+        self._record_revocation(request)
 
     def _launch_refused(self, request: Request) -> bool:
         """Whether the request's submitted launch verifiably started no agent."""
@@ -910,15 +911,29 @@ class LaunchDesk:
             return None
         return getattr(ref, "notification_id", None) or ""
 
+    def _missing_bead(self, request: Request) -> Literal["held", "deferred"]:
+        """Only a claim can resume from held. Preserve a gate or click until timeout."""
+        if request.state in (S.GATED, S.LAUNCHING) and (
+            self.ledger.now() - request.state_since
+            < timedelta(hours=self.config.dispatch.held_revoke_hours)
+        ):
+            self.counts["deferred"] += 1
+            return "deferred"
+        self._hold(request, BEAD_UNAVAILABLE)
+        return "held"
+
     def _member(self, request: Request) -> GateMember | None:
-        """The gate's view of a request, from its bead; holds a lost bead."""
+        """Build the gate's view of a request from its bead."""
         assert request.bead_id is not None
         try:
-            bead = self.beads.bead(request.destination.key, request.bead_id)
+            bead = find_bead(self.beads, request.destination.key, request.bead_id)
         except SaseApiError:
             self.counts["deferred"] += 1
             return None
-        if bead is None or bead.is_closed:
+        if bead is None:
+            self._missing_bead(request)
+            return None
+        if bead.is_closed:
             self._hold(request, BEAD_CHANGED)
             return None
         member = GateMember.of(request, bead)
@@ -933,7 +948,9 @@ class LaunchDesk:
             self.counts["deferred"] += 1
             return None
         if reason is not None:
-            if reason in TRANSIENT_HOLDS and request.state is not S.CLAIMED:
+            if reason == BEAD_UNAVAILABLE:
+                self._missing_bead(request)
+            elif reason in TRANSIENT_HOLDS and request.state is not S.CLAIMED:
                 # A gated request cannot resume at claimed: keep it gated and
                 # recreate its gate once the temporary condition clears.
                 self.counts["deferred"] += 1
@@ -1041,6 +1058,8 @@ class LaunchDesk:
                     settled = "closed"
                 elif request.state is S.REVOKED:
                     bead = self.beads.bead(project, bead_id)
+                    if bead is None and request.reason == BEAD_UNAVAILABLE:
+                        continue
                     if (
                         bead
                         and bead.works_on
@@ -1244,6 +1263,8 @@ class LaunchDesk:
             # A busy vault or bead store: the next tick re-checks it.
             self.counts["deferred"] += 1
             return "deferred"
+        if reason == BEAD_UNAVAILABLE:
+            return self._missing_bead(request)
         if reason is not None:
             self._hold(request, reason)
             return "deferred" if is_moved_reason(reason) else "held"
@@ -1300,12 +1321,10 @@ class LaunchDesk:
         writer = self._writer_check(request, line)
         if writer is not None:
             return writer
-        bead = self.beads.bead(request.destination.key, request.bead_id)
-        if (
-            not self._bead_matches(request, bead)
-            or bead is None
-            or bead.works_on != item.works_on
-        ):
+        bead = find_bead(self.beads, request.destination.key, request.bead_id)
+        if bead is None:
+            return BEAD_UNAVAILABLE
+        if not self._bead_matches(request, bead) or bead.works_on != item.works_on:
             return BEAD_CHANGED
         if bead.works_on is not None:
             return lost_attachment(
@@ -1357,11 +1376,10 @@ class LaunchDesk:
         return None
 
     @staticmethod
-    def _bead_matches(request: Request, bead: BeadRecord | None) -> bool:
+    def _bead_matches(request: Request, bead: BeadRecord) -> bool:
         """The bead is still this generation's, open, and nobody's worker yet."""
         return (
-            bead is not None
-            and bead.status == "open"
+            bead.status == "open"
             and bead.task_type == BOB_TASK_TYPE
             and bead.external_ref == request.external_ref
             and bead.fields.get("request_digest") == request.digest12

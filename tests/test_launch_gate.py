@@ -409,13 +409,56 @@ def test_a_failed_gate_create_is_retried_by_the_next_tick(h: Harness) -> None:
     assert h.request().gates_staged == 1
 
 
-def test_a_claimed_request_whose_bead_vanished_is_held(h: Harness) -> None:
+def test_a_claimed_request_whose_bead_closed_is_held(h: Harness) -> None:
     h.claim("Water the plants")
     h.beads.get("bob-cli-1").status = "closed"
     counts = h.gates_stage()
     assert counts["held"] == 1 and counts["gated"] == 0
     assert h.request().reason == "bead changed"
     assert h.vault.note("bob-cli-1") == ("held", "bead changed")
+
+
+def test_missing_bead_resumes_into_a_gate(h: Harness) -> None:
+    h.claim("Water")
+    bead = h.beads.stores[BOB_CLI].pop()
+    assert h.gates_stage()["held"] == 1
+    assert h.request().reason == "bead unavailable"
+    assert not h.gates.creates
+    bead.stale = True
+    h.beads.seed(BOB_CLI, bead)
+    assert h.gates_stage()["gated"] == 1
+    assert h.gates.pending() == [GATE]
+
+
+def test_launch_click_waits_for_missing_bead(h: Harness) -> None:
+    h.gated("Water")
+    bead = h.beads.stores[BOB_CLI].pop()
+    outcome = h.answer("launch")
+    assert outcome == GateOutcome("ok", "launched 0; queued 1 for the next ticks")
+    assert h.gates_stage()["deferred"] == 1
+    assert h.request().approved and not h.launcher.submits
+    h.beads.seed(BOB_CLI, bead)
+    assert h.gates_stage()["launched"] == 1
+    assert h.launcher.submits == [(BOB_CLI, bead.id)]
+
+
+@pytest.mark.parametrize("clicked", [False, True])
+def test_missing_bead_during_gate_repair_or_launch_has_a_time_limit(
+    h: Harness, clicked: bool
+) -> None:
+    h.gates.fail_create = not clicked
+    h.gated("Water")
+    h.gates.fail_create = False
+    h.beads.stores[BOB_CLI].clear()
+    if clicked:
+        assert h.answer("launch").status == "ok"
+    assert h.gates_stage(advance=23 * 3600)["deferred"] == 1
+    assert h.request().state is (S.LAUNCHING if clicked else S.GATED)
+    assert h.gates_stage(advance=3600)["held"] == 1
+    assert h.request().reason == "bead unavailable"
+    assert h.gates_stage(advance=24 * 3600)["revoked"] == 1
+    assert h.vault.note("bob-cli-1") == ("held", "bead unavailable")
+    assert not h.launcher.submits
 
 
 def test_a_bead_store_outage_defers_staging(h: Harness) -> None:

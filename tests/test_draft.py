@@ -1797,7 +1797,54 @@ def test_a_sase_failure_defers_the_request(h: Harness) -> None:
     assert Counter(h.draft())["drafted"] == 1
 
 
-def test_an_unpublished_draft_is_claimed_once_a_lookup_sees_it(
+@pytest.mark.parametrize("preflight", [True, False])
+def test_adoption_records_the_published_id_after_a_failed_push(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, preflight: bool
+) -> None:
+    h.reserve(tagged("Water"))
+    h.beads.crash_after_create = True
+    h.beads.published = False
+    h.draft()
+    if not preflight:
+        # Another writer's draft first becomes visible at the create call.
+        monkeypatch.setattr("bob_sase.store.preflight_lookup", lambda *_: ())
+    assert Counter(h.draft())["deferred"] == 1
+    assert h.request().state is S.RESERVED and h.request().bead_id is None
+    h.beads.published = True
+    h.beads.relocate = "bob-cli-42"
+    assert Counter(h.draft())["adopted"] == 1
+    assert h.request().bead_id == "bob-cli-42"
+    h.claim()
+    assert h.vault.claims.keys() == {"bob-cli-42"}
+    assert len(h.beads.all()) == 1
+
+
+def test_an_edited_task_never_publishes_a_private_draft_to_a_public_store(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _live(h, monkeypatch)
+    task = tagged("Water")
+    h.reserve(task)
+    h.beads.published = False
+    h.beads.crash_after_create = True
+    h.draft()
+    task.title = "Water the plants"
+    h.beads.published = True
+    monkeypatch.setattr(h.directory, "beads_store", lambda _: PUBLIC, raising=False)
+    assert Counter(h.draft())["deferred"] == 1
+    assert h.request().state is S.RESERVED
+    assert h.beads.get("bob-cli-1").local_only
+    assert ("confirm", BOB_CLI, "bob-cli-1") not in h.beads.ops
+
+
+def test_claim_retries_a_stale_bead_read(h: Harness) -> None:
+    h.reserve(tagged("Water"))
+    h.draft()
+    h.beads.get("bob-cli-1").stale = True
+    assert Counter(h.claim())["claimed"] == 1
+
+
+def test_an_unpublished_draft_waits_for_a_successful_push_before_claim(
     h: Harness,
 ) -> None:
     h.reserve(tagged("Water"))
@@ -1805,7 +1852,11 @@ def test_an_unpublished_draft_is_claimed_once_a_lookup_sees_it(
     counts = Counter(h.draft())
     assert counts["drafted"] == 1 and counts["unpublished"] == 1
     assert h.request().state is S.DRAFTED and h.request().reason == UNPUBLISHED
-    # The lookup sees it under its recorded ID: the claim proceeds.
+    # The drafting clone already sees its own commit.
+    assert Counter(h.claim())["deferred"] == 1
+    assert h.request().state is S.DRAFTED and h.request().reason == UNPUBLISHED
+    assert not calls_of(h.vault, "claim")
+    h.beads.published = True
     counts = Counter(h.claim())
     assert counts["claimed"] == 1
     assert h.request().state is S.CLAIMED and h.request().reason is None
@@ -1823,11 +1874,32 @@ def test_an_unpublished_draft_waits_while_no_lookup_sees_it(h: Harness) -> None:
     assert calls_of(h.vault, "claim") == []
 
 
-def test_an_unpublished_draft_relocated_on_publication_holds(h: Harness) -> None:
+def test_a_retry_never_pushes_an_unpublished_private_draft_to_a_public_store(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
     h.reserve(tagged("Water"))
     h.beads.published = False
     h.draft()
-    h.beads.stores[BOB_CLI][0].id = "bob-cli-7"  # integration renamed it
+    h.beads.published = True
+    monkeypatch.setattr(h.directory, "beads_store", lambda _: PUBLIC, raising=False)
+    assert Counter(h.claim())["deferred"] == 1
+    assert h.request().state is S.DRAFTED and h.request().reason == UNPUBLISHED
+    assert h.beads.get("bob-cli-1").local_only
+    assert not calls_of(h.vault, "claim")
+
+
+@pytest.mark.parametrize("already_renamed", [True, False])
+def test_an_unpublished_draft_relocated_on_publication_holds(
+    h: Harness, already_renamed: bool
+) -> None:
+    h.reserve(tagged("Water"))
+    h.beads.published = False
+    h.draft()
+    h.beads.published = True
+    if already_renamed:
+        h.beads.stores[BOB_CLI][0].id = "bob-cli-7"
+    else:
+        h.beads.relocate = "bob-cli-7"
     h.claim()
     assert h.request().state is S.HELD and h.request().reason == ID_COLLISION
     assert calls_of(h.vault, "claim") == []

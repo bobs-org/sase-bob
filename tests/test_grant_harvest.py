@@ -311,6 +311,143 @@ def test_approved_mode_grants_claimed_and_never_creates_a_gate(h: Harness) -> No
     assert h.request().grant_state == "granted"
 
 
+def test_restart_between_commit_and_push_recovers_an_automatic_launch(
+    h: Harness,
+) -> None:
+    h.approve()
+    h.intake(advance=0)
+    h.vault.add("bob.md", tagged("Water", sase_block=present_block("Water today\n")))
+    h.intake()
+    h.intake()
+    h.beads.published = False
+    h.beads.crash_after_create = True
+    h.draft_and_claim()
+    (reserved,) = h.ledger.requests(S.RESERVED)
+    (orphan,) = h.beads.draft(BOB_CLI, reserved.external_ref, None).matches
+    assert orphan.works_on is None
+    assert h.beads.bead(BOB_CLI, orphan.id, fresh=True) is None
+    assert h.beads.named_bead(BOB_CLI, orphan.id) is None
+    assert not h.beads.issues(BOB_CLI)
+
+    h.reopen()
+    h.beads.published = True
+    h.draft_and_claim()
+    assert h.beads.creates() == 1
+    assert h.beads.bead(BOB_CLI, orphan.id) == orphan
+    assert h.gates_stage()["granted"] == 1
+    h.harvest()
+    h.gates_stage()
+    request = h.request()
+    assert request.request_id == reserved.request_id
+    assert request.state is S.CLAIMED and request.grant_state == "granted"
+    assert h.vault.note(orphan.id) == ("queued", "")
+    assert not request.gate_only and not h.gates.creates
+
+
+def test_a_stale_bead_read_does_not_withdraw_the_grant(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.beads.get("bob-cli-1").stale = True
+    h.harvest()
+    h.gates_stage()
+    request = h.request()
+    assert request.state is S.CLAIMED and request.grant_state == "granted"
+    assert h.vault.note("bob-cli-1") == ("queued", "")
+    assert not request.gate_only and not h.gates.creates
+
+
+def test_a_missing_bead_keeps_its_grant_and_resumes_queued(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    bead = h.beads.stores[BOB_CLI].pop()
+    assert h.harvest()["held"] == 1
+    held = h.request()
+    assert held.state is S.HELD and held.reason == "bead unavailable"
+    assert held.held_since == h.clock() and held.grant_state == "granted"
+    assert h.vault.note(bead.id) == ("held", "bead unavailable")
+    h.gates_stage()
+    h.harvest()
+    assert h.request().held_since == held.held_since
+    assert h.admission.grants[BOB_CLI, held.request_id]["state"] == "granted"
+
+    h.beads.seed(BOB_CLI, bead)
+    h.harvest()
+    h.gates_stage()
+    resumed = h.request()
+    assert resumed.state is S.CLAIMED and resumed.grant_state == "granted"
+    assert resumed.held_since is None and not resumed.gate_only
+    assert h.vault.note(bead.id) == ("queued", "")
+    assert not h.gates.creates
+
+
+def test_a_bead_missing_before_grant_resumes_without_a_new_tag(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    bead = h.beads.stores[BOB_CLI].pop()
+    assert h.gates_stage()["held"] == 1
+    assert h.request().reason == "bead unavailable"
+    assert not h.admission.grants
+    h.beads.seed(BOB_CLI, bead)
+    assert h.gates_stage()["granted"] == 1
+    assert h.request().state is S.CLAIMED
+    assert h.vault.note(bead.id) == ("queued", "")
+    assert not h.gates.creates
+
+
+def test_a_deleted_bead_loses_approval_without_a_triage_handoff(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.beads.stores[BOB_CLI].clear()
+    h.harvest()
+    h.gates_stage(advance=23 * 3600)
+    assert h.request().grant_state == "granted"
+    assert h.gates_stage(advance=3600)["revoked"] == 1
+    request = h.request()
+    assert request.state is S.REVOKED and request.grant_state == "revoked"
+    assert h.admission.grants[BOB_CLI, request.request_id]["state"] == "revoked"
+    assert request.reason == "bead unavailable" and request.bead_settled is None
+    assert h.vault.note("bob-cli-1") == ("held", "bead unavailable")
+    assert not h.gates.creates
+    h.harvest()
+    (alert,) = h.notifier.posts
+    assert alert["title"] == "bob-cli-1 launch approval expired"
+    assert h.vault.note("bob-cli-1") == ("held", "bead unavailable")
+
+
+@pytest.mark.parametrize("read_fails", [False, True])
+def test_a_stale_bead_unknown_verdict_writes_nothing(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, read_fails: bool
+) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    h.harvest()  # Record the first linked-task check before taking the snapshot.
+    request = h.request()
+    if read_fails:
+
+        def unavailable(*args: Any) -> None:
+            raise SaseApiError("bead_show")
+
+        monkeypatch.setattr("bob_sase.harvest.find_bead", unavailable)
+    h.admission.decisions = [
+        {
+            "project": BOB_CLI,
+            "bead_id": request.bead_id,
+            "request_id": request.request_id,
+            "verdict": "hold",
+            "reason_code": "bead_unknown",
+            "reason_text": "bead unavailable",
+        }
+    ]
+    counts = h.harvest()
+    assert counts["deferred"] == 1 and counts["held"] == 0
+    assert h.request() == request
+    assert h.vault.note("bob-cli-1") == ("queued", "")
+
+
 def test_gate_mode_is_unchanged_when_authority_stays_gate(h: Harness) -> None:
     h.claim("Water the plants")
     counts = h.gates_stage()

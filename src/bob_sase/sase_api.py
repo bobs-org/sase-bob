@@ -1007,6 +1007,14 @@ class Beads(Protocol):
     def note_reads(self, project: str, notes: NotesByBead) -> dict[str, NoteRead]: ...
 
 
+def find_bead(beads: Beads, project: str, bead_id: str) -> BeadRecord | None:
+    """Retry a miss once against the refreshed store. Let refresh errors defer."""
+    bead = beads.bead(project, bead_id)
+    if bead is None:
+        return beads.bead(project, bead_id, fresh=True)
+    return bead
+
+
 #: A launch gate's lifecycle as the bridge reads it.
 GateState = Literal["missing", "pending", "answered", "cancelled"]
 
@@ -5522,6 +5530,7 @@ __all__ = [
     "draft_bead",
     "draft_in_store",
     "draft_manifest_matches",
+    "find_bead",
     "gate_state",
     "issue_tree_in_store",
     "issues_in_store",

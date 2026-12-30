@@ -21,9 +21,9 @@ its persisted destination project, through :mod:`bob_sase.sase_api`:
   ``agent_instructions``, the tasks it links to into ``linked_tasks``, and what
   the last run on it returned into ``previous_run``. An installed sase without
   section fields gets them quoted in the description instead.
-- The ledger records the bead ID and moves to ``drafted``. A run with a
-  ``#for`` publishes first, including after a crash, so it records the final ID.
-  Other unpublished drafts are marked ``unpublished`` until a lookup sees them.
+- The ledger records the bead ID and moves to ``drafted``. Adopted beads and
+  ``#for`` runs publish first so the ledger records the final ID. Other drafts
+  whose push failed wait as ``unpublished`` until the push succeeds.
 
 **Claim.** A ``#for`` run first publishes its blocking dependency, waiting
 in ``drafted`` if another run got there first. Each winner is claimed through
@@ -137,6 +137,7 @@ from bob_sase.sase_api import (
     DraftResult,
     SaseApiError,
     WorksOn,
+    find_bead,
     live_updates_on,
 )
 from bob_sase.task_types import (
@@ -739,28 +740,14 @@ def project_task(
     )
 
 
-def prepare_projection(
-    projection: TaskProjection,
-    *,
+def _checked_store(
     project: SaseProject | None,
     directory: Directory,
     config: BobSaseConfig,
-    copy_source: LinkedTaskFinder | None = None,
-    image_uploader: Any = None,
-    caller: Literal["host", "agent"] = "host",
-    authorized_visibility: str | None = None,
-) -> tuple[PreparedMirror, Uploader]:
-    """Clear ``projection`` for the project's bead store, without uploading bytes."""
-    from bob_sase.store import (
-        CopyPlan,
-        MemoryUploader,
-        StoreError,
-        agent_uploader_for,
-        beads_store_fresh,
-        host_uploader_for,
-        manifest_from_projection,
-        owner_authorizes_public,
-    )
+    authorized_visibility: str | None,
+) -> tuple[SaseProject, str]:
+    """Check the current audience before publishing even a text-only draft."""
+    from bob_sase.store import StoreError, beads_store_fresh, owner_authorizes_public
 
     if project is None:
         raise StoreError("store_unknown", "destination project is unknown")
@@ -781,6 +768,33 @@ def prepare_projection(
         raise StoreError(
             "image_refused", "public attachment publication is not owner-authorized"
         )
+    return project, store_visibility
+
+
+def prepare_projection(
+    projection: TaskProjection,
+    *,
+    project: SaseProject | None,
+    directory: Directory,
+    config: BobSaseConfig,
+    copy_source: LinkedTaskFinder | None = None,
+    image_uploader: Any = None,
+    caller: Literal["host", "agent"] = "host",
+    authorized_visibility: str | None = None,
+) -> tuple[PreparedMirror, Uploader]:
+    """Clear ``projection`` for the project's bead store, without uploading bytes."""
+    from bob_sase.store import (
+        CopyPlan,
+        MemoryUploader,
+        agent_uploader_for,
+        beads_store_fresh,
+        host_uploader_for,
+        manifest_from_projection,
+    )
+
+    project, store_visibility = _checked_store(
+        project, directory, config, authorized_visibility
+    )
 
     def store_uploader() -> Uploader:
         if image_uploader is not None:
@@ -1472,19 +1486,16 @@ class Drafter:
                 adopted = preclaim.adoptable(self.ledger, request, matches)
                 if adopted is None or (not drifted and adopted.works_on != works_on):
                     return self._hold(request, ID_COLLISION)
-                bead = (
-                    self.beads.confirm_run(request.destination.key, adopted)
-                    if adopted.works_on is not None
-                    else adopted.id
-                )
+                bead = adopted.id
                 reason = None
+                recovered: BeadDraft | None = None
                 if (
                     not drifted
                     and line is not None
                     # The bead has the older text, and the update stage replaces it.
                     and line.intent_digest == request.intent_digest
                 ):
-                    draft, prepared, uploader, projection = (
+                    recovered, prepared, uploader, projection = (
                         self._prepare_dispatch_draft(
                             request, line, enforced=enforced, works_on=works_on
                         )
@@ -1506,12 +1517,23 @@ class Drafter:
                         self._check_image_destination(
                             request, latest.line, prepared.store_visibility
                         )
-                    if not recovered_draft_matches(draft, adopted):
+                    if not recovered_draft_matches(recovered, adopted):
                         return self._hold(request, "manifest_mismatch")
                     if not verify_recovered(adopted, uploader=uploader):
                         return self._hold(request, "unpublished_bytes")
+                if not drifted:
+                    # Check again at the push. A live edit can skip mirror
+                    # preparation and its visibility check altogether.
+                    _checked_store(
+                        item.route.project if item and item.route else None,
+                        self.directory,
+                        self.config,
+                        request.visibility,
+                    )
+                    bead = self.beads.confirm_run(request.destination.key, adopted)
+                if recovered is not None:
                     bead, reason = repair_lineage(
-                        self.beads, request, draft, bead, reason
+                        self.beads, request, recovered, bead, reason
                     )
                 self.counts["adopted"] += 1
             elif drifted or line is None:
@@ -1560,8 +1582,7 @@ class Drafter:
                         or not verify_recovered(match, uploader=uploader)
                     ):
                         return self._hold(request, "manifest_mismatch")
-                    if match.works_on:
-                        bead = self.beads.confirm_run(request.destination.key, match)
+                    bead = self.beads.confirm_run(request.destination.key, match)
         except BobImageUnavailableError:
             return self._hold(request, "attachment_capability")
         except StoreError as exc:
@@ -1737,7 +1758,7 @@ class Drafter:
             return False
         if request.reason == UNPUBLISHED and not self._published(request):
             return False
-        bead = self.beads.bead(request.destination.key, request.bead_id)
+        bead = find_bead(self.beads, request.destination.key, request.bead_id)
         if (
             bead is None
             or not preclaim.owns(request, bead)
@@ -1799,13 +1820,14 @@ class Drafter:
         return True
 
     def _published(self, request: Request) -> bool:
-        """Whether an unpublished draft is now visible under its recorded ID."""
-        found = self.beads.draft(request.destination.key, request.external_ref, None)
-        ids = {match.id for match in found.matches}
-        if request.bead_id in ids:
+        """Whether publication succeeded under the ID already in the ledger."""
+        result = publish_recorded_draft(
+            request, self.beads, self.directory, self.config
+        )
+        if result == "published":
             return True
-        if ids:
-            # Publication relocated it: the recorded bead ID is not its name.
+        if result == "collision":
+            # A relocated or conflicting bead cannot use the recorded name.
             self._hold(request, ID_COLLISION)
         else:
             self.counts["unpublished"] += 1
@@ -2161,6 +2183,32 @@ class Drafter:
         return False
 
 
+def publish_recorded_draft(
+    request: Request, beads: Beads, directory: Directory, config: BobSaseConfig
+) -> Literal["published", "missing", "collision"]:
+    """A lookup can see a local commit even while its push keeps failing."""
+    from bob_sase.store import StoreError
+
+    key = request.destination.key
+    matches = beads.draft(key, request.external_ref, None).matches
+    if not matches:
+        return "missing"
+    if (
+        len(matches) != 1
+        or matches[0].id != request.bead_id
+        or not preclaim.owns(request, matches[0])
+    ):
+        return "collision"
+    project = next((item for item in directory.projects() if item.key == key), None)
+    try:
+        _checked_store(project, directory, config, request.visibility)
+    except StoreError as exc:
+        raise SaseApiError("bead_confirm", exc) from exc
+    if beads.confirm_run(key, matches[0]) != request.bead_id:
+        return "collision"
+    return "published"
+
+
 def repair_lineage(
     beads: Beads,
     request: Request,
@@ -2314,6 +2362,7 @@ __all__ = [
     "prepare_projection",
     "prepare_task_mirror",
     "project_task",
+    "publish_recorded_draft",
     "record_linked_targets",
     "repair_lineage",
     "run_claim",
