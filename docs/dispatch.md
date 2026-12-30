@@ -415,8 +415,8 @@ never share a request.
 bob knows a machine by its row's `name` and by every hostname in the row's `hosts`:
 
 ```yaml
-- name: mac
-  hosts: [kellys-macbook-pro-local, kellys-mbp]
+- name: hypnos
+  hosts: [hypnos-local]
 ```
 
 An agent note's `dispatch_host` is that name, and its `host` stays the real hostname. When
