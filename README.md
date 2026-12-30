@@ -141,7 +141,7 @@ release to install. See [docs/bob-contracts.md](docs/bob-contracts.md) for the
 fields sase-bob reads, and `tools/record_bob_fixtures.py` to re-record the test
 fixtures from a real bob.
 
-- Public background on [evidence links, copies of linked tasks, and linked research reports](https://github.com/bugyi-life/dev--research/blob/main/202612/public_repositories.md#bobs-orgsase-bob).
+- Public background on [the design of the agent loop, evidence links, copies of linked tasks, and linked research reports](https://github.com/bugyi-life/dev--research/blob/main/202612/public_repositories.md#bobs-orgsase-bob).
 
 The `bob agents` noun first ships in bob-cli 0.10.0. A bob that reports an older
 version, such as a dev build, passes when `bob agents --help` lists all five verbs.

@@ -7,7 +7,8 @@ period. This page covers
 the parts that hold its state and policy: the config keys, the routines that run it (the
 tick and the short lane), intake, draft and claim, the launch gate, the machine-local ledger, the `bob`
 task type, and the routing and exposure rules it shares with
-[`sase bob scan --dry-run`](commands.md#sase-bob-scan---dry-run--f-json).
+[`sase bob scan --dry-run`](commands.md#sase-bob-scan---dry-run--f-json). For design
+background, see [why a task is claimed before its agent launches](https://github.com/bugyi-life/dev--research/blob/main/202612/bob_sase_agent_loop/bob_sase_agent_loop_public_design.md).
 
 **Everything here is inert by default.** The routines' jobs are disabled, intake is off,
 `allow_public` is off, and bob's `agents.writer` pin is unset (which refuses

@@ -26,7 +26,8 @@ named bead when the claim succeeds.
 
 The workflow ships as `src/bob_sase/macros/bob.yml` through the `sase_macros` entry
 point. Each step is a thin call into `bob_sase.macro_steps`. Every vault write is a
-`bob agents …` call: neither sase-bob nor the agent touches a vault file.
+`bob agents …` call: neither sase-bob nor the agent touches a vault file. For design
+background, see [why the agent's name goes on the task's own line](https://github.com/bugyi-life/dev--research/blob/main/202612/bob_sase_agent_loop/bob_sase_agent_loop_public_design.md).
 
 ## Argument forms
 
