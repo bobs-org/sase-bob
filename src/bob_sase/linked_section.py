@@ -101,9 +101,9 @@ REPORT_RULE: Final = (
 
 PLAN_RULE: Final = (
     "Before you recommend or plan anything that touches a linked task, check for its "
-    'approved plans with `sase bead read <bead> -r "<why>"`. A row may omit a plan or '
-    "predate its approval. Open a plan with "
-    '`sase artifact read -p <project> <plan ref> "<why>"`.'
+    'approved plans and research with `sase bead read <bead> -r "<why>"`. A row omits '
+    "a bead's research and may omit a plan or predate its approval. Open a plan or "
+    'report with `sase artifact read -p <project> <ref> "<why>"`.'
 )
 
 

@@ -1355,12 +1355,12 @@ When a linked task has approved plans, its row can show up to three references
 after the bead ID, for example `bead:atlas-42 · approved plan:202612/cache.md`.
 The [rules for showing plans](bob-contracts.md#approved-plans-on-linked-tasks)
 protect private filenames. Whenever a row shows a bead ID, the description also
-tells the worker how to check for plans, even if the row lists none.
+tells the worker how to check for plans and research, even if the row lists none.
 
 > Before you recommend or plan anything that touches a linked task, check for its
-> approved plans with `sase bead read <bead> -r "<why>"`. A row may omit a plan or
-> predate its approval. Open a plan with
-> `sase artifact read -p <project> <plan ref> "<why>"`.
+> approved plans and research with `sase bead read <bead> -r "<why>"`. A row omits
+> a bead's research and may omit a plan or predate its approval. Open a plan or
+> report with `sase artifact read -p <project> <ref> "<why>"`.
 
 When a link names a [confirmed report](bob-contracts.md#linked-research-reports),
 the row shows the project and research reference in place of the lane. A link to the

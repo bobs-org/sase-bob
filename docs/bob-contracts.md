@@ -558,7 +558,8 @@ this task — depends on → “Publish the handbook”
 - References stay out of the task text, copied files, mirror digest and bead links.
   A later approval alone never changes the row or sends a note. A redo checks
   again. When a row shows a bead, the [worker instructions](dispatch.md#linked-tasks)
-  explain how to check the bead for plans before recommending or planning related work.
+  explain how to check the bead for plans and research before recommending or planning
+  related work.
 
 ##### Linked research reports
 
