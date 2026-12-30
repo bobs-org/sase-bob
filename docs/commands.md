@@ -437,7 +437,8 @@ else the hostname), the same one bob stamps on the note at bind time.
 `sase agent list -a` keeps only recent finished agents, so a run that dropped out of
 the list becomes `unknown` rather than guessed at. Check its chat and settle the task
 in Bob by hand. refresh never touches a terminal note, so a recorded return is never
-overwritten. It runs by hand, and harvest also runs it for `origin: bind` notes each tick.
+overwritten. It runs by hand, and harvest also runs it for `origin: bind` notes on each
+[full tick](dispatch.md#resting).
 Recorded ends send host-resolved [evidence objects](bob-contracts.md#evidence-links)
 (the agent's project key, or the `agent_meta.json` project for notes matched by run),
 failing open to plain strings; `bob_sase.evidence_links.enabled: false` keeps every
@@ -483,7 +484,8 @@ Operate the `#agent` dispatch loop. With no subcommand this prints **status**: c
 by ledger state, whether a trip is set, how many requests today's New York day has
 (`today   11 requests (2026-12-21)`), how many tags
 [wait for another task](dispatch.md#waiting-for-another-task), how fast tags became launches
-over the last 7 days, the last tick, and the last pass of the
+over the last 7 days, the last full tick, since when the machine
+[rests](dispatch.md#resting), and the last pass of the
 [short lane](dispatch.md#the-short-lane) where it runs.
 Counts and times only; no locators or vault text. JSON `schema_version` is 2 (`command: dispatch.status`): `budget` has `day`
 and `used`, and no longer `left` or `cap`, because there is no daily cap. `late_links` has the
@@ -506,7 +508,13 @@ changes that runs returned without, and `blocked` maps each reason code to its b
 `start_times` has the [start times](dispatch.md#start-times): `days`, `starts`,
 `median_seconds`, `slowest_tenth_seconds`, the median of each step in `step_seconds` (`taken`,
 `granted`, `admitted`), and the `slowest_step` of the starts that took too long. `last_lane`
-has the same fields as `last_tick`, or is `null` where the short lane never ran.
+has the same fields as `last_tick`, or is `null` where the short lane never ran. `rest` has
+`since`, when the last full tick of a machine at rest began, and `looked_at`, when it last looked
+for changes. It is `null` while there is something to do. In text:
+
+```text
+  rest    since 2026-12-30T11:02:00+00:00 · looked 2026-12-30T11:05:00+00:00
+```
 
 ```bash
 sase bob dispatch

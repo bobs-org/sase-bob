@@ -338,6 +338,8 @@ class IntakeReport:
 
     counts: Counter[str] = field(default_factory=Counter)
     baseline_taken: bool = False
+    #: Bob listed the tagged tasks with a warning, so it may have skipped a note.
+    warned: bool = False
 
     def as_counts(self) -> dict[str, int]:
         return {key: self.counts[key] for key in COUNT_KEYS}
@@ -503,6 +505,7 @@ class Intake:
 
     def _observe(self) -> list[AgentRequest]:
         report = self.bob.requests()
+        self.report.warned = bool(report.warnings)
         lines = [line for line in report.requests if line.mode is not None]
         if any(not line.dispatch_ready for line in lines):
             raise BobContractError(

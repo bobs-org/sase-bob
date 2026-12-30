@@ -22,8 +22,8 @@ from bob_sase.config import BobSaseConfig, load_config
 from bob_sase.tick import JOB_NAME, TickResult
 
 DESCRIPTION = (
-    "Run one #agent dispatch tick: intake (when on), then the stages that "
-    "run every tick. Counts only."
+    "Run one #agent dispatch tick: intake (when on), then the other stages. A machine "
+    "with nothing to do only looks for changes. Counts only."
 )
 LANE_DESCRIPTION = (
     "Take new #agent tags and edits right after a vault sync, and follow them for up "

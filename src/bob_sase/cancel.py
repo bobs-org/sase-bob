@@ -65,7 +65,14 @@ from bob_sase.models import (
     UpdateResult,
     owner_of,
 )
-from bob_sase.sase_api import Admission, BeadCancels, Beads, CanceledWork, SaseApiError
+from bob_sase.sase_api import (
+    Admission,
+    BeadCancels,
+    Beads,
+    CanceledWork,
+    RunReads,
+    SaseApiError,
+)
 
 S = LedgerState
 
@@ -127,6 +134,7 @@ class TaskReads:
     """
 
     bob: CancelBob
+    reads: RunReads | None = None
     #: When the last finished sync began. Every task here was read after that.
     synced_at: datetime | None = None
     _begun: bool = False
@@ -146,7 +154,10 @@ class TaskReads:
     def notes(self) -> Mapping[str, AgentNote]:
         """Every agent note by its stem."""
         if self._notes is None:
-            self._notes = {note.stem: note for note in self.bob.list_agents().agents}
+            listed = self.bob.list_agents()
+            if listed.warnings and self.reads is not None:
+                self.reads.keep_awake("bob_warnings")
+            self._notes = {note.stem: note for note in listed.agents}
         return self._notes
 
     def note(self, request: Request) -> AgentNote | None:
@@ -184,6 +195,8 @@ class CancelDesk:
     beads: Beads | None = None
     monotonic: Callable[[], float] = time.monotonic
     counts: Counter[str] = field(default_factory=Counter)
+    #: What the run has read, which also says whether the next tick may rest.
+    reads: RunReads | None = None
     #: Whether the update stage needs to know about the last sync, too.
     ask_sync: Callable[[], bool] = lambda: False
     #: What :meth:`run` read, for the stages after this one.
@@ -192,7 +205,7 @@ class CancelDesk:
     ends_at: float = field(default=0.0, init=False)
 
     def __post_init__(self) -> None:
-        self.tasks = TaskReads(self.bob)
+        self.tasks = TaskReads(self.bob, self.reads)
 
     @cached_property
     def for_bead_support(self) -> ForBeadSupport:
@@ -249,7 +262,15 @@ class CancelDesk:
             return False
         if not work.remaining:
             self._drop(request, _reason(work, BEAD_CANCELED))
+        else:
+            # Neither the request nor the counts say that something is left to stop.
+            self.keep_awake("agents_stopping")
         return True
+
+    def keep_awake(self, why: str) -> None:
+        """Say that the next tick may not rest (:mod:`bob_sase.rest`)."""
+        if self.reads is not None:
+            self.reads.keep_awake(why)
 
     # ------------------------------------------------------------------ #
     # The tick stage
@@ -267,7 +288,7 @@ class CancelDesk:
         ]
         if not requests or not self.sase.ready():
             return dict(self.counts)
-        self.tasks = TaskReads(self.bob)
+        self.tasks = TaskReads(self.bob, self.reads)
         self.tasks.begin(
             synced=any(request.cancel_seen_at for request in requests)
             or self.ask_sync()
@@ -282,6 +303,7 @@ class CancelDesk:
         # Cancels under way come last: a slow one never keeps a new one waiting.
         for request in sorted(requests, key=self.finishing):
             if self.monotonic() >= self.ends_at:
+                self.keep_awake("out_of_time")
                 break
             try:
                 self._one(request, tasks_available=tasks_available)

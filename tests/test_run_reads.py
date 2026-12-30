@@ -533,10 +533,10 @@ def test_the_tick_reports_times_and_reads_without_any_title(
 
     _five_live(sase, tmp_path)
     result = sase.tick()
-    assert list(result.stage_ms) == ["report", *result.stages]
+    assert list(result.stage_ms) == ["look", "report", *result.stages]
     assert all(type(ms) is int and ms >= 0 for ms in result.stage_ms.values())
     fields = result.summary_fields()
-    for name in ("report", *result.stages):
+    for name in ("look", "report", *result.stages):
         assert fields[f"{name}_ms"] == result.stage_ms[name]
     assert (fields[STORES_OPENED], fields[INDEX_READS]) == (2, 1)
     assert list(fields)[-1] == "errors"

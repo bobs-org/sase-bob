@@ -203,6 +203,7 @@ def test_installed_sase_merges_the_plugin_defaults(tmp_path: Path) -> None:
             "batch_gate_over": 5,
             "settle_seconds": 10,
             "heartbeat_seconds": 600,
+            "rest_seconds": 300,
             "held_revoke_hours": 24,
             "max_failed_launches": 2,
             "default_model": "",

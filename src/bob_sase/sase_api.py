@@ -2519,6 +2519,21 @@ class RunReads:
         self._to_read: AgentsToRead | None = None
         self._notes_to_read: NotesToRead | None = None
         self._note_reads: dict[str, dict[str, NoteRead]] = {}
+        self._restless: set[str] = set()
+
+    @property
+    def restless(self) -> frozenset[str]:
+        """Why the next tick may not rest after this run (:mod:`bob_sase.rest`).
+
+        An agent at work or waiting for somebody, an answer that nobody could give, or
+        a stage that left something for later. These are codes, never names, and they
+        stay when the run forgets what it had read.
+        """
+        return frozenset(self._restless)
+
+    def keep_awake(self, why: str) -> None:
+        """Say that the next tick has to be a full one, for the reason code ``why``."""
+        self._restless.add(why)
 
     def counted(self, open_store: StoreOpener) -> StoreOpener:
         """``open_store``, with every opening added to the run's counts."""
@@ -2649,6 +2664,7 @@ class RunReads:
         try:
             from sase.agent.host_completion import observe
         except ImportError:
+            self.keep_awake("no_observe")
             return False
         to_read, self._to_read = self._to_read, None
         more_names: Iterable[str] = ()
@@ -2670,15 +2686,40 @@ class RunReads:
                 )
             for clan in swarms:
                 self._clans[clan] = _unknown_clan(clan)
+            self.keep_awake("agent_unavailable")
             return True
         for name in wanted:
             seen = found.agents.get(name)
             self._agents[name] = (
                 SeenAgent(AgentLookup()) if seen is None else _copy_observation(seen)
             )
+            self._note_work(self._agents[name].lookup, self._agents[name].completion)
         for clan in swarms:
-            self._clans[clan] = _copy_research_clan(clan, found.clans.get(clan))
+            swarm = _copy_research_clan(clan, found.clans.get(clan))
+            self._clans[clan] = swarm
+            if swarm is not None:
+                for member in (swarm.lead, swarm.linker, *swarm.researchers.values()):
+                    self._note_work(AgentLookup(), member)
         return True
+
+    def _note_work(
+        self, lookup: AgentLookup, completion: HostCompletionRecord | None
+    ) -> None:
+        """Remember an agent that works, waits, or could not be looked up.
+
+        A proven miss is neither, and so is a dead agent of which the host only says
+        ``unknown``.
+        """
+        if lookup.unavailable:
+            self.keep_awake("agent_unavailable")
+        if lookup.live_count > 0 or lookup.waiting:
+            self.keep_awake("agent_at_work")
+        if completion is not None and (
+            completion.waiting
+            or completion.verdict in ("running", "needs_you")
+            or completion.recovery in ("pending", "active")
+        ):
+            self.keep_awake("agent_at_work")
 
 
 def _copy_observation(seen: Any) -> SeenAgent:

@@ -136,6 +136,8 @@ class WriterLock:
         self._turn_path = turn_path(env)
         self._sleep = sleep
         self._fd: int | None = None
+        #: Whether somebody else ever had the lock when this one wanted it.
+        self.contended = False
 
     @property
     def held(self) -> bool:
@@ -167,6 +169,7 @@ class WriterLock:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     return fd
                 except BlockingIOError as exc:
+                    self.contended = True
                     if time.monotonic() >= deadline:
                         raise LedgerBusyError(
                             "another process holds the dispatch ledger lock",
@@ -238,6 +241,19 @@ class Ledger:
     @property
     def schema_version(self) -> int:
         return schema_version(self._conn)
+
+    @property
+    def data_version(self) -> int:
+        """A number that changes when anybody else commits to this ledger.
+
+        What this connection writes itself does not change it.
+        """
+        return int(self._conn.execute("PRAGMA data_version").fetchone()[0])
+
+    @property
+    def was_contended(self) -> bool:
+        """Whether this run had to wait for the writer lock."""
+        return self._lock is not None and self._lock.contended
 
     def now(self) -> datetime:
         return aware(self._clock())
@@ -1438,6 +1454,13 @@ class Ledger:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, value),
             )
+
+    def clear_meta(self, key: str) -> None:
+        """Remove one ``meta`` row, if it is there."""
+        if self.get_meta(key) is None:
+            return
+        with self._write() as conn:
+            conn.execute("DELETE FROM meta WHERE key = ?", (key,))
 
     def launch_authority(self) -> str:
         """Which path may launch: ``gate`` or ``approved``; anything else disables."""

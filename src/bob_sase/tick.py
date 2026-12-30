@@ -2,7 +2,10 @@
 
 The ``bob_dispatch`` axe routine runs :func:`run_tick` about once a minute on
 every machine bob's ``agents.machines`` lists, each for the tasks it owns
-(``agents.writer`` owns the tasks that name no machine). Each tick:
+(``agents.writer`` owns the tasks that name no machine). While nothing is under way, a
+tick stops after a cheap look at what it depends on (:mod:`bob_sase.rest`), with the
+outcome ``no_op`` and the reason ``rest``. At the first change, and every five minutes
+by default, it goes on as a full tick. Each full tick:
 
 1. takes the tick's own lock, so two ticks never overlap, and then the dispatch
    ledger's writer lock. A tick that finds another one running exits at once with
@@ -77,8 +80,9 @@ from bob_sase.ledger.rows import iso
 from bob_sase.live_reach import REACH_COUNT_KEYS, ReachBob, ReachDesk
 from bob_sase.live_updates import LIVE_COUNT_KEYS, LiveBob, UpdateDesk
 from bob_sase.logged_runs import LOG_COUNT_KEYS, LogBob, LogDesk
-from bob_sase.models import AgentNote
+from bob_sase.models import UNREVIEWED_STATES, AgentNote
 from bob_sase.reactions import REACTION_COUNT_KEYS, run_reactions
+from bob_sase.rest import LOOK_STEP, REST_REASON, RestDesk
 from bob_sase.sase_api import (
     READ_COUNT_KEYS,
     Admission,
@@ -111,9 +115,6 @@ JOB_NAME: Final = "dispatch_tick"
 TICK_RUN: Final = "tick"
 #: How long a tick waits for the ledger. A lane pass or a gate answer takes seconds.
 LOCK_WAIT_SECONDS: Final = 30.0
-#: Agent-note states the source report counts as awaiting review. Core's report
-#: API requires the count; nothing in sase-bob holds on it.
-UNREVIEWED_STATES: Final = frozenset({"review", "review_thin"})
 
 Outcome = Literal["ok", "no_op", "busy", "refused", "failed"]
 IntakeMode = Literal["on", "off", "tripped"]
@@ -218,7 +219,7 @@ class Stage:
     """One named step of the tick.
 
     ``intake`` stages run only while intake is on (``dispatch.enabled`` and no
-    trip); the others run on every tick.
+    trip); the others run on every full tick.
     """
 
     name: str
@@ -255,6 +256,8 @@ def _intake_stage(ctx: TickContext) -> Mapping[str, int]:
         beads=ctx.beads,
         cancels=ctx.cancels,
     )
+    if report.warned:
+        ctx.reads.keep_awake("bob_warnings")
     return report.as_counts()
 
 
@@ -338,9 +341,9 @@ def _harvest_stage(ctx: TickContext) -> Mapping[str, int]:
 
 #: The step before the stages, as :attr:`TickResult.stage_ms` names it.
 REPORT_STEP: Final = "report"
-#: The tick's stages, in order: canceled and edited tasks (every tick), then intake,
-#: draft, and claim (intake-gated), then the launch gates, reactions, and harvest (every
-#: tick).
+#: The stages of a full tick, in order: canceled and edited tasks (always), then intake,
+#: draft, and claim (intake-gated), then the launch gates, reactions, and harvest
+#: (always).
 CANCELS: Final = Stage("cancels", _cancels_stage, intake=False)
 UPDATES: Final = Stage("updates", _updates_stage, intake=False)
 INTAKE: Final = Stage("intake", _intake_stage, intake=True)
@@ -365,7 +368,8 @@ class TickResult:
     reason: str | None = None
     stages: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
-    #: How long the admission report and each stage that ran took, in milliseconds.
+    #: How long the look, the admission report and each stage that ran took, in
+    #: milliseconds.
     stage_ms: Mapping[str, int] = field(default_factory=dict)
     #: Bead stores opened, projects whose store failed, and reads of the agent index.
     reads: Mapping[str, int] = field(default_factory=dict)
@@ -452,7 +456,10 @@ def run_tick(
     cancels: BeadCancels | None = None,
     stages: Sequence[Stage] | None = None,
 ) -> TickResult:
-    """Run one tick, or report ``busy`` while another one runs."""
+    """Run one tick, or report ``busy`` while another one runs.
+
+    Only a tick with its normal stages may rest.
+    """
     clients = Clients(
         bob=bob,
         directory=directory,
@@ -478,6 +485,7 @@ def run_tick(
                 env=env,
                 clock=clock,
                 wait_seconds=LOCK_WAIT_SECONDS,
+                may_rest=stages is None,
             )
     except LedgerBusyError:
         return TickResult(outcome="busy", reason="busy")
@@ -492,10 +500,12 @@ def run_pass(
     clock: Clock | None = None,
     wait_seconds: float = 0.0,
     record_as: str = LAST_TICK_KEY,
+    may_rest: bool = False,
 ) -> TickResult:
     """Run ``stages`` once on the ledger, whose lock it takes within ``wait_seconds``.
 
-    The result is also stored in the ledger's ``meta`` under ``record_as``.
+    The result is also stored in the ledger's ``meta`` under ``record_as``. With
+    ``may_rest``, the pass can end before the stages, and then that stays as it is.
     """
     bob = clients.bob or BobClient(config.bob_bin, env=env)
     admission = clients.admission or SaseAdmission()
@@ -530,6 +540,7 @@ def run_pass(
                     sase=_for_run(clients.cancels or SaseBeadCancels(), reads),
                     beads=beads,
                     admission=admission,
+                    reads=reads,
                 ),
                 reads=reads,
             )
@@ -552,7 +563,18 @@ def run_pass(
             ctx.cancels.ask_sync = ctx.updates.waiting
             reads.read_notes_along(ctx.updates.unread)
             reads.read_together(lambda: agents_to_follow(ledger, ctx.beads, ctx.notes))
-            return _run_stages(ctx, stages, record_as)
+            if not may_rest:
+                return _run_stages(ctx, stages, record_as)
+            rest = RestDesk(
+                ledger=ledger,
+                bob=bob,
+                config=config,
+                admission=admission,
+                reach=ctx.updates,
+                reads=reads,
+                env=env,
+            )
+            return _look_first(ctx, rest, stages, record_as)
     except LedgerBusyError:
         return TickResult(outcome="busy", reason="busy")
     except LedgerError as exc:
@@ -575,6 +597,7 @@ def _admission_mode(ctx: TickContext) -> tuple[IntakeMode, bool]:
     try:
         paused = bool(admission.status().get("paused", False))
     except Exception:
+        ctx.reads.keep_awake("no_journal")
         return "off", True
     if paused:
         return "tripped", True
@@ -596,7 +619,10 @@ def _report_admission(
     admission = ctx.admission or SaseAdmission()
     backlog_ok = True
     try:
-        ctx.notes = agents = ctx.bob.list_agents().agents
+        listed = ctx.bob.list_agents()
+        if listed.warnings:
+            ctx.reads.keep_awake("bob_warnings")
+        ctx.notes = agents = listed.agents
         unreviewed = sum(1 for note in agents if note.state in UNREVIEWED_STATES)
     except Exception:
         backlog_ok = False
@@ -617,18 +643,50 @@ def _report_admission(
     return {"reported": 1}
 
 
-def _run_stages(
-    ctx: TickContext, stages: Sequence[Stage], record_as: str
+def _look_first(
+    ctx: TickContext, rest: RestDesk, stages: Sequence[Stage], record_as: str
 ) -> TickResult:
-    trip = ctx.ledger.active_trip()
-    if trip is not None:
-        intake: IntakeMode = "tripped"
-    else:
-        intake = "on" if ctx.config.dispatch.enabled else "off"
+    """Stop after a look if nothing changed on a machine at rest, else run it all."""
+    if not ctx.config.dispatch.rest_seconds:
+        rest.forget()
+        return _run_stages(ctx, stages, record_as)
+    began = time.monotonic()
+    rests = rest.look()
+    took = {LOOK_STEP: round((time.monotonic() - began) * 1000)}
+    if rests:
+        return TickResult(
+            outcome="no_op",
+            intake=_ledger_intake(ctx),
+            reason=REST_REASON,
+            stage_ms=took,
+            reads=dict.fromkeys(READ_COUNT_KEYS, 0),
+        )
+    result = _run_stages(ctx, stages, record_as, stage_ms=took)
+    with suppress(LedgerBusyError):  # harvest did not get the lock back
+        rest.settle(result.outcome, result.counts, result.reads)
+    return result
+
+
+def _ledger_intake(ctx: TickContext) -> IntakeMode:
+    """Whether the intake stages may run, by the ledger's trip and the switch."""
+    if ctx.ledger.active_trip() is not None:
+        return "tripped"
+    return "on" if ctx.config.dispatch.enabled else "off"
+
+
+def _run_stages(
+    ctx: TickContext,
+    stages: Sequence[Stage],
+    record_as: str,
+    *,
+    stage_ms: Mapping[str, int] | None = None,
+) -> TickResult:
+    """Run the admission report and the stages. ``stage_ms`` is what came before."""
+    intake = _ledger_intake(ctx)
     counts: Counter[str] = Counter()
     ran: list[str] = []
     errors: list[str] = []
-    stage_ms: dict[str, int] = {}
+    stage_ms = dict(stage_ms or {})
     refused = False
 
     @contextmanager

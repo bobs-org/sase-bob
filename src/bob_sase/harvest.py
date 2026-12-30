@@ -43,7 +43,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from bob_sase import preclaim
 from bob_sase.bob_client import WAIT_LABELS_INVALID
@@ -168,6 +168,9 @@ from bob_sase.swarm_owner import (
     research_owner_names,
 )
 from bob_sase.task_types import BOB_TASK_TYPE, PROSE_FIELDS, is_question_bead
+
+if TYPE_CHECKING:
+    from bob_sase.rest import RestMark
 
 S = LedgerState
 
@@ -357,7 +360,7 @@ class Harvest:
             if self.reads is not None:
                 self.reads.read_ahead()
         with suppress(BobSaseError):
-            notes = self.bob.list_agents().agents
+            notes = self._agent_notes()
             self._logged = _logged_stems(notes)
             self._at_work = frozenset(note.stem for note in notes if note.is_active)
         self._notify_stale_refusals()
@@ -383,6 +386,21 @@ class Harvest:
             self._refresh_binds()
         self._notify_trip()
         self._check_late_links()
+
+    def _agent_notes(self) -> tuple[AgentNote, ...]:
+        """Bob's agent notes. Without all of them, the next tick may not rest."""
+        try:
+            listed = self.bob.list_agents()
+        except BobSaseError:
+            self._keep_awake("no_agent_notes")
+            raise
+        if listed.warnings:
+            self._keep_awake("bob_warnings")
+        return listed.agents
+
+    def _keep_awake(self, why: str) -> None:
+        if self.reads is not None:
+            self.reads.keep_awake(why)
 
     @contextmanager
     def _others_may_write(self) -> Iterator[None]:
@@ -792,9 +810,11 @@ class Harvest:
             return
         snapshot = read_admission_status(self.admission)
         if snapshot is None:
+            self._keep_awake("no_journal")
             return
         grants, _reservations, issue = journal_rows(snapshot)
         if issue:
+            self._keep_awake("no_journal")
             return
         for request in pending:
             lookup = lookup_owned_grant(request, grants)
@@ -833,6 +853,7 @@ class Harvest:
         try:
             snapshot = self.admission.status()
         except SaseApiError:
+            self._keep_awake("no_journal")
             return None
         preparing = _preparing_keys(snapshot)
         waiting = [
@@ -919,6 +940,7 @@ class Harvest:
                     request.destination.key, request.request_id
                 )
             except SaseApiError:
+                self._keep_awake("no_journal")
                 if not already_proven:
                     self.counts["deferred"] += 1
                     return None
@@ -3393,7 +3415,7 @@ class Harvest:
 
     def _refresh_binds(self) -> None:
         try:
-            notes = self.bob.list_agents().agents
+            notes = self._agent_notes()
         except BobSaseError:
             return
         names = _bound_agents(notes)
@@ -3407,6 +3429,8 @@ class Harvest:
             evidence_enabled=self.config.evidence_links.enabled,
         )
         self.counts["refreshed"] += report.count("updated")
+        if not report.ok:
+            self._keep_awake("trouble")
 
     def _check_late_links(self) -> None:
         """Pick up links added after dispatch. No trouble here reaches the tick."""
@@ -4508,6 +4532,8 @@ class DispatchStatus:
     #: The canceled and logged runs that have been stopping for too long. Only the
     #: doctor names them, too.
     slow_stops: tuple[Stop, ...] = ()
+    #: Since when the machine rests, and when it last looked. ``None`` while it is busy.
+    rest: RestMark | None = None
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -4526,6 +4552,7 @@ class DispatchStatus:
             },
             "counts": dict(self.counts),
             "last_tick": dict(self.last_tick) if self.last_tick else None,
+            "rest": self.rest.to_json() if self.rest else None,
             "late_links": self.late_links.to_json() if self.late_links else None,
             "live_updates": self.live_updates.to_json(),
             "last_lane": dict(self.last_lane) if self.last_lane else None,
@@ -4552,6 +4579,7 @@ def dispatch_status(
     from bob_sase.ledger import ledger_path
     from bob_sase.ledger.store import snapshot_ledger
     from bob_sase.logged_runs import load_lost_runs
+    from bob_sase.rest import load_rest
 
     with snapshot_ledger(ledger_path(env), clock=clock) as ledger:
         if ledger is None:
@@ -4586,6 +4614,7 @@ def dispatch_status(
             stopping=tuple(run for obs in anchored if (run := obs.stopping_run)),
             lost_runs=load_lost_runs(ledger),
             slow_stops=slow_stops(ledger),
+            rest=load_rest(ledger),
         )
 
 

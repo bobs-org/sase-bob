@@ -73,6 +73,10 @@ def _refuse_real_ledger() -> None:
 class World:
     """One vault, bead store, and set of agents. Every tick opens the ledger on disk."""
 
+    #: Whether an idle tick may rest (:mod:`bob_sase.rest`). Its look reads files, and
+    #: this vault has none: a world that sets this has to write them (``test_rest``).
+    may_rest = False
+
     def __init__(self, tmp_path: Path) -> None:
         _refuse_real_ledger()
         self.tmp_path = tmp_path
@@ -112,6 +116,7 @@ class World:
 
         With ``canceled_before``, the task turns ``[-]`` right before that stage.
         """
+        rests = self.may_rest and stages is None and canceled_before is None
         stages = list(default_stages() if stages is None else stages)
         if canceled_before is not None:
 
@@ -138,7 +143,7 @@ class World:
             image_uploader=self.uploads,
             cancels=self.sase,
             clock=self.clock,
-            stages=stages,
+            stages=None if rests else stages,
         )
         assert not clean or result.errors == ()
         return result

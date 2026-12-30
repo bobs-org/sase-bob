@@ -43,6 +43,7 @@ INERT_DISPATCH = {
     "batch_gate_over": 5,
     "settle_seconds": 10,
     "heartbeat_seconds": 600,
+    "rest_seconds": 300,
     "held_revoke_hours": 24,
     "max_failed_launches": 2,
     "default_model": "",
@@ -334,6 +335,14 @@ def test_a_partial_dispatch_block_keeps_the_other_defaults() -> None:
         (
             {"tick_launch_cap": 2.5},
             "bob_sase.dispatch.tick_launch_cap: expected a whole number",
+        ),
+        (
+            {"rest_seconds": 301},
+            "bob_sase.dispatch.rest_seconds: expected a whole number from 0 to 300",
+        ),
+        (
+            {"rest_seconds": True},
+            "bob_sase.dispatch.rest_seconds: expected a whole number from 0 to 300",
         ),
         (
             {"heartbeat_seconds": -1},

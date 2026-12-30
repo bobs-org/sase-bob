@@ -44,6 +44,7 @@ bob_sase:
     batch_gate_over: 5 # more new claims than this in one tick → one batch gate
     settle_seconds: 10 # a new tag has to last this long, and through a vault sync
     heartbeat_seconds: 600 # a note that only says "still running" is this rare; 0 = every tick
+    rest_seconds: 300 # with nothing to do, a full tick is this rare; 0 = every tick
     held_revoke_hours: 24
     max_failed_launches: 2
     default_model: "" # model for tasks whose sase block sets none, e.g. "@xlarge"
@@ -71,6 +72,7 @@ bob_sase:
 | `dispatch.batch_gate_over`     | whole number ≥ 0    | more new claims than this in one tick get one batch gate                   |
 | `dispatch.settle_seconds`      | whole number ≥ 0    | a tag [settles](#intake) after two sightings at least this far apart, with a whole vault sync between them |
 | `dispatch.heartbeat_seconds`   | whole number ≥ 0    | how often a [quiet agent's](#quiet-agents) `observed_at` is written; `0` writes it on every tick |
+| `dispatch.rest_seconds`        | whole number, 0–300 | how long a machine with nothing to do [rests](#resting) between two full ticks; `0` runs every tick in full |
 | `dispatch.held_revoke_hours`   | whole number ≥ 1    | when to revisit an unclaimed hold or hand a claimed hold to triage |
 | `dispatch.max_failed_launches` | whole number ≥ 1    | failed launches before a request is handed to ordinary triage              |
 | `dispatch.default_model`       | one model, or `""`  | the [worker's model](#which-model-runs) when the `sase` block sets none; quote an `"@alias"` |
@@ -380,7 +382,8 @@ which clears once its cause is gone:
 | This sase cannot attach beads | `this sase can't attach beads · update sase` |
 
 The last row shows only when nothing else is wrong. When sase cannot read its own projects or
-the bead store, there is no row, and intake tries again on the next tick.
+the bead store, there is no row, and intake tries again on the next tick. The tag stays under
+observation until then, so the machine does not [rest](#resting).
 
 ### Runs of a standing task
 
@@ -459,7 +462,8 @@ axe:
           enabled: false # each dispatch machine's own sase config enables it
 ```
 
-Each tick:
+While nothing is under way, a tick only looks for changes and stops ([Resting](#resting)).
+Every other one is a full tick:
 
 1. Takes a lock of its own. A second tick exits at once with outcome `busy`, so two ticks
    never overlap. Then it takes the [ledger's lock](#the-ledger), for which it waits up to
@@ -472,7 +476,7 @@ Each tick:
    is set: [intake](#intake), then [draft, then claim](#draft-and-claim). This is the
    kill switch: with intake off, no stage up to and including claim runs, so the tick
    drafts no bead and makes no intake write.
-4. Runs the stages that do not depend on intake on every tick: the
+4. Runs the stages that do not depend on intake on every full tick: the
    [launch gates](#the-launch-gate), then [card reactions](#card-reactions), then
    [harvest](#harvest). Reactions runs before harvest so a dropped note never gets
    overwritten; harvest still reads `bob agents list` so bind notes stay truthful
@@ -493,7 +497,7 @@ one tick share what they read:
 - A store that cannot be opened is tried once. Its own requests wait for the next tick,
   and the other projects carry on.
 
-The next tick starts over and trusts nothing from this one.
+The next full tick starts over and trusts nothing from this one.
 
 A stage that fails is reported by its name and error class, never its message, and the
 next stage still runs. The tick prints one summary line and writes the job result,
@@ -506,18 +510,70 @@ dispatch_tick: outcome=ok intake=on tagged=3 foreign=0 baselined=0 settled=1 anc
 `stores_opened` counts every opening of a bead store, for reads and for writes.
 `stores_failed` counts the times one could not be read, and `index_reads` the reads of
 the agent index. Each `<stage>_ms` is how long that stage took, in milliseconds;
-`report_ms` is the admission report before the first stage. A stage that did not run has
-no time.
+`report_ms` is the admission report before the first stage, and `look_ms` the
+[look](#resting) before that. A stage that did not run has no time.
 
 | Outcome   | Job status    | When                                                                |
 | --------- | ------------- | ------------------------------------------------------------------- |
 | `ok`      | `ok`          | the tick changed something                                          |
-| `no_op`   | `no_op`       | nothing to do (`quiet`), also when every tag [waits](#waiting-for-another-task); intake off (`intake_off`), or `tripped` |
+| `no_op`   | `no_op`       | nothing to do (`quiet`), also when every tag [waits](#waiting-for-another-task); nothing changed since a tick like that (`rest`); intake off (`intake_off`), or `tripped` |
 | `busy`    | `no_op`       | another tick is running, or the ledger lock did not come free       |
 | `refused` | `no_op`       | bob answered `not_writer`; intake stops and nothing is posted       |
 | `failed`  | `check_error` | a stage (or the ledger) failed                                      |
 
 A dry run (`dry_run` in the job context) touches nothing: no ledger, no vault, no bob.
+
+### Resting
+
+A full tick takes seconds even when it finds nothing to do, because it opens bead stores and
+reads SASE's agent index. So one that did nothing, on a machine where nothing is under way,
+leaves a **rest mark** in the ledger. The next tick then takes a **look**, which costs less than
+half a second. If nothing has changed, it stops there with the reason `rest`. Otherwise the
+same run goes on as a full tick, so a new tag or an edit waits no longer than before, and full
+ticks follow every minute until it is settled.
+
+**When a machine rests.** Every one of these keeps the full ticks coming:
+
+- a tag that has to settle, waits for another task, or was refused;
+- a request on its way to a launch, a cancel, a run that is still being stopped, or a
+  research run;
+- an agent of this machine that is at work or waits for an answer, or one that SASE could
+  not look up;
+- an edited text that has yet to go out;
+- a stage that ran out of time, met trouble, or left something for later, and a warning from
+  bob that it skipped a note.
+
+A run that died without a verdict does not, even if its card still says Running, and neither
+does a Failed card. An agent that takes one over shows up in SASE's index.
+
+**What the look compares:**
+
+- time, size and inode of every note in the vault, of bob's queued changes (`.bob/note-queue`,
+  `_conflicts/journal`), and of the Tasks plugin's settings;
+- what bob says about the agent notes that this machine follows;
+- whether SASE's journal is paused, and how many returns await review;
+- the agent index of SASE;
+- the ledger, `bob_sase`'s settings, the host's name, and bob's own configuration.
+
+Other machines write their agent notes into the vault all the time. If only the notes in
+`bob agents list` changed, the look asks `bob agents requests` once whether a tag of this
+machine came or went. It rests on if none did. A note that holds the task of an unfinished
+request counts like any other note.
+
+**When a rest ends.** At the first change; when the hourly check for [late links](#late-links)
+is due; `dispatch.rest_seconds` after the look of the last full tick, five minutes by default;
+and before SASE would find the [admission report](#rollout-3) too old
+(`bead.approved_launch.report_max_age`). A look that fails runs the full tick.
+
+**What takes longer.** A change that only SASE knows, and that starts no agent on this machine,
+reaches the card within about five minutes instead of one. A bead canceled in SASE is one, and
+a return from another machine. SASE stops the agents of a canceled bead by itself, whatever the
+tick does.
+
+The mark holds digests and times, never vault text. `sase bob dispatch status` shows since when
+the machine rests and when it last looked. `last_tick` stays the last full tick. The short lane
+runs all its stages every time, and a pass of it ends a rest. `dispatch.rest_seconds: 0` turns
+resting off.
 
 ## The short lane
 
@@ -552,7 +608,7 @@ One run of the lane:
 
 1. Runs one **pass** under the ledger's lock: `cancels`, `intake`, `draft`, `claim`, `gates`,
    and `updates`, under the same switches as in the tick. It **never harvests** and never
-   answers card reactions. The pass reports the admission sources first, as every tick does,
+   answers card reactions. The pass reports the admission sources first, as every full tick does,
    so SASE never holds its grant as `source unknown`.
 2. **Follows** what that pass could not decide yet. A new tag has to last through another
    sync, and an edit or a cancel has to settle. A [logged run](#logged-runs) can have agents
@@ -636,6 +692,7 @@ To go back:
 | The short lane | disable its `dispatch_lane` job | the tick takes tags once a minute |
 | The 10-second confirmation | `dispatch.settle_seconds: 60` | a tag has to last a minute, as before |
 | The rare heartbeats | `dispatch.heartbeat_seconds: 0` | one vault commit per live agent and tick |
+| Resting | `dispatch.rest_seconds: 0` | every tick runs in full, also with nothing to do |
 | Fast admission | disable SASE's `approved_launch_admission` job | TaskTriage admits every 5 minutes |
 | Queued note changes and claims on edited tasks | remove `notes.servers` from Bob's configuration on every machine | servers write notes directly ([steps](https://bobs-org.github.io/vault-git-sync/#turning-it-on)) |
 | The Mac's early sync | Bob Ledger Tools setting "Sync agent tasks after edits" | the Mac syncs once a minute |
@@ -647,8 +704,9 @@ requests made since.
 ## Canceled tasks
 
 Canceling a Bob task (`[-]`) cancels its bead, and SASE stops the agents that work for
-it. The `cancels` stage reads the task of every unfinished request on each tick, through
-the `task:` link of its agent note, because bob updates that link when the task moves.
+it. The `cancels` stage reads the task of every unfinished request on each full tick, and an
+edit to that task's note always leads to one. It goes through the `task:` link of its agent
+note, because bob updates that link when the task moves.
 Requests that a running agent made with
 [`sase bob claim`](commands.md#sase-bob-claim-target---mode-autodirectplanresearch---source-cliskill---dry-run---if-writer--f-json)
 count too.
@@ -701,8 +759,8 @@ If the agent closed the bead before the cancel counted, the bead keeps its resul
 
 **A bead canceled in SASE** never edits the Bob task. Harvest asks SASE whether a person
 canceled it. If so, the note reads `Dropped · bead canceled` (or the landed commits) once
-no agent is left. A cancel by an agent is no person's cancel, so harvest maps it by its
-own [rules](#harvest).
+no agent is left. On a machine that [rests](#resting) this can take five minutes. A cancel by an
+agent is no person's cancel, so harvest maps it by its own [rules](#harvest).
 
 **An older SASE** that cannot stop a canceled bead's agents turns all of this off, and so
 does `bead.cancel.stops_agents: false`. A canceled task is then handled like a done one.
@@ -1085,9 +1143,9 @@ them with what it waits for, and so does `sase bob preview` for one task. An age
 [attached by hand](commands.md#sase-bob-claim-target---mode-autodirectplanresearch---source-cliskill---dry-run---if-writer--f-json)
 starts at once, and the claim says that the task still waited.
 
-**How soon.** An agent that lands releases B on the next tick. Checking A off releases it
-within seconds where the [short lane](#the-short-lane) runs, if a sync brought that change
-and A has an agent's tag or link. Otherwise the next tick does it.
+**How soon.** An agent that lands releases B on the next tick. While B waits, every tick runs in
+full. Checking A off releases it within seconds where the [short lane](#the-short-lane) runs, if
+a sync brought that change and A has an agent's tag or link. Otherwise the next tick does it.
 
 **Known limits.**
 
@@ -1648,7 +1706,7 @@ that no longer exists is left alone.
 ## Card reactions
 
 The card acts through the human-only `bob agents accept`, `drop`, and `redo` verbs;
-the bridge keeps the ledger truthful. Reactions run on every tick, before harvest,
+the bridge keeps the ledger truthful. Reactions run on every full tick, before harvest,
 so a dropped note never gets overwritten. Counts only, never vault text.
 
 - **Accept.** An `accepted` note moves its generation `review` (or `review_thin`)
@@ -1674,7 +1732,7 @@ so a dropped note never gets overwritten. Counts only, never vault text.
 
 ## Harvest
 
-Harvest is the last tick stage. It runs on every tick, whatever the intake switch
+Harvest is the last tick stage. It runs on every full tick, whatever the intake switch
 says, and is the only stage that maps a named agent onto its agent note after launch.
 It skips terminal rows (including `accepted` and `dropped`), so it never overwrites
 a dropped note.
@@ -1691,8 +1749,9 @@ writes `observed_at` only:
   (such as the model) that differs from what the note has; or
 - **when the last one written is `dispatch.heartbeat_seconds` old**, 10 minutes by default.
 
-Only the note is quieter. Each tick still looks up every agent, writes a finished, failed
-or waiting one at once, and moves `updated_at` in the ledger.
+Only the note is quieter. While an agent is at work, each tick still looks up every agent,
+writes a finished, failed or waiting one at once, and moves `updated_at` in the ledger. With
+nobody at work and nothing else to do, the machine [rests](#resting).
 
 Obsidian shows a running agent as Checking when its `observed_at` is more than 25 minutes
 old. Keep the setting under 1200, so that one missed write does not reach that. A device
@@ -1861,8 +1920,9 @@ stops; harvest does not.
 
 The last tick's counts and times are stored in ledger `meta` (`last_tick`; no schema
 bump). `sase bob dispatch status` prints intake, the trip, today's request count,
-counts by ledger state, the [start times](#start-times), that last tick, and the last pass of
-the [short lane](#the-short-lane). `sase bob doctor` adds
+counts by ledger state, the [start times](#start-times), that last tick, since when the machine
+[rests](#resting) and when it last looked, and the last pass of the
+[short lane](#the-short-lane). `sase bob doctor` adds
 `dispatch.ledger`, `dispatch.trip`, `dispatch.intake`, `dispatch.routine`,
 `dispatch.writer`, [`dispatch.logged_runs`](#logged-runs),
 [`dispatch.stopping`](#canceled-tasks),
@@ -1886,9 +1946,10 @@ Harvest ends with a check for links that Bryan added to a task after its bead wa
 [What it adds](bob-contracts.md#links-added-after-dispatch) depends on the linked task and
 on whether the agent is running.
 
-- **When.** A pass starts at most once an hour, whether intake is on, off, or tripped. A tick
-  spends about 30 seconds on it and leaves the rest to the next one. It holds the ledger's
-  lock for [one bead at a time](#sharing-the-lock). Uploading copies has 30 seconds of its own.
+- **When.** A pass starts at most once an hour, whether intake is on, off, or tripped. It ends
+  a [rest](#resting) when it is due. A tick spends about 30 seconds on it and leaves what is
+  left to the next one. It holds the ledger's lock for
+  [one bead at a time](#sharing-the-lock). Uploading copies has 30 seconds of its own.
 - **Which beads.** Every claimed request in this machine's ledger, until 3 days after its run
   ended. The agent note's `ended_at` says when that was, and its `task` says where the task
   is now. Dropped requests are skipped, and so are tasks that may be
@@ -2094,7 +2155,8 @@ omits daily counts, so cross-check today's New York date and count in the
 
 An admission pass runs on every grant, and at least once a minute. The Bob source report is
 fresh for ten minutes by default, so it must continue reporting even on quiet or tripped
-ticks. A source report
+ticks. A tick that [rests](#resting) does not report, and a rest ends before the report gets
+that old. A source report
 that expires causes admission to hold grants; it does not change ledger authority.
 The report still carries the number of returns awaiting review, because core's report API
 requires it; whether that holds a grant is core's setting ([above](#what-paces-agents)).

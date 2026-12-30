@@ -244,6 +244,13 @@ class UpdateDesk:
             text.watch_digest is not None for _, text in _texts(self.ledger)
         )
 
+    def unfinished(self) -> bool:
+        """Whether a write has yet to go through, or waits for a store to answer."""
+        return live_updates_on(self.config) and any(
+            text.writing_digest is not None or text.reason in _PASSING
+            for _, text in _texts(self.ledger)
+        )
+
     def run(self) -> Mapping[str, int]:
         """One tick's pass over every bead whose task may have changed."""
         if not live_updates_on(self.config):
@@ -257,6 +264,7 @@ class UpdateDesk:
         due.sort(key=lambda item: item[1].checked_at or item[0].created_at)
         for request, text in due:
             if self.monotonic() >= deadline:
+                self.cancels.keep_awake("out_of_time")
                 break
             try:
                 self._one(request, text)
@@ -265,6 +273,7 @@ class UpdateDesk:
             except Exception:
                 # One bad task, answer, or store never keeps the rest waiting.
                 self._block(request, "other")
+                self.cancels.keep_awake("trouble")
         return dict(self.counts)
 
     # ------------------------------------------------------------------ #

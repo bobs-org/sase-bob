@@ -556,10 +556,10 @@ class LaunchDesk:
         if not pending:
             return
         snapshot = read_admission_status(self.admission)
-        if snapshot is None:
-            return
         grants, _reservations, issue = journal_rows(snapshot)
         if issue:
+            if self.reads is not None:
+                self.reads.keep_awake("no_journal")
             return
         for request in pending:
             self._apply_owned_grant(request, grants)

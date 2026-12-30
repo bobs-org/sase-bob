@@ -154,6 +154,7 @@ class LogDesk:
         lost = set(before) & {run.note.stem for run in due}
         for run in sorted(due, key=lambda run: run.order):
             if self.cancels.monotonic() >= self.cancels.ends_at:
+                self.cancels.keep_awake("out_of_time")
                 break
             try:
                 found = self._one(run)

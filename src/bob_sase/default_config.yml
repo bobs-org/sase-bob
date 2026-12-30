@@ -38,6 +38,10 @@ bob_sase:
     # vault commit each. Keep it under 1200: Obsidian shows an agent as Checking
     # when its note is 25 minutes old.
     heartbeat_seconds: 600
+    # While nothing is under way, a tick takes a cheap look at what it depends on and
+    # stops there if nothing has changed. After this many seconds it runs in full
+    # anyway. 0 to 300; 0 runs every tick in full.
+    rest_seconds: 300
     # After this many hours, revisit an unclaimed hold for a possible restart.
     # A claimed request held this long goes to ordinary triage.
     held_revoke_hours: 24
@@ -114,7 +118,9 @@ axe:
         machine owns; agents.writer owns the tasks that name no machine. A tag becomes a reserved
         request (or one inline refusal row) within about two minutes. Intake runs only while
         bob_sase.dispatch.enabled is true and no trip is set; the stages that keep agent notes in step
-        run every tick. This lane owns the #agent dispatch loop only, never other Bob or SASE work.
+        run in every full tick. While nothing is under way, a tick only looks for changes, and runs in
+        full at the first one or after bob_sase.dispatch.rest_seconds. This lane owns the #agent
+        dispatch loop only, never other Bob or SASE work.
       interval: 60
       job_timeout: "3m"
       jobs:
@@ -124,8 +130,9 @@ axe:
           description: |-
             Run one single-instance dispatch tick and report counts only
 
-            Takes the dispatch ledger lock (a second tick exits as busy), then observes tagged tasks,
-            settles them, applies refusals, anchors, and reserves. Every vault write goes through
+            Takes the dispatch ledger lock (a second tick exits as busy) and stops after a cheap look when
+            nothing has changed on an idle machine. Otherwise it observes tagged tasks, settles them,
+            applies refusals, anchors, and reserves. Every vault write goes through
             bob, which checks the owning machine. A not_writer refusal (this host is not a configured
             machine) stops intake for the tick; a wrong_machine refusal skips that one task. The first
             tick with intake on only records a baseline of existing tags.

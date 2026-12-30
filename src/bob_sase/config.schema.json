@@ -115,6 +115,13 @@
               "minimum": 0,
               "default": 600
             },
+            "rest_seconds": {
+              "type": "integer",
+              "description": "Seconds that a machine with nothing to do goes without a full tick, while a cheap look each minute finds nothing new. 0 runs every tick in full.",
+              "minimum": 0,
+              "maximum": 300,
+              "default": 300
+            },
             "held_revoke_hours": {
               "type": "integer",
               "description": "Hours before a held request returns to ordinary triage.",

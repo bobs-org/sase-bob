@@ -356,8 +356,8 @@ the [`bob_task` field](dispatch.md#the-bob-task-type) is marked `headed`, and
 
 `bob_sase.asks` reads the `bob_task` text on a bead back into its parts, compares it with a
 newer render of the same task, and writes the note that tells the bead's agent what changed.
-It does no IO. [Live updates](dispatch.md#live-updates) call it on each tick, when that switch
-is on.
+It does no IO. [Live updates](dispatch.md#live-updates) call it on each full tick, when that
+switch is on.
 
 `compare_asks(old, new)` sorts every difference into one of three groups:
 

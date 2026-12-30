@@ -59,6 +59,9 @@ CLOSED_LANES: Final = frozenset({DONE_LANE, CANCELED_LANE})
 ACTIVE_AGENT_STATES: Final[frozenset[str]] = frozenset(
     {"claimed", "queued", "held", "running", "needs_you"}
 )
+#: Agent-note states the source report counts as awaiting review. Core's report
+#: API requires the count; nothing in sase-bob holds on it.
+UNREVIEWED_STATES: Final[frozenset[str]] = frozenset({"review", "review_thin"})
 
 #: ``bob agents requests`` first reports a structured ``sase_block`` at
 #: ``schema_version: 2``.
@@ -2155,6 +2158,7 @@ __all__ = [
     "SASE_BLOCK_SCHEMA_VERSION",
     "SASE_BLOCK_STATES",
     "UNANSWERED",
+    "UNREVIEWED_STATES",
     "WAITS_SCHEMA_VERSION",
     "WAIT_STATES",
     "AgentList",

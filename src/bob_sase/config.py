@@ -51,10 +51,13 @@ DISPATCH_KEYS = (
     "batch_gate_over",
     "settle_seconds",
     "heartbeat_seconds",
+    "rest_seconds",
     "held_revoke_hours",
     "max_failed_launches",
     "default_model",
 )
+#: The longest that ``dispatch.rest_seconds`` may be.
+MAX_REST_SECONDS = 300
 #: Retired intake limits: accepted for back-compat, ignored, one issue each.
 RETIRED_DISPATCH_KEYS: tuple[str, ...] = (
     "daily_cap",
@@ -101,6 +104,9 @@ class DispatchConfig:
     #: A sighting of an agent that is otherwise unchanged is written to its note this
     #: long after the last one. 0 writes every tick.
     heartbeat_seconds: int = 600
+    #: How long a machine with nothing to do goes without a full tick, as long as a
+    #: cheap look each minute finds nothing new. 0 runs every tick in full.
+    rest_seconds: int = MAX_REST_SECONDS
     #: A request held this long is handed to ordinary triage.
     held_revoke_hours: int = 24
     #: Failed launches before a request is handed to ordinary triage.
@@ -577,12 +583,20 @@ def _as_bool(value: object) -> bool:
     return value
 
 
-def _as_count(minimum: int) -> Callable[[object], int]:
-    """A coercer for whole numbers no smaller than ``minimum``."""
+def _as_count(minimum: int, maximum: int | None = None) -> Callable[[object], int]:
+    """A coercer for whole numbers from ``minimum``, up to ``maximum`` if given."""
+    wanted = f"of at least {minimum}"
+    if maximum is not None:
+        wanted = f"from {minimum} to {maximum}"
 
     def coerce(value: object) -> int:
-        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-            raise ValueError(f"expected a whole number of at least {minimum}")
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value < minimum
+            or (maximum is not None and value > maximum)
+        ):
+            raise ValueError(f"expected a whole number {wanted}")
         return value
 
     return coerce
@@ -613,6 +627,7 @@ _DISPATCH_COERCERS: Mapping[str, Callable[[object], Any]] = MappingProxyType(
         "batch_gate_over": _as_count(0),
         "settle_seconds": _as_count(0),
         "heartbeat_seconds": _as_count(0),
+        "rest_seconds": _as_count(0, MAX_REST_SECONDS),
         "held_revoke_hours": _as_count(1),
         "max_failed_launches": _as_count(1),
         "default_model": _as_model,

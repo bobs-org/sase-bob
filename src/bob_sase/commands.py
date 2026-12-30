@@ -1981,6 +1981,9 @@ def _print_dispatch_status(status: DispatchStatus, out: TextIO) -> None:
         out.write(f"  waits   {_waits_line(status)}\n")
     out.write(f"  starts  {_start_times_line(status.start_times)}\n")
     out.write(f"  last    {_last_run_line(status.last_tick)}\n")
+    if status.rest:
+        times = status.rest.to_json()
+        out.write(f"  rest    since {times['since']} · looked {times['looked_at']}\n")
     if status.last_lane:
         out.write(f"  lane    {_last_run_line(status.last_lane)}\n")
 

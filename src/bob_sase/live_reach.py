@@ -22,8 +22,8 @@ from __future__ import annotations
 
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Final, Protocol
@@ -148,6 +148,7 @@ class ReachDesk:
         ends_at = self.monotonic() + REACH_SECONDS
         for request, _text in self._texts():
             if self.monotonic() >= ends_at:
+                self.updates.cancels.keep_awake("out_of_time")
                 break
             try:
                 self._one(request)
@@ -178,13 +179,21 @@ class ReachDesk:
             if line is not None and was_launched(request):
                 text = self._compare_block(request, text, line)
                 # Trouble with one step says nothing about the next.
-                with suppress(SaseApiError):
+                with self._tried_again():
                     self._remind_done(request, text, line)
-            with suppress(SaseApiError):
+            with self._tried_again():
                 self._deliver(request, line)
         elif self._uncounted(request, text) and self._synced_since(request.state_since):
             self._count_missed(request, text)
         self._tell_bryan(request)
+
+    @contextmanager
+    def _tried_again(self) -> Iterator[None]:
+        """Leave a step that SASE did not answer to the next tick."""
+        try:
+            yield
+        except SaseApiError:
+            self.updates.cancels.keep_awake("trouble")
 
     def _compare_block(
         self, request: Request, text: LiveText, line: AgentRequest
