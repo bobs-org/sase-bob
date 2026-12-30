@@ -8,13 +8,20 @@ checkout, and the debug Bob binary. It never falls back to a `bob` found on
 
 Open the SASE, `sase-core`, `bob-cli`, `sase-research-artifacts`, and `chezmoi`
 checkouts through `/sase_repo`. From this `sase-bob` checkout, install the source
-environment and the research provider.
+environment (`just install-venv` installs `sase-research-artifacts` with
+`--no-deps` from `SASE_RESEARCH_ARTIFACTS_PATH`, or from GitHub if unset):
 
 ```bash
 SASE_PYTHON_PATH=<sase-source-checkout> \
-SASE_RUST_CORE_PATH=<sase-core-checkout> just install-venv
-uv pip install --python .venv/bin/python --no-deps <sase-research-artifacts-checkout>
+SASE_RUST_CORE_PATH=<sase-core-checkout> \
+SASE_RESEARCH_ARTIFACTS_PATH=<sase-research-artifacts-checkout> \
+just install-venv
 ```
+
+On Linux x86-64, you can also pass `SASE_CORE_WHEEL=<path-to-sase_core_rs.whl>`
+to `just install-venv` (see `README.md` Development) to install the prebuilt
+core without compiling Rust; `SASE_RUST_CORE_PATH` may stay set alongside it
+for `just e2e`.
 
 ```bash
 # In the opened bob-cli checkout:

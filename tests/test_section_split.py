@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from importlib.metadata import entry_points
 from types import SimpleNamespace
 from typing import Any
@@ -40,12 +40,24 @@ pytestmark = pytest.mark.contract
 Split = Callable[[str], Any]
 
 
+def _require_parts(known: Mapping[str, Any]) -> None:
+    if "parts" in known:
+        return
+    reason = "the installed sase does not split headed sections"
+    if os.environ.get("SASE_CORE_WHEEL"):
+        pytest.fail(f"{reason}, and it was installed from SASE_CORE_WHEEL")
+    if os.environ.get("SASE_RUST_CORE_PATH"):
+        pytest.fail(f"{reason}, and it was built from SASE_RUST_CORE_PATH")
+    pytest.skip(reason)
+
+
 @pytest.fixture
 def split() -> Split:
     """What a bead's Bob Task section has as ``parts``.
 
     A released sase from before the split skips these tests, once it has shown that it
-    leaves a plain heading alone. One that was built from source has to split.
+    leaves a plain heading alone. One installed from source or ``SASE_CORE_WHEEL`` has
+    to split.
     """
     from sase.core.rust import require_rust_binding
     from sase.task_types import assemble_task_type_registry, render_task_type_sections
@@ -55,11 +67,7 @@ def split() -> Split:
     (known,) = require_rust_binding("render_task_type_sections")(
         headed, {"text": "Title\n\nNotes:\n- a"}
     )
-    if "parts" not in known:
-        reason = "the installed sase does not split headed sections"
-        if os.environ.get("SASE_RUST_CORE_PATH"):
-            pytest.fail(f"{reason}, and it was built from SASE_RUST_CORE_PATH")
-        pytest.skip(reason)
+    _require_parts(known)
     assert known["parts"] == [{"text": "Title"}, {"heading": "Notes", "text": "- a"}]
     registry = assemble_task_type_registry(entry_points_fn=entry_points)
 
@@ -72,6 +80,28 @@ def split() -> Split:
         return section.get("parts")
 
     return split
+
+
+def test_missing_parts_fails_when_source_core_or_wheel_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SASE_CORE_WHEEL", raising=False)
+    monkeypatch.delenv("SASE_RUST_CORE_PATH", raising=False)
+    with pytest.raises(pytest.skip.Exception):
+        _require_parts({})
+
+    monkeypatch.setenv("SASE_RUST_CORE_PATH", "/tmp/sase-core")
+    with pytest.raises(pytest.fail.Exception, match="SASE_RUST_CORE_PATH"):
+        _require_parts({})
+
+    monkeypatch.delenv("SASE_RUST_CORE_PATH", raising=False)
+    monkeypatch.setenv("SASE_CORE_WHEEL", "/tmp/sase_core_rs.whl")
+    with pytest.raises(pytest.fail.Exception, match="SASE_CORE_WHEEL"):
+        _require_parts({})
+
+    monkeypatch.setenv("SASE_RUST_CORE_PATH", "/tmp/sase-core")
+    with pytest.raises(pytest.fail.Exception, match="SASE_CORE_WHEEL"):
+        _require_parts({})
 
 
 def assert_same_split(split: Split, mirror: MirrorRender) -> None:

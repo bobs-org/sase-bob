@@ -204,9 +204,34 @@ just fmt            # format and auto-fix
 
 Inside a SASE agent, run guarded recipes through `sase tool run check`.
 
-To test against a source checkout of sase instead of PyPI, set both
-`SASE_PYTHON_PATH` (a sase checkout) and `SASE_RUST_CORE_PATH` (a sase-core
-checkout) before `just install-venv`. CI does this against sase's `master`.
+To test against a source checkout of sase instead of PyPI, set
+`SASE_PYTHON_PATH` (a sase checkout) together with either `SASE_RUST_CORE_PATH`
+(a sase-core checkout, which compiles the Rust extension; CI does this against
+sase's `master`) or `SASE_CORE_WHEEL` (a prebuilt `sase_core_rs` `.whl` file,
+which skips `maturin` and `cargo`). `SASE_RUST_CORE_PATH` may also remain set
+alongside `SASE_CORE_WHEEL` when running `just e2e`.
+
+On Linux x86-64, you can download the prebuilt wheel from a successful SASE
+Master Gate run into a fresh empty directory, compare its `sase-core-sha.txt`
+against the checkout's `sase-core-revision.txt`, and install without compiling
+Rust (CI builds this wheel for Linux x86-64 only, so macOS still compiles from
+`SASE_RUST_CORE_PATH`):
+
+```bash
+gh run list -R sase-org/sase -w "Master Gate" -b master -s success -L 5
+gh run download "$RUN_ID" -R sase-org/sase -n sase-core-wheel -D "$EMPTY_DIR"
+cat "$EMPTY_DIR/sase-core-sha.txt" "$SASE_PYTHON_PATH/sase-core-revision.txt"
+SASE_PYTHON_PATH=/path/to/sase \
+SASE_CORE_WHEEL="$EMPTY_DIR/<wheel>.whl" \
+just install-venv
+```
+
+`just install-venv` prints which core was installed, reports whether
+`sase-core-sha.txt` matches `sase-core-revision.txt` (warning without stopping
+when they differ), verifies that `sase_core_rs` imports in `.venv`, and
+installs `sase-research-artifacts` with `--no-deps` from
+`SASE_RESEARCH_ARTIFACTS_PATH` if set or from
+`git+https://github.com/sase-org/sase-research-artifacts` otherwise.
 
 Tests never touch a real vault or a real `bob`. `tests/fakes/fake_bob.py` puts a fake
 `bob` first on `PATH` that replays the recorded JSON in `tests/fixtures/bob/` and logs

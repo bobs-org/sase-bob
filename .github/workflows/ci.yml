@@ -21,6 +21,8 @@ env:
   SASE_PYTHON_PATH: .ci/sase
   SASE_RUST_CORE_REF: master
   SASE_RUST_CORE_PATH: .ci/sase-core
+  SASE_RESEARCH_ARTIFACTS_REF: master
+  SASE_RESEARCH_ARTIFACTS_PATH: .ci/sase-research-artifacts
 
 jobs:
   lint:
@@ -40,6 +42,12 @@ jobs:
           repository: sase-org/sase-core
           ref: ${{ env.SASE_RUST_CORE_REF }}
           path: ${{ env.SASE_RUST_CORE_PATH }}
+      - name: Check out SASE research provider
+        uses: actions/checkout@v4
+        with:
+          repository: sase-org/sase-research-artifacts
+          ref: ${{ env.SASE_RESEARCH_ARTIFACTS_REF }}
+          path: ${{ env.SASE_RESEARCH_ARTIFACTS_PATH }}
       - uses: astral-sh/setup-uv@v4
         with:
           enable-cache: true
@@ -76,6 +84,12 @@ jobs:
           repository: sase-org/sase-core
           ref: ${{ env.SASE_RUST_CORE_REF }}
           path: ${{ env.SASE_RUST_CORE_PATH }}
+      - name: Check out SASE research provider
+        uses: actions/checkout@v4
+        with:
+          repository: sase-org/sase-research-artifacts
+          ref: ${{ env.SASE_RESEARCH_ARTIFACTS_REF }}
+          path: ${{ env.SASE_RESEARCH_ARTIFACTS_PATH }}
       - uses: astral-sh/setup-uv@v4
         with:
           enable-cache: true
