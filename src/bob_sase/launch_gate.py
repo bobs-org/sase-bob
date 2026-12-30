@@ -84,6 +84,7 @@ from bob_sase.intake import (
     Directory,
     NotWriterError,
 )
+from bob_sase.launch_refusal import is_acknowledged_gate, read_refusal
 from bob_sase.ledger import (
     LAUNCH_ROLLBACK_KEY,
     Clock,
@@ -535,6 +536,10 @@ class LaunchDesk:
                 if held_long:
                     self._revoke_grant_hold(request)
                 continue
+            if is_acknowledged_gate(request) and read_refusal(
+                self.admission, request, request.launch_proc_id
+            ):
+                continue  # harvest drops it, or revokes it after another proof check
             if held_long or request.failure_count >= dispatch.max_failed_launches:
                 self.ledger.transition(
                     request.request_id,
@@ -591,8 +596,12 @@ class LaunchDesk:
         """Revoke the journal grant, then record ``revoked`` for triage.
 
         A reservation that won the race refuses revoke: keep checking proof
-        and never hand a possibly running worker to triage.
+        and never hand a possibly running worker to triage. A retired grant can
+        no longer be revoked, and a refused launch may be about to be dropped, so
+        harvest decides both.
         """
+        if request.grant_state == "retired" or self._launch_refused(request):
+            return
         if request.grant_state in GRANT_STATES and request.grant_state != "revoked":
             if self.admission is None or request.bead_id is None:
                 self.counts["deferred"] += 1
@@ -618,6 +627,20 @@ class LaunchDesk:
             reason=TRIAGE_REASON,
         )
         self.counts["revoked"] += 1
+
+    def _launch_refused(self, request: Request) -> bool:
+        """Whether the request's submitted launch verifiably started no agent."""
+        if self.admission is None:
+            return False
+        try:
+            found = self.admission.reservation(
+                request.destination.key, request.request_id
+            )
+        except SaseApiError:
+            return False
+        if found is None or found.get("bead_id") != request.bead_id:
+            return False
+        return read_refusal(self.admission, request, found.get("proc_id")) is not None
 
     def _grant_claimed(self) -> None:
         """Grant eligible claimed generations; never create a gate or submit."""
@@ -701,6 +724,8 @@ class LaunchDesk:
                     or reservation.get("state") != "released"
                 ):
                     continue
+                if read_refusal(self.admission, request, reservation.get("proc_id")):
+                    continue  # harvest settles a refused launch; a gate repeats it
             try:
                 reason = self.recheck(request)
             except UNDECIDED:

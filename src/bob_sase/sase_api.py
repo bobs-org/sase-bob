@@ -4148,6 +4148,37 @@ def _normalize_proc_status(
     return "unavailable"
 
 
+#: ``recipe``: the same block fails every time. ``environment``: this host could not
+#: launch it now. ``blocked``: the task waits for another bead.
+LaunchRefusalKind = Literal["recipe", "environment", "blocked"]
+LAUNCH_REFUSAL_KINDS: Final[tuple[LaunchRefusalKind, ...]] = (
+    "recipe",
+    "environment",
+    "blocked",
+)
+
+
+@dataclass(frozen=True)
+class LaunchRefusal:
+    """Why one launch proc started no agent, in words that are safe to show."""
+
+    kind: LaunchRefusalKind
+    reason: str
+
+    @classmethod
+    def of(cls, payload: object) -> LaunchRefusal | None:
+        """``None`` for anything but a known kind with a reason."""
+        if not isinstance(payload, Mapping):
+            return None
+        kind, reason = payload.get("kind"), payload.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            return None
+        for known in LAUNCH_REFUSAL_KINDS:
+            if kind == known:
+                return cls(known, " ".join(reason.split()))
+        return None
+
+
 class Admission(Protocol):
     """The approved-launch calls the tick makes (:class:`SaseAdmission`)."""
 
@@ -4158,6 +4189,10 @@ class Admission(Protocol):
     def launch_proc_status(
         self, project: str, bead_id: str, proc_id: str
     ) -> Literal["active", "finished", "missing", "unavailable"]: ...
+
+    def launch_refusal(
+        self, project: str, bead_id: str, proc_id: str
+    ) -> LaunchRefusal | None: ...
 
     def grant(
         self,
@@ -4206,6 +4241,7 @@ class SaseAdmission:
         _evaluate: Callable[..., Any] | None = None,
         _is_enabled: Callable[[], bool] | None = None,
         _launch_proc_status: Callable[..., Any] | None = None,
+        _launch_refusal: Callable[..., Any] | None = None,
     ) -> None:
         self._journal_path = journal_path
         self._report_source = _report_source
@@ -4216,6 +4252,7 @@ class SaseAdmission:
         self._evaluate = _evaluate
         self._is_enabled = _is_enabled
         self._launch_proc_status = _launch_proc_status
+        self._launch_refusal = _launch_refusal
 
     def is_enabled(self) -> bool:
         return self.flag_status() is True
@@ -4370,6 +4407,24 @@ class SaseAdmission:
             return "unavailable"
         return _normalize_proc_status(result)
 
+    def launch_refusal(
+        self, project: str, bead_id: str, proc_id: str
+    ) -> LaunchRefusal | None:
+        """Why the exact launch proc started no agent.
+
+        An older host without the API, and anything it cannot read, mean unknown.
+        """
+        try:
+            if self._launch_refusal is not None:
+                found: object = self._launch_refusal(project, bead_id, proc_id)
+            else:
+                from sase.bead.approved_launch import launch_refusal as _refusal_call
+
+                found = _refusal_call(project, bead_id, proc_id)
+        except Exception:
+            return None
+        return LaunchRefusal.of(found)
+
     def revoke(self, project: str, request_id: str) -> dict[str, Any]:
         try:
             if self._revoke is not None:
@@ -4464,6 +4519,7 @@ class FakeAdmission:
     decisions: list[dict[str, Any]] | None = None
     last_evaluate: dict[str, Any] | None = None
     proc_statuses: dict[str, str] = field(default_factory=dict)
+    refusals: dict[tuple[str, str, str], LaunchRefusal] = field(default_factory=dict)
     resume_window_open: bool = True
     _now: int = 0
 
@@ -4572,6 +4628,31 @@ class FakeAdmission:
     def seed_proc_status(self, proc_id: str, status: str) -> None:
         """Preset a reconciled proc status for ``launch_proc_status``."""
         self.proc_statuses[proc_id] = _normalize_proc_status(status)
+
+    def launch_refusal(
+        self, project: str, bead_id: str, proc_id: str
+    ) -> LaunchRefusal | None:
+        self.calls.append(("launch_refusal", project, bead_id, proc_id))
+        return self.refusals.get((project, bead_id, proc_id))
+
+    def seed_refusal(
+        self,
+        *,
+        project: str,
+        bead_id: str,
+        proc_id: str,
+        kind: LaunchRefusalKind,
+        reason: str,
+    ) -> None:
+        """Record that the exact proc failed before any agent started."""
+        self.proc_statuses[proc_id] = "finished"
+        self.refusals[(project, bead_id, proc_id)] = LaunchRefusal(kind, reason)
+
+    def settle_refusal(self, project: str, request_id: str) -> None:
+        """What the host's admission pass does with a verified refusal."""
+        key = (project, request_id)
+        self.reservations[key] = {**self.reservations[key], "state": "released"}
+        self.grants[key] = {**self.grants[key], "state": "retired"}
 
     def revoke(self, project: str, request_id: str) -> dict[str, Any]:
         self.calls.append(("revoke", project, request_id))

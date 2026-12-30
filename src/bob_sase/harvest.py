@@ -13,7 +13,10 @@ every tick, whatever the intake switch says:
 2. **Unproven launches.** ``launching`` with a submit and no acknowledgement
    is proven from a live agent or an ``in_progress`` bead, else held
    ``launch unproven``. Nothing relaunches. An approved launch that was
-   interrupted before its submit stays Queued while core will resume it.
+   interrupted before its submit stays Queued while core will resume it. When
+   sase recorded that the launch started no agent, the card says ``not
+   started`` with the reason. A bad ``sase`` block ends the run and closes its
+   unused bead. Any other refusal is held.
 3. **Closed tasks.** Done before launch cancels the draft (``dropped``,
    reason ``task closed``). Done mid-run is left to finish. A canceled task is
    for :mod:`bob_sase.cancel` to settle, and work that a cancel ended never reads
@@ -105,6 +108,7 @@ from bob_sase.launch_gate import (
     QUEUED,
     TASK_CLOSED,
     TRANSIENT_HOLDS,
+    TRIAGE_REASON,
     UNDECIDED,
     GateBob,
     LaunchDesk,
@@ -112,6 +116,15 @@ from bob_sase.launch_gate import (
     lookup_owned_grant,
     persist_owned_grant,
     read_admission_status,
+)
+from bob_sase.launch_refusal import (
+    ends_the_run,
+    is_acknowledged_gate,
+    is_refusal_note,
+    read_refusal,
+    refusal_alert,
+    refusal_note,
+    unproven_alert,
 )
 from bob_sase.ledger import (
     Clock,
@@ -149,6 +162,7 @@ from bob_sase.sase_api import (
     HostCompletionLookup,
     HostCompletionRecord,
     Launcher,
+    LaunchRefusal,
     NamedAgentRecord,
     Notifier,
     ResearchClanLookup,
@@ -517,6 +531,12 @@ class Harvest:
         if not correcting_failed and _is_unproven(request):
             self._resolve_unproven(request, lookup, bead)
             return
+
+        if is_acknowledged_gate(request):
+            followed = self._reconcile_gate_launch(request, lookup, bead)
+            if followed is None:
+                return
+            request, lookup, bead = followed
 
         live = bool(lookup.agent and (lookup.agent.is_live or lookup.agent.is_done))
         if request.awaits_claim:
@@ -978,8 +998,8 @@ class Harvest:
             assert reservation is not None
             return self._reconcile_in_flight(request, reservation)
         if res_state == "released":
-            self.counts["deferred"] += 1
-            return None
+            assert reservation is not None
+            return self._reconcile_released(request, reservation)
         if reservation is not None:
             self.counts["deferred"] += 1
             return None
@@ -1073,11 +1093,187 @@ class Harvest:
         # Finished without proof (exit zero alone never proves), missing past
         # the grace gap, stale active proc, invalid timestamp, or unavailable
         # status: recheck proof before alerting, then hold safely.
-        rechecked = self._rechecked_proof(request, reservation)
-        if rechecked is not None:
-            return rechecked
-        self._hold_unproven_grant(request)
+        checked = self._recheck_launch(request, reservation)
+        if checked.proven:
+            return checked.request, checked.lookup, checked.bead
+        if self._settle_refusal(checked, proc_id):
+            return None
+        self._hold_unproven_grant(request, proc_id)
         return None
+
+    def _reconcile_released(
+        self, request: Request, reservation: Mapping[str, object]
+    ) -> tuple[Request, AgentLookup, BeadRecord | None] | None:
+        """Finish a refused launch that admission released before this pass saw it.
+
+        A release alone says nothing about the launch: a person can make one too.
+        """
+        proc_id = reservation.get("proc_id")
+        if request.state in (S.CLAIMED, S.HELD) and read_refusal(
+            self.admission, request, proc_id
+        ):
+            checked = self._recheck_launch(request, reservation)
+            if checked.proven:
+                return checked.request, checked.lookup, checked.bead
+            if self._settle_refusal(checked, proc_id):
+                return None
+        self.counts["deferred"] += 1
+        return None
+
+    def _reconcile_gate_launch(
+        self, request: Request, lookup: AgentLookup, bead: BeadRecord | None
+    ) -> tuple[Request, AgentLookup, BeadRecord | None] | None:
+        """Follow an acknowledged gate launch whose proc may have refused it.
+
+        ``None`` means this tick is done. The facts it returns go on to the normal
+        mapping of a worker.
+        """
+        proc_id = request.launch_proc_id
+        if not _grant_proof(lookup, bead):
+            if read_refusal(self.admission, request, proc_id) is None:
+                return request, lookup, bead
+            checked = self._recheck_launch(request, None)
+            if not checked.proven:
+                if self._settle_refusal(checked, proc_id):
+                    return None
+                return request, lookup, bead
+            request, lookup, bead = checked.request, checked.lookup, checked.bead
+        if request.state is S.HELD:
+            self.ledger.transition(request.request_id, expect=S.HELD, to=S.LAUNCHED)
+            request = self._fresh(request)
+            self.counts["acked"] += 1
+            if lookup.agent is None:
+                self._write_note(request, QUEUED, None)
+        return request, lookup, bead
+
+    def _settle_refusal(self, checked: _LaunchCheck, proc_id: object) -> bool:
+        """Show a refused launch, and end it when its block is at fault.
+
+        ``False`` means that no refusal is known, or that the bead or an agent says
+        otherwise. A failed read decides nothing, so the next tick asks again.
+        """
+        request = checked.request
+        refusal = read_refusal(self.admission, request, proc_id)
+        if refusal is None:
+            return False
+        if not checked.certain:
+            self.counts["deferred"] += 1
+            return True
+        if not _never_started(checked):
+            return False
+        settled = True
+        if request.grant_state is not None:
+            journal = self._journal_settlement(request, proc_id)
+            if journal is None:
+                self.counts["deferred"] += 1
+                return True
+            request, settled = journal
+        if ends_the_run(refusal):
+            if settled:
+                self._drop_refused(request, refusal)
+            else:
+                self._reflect_core_hold(request, refusal_note(refusal))
+            return True
+        self._reflect_core_hold(request, refusal_note(refusal))
+        self._notify_refusal(request, refusal)
+        if settled:
+            self._revoke_overdue_refusal(self._fresh(request))
+        return True
+
+    def _journal_settlement(
+        self, request: Request, proc_id: object
+    ) -> tuple[Request, bool] | None:
+        """Whether admission has released and retired this exact refused launch.
+
+        ``None`` means that the journal cannot be read or names something else.
+        """
+        if self.admission is None:
+            return None
+        grants, reservations, issue = journal_rows(
+            read_admission_status(self.admission)
+        )
+        if issue:
+            return None
+        owned = lookup_owned_grant(request, grants)
+        rows = [
+            row
+            for row in reservations
+            if row.get("project") == request.destination.key
+            and row.get("request_id") == request.request_id
+        ]
+        if (
+            owned.conflict
+            or owned.row is None
+            or owned.row.get("state") not in GRANT_STATES
+            or len(rows) != 1
+            or rows[0].get("bead_id") != request.bead_id
+            or rows[0].get("proc_id") != proc_id
+            or rows[0].get("state") == "launched"
+        ):
+            return None
+        request = persist_owned_grant(self.ledger, request, owned.row)
+        return request, (
+            rows[0].get("state") == "released"
+            and request.grant_state in ("retired", "revoked")
+        )
+
+    def _drop_refused(self, request: Request, refusal: LaunchRefusal) -> None:
+        """End a run whose ``sase`` block can never launch, and cancel its bead.
+
+        The guarded close refuses a bead that someone has started to use. Each step
+        is recorded before the next, so a pass that broke off is finished later.
+        """
+        assert request.bead_id is not None
+        note = refusal_note(refusal)
+        if request.bead_settled != "closed":
+            try:
+                self.beads.close(
+                    request.destination.key,
+                    request.bead_id,
+                    reason=note,
+                    withdrawal=request,
+                )
+            except (SaseApiError, BobCommandError):
+                self._reflect_core_hold(request, note)
+                self.counts["deferred"] += 1
+                return
+            request = self.ledger.annotate(
+                request.request_id, expect=request.state, bead_settled="closed"
+            )
+        self._notify_refusal(request, refusal)
+        self.ledger.transition(
+            request.request_id, expect=request.state, to=S.DROPPED, reason=note
+        )
+        self.counts["dropped"] += 1
+        self._write_note(self._fresh(request), "dropped", note, dropping=True)
+
+    def _revoke_overdue_refusal(self, request: Request) -> None:
+        """Hand a refused launch to triage once it was held long enough."""
+        overdue = timedelta(hours=self.config.dispatch.held_revoke_hours)
+        if (
+            request.state is not S.HELD
+            or request.held_since is None
+            or self.ledger.now() - request.held_since < overdue
+        ):
+            return
+        self.ledger.transition(
+            request.request_id, expect=S.HELD, to=S.REVOKED, reason=TRIAGE_REASON
+        )
+        self.counts["revoked"] += 1
+
+    def _notify_refusal(self, request: Request, refusal: LaunchRefusal) -> None:
+        assert request.bead_id is not None
+        self._notify(
+            f"launch_refused:{request.request_id}",
+            f"{request.bead_id} did not start",
+            refusal_alert(
+                refusal,
+                bead_id=request.bead_id,
+                host=host_slug(),
+                config=self.config,
+            ),
+            request_id=request.request_id,
+        )
 
     def _follow_core_decision(
         self, request: Request, reservation: Mapping[str, object]
@@ -1113,16 +1309,20 @@ class Harvest:
             return True
         return False
 
-    def _rechecked_proof(
-        self, request: Request, reservation: Mapping[str, object]
-    ) -> tuple[Request, AgentLookup, BeadRecord | None] | None:
-        """Re-read proof before alerting when a proc may have ended between reads."""
+    def _recheck_launch(
+        self, request: Request, reservation: Mapping[str, object] | None
+    ) -> _LaunchCheck:
+        """Re-read proof before alerting when a proc may have ended between reads.
+
+        A gate launch has no reservation.
+        """
         assert request.bead_id is not None
         project = request.destination.key
         bead_id = request.bead_id
         fresh_res: Mapping[str, object] | None = reservation
         res_launched = False
-        if self.admission is not None:
+        journal_read = reservation is None
+        if self.admission is not None and reservation is not None:
             try:
                 latest_res = self.admission.reservation(project, request.request_id)
             except Exception:
@@ -1132,19 +1332,25 @@ class Harvest:
                 bead_id,
             ):
                 fresh_res = latest_res
+                journal_read = True
                 res_launched = str(latest_res.get("state") or "") == "launched"
         request, fresh_lookup, fresh_bead = self._read_again(request)
         usable = not fresh_lookup.unavailable and (
             request.mode == "research"
             or agent_matches_generation(request, fresh_lookup.agent)
         )
-        if res_launched or (usable and _grant_proof(fresh_lookup, fresh_bead)):
-            return (
-                self._prove_grant_launch(request, fresh_res),
-                fresh_lookup,
-                fresh_bead,
-            )
-        return None
+        proven = res_launched or (usable and _grant_proof(fresh_lookup, fresh_bead))
+        if proven and reservation is not None:
+            request = self._prove_grant_launch(request, fresh_res)
+        return _LaunchCheck(
+            request=request,
+            lookup=fresh_lookup,
+            bead=fresh_bead,
+            proven=proven,
+            certain=(
+                journal_read and not fresh_lookup.unavailable and fresh_bead is not None
+            ),
+        )
 
     def _read_again(
         self, request: Request
@@ -1236,7 +1442,7 @@ class Harvest:
             self.counts["acked"] += 1
         return request
 
-    def _hold_unproven_grant(self, request: Request) -> None:
+    def _hold_unproven_grant(self, request: Request, proc_id: str) -> None:
         if request.state is S.CLAIMED:
             self.ledger.transition(
                 request.request_id, expect=S.CLAIMED, to=S.HELD, reason=UNPROVEN
@@ -1251,15 +1457,20 @@ class Harvest:
         self._notify(
             f"launch_unproven:{request.request_id}",
             f"Launch of {request.bead_id} was unproven",
-            f"Held · {UNPROVEN}. Nothing relaunches.",
+            unproven_alert(
+                bead_id=str(request.bead_id),
+                host=host_slug(),
+                proc_id=proc_id or None,
+                reserved=True,
+            ),
             request_id=request.request_id,
         )
         self._write_note(request, "held", UNPROVEN)
 
     def _reflect_core_hold(self, request: Request, reason: str) -> None:
-        if request.state is S.CLAIMED:
+        if request.state in (S.CLAIMED, S.LAUNCHING):
             self.ledger.transition(
-                request.request_id, expect=S.CLAIMED, to=S.HELD, reason=reason
+                request.request_id, expect=request.state, to=S.HELD, reason=reason
             )
             request = self._fresh(request)
             self.counts["held"] += 1
@@ -1323,7 +1534,12 @@ class Harvest:
             self._notify(
                 f"launch_unproven:{request.request_id}",
                 f"Launch of {request.bead_id} was unproven",
-                f"Held · {UNPROVEN}. Nothing relaunches.",
+                unproven_alert(
+                    bead_id=str(request.bead_id),
+                    host=host_slug(),
+                    proc_id=request.launch_proc_id,
+                    reserved=False,
+                ),
                 request_id=request.request_id,
             )
             self._write_note(self._fresh(request), "held", UNPROVEN)
@@ -2871,12 +3087,12 @@ class Harvest:
         return self.research_clan
 
     def _clear_obsolete_launch_hold(self, request: Request) -> bool:
-        """Clear a stale ``held / launch unproven`` note on a proven launch."""
+        """Clear a stale ``launch unproven`` or ``not started`` note once proven."""
         if (
             request.grant_state in GRANT_JOURNAL
             and (request.state is S.LAUNCHED or request.acknowledged)
             and request.note_state == "held"
-            and request.note_reason == UNPROVEN
+            and _is_launch_hold(request.note_reason)
         ):
             self._write_note(request, QUEUED, None)
             return True
@@ -2897,7 +3113,7 @@ class Harvest:
             if self._clear_obsolete_launch_hold(request):
                 return
             if state in ("running", QUEUED) or (
-                state == "held" and request.note_reason == UNPROVEN
+                state == "held" and _is_launch_hold(request.note_reason)
             ):
                 return
         self._write_note(
@@ -3692,6 +3908,41 @@ def _is_unproven(request: Request) -> bool:
         request.state is S.LAUNCHING
         and request.launch_submitted_at is not None
         and not request.acknowledged
+    )
+
+
+def _is_launch_hold(reason: str | None) -> bool:
+    """Whether a held note only says that a launch was unproven or refused."""
+    return reason == UNPROVEN or is_refusal_note(reason)
+
+
+@dataclass(frozen=True)
+class _LaunchCheck:
+    """One launch's facts, read again after its proc may have ended."""
+
+    request: Request
+    lookup: AgentLookup
+    bead: BeadRecord | None
+    proven: bool
+    #: Every read worked. Without it, a missing worker says nothing.
+    certain: bool
+
+
+def _never_started(checked: _LaunchCheck) -> bool:
+    """The bead is still this generation's unused run, and no agent took it up.
+
+    An agent that carries the worker's name but another bead, and has ended, is an
+    older one.
+    """
+    request, agent = checked.request, checked.lookup.agent
+    if checked.bead is None or not preclaim.unused(request, checked.bead):
+        return False
+    if agent is None:
+        return True
+    return (
+        request.mode != "research"
+        and not agent.is_live
+        and not agent_matches_generation(request, agent)
     )
 
 

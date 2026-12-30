@@ -144,6 +144,8 @@ def _diagnostic_refusal(code: str | None) -> Refusal:
     name = code.strip() if isinstance(code, str) and code.strip() else ""
     if not name:
         name = "sase_block_diagnostic"
+    if name == "multiple_models_in_sase_block":
+        return Refusal(name, "the sase block sets the model twice · keep one")
     return Refusal(
         name,
         f"{name} in sase block · fix the block, or remove the sase block",

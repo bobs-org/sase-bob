@@ -364,6 +364,29 @@ def test_multiple_project_targets_refuse() -> None:
     assert [r.code for r in refusals] == ["multiple_projects_in_sase_block"]
 
 
+def test_two_models_refuse_with_a_readable_fix() -> None:
+    from bob_sase.intake import refusal_row
+
+    text = "%m:sonnet #m_opus\n"
+    facts = _direct_facts(diagnostics=(_error("multiple_models_in_sase_block"),))
+    _, _, refusals = analyze_request_sase_block(
+        _request(sase_block=present_block(text)),
+        projects=_projects(),
+        config=_config(),
+        analyzer=FakeSaseBlockAnalyzer(
+            discovery={text: _direct_facts()}, results={text: facts}
+        ),
+        capabilities=READY_ALL,
+    )
+    (refusal,) = refusals
+    assert refusal.code == "multiple_models_in_sase_block"
+    assert refusal.message == "the sase block sets the model twice · keep one"
+    assert refusal_row(refusal) == (
+        "its sase block sets the model twice",
+        "keep one, or remove the sase block",
+    )
+
+
 def test_no_override_falls_back_to_legacy_routing() -> None:
     text = "#plan\n"
     analyzer = FakeSaseBlockAnalyzer(

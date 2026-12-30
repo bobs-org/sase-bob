@@ -223,6 +223,10 @@ _ROW_COPY: Final[Mapping[str, tuple[str, str]]] = {
         "its sase block controls cannot be resolved",
         "fix the sase block controls, or remove the sase block",
     ),
+    "multiple_models_in_sase_block": (
+        "its sase block sets the model twice",
+        "keep one, or remove the sase block",
+    ),
     "sase_block_multiple_swarms": (
         "its sase block declares more than one swarm",
         "keep one swarm macro, or remove the sase block",

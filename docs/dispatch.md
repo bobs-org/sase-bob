@@ -99,8 +99,10 @@ private-source count on its `dispatch` row.
 
 The first of these that applies picks a dispatched worker's model:
 
-1. **The task's `sase` block**, when it holds a `%m:<model>` directive or a
-   model-setting macro. SASE refuses a block that sets a model twice.
+1. **The task's `sase` block**, when it holds a `%m:<model>` directive or a macro whose
+   own text does. A model name that a macro only takes as an argument does not count: in
+   `%m:opus #grill:sonnet`, the worker runs on opus and sonnet reviews the plan. A block
+   that sets the model twice is refused at intake, and `sase bob preview` says so too.
 2. **`dispatch.default_model`**, one `@alias` or `[provider/]model`. YAML needs the
    quotes around an alias: `default_model: "@xlarge"`.
 3. **The bead size**, when that key is empty: `@large` when the block plans, else
@@ -1647,6 +1649,8 @@ At most `dispatch.tick_launch_cap` launches start at once. The rest stay `launch
 (approved, note `queued`), and each later tick starts up to that many after the same
 re-check. An exception after the hand-off leaves the request `launching` with no
 acknowledgement: harvest proves whether it started, and nothing relaunches it blindly.
+An acknowledgement covers only the submit, so harvest also checks whether that proc
+[refused the launch](#refused-launches).
 
 ### Drop
 
@@ -1665,7 +1669,8 @@ exposure or integrity failures stay visible. A busy `#for` wait in `drafted`
 has no deadline.
 
 A claimed request held that long, or a gated or held claim with
-`dispatch.max_failed_launches` failed launches, becomes `revoked`. Its pending
+`dispatch.max_failed_launches` failed launches, becomes `revoked`. Harvest decides that
+for a [refused launch](#refused-launches), after it has looked for a worker again. Its pending
 gate is cancelled, its note reads `Held · handed to triage`, and an `open`
 bead moves to `ready` so TaskTriage raises its normal gate. For an older
 handoff before claim, the task warning points to triage once the bead is
@@ -1674,7 +1679,7 @@ ready. Intake clears the warning when that bead runs.
 An approved grant revoked because its live task no longer passes a launch check stays
 held with the current reason and its original `held_since`. If the reason clears before
 the 24-hour handoff, and the launch was never submitted and has no reservation other
-than a released one, the next tick clears its local grant state and stages one
+than a released one that no refusal explains, the next tick clears its local grant state and stages one
 individual `Launch <bead>?` gate. It does not ask core for another grant. Launch runs
 the full check again; Drop closes the bead through the normal gate path.
 
@@ -1767,6 +1772,8 @@ whose Bob plugins predate the 25-minute rule says Checking after 3 minutes, so r
 | `done.json` with a return | `review` / `review_thin` / `declined` | same terminal state |
 | a finished run with no `done.json` | `failed` | `failed` |
 | `launching` with a submit and no ack, and neither a live process nor an `in_progress` bead | `held` / `launch unproven` | `launching` → `held`; nothing relaunches |
+| a launch that SASE [refused](#refused-launches) because of its `sase` block | `held`, then `dropped` / `not started: <reason>` | `dropped`; the unused run bead is canceled |
+| a launch that SASE [refused](#refused-launches) for another reason | `held` / `not started: <reason>` | `held`; after `dispatch.held_revoke_hours`, `revoked` |
 | the Bob task done before launch | `dropped` / `task closed` | `dropped`; a pending launch gate is cancelled |
 | the Bob task done mid-run | left to finish | unchanged |
 | the Bob task or the bead canceled by a person | see [canceled tasks](#canceled-tasks) | `dropped` once no agent is left |
@@ -2080,13 +2087,15 @@ with no proc evidence yet allows 60 seconds from its durable `reserved_at` time 
 the reserve-to-ack gap (one normal Bob poll; never restarted on a poll or restart),
 unless the journal still marks it `preparing` (see below). A failed or finished proc
 without proof, or missing evidence past that gap, is held as `launch unproven` with
-one deduplicated alert; exit zero alone never counts as proof. Proof wins over proc
+one deduplicated alert, unless SASE recorded that the launch was
+[refused](#refused-launches); exit zero alone never counts as proof. The alert names the
+machine and the proc, and says how a person can settle the reservation. Proof wins over proc
 state, is recorded once, clears any launch hold, and maps current host facts in the
 same pass. The reservation stays sticky throughout; a stale active proc cannot hide a
 real failure forever (bounded 30-minute fallback on the reconciled proc state plus
 reservation age). Missing APIs on an older host, invalid timestamps, and unreadable
 data stay on the safe uncertainty path, and harvest rechecks proof before alerting
-when a proc ends between reads. Legacy gate-backed launches are unchanged.
+when a proc ends between reads.
 
 A restart, reboot, or timeout can kill an admission pass after it reserves a launch and before
 it submits the proc. The journal marks such a reservation `preparing`: nothing was
@@ -2108,12 +2117,40 @@ the launch and the proc rules above apply. An older host records no mark, so its
 reservations follow the 60-second rule.
 
 A previously proven launch keeps progressing even if the journal later shows a
-legacy release, and an ordinary harvest repairs a stale `held / launch unproven`
-note on a `launched` row: `running` on a verified live verdict, `needs_you` on a
+legacy release, and an ordinary harvest repairs a stale `held / launch unproven` or
+`not started` note on a `launched` row: `running` on a verified live verdict, `needs_you` on a
 real pending gate, and `queued` (without claiming liveness) when the first reliable
 worker status is still pending. A previous `running` observation ages into
 `checking` by writing nothing when facts go missing; Bob's `unknown` state is
 never written for a temporary gap.
+
+### Refused launches
+
+A launch proc can fail before any agent starts. SASE then records why, beside that exact
+proc, and harvest reads it for approved launches and for launches from a gate. The note
+reads `not started: <reason>`, cut to Bob's 60 characters. One alert per request,
+`<bead> did not start`, has the full reason and the next step. The reason never quotes the
+task, a command or a path. Those stay in the proc's local log.
+
+| Kind          | Meaning                                         | What harvest does                                              |
+| ------------- | ----------------------------------------------- | -------------------------------------------------------------- |
+| `recipe`      | the same `sase` block would fail every time     | ends the run and cancels its bead; fix the block and tag again |
+| `environment` | this machine or a store could not launch it now | holds the request, then hands it to triage                     |
+| `blocked`     | the task waits for another bead                 | holds the request, then hands it to triage                     |
+
+- **A worker always wins.** Harvest reads the agent and the bead again before it acts. A
+  live or finished worker, or an `in_progress` bead, clears a `not started` hold. A read
+  that failed decides nothing.
+- **Only an unused run is closed.** The bead must still be this generation's, open and
+  assigned to nobody. Closing it frees the bead that the task named with `#for`, which
+  stays open.
+- **Approved launches wait for admission.** The admission pass releases the reservation
+  and retires the grant. A bad block stays `held` until the journal shows both.
+- **A held launch goes to triage** after `dispatch.held_revoke_hours`, once harvest has
+  looked for a worker again. The journal's grant stays retired. Before that, a person can
+  run `sase bead work <bead>`.
+- **No record means unknown.** An exit code, a released reservation, or a SASE without
+  this record leaves the launch `launch unproven`.
 
 ## Authority handoff
 

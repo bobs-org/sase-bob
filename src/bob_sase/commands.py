@@ -1049,7 +1049,8 @@ def _preview_for(named: ForBead, checked: CheckedBead) -> dict[str, Any]:
 def _preview_model(facts: ResolvedSaseBlock, config: BobSaseConfig) -> dict[str, Any]:
     """What picks the worker's model, in the order the launch applies it.
 
-    Static: a model set inside a macro's body wins at launch but is not seen here.
+    A macro counts when its body sets the model. A model name that a macro only takes
+    as an argument, such as a reviewer's, does not.
     """
     if facts.mode == "research":
         return {"source": "swarm", "value": None}
