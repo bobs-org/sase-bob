@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -1042,19 +1042,32 @@ def _settle_plan_gate(
     }
 
 
+def _research_yaml_block(research: Sequence[tuple[str, str]]) -> str:
+    if not research:
+        return ""
+    lines = ["research:"]
+    for ref, why in research:
+        lines.append(f"  - ref: {ref}")
+        lines.append(f"    why: {why}")
+    return "\n".join(lines) + "\n"
+
+
 def _tale_plan_markdown(
     title: str = "Deliver tale implementation",
     *,
     bead: str | None = None,
     goal: str = "Implement and verify the requested tale change",
+    research: Sequence[tuple[str, str]] = (),
 ) -> str:
     bead_line = f"bead: {bead}\n" if bead else ""
+    research_block = _research_yaml_block(research)
     return (
         "---\n"
         "tier: tale\n"
         f"title: {title}\n"
         f"goal: {goal}\n"
         f"{bead_line}"
+        f"{research_block}"
         "size: small\n"
         "---\n"
         "# Plan\n\n"
@@ -1067,13 +1080,16 @@ def _epic_plan_markdown(
     parent_bead: str,
     title: str = "Deliver epic implementation",
     goal: str = "Deliver the requested feature in two phases",
+    research: Sequence[tuple[str, str]] = (),
 ) -> str:
+    research_block = _research_yaml_block(research)
     return (
         "---\n"
         "tier: epic\n"
         f"title: {title}\n"
         f"goal: {goal}\n"
         f"parent_bead: {parent_bead}\n"
+        f"{research_block}"
         "phases:\n"
         "  - id: first\n"
         "    title: Build core module\n"
@@ -1098,6 +1114,7 @@ def _create_child_epic_via_source(
     filename: str = "epic_plan.md",
     title: str = "Deliver epic implementation",
     goal: str = "Deliver the requested feature in two phases",
+    research: Sequence[tuple[str, str]] = (),
 ) -> dict[str, Any]:
     """Create the real child epic and two real phases via SASE's work_from_plan_file."""
     from sase.bead.cli_work_from_plan import work_from_plan_file
@@ -1110,7 +1127,12 @@ def _create_child_epic_via_source(
     plan_path = mixed.root / "plans_staging" / filename
     plan_path.parent.mkdir(parents=True, exist_ok=True)
     plan_path.write_text(
-        _epic_plan_markdown(parent_bead=parent_bead, title=title, goal=goal),
+        _epic_plan_markdown(
+            parent_bead=parent_bead,
+            title=title,
+            goal=goal,
+            research=research,
+        ),
         encoding="utf-8",
     )
 
@@ -3102,11 +3124,17 @@ def _capture_approved_plan_launches() -> Iterator[list[tuple[str, str]]]:
 
 
 @contextmanager
-def _sandbox_remote_visibility() -> Iterator[None]:
+def _sandbox_remote_visibility(
+    overrides: Mapping[str, str] | None = None,
+) -> Iterator[None]:
     """Answer SASE remote visibility probes for sandbox SSH remotes without network."""
     from sase.bead.attachments.remote_visibility import set_remote_visibility_prober
 
     def _probe(origin_url: str) -> str:
+        if overrides:
+            for pattern, visibility in overrides.items():
+                if pattern in origin_url:
+                    return visibility
         if SASE_SLUG in origin_url:
             return "public"
         if BODY_SLUG in origin_url:
@@ -3183,33 +3211,46 @@ def _read_bead_in_checkout(
     checkout: Path,
     bead_id: str,
     reason: str,
+    *,
+    env_overrides: Mapping[str, str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Run audited ``sase bead read`` in text and JSON formats from *checkout*."""
-    text_proc = mixed.cli(
-        "bead", "read", bead_id, "-r", reason, "--pager", "never", cwd=checkout
-    )
-    if text_proc.returncode != 0:
-        raise AssertionError(
-            f"`sase bead read {bead_id}` failed in {checkout}: "
-            f"{text_proc.stderr or text_proc.stdout}"
+    prev_env: dict[str, str | None] = {}
+    if env_overrides:
+        prev_env = {k: mixed.env.get(k) for k in env_overrides}
+        mixed.env.update(env_overrides)
+    try:
+        text_proc = mixed.cli(
+            "bead", "read", bead_id, "-r", reason, "--pager", "never", cwd=checkout
         )
-    json_proc = mixed.cli(
-        "bead",
-        "read",
-        bead_id,
-        "-r",
-        f"{reason} (json)",
-        "--pager",
-        "never",
-        "-f",
-        "json",
-        cwd=checkout,
-    )
-    if json_proc.returncode != 0:
-        raise AssertionError(
-            f"`sase bead read {bead_id} -f json` failed in {checkout}: "
-            f"{json_proc.stderr or json_proc.stdout}"
+        if text_proc.returncode != 0:
+            raise AssertionError(
+                f"`sase bead read {bead_id}` failed in {checkout}: "
+                f"{text_proc.stderr or text_proc.stdout}"
+            )
+        json_proc = mixed.cli(
+            "bead",
+            "read",
+            bead_id,
+            "-r",
+            f"{reason} (json)",
+            "--pager",
+            "never",
+            "-f",
+            "json",
+            cwd=checkout,
         )
+        if json_proc.returncode != 0:
+            raise AssertionError(
+                f"`sase bead read {bead_id} -f json` failed in {checkout}: "
+                f"{json_proc.stderr or json_proc.stdout}"
+            )
+    finally:
+        for key, old in prev_env.items():
+            if old is None:
+                mixed.env.pop(key, None)
+            else:
+                mixed.env[key] = old
     payload = json.loads(json_proc.stdout)
     if not isinstance(payload, dict):
         raise AssertionError(f"unexpected bead read json payload: {payload!r}")
@@ -3642,8 +3683,22 @@ def run_plans_driver(
     world_root: Path, bob_bin: Path
 ) -> tuple[dict[str, Any], MixedSaseWorld]:
     """Dispatch the requested plan-mode E2E proof scenario."""
+    from e2e.real_sase_research_reasons import (
+        run_research_plan_and_bead_proof_scenario,
+        run_research_plan_macro_proof_scenario,
+        run_research_private_refusal_proof_scenario,
+        run_research_redo_proof_scenario,
+    )
+
+    scenarios = {
+        **_SCENARIOS,
+        "research_plan_and_bead_proof": run_research_plan_and_bead_proof_scenario,
+        "research_redo_proof": run_research_redo_proof_scenario,
+        "research_private_refusal_proof": run_research_private_refusal_proof_scenario,
+        "research_plan_macro_proof": run_research_plan_macro_proof_scenario,
+    }
     scenario = os.environ.get("E2E_PLANS_SCENARIO", "tale_delivery").strip()
-    runner = _SCENARIOS.get(scenario)
+    runner = scenarios.get(scenario)
     if runner is None:
         raise ValueError(f"unknown plans scenario: {scenario!r}")
     return runner(world_root, bob_bin)

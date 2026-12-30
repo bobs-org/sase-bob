@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -320,4 +321,175 @@ def test_real_plan_approved_plans_surface_on_bead_and_linked_rows(
     assert proposal_stem not in report["epic_read_text"]
     assert proposal_title not in report["bead_c"]["linked_tasks"]
     assert proposal_stem not in report["bead_c"]["linked_tasks"]
+    assert not any(report["trips"].values())
+
+
+def test_real_research_reasons_tale_epic_and_second_checkout(
+    bob_e2e_bin: Path,
+    source_sase_runtime: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    report = _run_plans_case(
+        (tmp_path / "world").resolve(),
+        bob_bin=bob_e2e_bin,
+        runtime=source_sase_runtime,
+        scenario="research_plan_and_bead_proof",
+    )
+    tale_ref = report["tale_report_ref"]
+    epic_ref = report["epic_report_ref"]
+    tale_title = report["tale_report_title"]
+    epic_title = report["epic_report_title"]
+
+    # Case 1: direct link before approval, single plan-owned entry after tale approval.
+    assert report["before_research"] == [
+        {
+            "ref": tale_ref,
+            "why": report["direct_why"],
+            "title": tale_title,
+            "plan": None,
+        }
+    ]
+    assert report["unapproved_research"] == report["before_research"]
+    assert report["unapproved_why"] not in report["unapproved_text"]
+    assert report["after_tale_research"] == [
+        {
+            "ref": tale_ref,
+            "why": report["tale_why"],
+            "title": tale_title,
+            "plan": report["tale_plan_ref"],
+        }
+    ]
+    assert "RESEARCH (1)" in report["after_tale_text"]
+    assert report["direct_why"] not in report["after_tale_text"]
+    assert "LINKS (" not in report["after_tale_text"]
+
+    # Case 2: epic and phase show epic plan's research without (legend plan).
+    expected_epic = [
+        {
+            "ref": epic_ref,
+            "why": report["epic_why"],
+            "title": epic_title,
+            "plan": report["epic_plan_ref"],
+        }
+    ]
+    assert report["epic_research"] == expected_epic
+    assert report["phase_research"] == expected_epic
+    assert "(legend plan)" not in report["epic_text"]
+    assert "(legend plan)" not in report["phase_text"]
+
+    # Case 3: second checkout without the report shows ref and reason without fetching.
+    assert sorted(report["second_task_research"], key=lambda r: r["ref"]) == sorted(
+        [
+            {
+                "ref": tale_ref,
+                "why": report["tale_why"],
+                "title": None,
+                "plan": report["tale_plan_ref"],
+            },
+            {
+                "ref": epic_ref,
+                "why": report["epic_why"],
+                "title": None,
+                "plan": report["epic_plan_ref"],
+            },
+        ],
+        key=lambda r: r["ref"],
+    )
+    assert report["second_epic_research"] == [
+        {
+            "ref": epic_ref,
+            "why": report["epic_why"],
+            "title": None,
+            "plan": report["epic_plan_ref"],
+        }
+    ]
+    assert report["second_phase_research"] == report["second_epic_research"]
+    assert tale_title not in report["second_task_text"]
+    assert epic_title not in report["second_task_text"]
+    assert epic_title not in report["second_epic_text"]
+    assert epic_title not in report["second_phase_text"]
+    assert report["second_fetched_research"] == []
+    assert not any(report["trips"].values())
+
+
+def test_real_research_redo_recovers_with_existing_research_link(
+    bob_e2e_bin: Path,
+    source_sase_runtime: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    report = _run_plans_case(
+        (tmp_path / "world").resolve(),
+        bob_bin=bob_e2e_bin,
+        runtime=source_sase_runtime,
+        scenario="research_redo_proof",
+    )
+    assert report["interrupted_write"] == [
+        report["next_id"],
+        f"bead:{report['prior_id']}",
+        "derives-from",
+        "derived",
+    ]
+    assert report["recovered_link_write"] == report["interrupted_write"]
+    assert report["after_research"] == [
+        {
+            "ref": report["report_ref"],
+            "why": report["report_why"],
+            "title": report["report_title"],
+            "plan": None,
+        }
+    ]
+    assert "RESEARCH (1)" in report["after_text"]
+    assert f"bead:{report['prior_id']}" in report["after_text"]
+    assert not any(report["trips"].values())
+
+
+def test_real_research_private_report_refused_in_public_stores(
+    bob_e2e_bin: Path,
+    source_sase_runtime: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    report = _run_plans_case(
+        (tmp_path / "world").resolve(),
+        bob_bin=bob_e2e_bin,
+        runtime=source_sase_runtime,
+        scenario="research_private_refusal_proof",
+    )
+    marker = report["marker"]
+    assert report["propose_returncode"] != 0
+    assert "research-private" in report["propose_stderr"]
+    assert marker not in report["propose_stdout"]
+    assert marker not in report["propose_stderr"]
+    assert report["link_returncode"] != 0
+    assert "private" in report["link_stderr"]
+    assert "public" in report["link_stderr"]
+    assert marker not in report["link_stdout"]
+    assert marker not in report["link_stderr"]
+    assert report["plans_hits"] == []
+    assert report["beads_hits"] == []
+    assert report["bead_research"] is None
+    assert not any(report["trips"].values())
+
+
+def test_real_research_plan_macro_entry_validates_cleanly(
+    bob_e2e_bin: Path,
+    source_sase_runtime: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    report = _run_plans_case(
+        (tmp_path / "world").resolve(),
+        bob_bin=bob_e2e_bin,
+        runtime=source_sase_runtime,
+        scenario="research_plan_macro_proof",
+    )
+    provider_checkout = os.environ.get("SASE_RESEARCH_ARTIFACTS_PATH", "").strip()
+    if provider_checkout:
+        assert Path(report["research_provider_file"]).is_relative_to(
+            Path(provider_checkout).resolve()
+        )
+    assert report["tale_payload"]["ok"] is True
+    assert report["tale_payload"]["diagnostics"] == []
+    assert report["epic_payload"]["ok"] is True
+    assert report["epic_payload"]["diagnostics"] == []
+    assert report["tale_entries"] == [[report["report_ref"], report["why"]]]
+    assert report["epic_entries"] == [[report["report_ref"], report["why"]]]
     assert not any(report["trips"].values())

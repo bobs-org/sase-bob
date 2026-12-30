@@ -270,7 +270,13 @@ store, the non-opted-in `bug` control, missing-return withholding, canceled
 epics, failed land finalization, and approved-plan task link publication (tale
 `bead:` and epic `parent_bead:`, read back in a synced second checkout and
 surfaced on linked tasks' `Linked Tasks` rows, while excluding unapproved
-proposals). Run just the plan cases with the following
+proposals), plus research-reasons proofs (`real_sase_research_reasons.py`:
+direct link vs approved tale deduplication, epic and phase research without
+`(legend plan)`, second-checkout reads without the report, interrupted redo
+recovery with an existing research link, private-report refusal in `propose`
+and `link add` against public destinations with leak checks on both stores,
+and shipped `#research/plan` YAML validation without `research-inert-field`).
+Run just the plan cases with the following
 command.
 
 ```bash
