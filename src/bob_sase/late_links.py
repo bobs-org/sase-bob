@@ -190,6 +190,7 @@ def run_late_check(
             directory=directory,
             config=config,
             ledger=ledger,
+            beads=beads,
             agents=notes.values(),
             clock=clock,
             gathering=deadline,
@@ -481,7 +482,12 @@ class _Pass:
             reading_rule = bead is None or REPORT_RULE not in bead.description
         late = LateLinks(
             links=links,
-            note=late_note(rows, files, notes=notes, reading_rule=reading_rule),
+            note=late_note(
+                self.finder.with_plans(rows, project, public=found.public),
+                files,
+                notes=notes,
+                reading_rule=reading_rule,
+            ),
             attachments=tuple(wires.values()),
             before_run=phase == "waiting",
         )

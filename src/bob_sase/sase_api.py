@@ -27,6 +27,7 @@ sidecar-convergence hint.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import time
 from collections import Counter
@@ -2555,6 +2556,40 @@ class RunReads:
         self._target_cancels.pop(project, None)
         self._note_reads.pop(project, None)
 
+    def approved_plan_refs(
+        self,
+        project: str,
+        bead_id: str,
+        *,
+        open_store: StoreOpener | None = None,
+        prior: RunReads | None = None,
+    ) -> tuple[str, ...]:
+        """Only the task's stored approval links, in stable reference order.
+
+        Manual links and the older rule linking an epic to its own plan can also
+        say "implements". The approval rule has its own exact reason.
+        """
+        try:
+            # Use preflight's snapshot when available. An optional lookup that
+            # fails must never cache that failure for a later required read.
+            reads = prior if prior and project in prior._issues else self
+            issues = reads.issues(project, open_store or machine_store)
+            issue = next((item for item in issues if item.id == bead_id), None)
+            if issue is None or _enum_text(issue.issue_type) != "task":
+                return ()
+            refs = {
+                link.target_ref
+                for link in issue.links
+                if link.relation == "implements"
+                and link.direction == "in"
+                and link.origin == "derived"
+                and link.description == "approved plan for this task"
+                and re.fullmatch(r"plan:[0-9]{6}/[\w.-]+\.md", link.target_ref)
+            }
+            return tuple(sorted(refs))
+        except Exception as exc:
+            raise SaseApiError("approved_plan_refs", exc) from exc
+
     def target_canceled(self, project: str, bead_id: str) -> bool:
         """Whether a person's cancel covers the target of a run we just read."""
         return bead_id in self._target_cancels.get(project, ())
@@ -2681,6 +2716,14 @@ class SaseBeads:
         scoped._reads = reads
         scoped._open_store = reads.counted(self._open_store)
         return scoped
+
+    def plan_reader(self) -> Callable[[str, str], tuple[str, ...]]:
+        """Reuse the dispatch store and its preflight read for linked tasks."""
+        return partial(
+            RunReads().approved_plan_refs,
+            open_store=self._open_store,
+            prior=self._reads,
+        )
 
     def _run_issues(self, operation: str, project: str) -> list[Any] | None:
         """The run's copy of the project's issues; ``None`` outside a run."""

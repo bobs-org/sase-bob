@@ -42,7 +42,7 @@ def _rows(world: LinkWorld) -> list[str]:
     assert section.text is not None
     intro, *rows = section.text.split("\n\n")
     assert intro == LINKED_INTRO
-    assert section == LinkedSection(section.text)
+    assert section == LinkedSection(section.text, has_bead=" · bead:" in section.text)
     return rows
 
 

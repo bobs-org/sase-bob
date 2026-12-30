@@ -30,6 +30,7 @@ from bob_sase.draft import (
 )
 from bob_sase.ledger import LedgerState, Request, request_digest
 from bob_sase.ledger.rows import Destination
+from bob_sase.linked_section import PLAN_RULE
 from bob_sase.linked_tasks import LinkedTasks
 from bob_sase.models import SaseBlock, sase_block_digest
 from bob_sase.sase_api import (
@@ -259,9 +260,10 @@ def test_the_task_is_stored_in_its_field_and_nowhere_else(world: World) -> None:
     assert world.bead.fields["requested_changes"] == FEEDBACK
     assert world.bead.fields["agent_instructions"] == INSTRUCTIONS
     assert world.bead.fields["linked_tasks"] == LINKED
-    assert world.bead.description == bead_rules_description(
+    rules = bead_rules_description(
         enforced=True, mode="research", instructions=True, linked_tasks=True
     )
+    assert world.bead.description == f"{rules}\n{PLAN_RULE}\n"
     assert "ONLY_IN" not in world.bead.description + world.bead.title
 
 

@@ -938,6 +938,52 @@ def test_own_reports_never_trigger_a_late_note(
     assert world.check() == {} and not calls and world.writes == 0
 
 
+@pytest.mark.parametrize("visibility", ["private", "unknown", "public"])
+def test_plan_visibility_applies_to_drafts_files_and_late_report_rows(
+    world: LateWorld,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    visibility: str,
+) -> None:
+    from bob_sase import sase_api
+    from bob_sase.linked_section import PLAN_RULE
+    from bob_sase.sase_client import SaseRepo
+    from fakes.fake_vault import link_mirror
+    from fakes.reports import FACTS, repo, report, resolver
+
+    world.public.add("sase")
+    key = "gh_sase-org__sase"
+    ref = "plan:202612/greenhouse.md"
+    plans = SaseRepo("sase", key, "plans", "sidecar", None, {"visibility": visibility})
+    resolver(monkeypatch, world, repo(), plans)
+    monkeypatch.setattr(sase_api, "bead_project_keys", lambda bead: {key})
+    monkeypatch.setattr(sase_api.RunReads, "approved_plan_refs", lambda *args: (ref,))
+    peer = world.peer("guide", bead="sase-8", audience="public")
+    root = world.peer("root")
+    link_mirror(root, ("links", world.vault.target(peer)))
+    _links(world, peer, root)
+    bead = world.dispatch("running")
+    assert PLAN_RULE in bead.description
+    assert "bead:sase-8" in bead.fields["linked_tasks"]
+    assert (ref in bead.fields["linked_tasks"]) == (visibility == "public")
+    (copy,) = world.copies()
+    assert "bead:sase-8" in copy.data.decode() and ref.encode() not in copy.data
+    assert bead.copies[0]["sha256"] == copy.sha256
+
+    reading = world.peer("read", bead="sase-9", audience="public")
+    world.link(("links", world.vault.target(reading, report=report())))
+    assert world.check() == {} and world.writes == 0
+    world.end()
+    assert world.check() == LINK | NOTE
+    (note,) = bead.late_notes
+    assert f"{FACTS} · bead:sase-9" in note
+    assert (ref in note) == (visibility == "public")
+    assert ref not in caplog.text
+    if visibility != "public":
+        assert "greenhouse" not in repr(bead) + repr(world.known())
+    assert world.check() == {}
+
+
 @pytest.mark.parametrize("sections", [True, False])
 def test_reading_rule_only_once_in_both_draft_forms(
     world: LateWorld,

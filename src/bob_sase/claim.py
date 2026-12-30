@@ -517,6 +517,7 @@ def claim_for_running_agent(
             return anchored_probe
         mirror_probe = _prepare_claim_mirror(
             bob=bob_client,
+            beads=beads_client,
             line=replace(
                 anchored_probe.claim_line,
                 locator=anchored_probe.anchor,
@@ -1445,6 +1446,7 @@ def _attach_with_lock(
     if mirror is None:
         checked_mirror = _prepare_claim_mirror(
             bob=bob,
+            beads=beads,
             line=replace(
                 anchored.claim_line,
                 locator=anchored.anchor,
@@ -1581,6 +1583,7 @@ def _anchor_and_verify(
 def _prepare_claim_mirror(
     *,
     bob: ClaimBob,
+    beads: Beads,
     line: AgentRequest,
     target: _ResolvedTarget,
     directory: Directory,
@@ -1602,7 +1605,7 @@ def _prepare_claim_mirror(
             directory=directory,
             config=config,
             finder=LinkedTaskFinder(
-                bob=bob, directory=directory, config=config, ledger=ledger
+                bob=bob, directory=directory, config=config, ledger=ledger, beads=beads
             ),
             image_uploader=image_uploader,
             caller="agent",
@@ -1847,6 +1850,7 @@ def _drive_attach_pipeline(
         if mirror is None:
             checked_mirror = _prepare_claim_mirror(
                 bob=bob,
+                beads=beads,
                 line=replace(claim_line, locator=req.anchor, digest=claim_digest),
                 target=target,
                 directory=directory,

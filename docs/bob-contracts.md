@@ -532,6 +532,34 @@ this task — links to → release_plan (note)
 - **The mirror digest ignores linked tasks.** It covers the task's text with every link as
   Bob displays it, so renaming a linked task, or giving it a bead, never changes the digest.
 
+##### Approved plans on linked tasks
+
+A row can name the linked task's approved plans after its bead ID. For another
+project it also gives the project's display name.
+
+```text
+this task — mentions → “Check the cache lifetime”
+  in progress · bead:atlas-42 · approved plan:202612/cache.md
+
+this task — depends on → “Publish the handbook”
+  ready · bead:dale-7 · approved plan in dale · plan:202612/edit.md, plan:202612/print.md
+```
+
+- The bridge first gathers the direct rows. With the time left it resolves each
+  visible bead ID to one project and reads that project's bead store once per pass.
+  Only an incoming, derived `implements` link from a plan with the reason
+  `approved plan for this task` counts. An ambiguous ID, failed read or timeout
+  leaves the existing row intact.
+- Even a filename can be private. For a public or possibly public destination,
+  the bridge must freshly confirm that the bead's own project has a public plans
+  store, even if the task now routes elsewhere. It sorts the safe, distinct
+  references, shows up to three and counts any others as `+N more`. Titles and
+  goals stay off the row.
+- References stay out of the task text, copied files, mirror digest and bead links.
+  A later approval alone never changes the row or sends a note. A redo checks
+  again. When a row shows a bead, the [worker instructions](dispatch.md#linked-tasks)
+  explain how to check the bead for plans before recommending or planning related work.
+
 ##### Linked research reports
 
 Bob can include a `report` object on a link to an agent report's note or its reading

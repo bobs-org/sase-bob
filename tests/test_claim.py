@@ -2645,7 +2645,7 @@ def test_sase_directory_cache_pollution_still_refuses_private_claim(
     from bob_sase.sase_api import FakeSaseBlockAnalyzer, SaseBlockAnalysisFacts
     from bob_sase.sase_client import SaseProject, SaseRepo
     from bob_sase.store import MemoryUploader
-    from bob_sase.visibility import VisibilityResolver
+    from bob_sase.visibility import GH_TIMEOUT_SECONDS, VisibilityResolver
 
     project = SaseProject(key=BOB_CLI, name="bob-cli", aliases=(), raw={})
     repos = [
@@ -2684,9 +2684,10 @@ def test_sase_directory_cache_pollution_still_refuses_private_claim(
     ]
     resolver = VisibilityResolver(repos, env={}, gh_bin="nonexistent-gh")
 
-    def fake_lookup(slug: str, *, fresh: bool = False):  # type: ignore[no-untyped-def]
-        from bob_sase.visibility import StoreVisibility
-
+    def fake_lookup(
+        slug: str, *, fresh: bool = False, timeout: float = GH_TIMEOUT_SECONDS
+    ) -> StoreVisibility:
+        assert timeout == GH_TIMEOUT_SECONDS
         if fresh and slug == "testowner/test-beads":
             return StoreVisibility(slug, "public", "gh")
         return StoreVisibility(slug, "private", "gh")

@@ -234,6 +234,8 @@ class UpdateDesk:
             analyzer=self.analyzer,
             clock=self.monotonic,
             gathering=TimeBudget(STAGE_SECONDS, self.monotonic),
+            # Live edits never rewrite the Linked Tasks section.
+            include_plans=False,
         )
 
     def waiting(self) -> bool:

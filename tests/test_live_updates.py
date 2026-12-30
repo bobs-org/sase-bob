@@ -1211,6 +1211,36 @@ def _asks(*links: dict[str, Any], more: str = "") -> dict[str, Any]:
     return {**mirror_fields(tagged("Water the plants")), "rows": rows}
 
 
+def test_approving_a_linked_plan_never_rewrites_or_reminds(
+    world: LiveWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fakes.tick_world import BOB_CLI
+
+    peer = tagged(
+        "Plan the beds", mode=None, block_id="beds", links=["agents/2026/bob-cli-8"]
+    )
+    world.vault.add("garden.md", peer)
+    world.vault.claimed_elsewhere("bob-cli-8", "private")
+    monkeypatch.setattr(sase_api, "bead_project_keys", lambda bead: {BOB_CLI})
+    refs: tuple[str, ...] = ()
+    monkeypatch.setattr(sase_api.RunReads, "approved_plan_refs", lambda *args: refs)
+    world.running(mirror=_asks(world.vault.target(peer)))
+    fields = world.bead.fields.copy()
+    assert fields["linked_tasks"].endswith("bead:bob-cli-8")
+    digest = world.request.mirror_digest
+    refs = ("plan:202612/garden.md",)
+    world.beads.ops.clear()
+    world.edit()  # Force the live comparison even though the words did not change.
+    world.ticks(2, stages=(UPDATES,))
+    world.now += CHECK_EVERY
+    world.tick()
+    assert world.request.links_checked_at == world.now
+    assert world.bead.fields == fields and world.request.mirror_digest == digest
+    assert not any(op == "late" for op, _, _ in world.beads.ops)
+    assert not world.bead.late_notes and not world.known_notes()
+    world.assert_untouched()
+
+
 def _forget_words(world: LiveWorld, version: int | None) -> str:
     """The bead as it was before its text said where a report is."""
     old = world.text.replace(f" ({FACTS})", "")

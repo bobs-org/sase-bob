@@ -34,6 +34,7 @@ class LinkedSection:
     unreadable: int = 0
     over_limit: int = 0
     has_report: bool = False
+    has_bead: bool = False
 
 
 def render_linked_tasks(
@@ -48,6 +49,9 @@ def render_linked_tasks(
     left out and counted as unreadable.
     """
     rows = [task_row(task, files) for task in linked.tasks]
+    has_bead = any(
+        row and task.bead_id for row, task in zip(rows, linked.tasks, strict=True)
+    )
     rows += [note_row(note) for note in linked.notes]
     has_report = any(
         row and item.report_facts for row, item in zip(rows, linked.items, strict=True)
@@ -64,6 +68,7 @@ def render_linked_tasks(
         unreadable,
         linked.over_limit,
         has_report,
+        has_bead,
     )
 
 
@@ -92,6 +97,13 @@ REPORT_RULE: Final = (
     "Some linked tasks name a research report. Read one when it bears on the work: "
     '`sase artifact read -p <project> <research ref> "<why>"`. '
     "If you write a plan, name the reports its workers need."
+)
+
+PLAN_RULE: Final = (
+    "Before you recommend or plan anything that touches a linked task, check for its "
+    'approved plans with `sase bead read <bead> -r "<why>"`. A row may omit a plan or '
+    "predate its approval. Open a plan with "
+    '`sase artifact read -p <project> <plan ref> "<why>"`.'
 )
 
 
@@ -129,7 +141,19 @@ def task_row(task: LinkedTask, files: Mapping[str, str] | None = None) -> str | 
     file = files.get(task.link.target.locator or "")
     ending = f"snapshot: {file}" if file else "not copied" if task.needs_copy else ""
     lines.append(task_facts(task, ending))
-    return _safe("\n  ".join(lines))
+    row = _safe("\n  ".join(lines))
+    if not row or not task.bead_id or not task.approved_plans:
+        return row
+    label = "approved"
+    if task.plan_project is not None:
+        if not task.plan_project or not task.plan_project.isprintable():
+            return row
+        label += f" plan in {task.plan_project} ·"
+    refs = task.approved_plans
+    shown = ", ".join(refs[:3])
+    if len(refs) > 3:
+        shown += f", +{len(refs) - 3} more"
+    return _safe(f"{row} · {label} {shown}") or row
 
 
 def task_facts(task: LinkedTask, ending: str = "") -> str:
@@ -170,6 +194,7 @@ def _left_out(count: int, one: str, many: str, *, more: bool) -> str:
 
 __all__ = [
     "LINKED_INTRO",
+    "PLAN_RULE",
     "REPORT_RULE",
     "LinkedSection",
     "late_note",

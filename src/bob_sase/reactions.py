@@ -637,6 +637,7 @@ class Reactor:
                 directory=directory,
                 config=self.config,
                 ledger=self.ledger,
+                beads=self.beads,
                 agents=self._agents,
                 analyzer=self.analyzer,
             )

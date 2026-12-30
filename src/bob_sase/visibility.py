@@ -144,13 +144,18 @@ class VisibilityResolver:
         return self._resolved[project.key]
 
     def for_store(
-        self, project: SaseProject, store: str, *, fresh: bool = False
+        self,
+        project: SaseProject,
+        store: str,
+        *,
+        fresh: bool = False,
+        timeout: float = GH_TIMEOUT_SECONDS,
     ) -> StoreVisibility:
         """Resolve one output store (beads, plans, research, agents, primary)."""
         key = (project.key, store)
         if not fresh and key in self._resolved_stores:
             return self._resolved_stores[key]
-        resolved = self._resolve_store(project, store, fresh=fresh)
+        resolved = self._resolve_store(project, store, fresh=fresh, timeout=timeout)
         self._resolved_stores[key] = resolved
         return resolved
 
@@ -240,7 +245,7 @@ class VisibilityResolver:
         return self._lookup(slug)
 
     def _resolve_store(
-        self, project: SaseProject, store: str, *, fresh: bool = False
+        self, project: SaseProject, store: str, *, fresh: bool, timeout: float
     ) -> StoreVisibility:
         mine = [repo for repo in self.repos if repo.project_key == project.key]
         if store == "primary":
@@ -251,7 +256,7 @@ class VisibilityResolver:
                 if declared is not None:
                     return StoreVisibility(slug or primary.name, declared, "metadata")
                 if slug is not None:
-                    return self._lookup(slug, fresh=fresh)
+                    return self._lookup(slug, fresh=fresh, timeout=timeout)
                 return StoreVisibility(
                     primary.name,
                     "unknown",
@@ -263,7 +268,7 @@ class VisibilityResolver:
                 return StoreVisibility(
                     None, "unknown", "none", "no GitHub remote for primary"
                 )
-            return self._lookup(slug, fresh=fresh)
+            return self._lookup(slug, fresh=fresh, timeout=timeout)
 
         sidecar = next(
             (repo for repo in mine if repo.kind == "sidecar" and repo.name == store),
@@ -275,7 +280,7 @@ class VisibilityResolver:
             if declared is not None:
                 return StoreVisibility(slug or sidecar.name, declared, "metadata")
             if slug is not None:
-                return self._lookup(slug, fresh=fresh)
+                return self._lookup(slug, fresh=fresh, timeout=timeout)
             return StoreVisibility(
                 sidecar.name,
                 "unknown",
@@ -283,7 +288,7 @@ class VisibilityResolver:
                 f"the {store} store has no GitHub remote",
             )
         # No dedicated sidecar: in-tree storage lives in the primary repo.
-        return self.for_store(project, "primary", fresh=fresh)
+        return self.for_store(project, "primary", fresh=fresh, timeout=timeout)
 
     def _store_repo(self, project: SaseProject) -> SaseRepo | None:
         mine = [repo for repo in self.repos if repo.project_key == project.key]

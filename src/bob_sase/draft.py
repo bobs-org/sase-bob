@@ -90,7 +90,13 @@ from bob_sase.intake import (
 from bob_sase.ledger import Ledger, LedgerState, LinkedTarget, Request
 from bob_sase.ledger.states import HOLDABLE
 from bob_sase.linked_reports import NO_AUTHORS, Authors
-from bob_sase.linked_section import REPORT_RULE, note_row, render_linked_tasks, task_row
+from bob_sase.linked_section import (
+    PLAN_RULE,
+    REPORT_RULE,
+    note_row,
+    render_linked_tasks,
+    task_row,
+)
 from bob_sase.linked_tasks import LinkedTaskFinder, LinkedTasks
 from bob_sase.mirror import (
     HOLD_MESSAGES,
@@ -1334,6 +1340,8 @@ def _bead_draft(
         )
     if section.has_report or snapshot.reports:
         description += f"\n{REPORT_RULE}\n"
+    if section.has_bead:
+        description += f"\n{PLAN_RULE}\n"
     return BeadDraft(
         title=short_title(line, snapshot, request.block_id),
         works_on=works_on,
@@ -1402,6 +1410,7 @@ class Drafter:
             directory=directory,
             config=config,
             ledger=ledger,
+            beads=beads,
             analyzer=analyzer,
         )
         self.counts: Counter[str] = Counter()

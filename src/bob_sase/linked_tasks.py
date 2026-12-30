@@ -26,6 +26,7 @@ from enum import IntEnum
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
+from bob_sase import sase_api
 from bob_sase.config import BobSaseConfig
 from bob_sase.linked_reports import (
     NO_AUTHORS,
@@ -54,7 +55,7 @@ from bob_sase.models import (
 )
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import Refusal, Route, qualify_exposure, route_request
-from bob_sase.visibility import StoreVisibility
+from bob_sase.visibility import GH_TIMEOUT_SECONDS, StoreVisibility, VisibilityResolver
 
 if TYPE_CHECKING:
     from bob_sase.intake import Directory
@@ -153,6 +154,8 @@ class LinkedTask:
     bead_id: str | None = None
     report_facts: str | None = None
     address: ReportAddress | None = None
+    approved_plans: tuple[str, ...] = ()
+    plan_project: str | None = None
 
     @property
     def needs_copy(self) -> bool:
@@ -393,6 +396,8 @@ class LinkedTaskFinder:
         analyzer: Any | None = None,
         clock: Callable[[], float] = time.monotonic,
         gathering: TimeBudget | None = None,
+        beads: sase_api.Beads | None = None,
+        include_plans: bool = True,
     ) -> None:
         self._bob = bob
         self._directory = directory
@@ -402,6 +407,14 @@ class LinkedTaskFinder:
         self._gathering = gathering or TimeBudget(GATHER_SECONDS, clock)
         self._walking = TimeBudget(WALK_SECONDS, clock)
         self.reports = ReportLookup(directory, self._gathering)
+        self._include_plans = include_plans
+        self._plan_refs = (
+            beads.plan_reader()
+            if isinstance(beads, sase_api.SaseBeads)
+            else sase_api.RunReads().approved_plan_refs
+        )
+        self._bead_projects: dict[str, SaseProject | None] = {}
+        self._public_plans: dict[str, bool] = {}
         self._records: dict[str, AgentRequest] = {}
         #: What the beads of this pass may spend uploading copies of linked tasks.
         self.copying = TimeBudget(COPY_SECONDS, clock)
@@ -474,17 +487,87 @@ class LinkedTaskFinder:
         if copies:
             from bob_sase.linked_walk import walk_copies
 
-            return walk_copies(
+            found = walk_copies(
                 found,
                 finder=self,
                 owner=request.locator,
                 project=project,
                 visibility=visibility,
             )
-        self.reports.confirm(
-            project, (item.address for item in found.items if item.address)
+        else:
+            self.reports.confirm(
+                project, (item.address for item in found.items if item.address)
+            )
+            found = found.confirmed(self.reports)
+        return replace(
+            found, tasks=self.with_plans(found.tasks, project, public=found.public)
         )
-        return found.confirmed(self.reports)
+
+    def with_plans(
+        self, tasks: tuple[LinkedTask, ...], project: SaseProject, *, public: bool
+    ) -> tuple[LinkedTask, ...]:
+        """Spend only the remaining time on the rows that can name a bead."""
+        if not self._include_plans:
+            return tasks
+        return tuple(self._with_plans(task, project, public=public) for task in tasks)
+
+    def _with_plans(
+        self, task: LinkedTask, project: SaseProject, *, public: bool
+    ) -> LinkedTask:
+        bead = task.bead_id
+        budget = self._gathering
+        if not bead or not task.title or budget.spent:
+            return task
+        try:
+            # The task may have moved since dispatch. Only its bead ID tells
+            # us which project's plans we would be showing.
+            if bead not in self._bead_projects:
+                with budget.step():
+                    keys = sase_api.bead_project_keys(bead)
+                    self._bead_projects[bead] = (
+                        next(
+                            (p for p in self._directory.projects() if p.key in keys),
+                            None,
+                        )
+                        if len(keys) == 1
+                        else None
+                    )
+            owner = self._bead_projects[bead]
+            if owner is None or budget.spent:
+                return task
+            if public and not self._plans_are_public(owner):
+                return task
+            if budget.spent:
+                return task
+            with budget.step():
+                refs = self._plan_refs(owner.key, bead)
+            if not refs or budget.spent:
+                return task
+            return replace(
+                task,
+                approved_plans=refs,
+                plan_project=owner.name if owner.key != project.key else None,
+            )
+        except Exception:
+            # Even a filename can be private. Never log the error or lose the row.
+            return task
+
+    def _plans_are_public(self, owner: SaseProject) -> bool:
+        if owner.key not in self._public_plans:
+            self._public_plans[owner.key] = False
+            with self._gathering.step():
+                load = getattr(self._directory, "report_stores", None)
+                stores: VisibilityResolver | None = load() if load else None
+            if stores is not None and not self._gathering.spent:
+                with self._gathering.step():
+                    store = stores.for_store(
+                        owner,
+                        "plans",
+                        fresh=True,
+                        timeout=min(GH_TIMEOUT_SECONDS, self._gathering.remaining),
+                    )
+                    self._public_plans[owner.key] = store.visibility == "public"
+        return self._public_plans[owner.key]
 
     def read(
         self,
