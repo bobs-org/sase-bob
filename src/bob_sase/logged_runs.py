@@ -82,7 +82,7 @@ _ENDED: Final = frozenset({S.DROPPED, S.ACCEPTED})
 class LogBob(Protocol):
     """The ``bob`` verbs this stage calls."""
 
-    def owns_note(self, *, agent: str, request: str) -> bool: ...
+    def owns_note(self, note: AgentNote) -> bool: ...
 
     def dispatch_update(
         self,
@@ -174,7 +174,7 @@ class LogDesk:
         """Bring one run closer to its end. False when nobody finds its bead."""
         if run.request is None:
             # Every machine sees the note, and only its owner may stop the run.
-            if not self.bob.owns_note(agent=run.note.stem, request=run.request_id):
+            if not self.bob.owns_note(run.note):
                 return True
         elif run.request.bead_settled != CANCELING:
             # The short lane follows what has this mark.

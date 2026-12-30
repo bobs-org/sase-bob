@@ -780,13 +780,19 @@ class BobClient:
             data, version = self._run_json("agents update", args)
         return UpdateResult.from_json(data, version)
 
-    def owns_note(self, *, agent: str, request: str) -> bool:
-        """Whether this machine is the one that dispatched the note's run.
+    def owns_note(self, note: AgentNote) -> bool:
+        """Whether this machine is the one that dispatched ``note``'s run.
 
-        No view of a note names its ``dispatch_host``. But bob checks it before every
-        dispatch update, and an update without any facts changes nothing.
+        When bob reported a boolean ``note.owned`` verdict, return it without
+        starting a process. When ``owned`` is missing (an older bob) or ``None``
+        (invalid machine routing), fall back to a dispatch update without any
+        facts: bob checks the owner first and changes nothing.
         """
-        args = ["--agent", agent, "--run", request, "--request", request]
+        if note.owned is not None:
+            return note.owned
+        if not note.request:
+            raise ValueError(f"agent note {note.stem!r} has no request ID")
+        args = ["--agent", note.stem, "--run", note.request, "--request", note.request]
         try:
             self._run_json("agents update", [*args, "--origin", DISPATCH_ORIGIN])
         except BobCommandError as exc:

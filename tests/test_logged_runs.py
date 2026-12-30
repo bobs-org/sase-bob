@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -494,6 +495,7 @@ def test_a_missing_row_is_settled_from_the_bead(
     assert world.note == ("dropped", REASON)
     assert world.vault.claims[BEAD]["log_settled_at"]
     assert world.bead.resolution == ("done" if bead == "done" else "canceled")
+    assert calls_of(world.vault, "owns") == []
 
 
 @pytest.mark.parametrize("why", ["no project", "no bead", "another run's bead"])
@@ -546,6 +548,76 @@ def test_another_machines_run_is_left_to_it(
     assert world.sase.cancels == [] and world.bead.status == "in_progress"
     assert "log_settled_at" not in world.vault.claims[BEAD]
     assert dispatch_status(world.config).lost_runs == ()
+    assert calls_of(world.vault, "owns") == []
+
+
+@pytest.mark.parametrize("verdict", ["missing", "null"])
+@pytest.mark.parametrize("owned", [True, False])
+def test_missing_and_null_verdicts_still_probe_ownership(
+    world: World, monkeypatch: pytest.MonkeyPatch, verdict: str, owned: bool
+) -> None:
+    _ended(world)
+    world.vault.log_run(BEAD)
+    _forget(world)
+    world.vault.machines = ("athena", "apollo")
+    world.vault.claims[BEAD]["dispatch_host"] = "athena" if owned else "apollo"
+    if verdict == "missing":
+        world.vault.owner_facts = False
+    else:
+        list_agents = world.vault.list_agents
+
+        def with_null_verdict() -> Any:
+            listed = list_agents()
+            return replace(
+                listed,
+                agents=tuple(
+                    replace(note, owner=None, owned=None) for note in listed.agents
+                ),
+            )
+
+        monkeypatch.setattr(world.vault, "list_agents", with_null_verdict)
+    monkeypatch.setattr(
+        sase_api, "bead_project_keys", lambda _bead: frozenset({BOB_CLI})
+    )
+    world.tick()
+    assert len(calls_of(world.vault, "owns")) == 1
+    if owned:
+        assert world.note == ("dropped", REASON)
+        assert world.vault.claims[BEAD]["log_settled_at"]
+        assert world.bead.resolution == "canceled"
+    else:
+        assert world.sase.cancels == [] and world.bead.status == "in_progress"
+        assert "log_settled_at" not in world.vault.claims[BEAD]
+        assert dispatch_status(world.config).lost_runs == ()
+
+
+@pytest.mark.parametrize("trouble", ["invalid_routing", "transient_error"])
+def test_a_failed_ownership_probe_defers_settlement(
+    world: World, monkeypatch: pytest.MonkeyPatch, trouble: str
+) -> None:
+    _ended(world)
+    world.vault.log_run(BEAD)
+    _forget(world)
+    if trouble == "invalid_routing":
+        world.vault.invalid_routing = True
+    else:
+        world.vault.owner_facts = False
+        world.vault.fail_next["owns"] = "vault_busy"
+    monkeypatch.setattr(
+        sase_api, "bead_project_keys", lambda _bead: frozenset({BOB_CLI})
+    )
+    result = world.tick()
+    assert len(calls_of(world.vault, "owns")) == 1
+    assert result.counts["deferred"] >= 1
+    assert "log_settled_at" not in world.vault.claims[BEAD]
+    assert world.bead.status == "in_progress"
+    assert dispatch_status(world.config).lost_runs == ()
+
+    world.vault.invalid_routing = False
+    world.tick()
+    assert world.note == ("dropped", REASON)
+    assert world.vault.claims[BEAD]["log_settled_at"]
+    assert world.bead.resolution == "canceled"
 
 
 # --------------------------------------------------------------------------- #

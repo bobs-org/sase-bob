@@ -372,13 +372,47 @@ def test_agent_note_parses_progress_and_report_artifact() -> None:
     assert note.gate_id == "n-bob-launch-sase-1"
 
 
+def test_agent_note_parses_owner_and_owned() -> None:
+    data = fixture_json("agents_show.json")["agent_note"]
+    recorded = AgentNote.from_json(data)
+    assert (recorded.owner, recorded.owned) == ("athena", True)
+
+    older = {key: value for key, value in data.items() if key not in {"owner", "owned"}}
+    missing = AgentNote.from_json(older)
+    assert (missing.owner, missing.owned) == (None, None)
+
+    nulls = AgentNote.from_json(older | {"owner": None, "owned": None})
+    assert (nulls.owner, nulls.owned) == (None, None)
+
+    mine = AgentNote.from_json(older | {"owner": "athena", "owned": True})
+    assert (mine.owner, mine.owned) == ("athena", True)
+
+    theirs = AgentNote.from_json(older | {"owner": "apollo", "owned": False})
+    assert (theirs.owner, theirs.owned) == ("apollo", False)
+
+    unset_writer = AgentNote.from_json(older | {"owner": None, "owned": False})
+    assert (unset_writer.owner, unset_writer.owned) == (None, False)
+
+    empty_owner = AgentNote.from_json(older | {"owner": "", "owned": True})
+    assert (empty_owner.owner, empty_owner.owned) == (None, True)
+
+    with pytest.raises(BobContractError, match="owner: expected a string or null"):
+        AgentNote.from_json(older | {"owner": 123})
+    with pytest.raises(BobContractError, match="owned: expected true or false"):
+        AgentNote.from_json(older | {"owned": "yes"})
+    with pytest.raises(BobContractError, match="owned: expected true or false"):
+        AgentNote.from_json(older | {"owned": 1})
+
+
 def test_an_agent_note_tells_what_became_of_the_changes_to_its_task() -> None:
     data = fixture_json("agents_show.json")["agent_note"]
-    # A bob that does not know the keys says nothing, and not that there are none.
-    assert AgentNote.from_json(data).task_changes is None
     keys = ("sent", "at", "read_at", "state", "missed", "reason")
     unset = {f"task_changes_{key}": None for key in keys} | {"task_block_changed": None}
-    assert AgentNote.from_json(data | unset).task_changes == TaskChanges()
+    older = {key: value for key, value in data.items() if key not in unset}
+    # A bob that does not know the keys says nothing, and not that there are none.
+    assert AgentNote.from_json(older).task_changes is None
+    assert AgentNote.from_json(data).task_changes == TaskChanges()
+    assert AgentNote.from_json(older | unset).task_changes == TaskChanges()
     at = "2026-12-25T12:00:00+00:00"
     facts = {
         "task_changes_sent": 2,

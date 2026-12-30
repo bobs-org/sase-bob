@@ -80,7 +80,7 @@ sase_project: bob-cli
 - [ ] #task Reply to the landlord #agent [[mail/2026/lease]] [[agents/2026/sase-x7|🤖 sase-x7]]
   - Due Friday
   - [ ] Attach the lease
-- [ ] #task Compare note-taking apps #agent_research ^apps
+- [ ] #task Compare note-taking apps #agent ^apps
 - [x] #task Already done #agent ^finished
 """  # noqa: E501
 
@@ -525,7 +525,18 @@ class Recorder:
         self.run(
             None,
             "2026-12-14 17:10",
-            ["bind", "-t", "bob:apps", *research, "-M", "claude-fable-5", "-p", "dev"],
+            [
+                "bind",
+                "-t",
+                "bob:apps",
+                *research,
+                "-m",
+                "research",
+                "-M",
+                "claude-fable-5",
+                "-p",
+                "dev",
+            ],
         )
         evidence3 = self._evidence(
             "ev3.json",

@@ -29,7 +29,13 @@ from bob_sase.errors import (
     BobNotFoundError,
     BobSchemaVersionError,
 )
-from bob_sase.models import SaseBlock, TaskChanges, VaultSync, sase_block_digest
+from bob_sase.models import (
+    AgentNote,
+    SaseBlock,
+    TaskChanges,
+    VaultSync,
+    sase_block_digest,
+)
 from fakes.fake_bob import (
     FakeBob,
     agents_help,
@@ -1288,18 +1294,46 @@ def test_dispatch_update_names_the_agent_that_resumes_a_run(fake_bob: FakeBob) -
     assert "--resume" not in plain
 
 
+def _note_for_owns(
+    *,
+    owned: object = ...,
+    request: str | None = CLAIM_REQUEST,
+) -> AgentNote:
+    data: dict[str, Any] = {
+        "stem": "sase-q1",
+        "state": "needs_you",
+        "origin": "dispatch",
+        "request": request,
+        "run": request,
+    }
+    if owned is not ...:
+        data["owned"] = owned
+    return AgentNote.from_json(data, "agent_note")
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_owns_note_uses_boolean_verdict_without_calling_bob(
+    fake_bob: FakeBob, owned: bool
+) -> None:
+    note = _note_for_owns(owned=owned)
+    assert _client().owns_note(note) is owned
+    assert fake_bob.argvs() == []
+
+
+@pytest.mark.parametrize("verdict", ["missing", "null"])
 @pytest.mark.parametrize(
     ("code", "owned"), [(None, True), ("wrong_machine", False), ("not_writer", False)]
 )
 def test_owns_note_asks_with_an_update_that_changes_nothing(
-    fake_bob: FakeBob, code: str | None, owned: bool
+    fake_bob: FakeBob, verdict: str, code: str | None, owned: bool
 ) -> None:
     if code is None:
         fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
     else:
         error = {"ok": False, "error": {"code": code, "message": "no"}}
         fake_bob.respond(["agents", "update"], json_data=error, exit=2)
-    assert _client().owns_note(agent="sase-q1", request=CLAIM_REQUEST) is owned
+    note = _note_for_owns(owned=... if verdict == "missing" else None)
+    assert _client().owns_note(note) is owned
     (argv,) = fake_bob.argvs()
     assert argv == [
         *("agents", "update", "--agent", "sase-q1", "--run", CLAIM_REQUEST),
@@ -1307,11 +1341,26 @@ def test_owns_note_asks_with_an_update_that_changes_nothing(
     ]
 
 
-def test_owns_note_does_not_guess_when_bob_fails(fake_bob: FakeBob) -> None:
-    error = {"ok": False, "error": {"code": "vault_busy", "message": "no"}}
-    fake_bob.respond(["agents", "update"], json_data=error, exit=1)
-    with pytest.raises(BobCommandError):
-        _client().owns_note(agent="sase-q1", request=CLAIM_REQUEST)
+@pytest.mark.parametrize("verdict", ["missing", "null"])
+@pytest.mark.parametrize(
+    ("code", "exit_code"), [("vault_busy", 1), ("invalid_machines", 2)]
+)
+def test_owns_note_does_not_guess_when_bob_fails(
+    fake_bob: FakeBob, verdict: str, code: str, exit_code: int
+) -> None:
+    error = {"ok": False, "error": {"code": code, "message": "no"}}
+    fake_bob.respond(["agents", "update"], json_data=error, exit=exit_code)
+    note = _note_for_owns(owned=... if verdict == "missing" else None)
+    with pytest.raises(BobCommandError) as excinfo:
+        _client().owns_note(note)
+    assert excinfo.value.error_code == code
+
+
+def test_owns_note_requires_request_id_to_probe(fake_bob: FakeBob) -> None:
+    note = _note_for_owns(owned=None, request=None)
+    with pytest.raises(ValueError, match="no request ID"):
+        _client().owns_note(note)
+    assert fake_bob.argvs() == []
 
 
 def test_dispatch_update_on_another_host_is_not_writer(fake_bob: FakeBob) -> None:

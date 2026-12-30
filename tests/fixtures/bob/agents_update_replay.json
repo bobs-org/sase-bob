@@ -2,35 +2,58 @@
   "agent_note": {
     "agent": "bob-cli-k3",
     "bead": null,
+    "change_request": null,
     "ended_at": "2026-12-14T19:05:00+00:00",
     "evidence": 2,
     "evidence_items": [
       "abc1234",
       "https://github.com/bobs-org/bob-cli/pull/7"
     ],
+    "evidence_links": [],
     "evidence_reported": true,
+    "for_bead": null,
+    "for_bead_state": null,
+    "gate_id": null,
     "host": "athena",
     "host_artifacts": null,
     "host_commits": null,
     "host_outcome": null,
     "launched_at": "2026-12-14T18:33:00+00:00",
+    "log_settled_at": null,
+    "logged_at": null,
+    "logged_state": null,
     "mode": "direct",
     "model": "opus",
+    "next": null,
     "no_evidence": null,
     "observed_at": null,
     "origin": "bind",
     "outcome": "done",
+    "owned": true,
+    "owner": "athena",
     "parent": "[[bob]]",
     "path": "agents/2026/bob-cli-k3.md",
+    "progress": null,
     "project": "bob-cli",
     "reason": null,
+    "recipe": null,
+    "report_artifact": null,
     "request": null,
     "run": "20261214183300",
+    "saved_recipe": null,
+    "size": null,
     "state": "review",
     "state_since": "2026-12-14T19:05:00+00:00",
     "stem": "bob-cli-k3",
     "summary": "Pictures copy into img/",
     "task": "[[bob#^gkeep-images]]",
+    "task_block_changed": null,
+    "task_changes_at": null,
+    "task_changes_missed": null,
+    "task_changes_read_at": null,
+    "task_changes_reason": null,
+    "task_changes_sent": null,
+    "task_changes_state": null,
     "terminal": true,
     "timeline": [
       {
@@ -42,7 +65,8 @@
         "text": "review"
       }
     ],
-    "verify": "Run bob gkeep pull on a note with a picture"
+    "verify": "Run bob gkeep pull on a note with a picture",
+    "visibility": null
   },
   "changed": false,
   "events_added": 0,
@@ -51,5 +75,6 @@
   "schema_version": 1,
   "stale_run": false,
   "state": "review",
-  "state_before": "review"
+  "state_before": "review",
+  "warnings": []
 }

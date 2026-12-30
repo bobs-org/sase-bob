@@ -865,13 +865,13 @@ and a false value refuses the task.
 
 - **Required:** `stem` and `state`.
 - **Optional:** `path`, `agent`, `run`, `task`, `project`, `mode`, `origin`,
-  `state_since`, `model`, `host`, `launched_at`, `ended_at`, `terminal`, `outcome`,
-  `summary`, `verify`, `evidence` (a count), `evidence_items[]`, and `no_evidence`,
-  plus a dispatch claim's `request` and `bead`, the sparse dispatch keys `size`
-  (`xsmall`…`xlarge`), `visibility` (`private`|`public`), and `next` (the
+  `state_since`, `model`, `host`, `owner`, `owned`, `launched_at`, `ended_at`,
+  `terminal`, `outcome`, `summary`, `verify`, `evidence` (a count), `evidence_items[]`,
+  and `no_evidence`, plus a dispatch claim's `request` and `bead`, the sparse dispatch
+  keys `size` (`xsmall`…`xlarge`), `visibility` (`private`|`public`), and `next` (the
   superseding generation's stem), the redo `change_request`
-  (`{id, requested_at, feedback}`) when one is pending, and the keys of
-  [task changes](#task-changes).
+  (`{id, requested_at, feedback}`) when one is pending, `logged_at`, `log_settled_at`,
+  and the keys of [task changes](#task-changes).
 
 **States.** bob reserves `claimed`, `queued`, `held`, `running`, `needs_you`, `review`,
 `review_thin`, `declined`, `failed`, `unknown`, `accepted`, and `dropped`.
@@ -1005,9 +1005,14 @@ logs no runs. For a note with the first and without the second, `log_settled=Tru
 `--log-settled` to the dispatch update. Bob keeps the first stamp when it is repeated.
 [Logged runs](dispatch.md#logged-runs) says when that happens.
 
-No view of a note names its `dispatch_host`. `BobClient.owns_note` therefore sends a
-dispatch update without any facts. Bob checks the owner first and then changes nothing:
-`wrong_machine` or `not_writer` means that the run is another machine's.
+`bob agents list`, `show`, `bind`, and `update` report `owner` (the machine that owns
+the note's dispatch writes, or `null`) and `owned` (`true` when this host owns it,
+`false` for `wrong_machine` or `not_writer`, or `null` when routing is invalid).
+`BobClient.owns_note` takes the note and returns a boolean `owned` directly without
+starting a process. When `owned` is missing (an older bob) or `null`, it falls back to
+a dispatch update without any facts: bob checks the owner first and changes nothing,
+`wrong_machine` or `not_writer` returns false, and any other error raises so the next
+tick retries.
 
 #### Resumed runs
 

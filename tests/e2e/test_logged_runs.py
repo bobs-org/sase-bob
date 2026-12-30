@@ -105,12 +105,18 @@ def test_only_the_owner_settles_a_run_that_no_ledger_knows(
     ledger_path(e2e.env).unlink()
 
     e2e.set_host(OTHER_HOST)
+    other_note = next(n for n in e2e.bob().list_agents().agents if n.stem == bead_id)
+    if other_note.owned is not None:
+        assert (other_note.owner, other_note.owned) == (WRITER, False)
     e2e.advance(60)
     assert e2e.tick().errors == ()
     assert e2e.agent_note_text(bead_id) == text
     assert e2e.cancels.cancels == []
 
     e2e.set_host(WRITER)
+    owner_note = next(n for n in e2e.bob().list_agents().agents if n.stem == bead_id)
+    if owner_note.owned is not None:
+        assert (owner_note.owner, owner_note.owned) == (WRITER, True)
     e2e.advance(60)
     assert e2e.tick().errors == ()
     assert e2e.cancels.cancels == [(bead_id, LOG_REASON)]

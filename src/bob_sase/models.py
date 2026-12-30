@@ -1781,6 +1781,10 @@ class AgentNote:
     #: neither key.
     logged_at: str | None = None
     log_settled_at: str | None = None
+    #: The machine that owns this note's dispatch writes, and whether this host is it.
+    #: Both are ``None`` on an older bob, or when machine routing is invalid.
+    owner: str | None = None
+    owned: bool | None = None
 
     @property
     def is_active(self) -> bool:
@@ -1850,6 +1854,12 @@ class AgentNote:
             reason=_opt_str(data, "reason", context),
             logged_at=_opt_str(data, "logged_at", context),
             log_settled_at=_opt_str(data, "log_settled_at", context),
+            owner=_opt_str(data, "owner", context),
+            owned=(
+                None
+                if data.get("owned") is None
+                else _opt_bool(data, "owned", context, False)
+            ),
         )
 
 

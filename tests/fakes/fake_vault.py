@@ -272,6 +272,10 @@ class FakeVault:
         self.task_facts = True
         #: False plays a bob that knows nothing of logged runs.
         self.log_facts = True
+        #: False plays a bob whose agent notes have no ``owner`` / ``owned`` keys.
+        self.owner_facts = True
+        #: True plays invalid machine routing (``owner`` and ``owned`` are null).
+        self.invalid_routing = False
         #: False plays a bob whose update help has no ``--resume``.
         self.resumes = True
         #: Each card that went from failed back to work, and the agent it names.
@@ -626,6 +630,7 @@ class FakeVault:
                     "visibility": claimed.get("visibility"),
                     **self._returned(claimed),
                     **{key: claimed.get(key) for key in LOG_KEYS if self.log_facts},
+                    **self._owner_fields(claimed),
                 },
                 "agent_note",
             )
@@ -651,6 +656,7 @@ class FakeVault:
                     }
                     for index, link in sorted(row.get("evidence_links", {}).items())
                 ],
+                **self._owner_fields(row),
             },
             "agent_note",
         )
@@ -734,10 +740,11 @@ class FakeVault:
                     "agent": row.get("agent"),
                     "task": row.get("task"),
                     "project": row.get("project"),
+                    **self._owner_fields(row),
                 }
             )
         agents.extend(
-            {"stem": f"note-{i}", "state": state}
+            {"stem": f"note-{i}", "state": state, **self._owner_fields({})}
             for i, state in enumerate(self.agent_states)
         )
         for stem, note in self.claims.items():
@@ -770,6 +777,7 @@ class FakeVault:
                     row[key] = note[key]
             if self.task_facts:
                 row |= {**NO_CHANGES, **note.get("task_changes", {})}
+            row |= self._owner_fields(note)
             agents.append(row)
         return AgentList.from_json({"agents": agents}, 1)
 
@@ -802,13 +810,20 @@ class FakeVault:
         note["logged_at"] = at
         note["logged_state"] = note.get("state", "claimed")
 
-    def owns_note(self, *, agent: str, request: str) -> bool:
-        self.calls.append(("owns", agent, request))
+    def owns_note(self, note: AgentNote) -> bool:
+        if note.owned is not None:
+            return note.owned
+        self.calls.append(("owns", note.stem, note.request or ""))
+        self._injected("owns")
+        if self.invalid_routing:
+            raise self._error("update", "invalid_machines", "invalid routing")
         try:
             self._writer("update")
-            self._note_writer("update", self.claims[agent])
-        except BobCommandError:
-            return False
+            self._note_writer("update", self.claims[note.stem])
+        except BobCommandError as exc:
+            if exc.error_code in ("wrong_machine", "not_writer"):
+                return False
+            raise
         return True
 
     def file_run(
@@ -913,7 +928,11 @@ class FakeVault:
             "changed": True,
             "state": state or "running",
             "state_before": "running",
-            "agent_note": {"stem": agent, "state": state or "running"},
+            "agent_note": {
+                "stem": agent,
+                "state": state or "running",
+                **self._owner_fields({}),
+            },
         }
         return UpdateResult.from_json(data, 1)
 
@@ -1070,6 +1089,7 @@ class FakeVault:
                 "run": request,
                 "project": project,
                 "mode": mode,
+                **self._owner_fields(self.claims[bead]),
             },
         }
         return BindResult.from_json(data, 1)
@@ -1183,6 +1203,7 @@ class FakeVault:
             "request": note["request"],
             "bead": agent,
             "run": note["request"],
+            **self._owner_fields(note),
         }
         if note.get("progress") is not None:
             agent_note["progress"] = note["progress"]
@@ -1256,7 +1277,12 @@ class FakeVault:
             "state": state,
             "state_before": state,
             "stale_run": older,
-            "agent_note": {"stem": agent, "state": state, "request": note["request"]},
+            "agent_note": {
+                "stem": agent,
+                "state": state,
+                "request": note["request"],
+                **self._owner_fields(note),
+            },
         }
         return UpdateResult.from_json(data, 1)
 
@@ -1317,6 +1343,29 @@ class FakeVault:
             )
         if task is not None and self.machines and not self._ownership(task).owned:
             raise self._error(verb, "wrong_machine", "this host does not own the task")
+
+    def _owner_fields(self, note: Mapping[str, Any]) -> dict[str, Any]:
+        """``owner`` and ``owned`` on a note view, matching bob-cli."""
+        if not self.owner_facts:
+            return {}
+        if self.invalid_routing:
+            return {"owner": None, "owned": None}
+        host = note.get("dispatch_host")
+        if self.machines:
+            owner = host if host in self.machines else self.default_machine
+        else:
+            owner = self.default_machine
+        try:
+            self._writer("update")
+            self._note_writer("update", note)
+        except BobCommandError as exc:
+            if exc.error_code in ("wrong_machine", "not_writer"):
+                owned: bool | None = False
+            else:
+                owned = None
+        else:
+            owned = True
+        return {"owner": owner, "owned": owned}
 
     def _note_writer(self, verb: str, note: Mapping[str, Any]) -> None:
         """Match bob-cli ``MachineRouting.require_note_owner``.
