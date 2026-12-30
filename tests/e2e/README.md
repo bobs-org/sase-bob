@@ -82,6 +82,21 @@ SASE's own stop pass: research, a build and a review on one task, a failed run w
 that still works, and a task that goes from a private project to a public one and back. It
 runs with the other real-SASE cases.
 
+`test_real_sase_takeover.py` (`E2E_DRIVER_MODE=takeover`) rescues a failed run with source
+SASE and real bead stores. `#coder:<plan>` goes through SASE's launch, and each runner claims
+its bead in a process of its own, so two of them can race. The cases:
+
+- A killed agent is replaced. Its own restart is then refused, and the card says Review only
+  after the replacement has ended, not when it closes the bead.
+- Of two replacements that start at once, one runs.
+- A planner that waits for approval and a parked hijack keep their bead.
+- Each replacement that fails alerts once more.
+- A dropped, a logged and a replaced card stay as they are.
+- A running agent claims the bead by its ID, and the card follows it.
+
+`E2E_TAKEOVER_SCENARIO` names the one case that a driver runs. They skip when that bob has no
+`--resume`.
+
 `test_real_sase_live.py` drills live updates with only the launch of the agent faked: two
 vault clones with a real `bob vault-sync` and note queue between them, a real bead store,
 and a real SASE session as the agent. The Mac tags a task and edits it while the server

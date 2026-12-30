@@ -12,6 +12,10 @@ resumes a Failed card through ``bob agents update --resume`` (skipped when bob
 lacks ``--resume``) and points the ledger at the new run through
 :meth:`bob_sase.ledger.Ledger.take_over`, and prints the same return instructions
 that a fresh claim prints.
+
+SASE's refusals and its takeover notice are printed word for word. They name commands
+to run and places to look at, and a bead ID, an agent name or a path may hold a
+project key.
 """
 
 from __future__ import annotations
@@ -143,7 +147,6 @@ def claim_existing_for_running_agent(
         _clean_text,
         _delivery_instructions,
         _reserved_linker,
-        _sanitize_project_keys,
     )
 
     plan_resolver = plans or SasePlanResolver()
@@ -266,7 +269,7 @@ def claim_existing_for_running_agent(
         return ClaimResult(
             status="refused",
             reason="bead_closed",
-            message=_sanitize_project_keys(_closed_bead_message(bead)),
+            message=_closed_bead_message(bead),
             hint=(
                 "if there is more to do, reopen it first with: "
                 f"sase bead open {bead_id}"
@@ -388,8 +391,8 @@ def claim_existing_for_running_agent(
             return ClaimResult(
                 status="refused",
                 reason="takeover_refused",
-                message=_sanitize_project_keys(exc.message),
-                hint=_sanitize_project_keys(exc.hint) if exc.hint else None,
+                message=exc.message,
+                hint=exc.hint,
                 bead_id=bead_id,
                 request_id=req.request_id if req is not None else None,
                 mode=req_mode,
@@ -441,8 +444,8 @@ def claim_existing_for_running_agent(
         return ClaimResult(
             status="refused",
             reason="takeover_refused",
-            message=_sanitize_project_keys(exc.message),
-            hint=_sanitize_project_keys(exc.hint) if exc.hint else None,
+            message=exc.message,
+            hint=exc.hint,
             bead_id=bead_id,
             request_id=req.request_id if req is not None else None,
             mode=req_mode,
@@ -466,7 +469,7 @@ def claim_existing_for_running_agent(
         raise
 
     bead = outcome.bead
-    notice = _sanitize_project_keys(outcome.notice) if outcome.notice else None
+    notice = outcome.notice or None
 
     if caller_owns_bead:
         try:
@@ -949,16 +952,18 @@ def _is_declined(bead: BeadRecord, req: Request | None, note: AgentNote | None) 
 
 
 def _closed_bead_message(bead: BeadRecord) -> str:
+    from bob_sase.claim import _sanitize_project_keys
+
     record = bead.return_record
     if record is not None:
-        summary = record.summary.strip()
+        summary = _sanitize_project_keys(record.summary.strip())
         if summary:
             return (
                 f"bead {bead.id} is closed; its agent returned "
                 f"({record.outcome}): {summary}"
             )
         return f"bead {bead.id} is closed; its agent returned ({record.outcome})"
-    if reason := bead.close_reason.strip():
+    if reason := _sanitize_project_keys(bead.close_reason.strip()):
         return f"bead {bead.id} is closed: {reason}"
     if bead.resolution:
         return f"bead {bead.id} is closed ({bead.resolution})"

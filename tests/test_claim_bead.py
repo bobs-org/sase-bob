@@ -5,14 +5,19 @@ from __future__ import annotations
 import io
 import json
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from bob_sase.claim import ClaimResult, claim_for_running_agent
-from bob_sase.claim_bead import is_explicit_plan, is_task_locator, looks_like_bead_id
+from bob_sase.claim_bead import (
+    _closed_bead_message,
+    is_explicit_plan,
+    is_task_locator,
+    looks_like_bead_id,
+)
 from bob_sase.cli import main
 from bob_sase.commands import _print_claim
 from bob_sase.errors import BobCommandError
@@ -589,6 +594,47 @@ def test_refuses_every_takeover_rule_branch(
     assert bh.vault.writes() == writes_before
     with open_ledger(bh.env, clock=bh.clock) as ledger:
         assert ledger.request(request_id).state is S.FAILED
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_refusal_keeps_the_commands_that_name_a_project_key(
+    bh: BeadClaimHarness, dry_run: bool
+) -> None:
+    bead_id, _, _ = bh.seed_failed_run()
+    message = "Nothing was started for bead gh_acme__tools-1: gh_acme__tools-4 has it."
+    hint = "Its work is in: /runs/gh_acme__tools/1\nsase agent show gh_acme__tools-4"
+    bh.claimer.refusals[bead_id] = (message, hint)
+
+    refused = bh.claim_target(bead_id, dry_run=dry_run)
+
+    assert (refused.message, refused.hint) == (message, hint)
+
+
+def test_the_takeover_notice_keeps_an_agent_name_with_a_project_key(
+    bh: BeadClaimHarness,
+) -> None:
+    bead_id, _, _ = bh.seed_failed_run()
+    bh.beads.get(bead_id).assignee = "gh_acme__tools-4"
+
+    claimed = bh.claim_target(bead_id)
+
+    assert claimed.status == "attached"
+    assert "`sase agent show gh_acme__tools-4`" in (claimed.notice or "")
+
+
+def test_a_closed_bead_keeps_its_id_but_not_the_keys_in_its_summary(
+    bh: BeadClaimHarness,
+) -> None:
+    bead_id, _, _ = bh.seed_failed_run()
+    record = replace(
+        bh.beads.get(bead_id).record(),
+        id="gh_acme__tools-1",
+        return_record=BeadReturnFacts(outcome="done", summary="Fixed gh_acme__tools"),
+    )
+
+    assert _closed_bead_message(record) == (
+        "bead gh_acme__tools-1 is closed; its agent returned (done): Fixed project"
+    )
 
 
 # --------------------------------------------------------------------------- #

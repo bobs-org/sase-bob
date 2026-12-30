@@ -37,6 +37,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "gateway",
         "live",
         "agent_log",
+        "takeover",
     }:
         raise ValueError(f"unsupported e2e driver mode: {mode!r}")
     if mode == "gateway":
@@ -129,6 +130,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "E2E_ROUTES_SCENARIO",
         "E2E_LIVE_SCENARIO",
         "E2E_AGENT_LOG_SCENARIO",
+        "E2E_TAKEOVER_SCENARIO",
         "E2E_WORKS_ON",
         "BOB_E2E_RESEARCH_CAPTURE",
     ):
@@ -370,6 +372,14 @@ def main() -> int:
 
             report, owned = run_agent_log_driver(
                 world, bob_bin, os.environ["E2E_AGENT_LOG_SCENARIO"]
+            )
+            suite.close()
+            suite = owned
+        elif mode == "takeover":
+            from e2e.real_sase_takeover import run_takeover_driver
+
+            report, owned = run_takeover_driver(
+                world, bob_bin, os.environ["E2E_TAKEOVER_SCENARIO"]
             )
             suite.close()
             suite = owned

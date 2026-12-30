@@ -358,7 +358,9 @@ sase bob claim plan:202612/fix_images.md
 `--if-writer`; `3` on `digest_mismatch`; `2` on `skipped` (without `--if-writer`),
 `conflict`, or `refused`; `1` on host errors. JSON output includes `notice` (the
 takeover notice when an existing bead was taken over, else `null`) and never includes
-raw vault task text or canonical project keys.
+raw vault task text. It has no canonical project keys either, except inside the bead IDs,
+agent names and paths of a bead claim: SASE's refusal and takeover notice are printed word
+for word, so that the commands in them work.
 
 ## `sase bob mirror <locator> [-f json]`
 
