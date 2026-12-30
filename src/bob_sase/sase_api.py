@@ -1163,6 +1163,17 @@ def _verify_derives_from_target(project: Any, target_ref: str) -> str:
     return str(issue.id)
 
 
+def _outgoing_bead_derives_from(issue: Any) -> list[Any]:
+    """Outgoing ``derives-from`` links whose target is another bead."""
+    return [
+        link
+        for link in issue.links
+        if link.relation == DERIVES_FROM_RELATION
+        and link.direction == "out"
+        and str(link.target_ref).startswith("bead:")
+    ]
+
+
 def _ensure_derives_from_link(
     project: Any, issue_id: str, target_id: str, *, generation: str
 ) -> bool:
@@ -1177,11 +1188,7 @@ def _ensure_derives_from_link(
         issue = project.show(issue_id)
     except Exception as exc:
         raise SaseApiError("bead_link", exc) from exc
-    outgoing = [
-        link
-        for link in issue.links
-        if link.relation == DERIVES_FROM_RELATION and link.direction == "out"
-    ]
+    outgoing = _outgoing_bead_derives_from(issue)
     if len(outgoing) > 1 or any(link.target_ref != target_ref for link in outgoing):
         raise SaseApiError(
             "bead_link", ValueError("existing redo lineage points elsewhere")
@@ -1207,10 +1214,7 @@ def _link_previous_run(project: Any, issue_id: str, previous: str) -> bool:
     """
     try:
         issue = project.show(issue_id)
-        if any(
-            link.relation == DERIVES_FROM_RELATION and link.direction == "out"
-            for link in issue.links
-        ):
+        if _outgoing_bead_derives_from(issue):
             return False
         other = _show_or_none(project, previous)
         if other is None and _bead_prefix(previous) == _bead_prefix(str(issue.id)):

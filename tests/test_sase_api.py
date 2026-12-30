@@ -2357,6 +2357,110 @@ def test_redo_lineage_rejects_bad_targets_and_conflicts() -> None:
         _ensure_derives_from_link(_Conflict(), "bead:1", "2", generation="2")
 
 
+class _LineageProject:
+    """Minimal fake BeadProject for redo and previous-run lineage helpers."""
+
+    def __init__(self, issues: dict[str, Any]) -> None:
+        self._issues = issues
+        self.added: list[tuple[str, str, str, str, str]] = []
+
+    def show(self, ref: str) -> Any:
+        if ref not in self._issues:
+            raise KeyError(ref)
+        return self._issues[ref]
+
+    def add_link(
+        self,
+        issue_id: str,
+        target_ref: str,
+        relation: str,
+        description: str,
+        *,
+        origin: str = "manual",
+    ) -> None:
+        self.added.append((issue_id, target_ref, relation, description, origin))
+
+
+def _derives_link(target_ref: str, *, origin: str = "derived") -> Any:
+    return SimpleNamespace(
+        relation="derives-from",
+        direction="out",
+        target_ref=target_ref,
+        origin=origin,
+    )
+
+
+def test_redo_lineage_ignores_research_links_and_keeps_bead_guards() -> None:
+    """``_ensure_derives_from_link`` looks only at outgoing ``bead:`` targets."""
+    from bob_sase.sase_api import _ensure_derives_from_link
+
+    research = _derives_link("research:202612/report.md", origin="manual")
+    right = _derives_link("bead:dev-1", origin="derived")
+    wrong = _derives_link("bead:dev-9", origin="derived")
+
+    # Research link alone: writes the redo lineage edge.
+    alone = _LineageProject({"dev-2": SimpleNamespace(id="dev-2", links=[research])})
+    assert _ensure_derives_from_link(alone, "dev-2", "dev-1", generation="2") is True
+    assert alone.added == [
+        (
+            "dev-2",
+            "bead:dev-1",
+            "derives-from",
+            "generation 2 from requested changes",
+            "derived",
+        )
+    ]
+
+    # Research link beside the right bead link: already satisfied, no mutation.
+    beside = _LineageProject(
+        {"dev-2": SimpleNamespace(id="dev-2", links=[research, right])}
+    )
+    assert _ensure_derives_from_link(beside, "dev-2", "dev-1", generation="2") is False
+    assert beside.added == []
+
+    # Wrong bead link (alone or beside other links): still refused.
+    for links in ([wrong], [research, wrong], [research, right, wrong]):
+        conflict = _LineageProject({"dev-2": SimpleNamespace(id="dev-2", links=links)})
+        with pytest.raises(SaseApiError, match="bead_link") as excinfo:
+            _ensure_derives_from_link(conflict, "dev-2", "dev-1", generation="2")
+        assert excinfo.value.code == "bead_link:ValueError"
+        assert conflict.added == []
+
+
+def test_previous_run_link_ignores_research_links_and_respects_bead_links() -> None:
+    """``_link_previous_run`` looks only at outgoing ``bead:`` targets."""
+    from bob_sase.sase_api import _link_previous_run
+
+    research = _derives_link("research:202612/report.md", origin="manual")
+    right = _derives_link("bead:dev-1", origin="derived")
+    wrong = _derives_link("bead:dev-9", origin="derived")
+    prior = SimpleNamespace(id="dev-1", links=[])
+
+    # Research link alone: writes the previous-run edge.
+    alone = _LineageProject(
+        {"dev-1": prior, "dev-2": SimpleNamespace(id="dev-2", links=[research])}
+    )
+    assert _link_previous_run(alone, "dev-2", "dev-1") is True
+    assert alone.added == [
+        ("dev-2", "bead:dev-1", "derives-from", NEXT_RUN_REASON, "derived")
+    ]
+
+    # Research link beside the right bead link: already linked, no mutation.
+    beside = _LineageProject(
+        {"dev-1": prior, "dev-2": SimpleNamespace(id="dev-2", links=[research, right])}
+    )
+    assert _link_previous_run(beside, "dev-2", "dev-1") is False
+    assert beside.added == []
+
+    # Wrong bead link (alone or beside a research link): still refused (no write).
+    for links in ([wrong], [research, wrong]):
+        conflict = _LineageProject(
+            {"dev-1": prior, "dev-2": SimpleNamespace(id="dev-2", links=links)}
+        )
+        assert _link_previous_run(conflict, "dev-2", "dev-1") is False
+        assert conflict.added == []
+
+
 def _next_run(store: Path, number: int, previous: str) -> tuple[Any, BeadDraft]:
     """The draft of a run that follows ``previous``, and what the store made of it."""
     digest = request_digest(f"00000000-0000-4000-8000-{number:012d}")
