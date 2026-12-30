@@ -269,3 +269,55 @@ def test_real_plan_delegated_closure_controls_and_failures(
     assert report["failed_note"]["reason"] == expected_reason
     assert report["failure_notifications"] == 1
     assert not any(report["trips"].values())
+
+
+def test_real_plan_approved_plans_surface_on_bead_and_linked_rows(
+    bob_e2e_bin: Path,
+    source_sase_runtime: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    report = _run_plans_case(
+        (tmp_path / "world").resolve(),
+        bob_bin=bob_e2e_bin,
+        runtime=source_sase_runtime,
+        scenario="approved_plans_proof",
+    )
+    task_a_id = report["task_a_id"]
+    epic_id = report["epic_id"]
+    tale_ref = report["tale_launch"][1]
+    epic_ref = report["epic_launch"][1]
+    proposal_title = report["proposal_title"]
+    proposal_stem = report["proposal_stem"]
+
+    assert report["proposal_launches"] == []
+    assert report["tale_worker_rc"] == 0
+    assert report["epic_worker_rc"] == 0
+
+    assert "APPROVED PLANS (1)" in report["tale_read_text"]
+    assert f"→ {report['tale_read_command']}" in report["tale_read_text"]
+    assert [p["ref"] for p in report["tale_approved_plans"]] == [tale_ref]
+    assert report["tale_approved_plans"][0]["title"] == "Copy a task as a capture draft"
+    assert report["tale_approved_plans"][0]["epic_id"] is None
+    assert f"bead:{task_a_id} · approved {tale_ref}" in report["bead_b"]["linked_tasks"]
+    assert proposal_title not in report["tale_read_text"]
+    assert proposal_stem not in report["tale_read_text"]
+    assert proposal_title not in report["bead_b"]["linked_tasks"]
+    assert proposal_stem not in report["bead_b"]["linked_tasks"]
+
+    assert "APPROVED PLANS (2)" in report["epic_read_text"]
+    assert f"epic {epic_id} [" in report["epic_read_text"]
+    assert f"→ {report['epic_read_command']}" in report["epic_read_text"]
+    assert {p["ref"] for p in report["epic_approved_plans"]} == {tale_ref, epic_ref}
+    epic_entry = next(p for p in report["epic_approved_plans"] if p["ref"] == epic_ref)
+    assert epic_entry["title"] == "Follow-up epic for capture draft"
+    assert epic_entry["epic_id"] == epic_id
+    expected_both = ", ".join(sorted((tale_ref, epic_ref)))
+    assert (
+        f"bead:{task_a_id} · approved {expected_both}"
+        in report["bead_c"]["linked_tasks"]
+    )
+    assert proposal_title not in report["epic_read_text"]
+    assert proposal_stem not in report["epic_read_text"]
+    assert proposal_title not in report["bead_c"]["linked_tasks"]
+    assert proposal_stem not in report["bead_c"]["linked_tasks"]
+    assert not any(report["trips"].values())

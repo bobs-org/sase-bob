@@ -260,7 +260,10 @@ turns, `<base>--code` tale delivery, `work_from_plan_file` child epic creation
 with two phases, sparse `Epic · X/2` progress and waiting land states, opt-in
 delegated parent closure (`delegated work landed`) verified by reopening the
 store, the non-opted-in `bug` control, missing-return withholding, canceled
-epics, and failed land finalization. Run just the plan cases with the following
+epics, failed land finalization, and approved-plan task link publication (tale
+`bead:` and epic `parent_bead:`, read back in a synced second checkout and
+surfaced on linked tasks' `Linked Tasks` rows, while excluding unapproved
+proposals). Run just the plan cases with the following
 command.
 
 ```bash

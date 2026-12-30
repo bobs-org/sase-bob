@@ -89,6 +89,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "TMP": str(world / "tmp"),
         "TEMP": str(world / "tmp"),
         "SASE_HOME": str(world / "sase-home"),
+        "SASE_DISABLE_APPROVED_PLAN_WORKER": "1",
         "SASE_PYTEST_SANDBOX_DIR": str(world),
         "SASE_PYTHON_PATH": str(sase_source),
         "SASE_RUST_CORE_PATH": str(core_source),

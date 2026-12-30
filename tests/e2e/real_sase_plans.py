@@ -12,10 +12,11 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -687,6 +688,7 @@ def _dispatch_plan_task(
     clock: _MonotonicClock,
     live_procs: _LiveProcesses | None = None,
     workspace_num: int = 7,
+    block_id: str | None = None,
 ) -> dict[str, Any]:
     """Dispatch a recipe-armed `#agent` plan through real approval and launch."""
     from sase.bead.cli_work_task import launch_task_bead_work
@@ -699,7 +701,8 @@ def _dispatch_plan_task(
 
     note_path = mixed.vault / "areas" / "sase-lab.md"
     note_path.parent.mkdir(parents=True, exist_ok=True)
-    line = f"- [ ] #task {title} #agent\n  ```sase\n  #plan\n  ```\n"
+    block_suffix = f" ^{block_id}" if block_id else ""
+    line = f"- [ ] #task {title} #agent{block_suffix}\n  ```sase\n  #plan\n  ```\n"
     if note_path.exists():
         note_path.write_text(
             note_path.read_text(encoding="utf-8") + line,
@@ -914,10 +917,14 @@ def _create_real_plan_gate(
         original_prompt=f"Plan work for {bead_id}",
     )
 
-    prev_agent_name = os.environ.get("SASE_AGENT_NAME")
-    prev_artifacts_dir = os.environ.get("SASE_ARTIFACTS_DIR")
-    os.environ["SASE_AGENT_NAME"] = bead_id
-    os.environ["SASE_ARTIFACTS_DIR"] = str(planner_dir)
+    gate_env = {
+        "SASE_AGENT_NAME": bead_id,
+        "SASE_ARTIFACTS_DIR": str(planner_dir),
+        "SASE_AGENT_PROJECT_FILE": str(_sase_project_file(mixed)),
+        "SASE_AGENT_CL_NAME": SASE_KEY,
+    }
+    prev_env = {key: os.environ.get(key) for key in gate_env}
+    os.environ.update(gate_env)
     try:
         with _in_cwd(mixed.sase_root):
             creation = create_plan_gate_turn(
@@ -929,14 +936,11 @@ def _create_real_plan_gate(
                 allow_auto=False,
             )
     finally:
-        if prev_agent_name is None:
-            os.environ.pop("SASE_AGENT_NAME", None)
-        else:
-            os.environ["SASE_AGENT_NAME"] = prev_agent_name
-        if prev_artifacts_dir is None:
-            os.environ.pop("SASE_ARTIFACTS_DIR", None)
-        else:
-            os.environ["SASE_ARTIFACTS_DIR"] = prev_artifacts_dir
+        for key, prev_val in prev_env.items():
+            if prev_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev_val
 
     member_dir = Path(creation.record.artifacts_dir)
     clock.advance_past(member_dir.name)
@@ -979,6 +983,7 @@ def _settle_plan_gate(
     *,
     gate_info: dict[str, Any],
     choice: str = "approve",
+    choices: Sequence[str] | None = None,
     input_data: dict[str, Any] | None = None,
     feedback: str | None = None,
     creator_live: bool = True,
@@ -990,11 +995,12 @@ def _settle_plan_gate(
     assert mixed.sase_root is not None
     bundle_path = Path(gate_info["bundle_path"])
     spawned: list[dict[str, Any]] = []
+    selected = list(choices) if choices is not None else [choice]
 
     def settle() -> tuple[Any, Any]:
         execution = execute_gate_selection(
             bundle_path,
-            [choice],
+            selected,
             input_data or {},
             feedback=feedback,
             source="test_host",
@@ -1002,7 +1008,7 @@ def _settle_plan_gate(
         settled = settle_gate_turn(
             gate_info["record"],
             gate_state="answered",
-            reason=f"e2e-{choice}",
+            reason=f"e2e-{'+'.join(selected)}",
             creator_live=creator_live,
         )
         return execution, settled
@@ -1036,12 +1042,19 @@ def _settle_plan_gate(
     }
 
 
-def _tale_plan_markdown(title: str = "Deliver tale implementation") -> str:
+def _tale_plan_markdown(
+    title: str = "Deliver tale implementation",
+    *,
+    bead: str | None = None,
+    goal: str = "Implement and verify the requested tale change",
+) -> str:
+    bead_line = f"bead: {bead}\n" if bead else ""
     return (
         "---\n"
         "tier: tale\n"
         f"title: {title}\n"
-        "goal: Implement and verify the requested tale change\n"
+        f"goal: {goal}\n"
+        f"{bead_line}"
         "size: small\n"
         "---\n"
         "# Plan\n\n"
@@ -1053,12 +1066,13 @@ def _epic_plan_markdown(
     *,
     parent_bead: str,
     title: str = "Deliver epic implementation",
+    goal: str = "Deliver the requested feature in two phases",
 ) -> str:
     return (
         "---\n"
         "tier: epic\n"
         f"title: {title}\n"
-        "goal: Deliver the requested feature in two phases\n"
+        f"goal: {goal}\n"
         f"parent_bead: {parent_bead}\n"
         "phases:\n"
         "  - id: first\n"
@@ -1083,6 +1097,7 @@ def _create_child_epic_via_source(
     parent_bead: str,
     filename: str = "epic_plan.md",
     title: str = "Deliver epic implementation",
+    goal: str = "Deliver the requested feature in two phases",
 ) -> dict[str, Any]:
     """Create the real child epic and two real phases via SASE's work_from_plan_file."""
     from sase.bead.cli_work_from_plan import work_from_plan_file
@@ -1095,7 +1110,7 @@ def _create_child_epic_via_source(
     plan_path = mixed.root / "plans_staging" / filename
     plan_path.parent.mkdir(parents=True, exist_ok=True)
     plan_path.write_text(
-        _epic_plan_markdown(parent_bead=parent_bead, title=title),
+        _epic_plan_markdown(parent_bead=parent_bead, title=title, goal=goal),
         encoding="utf-8",
     )
 
@@ -3061,7 +3076,555 @@ def run_failed_monitor_without_worker_scenario(
         live.close()
 
 
+@contextmanager
+def _capture_approved_plan_launches() -> Iterator[list[tuple[str, str]]]:
+    """Enable approved-plan worker dispatch and capture ``(project_key, plan_ref)``."""
+    from unittest.mock import patch
+
+    from sase.sdd import approved_plan_links
+
+    captured: list[tuple[str, str]] = []
+    prev_disabled = os.environ.pop("SASE_DISABLE_APPROVED_PLAN_WORKER", None)
+    try:
+        with patch.object(
+            approved_plan_links,
+            "_launch",
+            side_effect=lambda project_key, plan_ref: captured.append(
+                (str(project_key), str(plan_ref))
+            ),
+        ):
+            yield captured
+    finally:
+        if prev_disabled is None:
+            os.environ.pop("SASE_DISABLE_APPROVED_PLAN_WORKER", None)
+        else:
+            os.environ["SASE_DISABLE_APPROVED_PLAN_WORKER"] = prev_disabled
+
+
+@contextmanager
+def _sandbox_remote_visibility() -> Iterator[None]:
+    """Answer SASE remote visibility probes for sandbox SSH remotes without network."""
+    from sase.bead.attachments.remote_visibility import set_remote_visibility_prober
+
+    def _probe(origin_url: str) -> str:
+        if SASE_SLUG in origin_url:
+            return "public"
+        if BODY_SLUG in origin_url:
+            return "private"
+        return "unknown"
+
+    set_remote_visibility_prober(_probe)
+    try:
+        yield
+    finally:
+        set_remote_visibility_prober(None)
+
+
+def _run_approved_plan_worker(project_key: str, plan_ref: str) -> int:
+    """Run ``approved_plan_links.main`` inline with sandbox visibility and sync push."""
+    from unittest.mock import patch
+
+    import sase.bead.sync as bead_sync
+    from sase.sdd import approved_plan_links
+
+    def _push_inline(repo_root: Path, *_args: Any, **_kwargs: Any) -> None:
+        outcome = bead_sync.push_bead_work_launch(repo_root)
+        if not outcome.pushed and not outcome.skipped_no_remote:
+            raise AssertionError(
+                f"inline bead push failed for {repo_root}: {outcome!r}"
+            )
+
+    with (
+        _sandbox_remote_visibility(),
+        patch.object(
+            bead_sync, "push_bead_work_launch_async", side_effect=_push_inline
+        ),
+    ):
+        return approved_plan_links.main([project_key, plan_ref])
+
+
+def _clone_second_checkout(mixed: MixedSaseWorld, dest: Path) -> Path:
+    """Create a disjoint second checkout synced only through the sandbox remotes."""
+    from sase.sdd.store import SDD_STORE_RECORD_FILENAME
+
+    assert mixed.sase_root is not None
+    assert mixed.sase_bare is not None
+    if dest.exists():
+        shutil.rmtree(dest)
+    mixed._run(["git", "clone", "-q", str(mixed.sase_bare), str(dest)], cwd=mixed.root)
+    for rel in (
+        Path(".git/info/exclude"),
+        Path("sase/sase.yml"),
+        Path(".sase") / SDD_STORE_RECORD_FILENAME,
+    ):
+        src = mixed.sase_root / rel
+        if not src.is_file():
+            raise AssertionError(f"missing expected checkout metadata file: {src}")
+        dst = dest / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    for role in ("plans", "beads"):
+        role_dir = dest / "sase" / "repos" / role
+        role_dir.parent.mkdir(parents=True, exist_ok=True)
+        ssh_url = f"git@github.com:{SASE_SLUG}--{role}.git"
+        mixed._run(["git", "clone", "-q", ssh_url, str(role_dir)], cwd=dest)
+    return dest
+
+
+def _sync_checkout_sidecars(mixed: MixedSaseWorld, checkout: Path) -> None:
+    """Pull ``plans`` and ``beads`` sidecars in *checkout* from their remotes."""
+    for role in ("plans", "beads"):
+        role_dir = checkout / "sase" / "repos" / role
+        mixed._run(["git", "pull", "--ff-only", "-q", "origin", "main"], cwd=role_dir)
+
+
+def _read_bead_in_checkout(
+    mixed: MixedSaseWorld,
+    checkout: Path,
+    bead_id: str,
+    reason: str,
+) -> tuple[str, dict[str, Any]]:
+    """Run audited ``sase bead read`` in text and JSON formats from *checkout*."""
+    text_proc = mixed.cli(
+        "bead", "read", bead_id, "-r", reason, "--pager", "never", cwd=checkout
+    )
+    if text_proc.returncode != 0:
+        raise AssertionError(
+            f"`sase bead read {bead_id}` failed in {checkout}: "
+            f"{text_proc.stderr or text_proc.stdout}"
+        )
+    json_proc = mixed.cli(
+        "bead",
+        "read",
+        bead_id,
+        "-r",
+        f"{reason} (json)",
+        "--pager",
+        "never",
+        "-f",
+        "json",
+        cwd=checkout,
+    )
+    if json_proc.returncode != 0:
+        raise AssertionError(
+            f"`sase bead read {bead_id} -f json` failed in {checkout}: "
+            f"{json_proc.stderr or json_proc.stdout}"
+        )
+    payload = json.loads(json_proc.stdout)
+    if not isinstance(payload, dict):
+        raise AssertionError(f"unexpected bead read json payload: {payload!r}")
+    return text_proc.stdout, payload
+
+
+def _draft_linked_task(
+    mixed: MixedSaseWorld,
+    *,
+    title: str,
+    target_block: str,
+    block_id: str,
+) -> dict[str, Any]:
+    """Append a task linking to *target_block*, settle it, and read its drafted bead."""
+    assert mixed.vault is not None
+    note_path = mixed.vault / "areas" / "sase-lab.md"
+    line = f"- [ ] #task {title} [[#^{target_block}]] #agent ^{block_id}\n"
+    note_path.write_text(note_path.read_text(encoding="utf-8") + line, encoding="utf-8")
+    t1 = mixed.tick()
+    if t1.errors:
+        raise AssertionError(f"observe tick failed for {block_id}: {t1.errors}")
+    mixed.advance(61)
+    t2 = mixed.tick()
+    if t2.errors:
+        raise AssertionError(f"dispatch tick failed for {block_id}: {t2.errors}")
+    req = next((r for r in mixed.requests() if r.block_id == block_id), None)
+    if req is None or not req.bead_id:
+        raise AssertionError(
+            f"expected drafted bead for {block_id}, got {mixed.requests()!r}"
+        )
+    bead = mixed.beads.bead(SASE_KEY, req.bead_id)
+    if bead is None:
+        raise AssertionError(f"could not read drafted bead {req.bead_id}")
+    return {
+        "bead_id": req.bead_id,
+        "linked_tasks": str(bead.fields.get("linked_tasks") or ""),
+        "description": str(bead.description or ""),
+        "bob_task": str(bead.fields.get("bob_task") or ""),
+    }
+
+
+def run_approved_plans_proof_scenario(
+    world_root: Path, bob_bin: Path
+) -> tuple[dict[str, Any], MixedSaseWorld]:
+    """Prove approved tale/epic plan publication, second-checkout reads, and B rows."""
+    from bob_sase.linked_section import PLAN_RULE
+
+    ctx = _setup_plans_world(world_root, bob_bin, gateway_gate_id=True)
+    mixed: MixedSaseWorld = ctx["mixed"]
+    clock: _MonotonicClock = ctx["clock"]
+    assert mixed.sase_root is not None
+    project_file = _sase_project_file(mixed)
+    live = _LiveProcesses()
+    try:
+        launched = _dispatch_plan_task(
+            mixed,
+            title="Copy a task as a capture draft",
+            clock=clock,
+            live_procs=live,
+            workspace_num=7,
+            block_id="task-a",
+        )
+        task_a_id = launched["bead_id"]
+        second_checkout = _clone_second_checkout(mixed, mixed.root / "second-checkout")
+
+        # 1. Unapproved proposal naming task A in `bead:` (local proposal + feedback
+        #    gate): never starts the worker and appears on neither A nor B.
+        proposal_title = "Unapproved proposal for task A"
+        proposal_stem = "unapproved_proposal.md"
+        proposal_plan = mixed.root / "plans_staging" / proposal_stem
+        proposal_plan.parent.mkdir(parents=True, exist_ok=True)
+        proposal_markdown = _tale_plan_markdown(
+            proposal_title,
+            bead=task_a_id,
+            goal="Draft proposal that must never surface before approval",
+        )
+        proposal_plan.write_text(proposal_markdown, encoding="utf-8")
+        local_proposal = (
+            mixed.sase_home
+            / "plans"
+            / datetime.now(UTC).strftime("%Y%m")
+            / proposal_stem
+        )
+        local_proposal.parent.mkdir(parents=True, exist_ok=True)
+        local_proposal.write_text(proposal_markdown, encoding="utf-8")
+
+        proposal_gate = _create_real_plan_gate(
+            mixed,
+            bead_id=task_a_id,
+            planner_turn=launched["planner_turn"],
+            plan_path=proposal_plan,
+            clock=clock,
+        )
+        _materialize_turn(
+            project_key=SASE_KEY,
+            project_file=project_file,
+            workspace_dir=mixed.sase_root,
+            agent_name=task_a_id,
+            workflow_name=task_a_id,
+            agent_session=task_a_id,
+            timestamp=launched["planner_turn"]["timestamp"],
+            state="gated",
+            extra_meta={"plan": True, "role_suffix": "--plan"},
+        )
+        with _capture_approved_plan_launches() as proposal_launches:
+            proposal_settle = _settle_plan_gate(
+                mixed,
+                gate_info=proposal_gate,
+                choice="feedback",
+                feedback="Revise before approval",
+                creator_live=False,
+            )
+        _release_live_workspace(project_file, workspace_num=7, workflow=None)
+        if proposal_launches:
+            raise AssertionError(
+                f"unapproved proposal must not launch worker: {proposal_launches!r}"
+            )
+        if len(proposal_settle["spawned"]) != 1:
+            raise AssertionError(
+                f"expected 1 replanner spawn after feedback, got {proposal_settle!r}"
+            )
+        replanner_name = str(proposal_settle["spawned"][0]["agent_name"])
+        replanner_ts = clock.next_ts()
+        replanner_pid = live.spawn()
+        replanner_turn = _materialize_turn(
+            project_key=SASE_KEY,
+            project_file=project_file,
+            workspace_dir=mixed.sase_root,
+            agent_name=replanner_name,
+            workflow_name=task_a_id,
+            agent_session=task_a_id,
+            turn_kind="plan",
+            role_suffix="--plan-1",
+            agent_session_role="plan",
+            timestamp=replanner_ts,
+            state="running",
+            pid=replanner_pid,
+            workspace_num=8,
+            live_claim=True,
+            extra_meta={"plan": True},
+        )
+        _sync_checkout_sidecars(mixed, second_checkout)
+        before_text, before_json = _read_bead_in_checkout(
+            mixed, second_checkout, task_a_id, "Check unapproved proposal absent"
+        )
+        if (
+            "APPROVED PLANS" in before_text
+            or proposal_title in before_text
+            or proposal_stem in before_text
+            or before_json.get("approved_plans")
+        ):
+            raise AssertionError(
+                f"unapproved proposal leaked onto A before approval: {before_text!r}"
+            )
+
+        # 2. Approve tale with `bead: <task_a_id>`, capture worker launch, run inline.
+        tale_title = "Copy a task as a capture draft"
+        tale_goal = "Copy task words and drawers without original metadata"
+        tale_plan = mixed.root / "plans_staging" / "approved_tale.md"
+        tale_plan.write_text(
+            _tale_plan_markdown(tale_title, bead=task_a_id, goal=tale_goal),
+            encoding="utf-8",
+        )
+        tale_gate = _create_real_plan_gate(
+            mixed,
+            bead_id=task_a_id,
+            planner_turn=replanner_turn,
+            plan_path=tale_plan,
+            clock=clock,
+        )
+        _materialize_turn(
+            project_key=SASE_KEY,
+            project_file=project_file,
+            workspace_dir=mixed.sase_root,
+            agent_name=replanner_name,
+            workflow_name=task_a_id,
+            agent_session=task_a_id,
+            turn_kind="plan",
+            role_suffix="--plan-1",
+            agent_session_role="plan",
+            timestamp=replanner_ts,
+            state="gated",
+            extra_meta={"plan": True},
+        )
+        with _capture_approved_plan_launches() as tale_launches:
+            _settle_plan_gate(
+                mixed,
+                gate_info=tale_gate,
+                choices=("approve", "commit"),
+                creator_live=False,
+            )
+        _release_live_workspace(project_file, workspace_num=8, workflow=None)
+        if len(tale_launches) != 1:
+            raise AssertionError(
+                f"expected 1 tale worker launch capture, got {tale_launches!r}"
+            )
+        tale_project_key, tale_plan_ref = tale_launches[0]
+        if tale_project_key != SASE_KEY or not tale_plan_ref.endswith(
+            "/approved_tale.md"
+        ):
+            raise AssertionError(
+                f"unexpected captured tale launch args: {tale_launches[0]!r}"
+            )
+        tale_worker_rc = _run_approved_plan_worker(tale_project_key, tale_plan_ref)
+        if tale_worker_rc != 0:
+            raise AssertionError(
+                f"tale approved_plan_links.main failed with rc={tale_worker_rc}"
+            )
+
+        # 3. Sync second checkout, read A there, check title & command, then draft B.
+        _sync_checkout_sidecars(mixed, second_checkout)
+        tale_read_text, tale_read_json = _read_bead_in_checkout(
+            mixed, second_checkout, task_a_id, "Read approved tale on A"
+        )
+        tale_cmd = f'sase artifact read {tale_plan_ref} "<why>"'
+        for expected in ("APPROVED PLANS (1)", tale_title, tale_goal, f"→ {tale_cmd}"):
+            if expected not in tale_read_text:
+                raise AssertionError(
+                    f"missing {expected!r} in second-checkout read of A:\n"
+                    f"{tale_read_text}"
+                )
+        if proposal_title in tale_read_text or proposal_stem in tale_read_text:
+            raise AssertionError(
+                f"unapproved proposal appeared on A after tale approval:\n"
+                f"{tale_read_text}"
+            )
+        tale_artifact_proc = mixed.cli(
+            "artifact",
+            "read",
+            tale_plan_ref,
+            "Verify printed read command opens tale",
+            cwd=second_checkout,
+            check=True,
+        )
+        if "Implement the change directly and record the return." not in (
+            tale_artifact_proc.stdout
+        ):
+            raise AssertionError(
+                "artifact read command omitted tale body: "
+                f"{tale_artifact_proc.stdout!r}"
+            )
+
+        bead_b = _draft_linked_task(
+            mixed,
+            title="Follow up on capture draft task",
+            target_block="task-a",
+            block_id="task-b",
+        )
+        expected_b_fragment = f"bead:{task_a_id} · approved {tale_plan_ref}"
+        if expected_b_fragment not in bead_b["linked_tasks"]:
+            raise AssertionError(
+                f"missing {expected_b_fragment!r} on B Linked Tasks:\n"
+                f"{bead_b['linked_tasks']}"
+            )
+        if PLAN_RULE not in bead_b["description"]:
+            raise AssertionError(
+                f"missing PLAN_RULE on B description:\n{bead_b['description']}"
+            )
+        if (
+            proposal_title in bead_b["linked_tasks"]
+            or proposal_stem in bead_b["linked_tasks"]
+        ):
+            raise AssertionError(
+                f"unapproved proposal leaked onto B:\n{bead_b['linked_tasks']}"
+            )
+
+        # 4. Repeat with an epic naming A in `parent_bead:`.
+        _sync_checkout_sidecars(mixed, mixed.sase_root)
+        epic_title = "Follow-up epic for capture draft"
+        epic_goal = "Split the follow-up capture work into two ordered phases"
+        epic_plan = mixed.root / "plans_staging" / "approved_epic.md"
+        epic_plan.write_text(
+            _epic_plan_markdown(
+                parent_bead=task_a_id, title=epic_title, goal=epic_goal
+            ),
+            encoding="utf-8",
+        )
+        epic_gate = _create_real_plan_gate(
+            mixed,
+            bead_id=task_a_id,
+            planner_turn=replanner_turn,
+            plan_path=epic_plan,
+            clock=clock,
+        )
+        _settle_plan_gate(
+            mixed,
+            gate_info=epic_gate,
+            choice="approve",
+            input_data={"epic_launch_mode": "skip"},
+        )
+        with _capture_approved_plan_launches() as epic_launches:
+            created = _create_child_epic_via_source(
+                mixed,
+                parent_bead=task_a_id,
+                filename="approved_epic.md",
+                title=epic_title,
+                goal=epic_goal,
+            )
+        epic_id = str(created["epic_id"])
+        if len(epic_launches) != 1:
+            raise AssertionError(
+                f"expected 1 epic worker launch capture, got {epic_launches!r}"
+            )
+        epic_project_key, epic_plan_ref = epic_launches[0]
+        if epic_project_key != SASE_KEY or not epic_plan_ref.endswith(
+            "/approved_epic.md"
+        ):
+            raise AssertionError(
+                f"unexpected captured epic launch args: {epic_launches[0]!r}"
+            )
+        epic_worker_rc = _run_approved_plan_worker(epic_project_key, epic_plan_ref)
+        if epic_worker_rc != 0:
+            raise AssertionError(
+                f"epic approved_plan_links.main failed with rc={epic_worker_rc}"
+            )
+
+        _sync_checkout_sidecars(mixed, second_checkout)
+        epic_read_text, epic_read_json = _read_bead_in_checkout(
+            mixed, second_checkout, task_a_id, "Read approved tale and epic on A"
+        )
+        epic_cmd = f'sase artifact read {epic_plan_ref} "<why>"'
+        for expected in (
+            "APPROVED PLANS (2)",
+            tale_title,
+            f"→ {tale_cmd}",
+            epic_title,
+            epic_goal,
+            f"epic {epic_id} [",
+            f"→ {epic_cmd}",
+        ):
+            if expected not in epic_read_text:
+                raise AssertionError(
+                    f"missing {expected!r} in second-checkout read of A after epic:\n"
+                    f"{epic_read_text}"
+                )
+        if proposal_title in epic_read_text or proposal_stem in epic_read_text:
+            raise AssertionError(
+                f"unapproved proposal appeared on A after epic approval:\n"
+                f"{epic_read_text}"
+            )
+        epic_artifact_proc = mixed.cli(
+            "artifact",
+            "read",
+            epic_plan_ref,
+            "Verify printed read command opens epic",
+            cwd=second_checkout,
+            check=True,
+        )
+        if "Deliver both ordered slices under the sponsoring bead." not in (
+            epic_artifact_proc.stdout
+        ):
+            raise AssertionError(
+                "artifact read command omitted epic body: "
+                f"{epic_artifact_proc.stdout!r}"
+            )
+
+        bead_c = _draft_linked_task(
+            mixed,
+            title="Second follow up after epic approval",
+            target_block="task-a",
+            block_id="task-c",
+        )
+        expected_both = ", ".join(sorted((tale_plan_ref, epic_plan_ref)))
+        expected_c_fragment = f"bead:{task_a_id} · approved {expected_both}"
+        if expected_c_fragment not in bead_c["linked_tasks"]:
+            raise AssertionError(
+                f"missing {expected_c_fragment!r} on C Linked Tasks:\n"
+                f"{bead_c['linked_tasks']}"
+            )
+        if PLAN_RULE not in bead_c["description"]:
+            raise AssertionError(
+                f"missing PLAN_RULE on C description:\n{bead_c['description']}"
+            )
+        if (
+            proposal_title in bead_c["linked_tasks"]
+            or proposal_stem in bead_c["linked_tasks"]
+        ):
+            raise AssertionError(
+                f"unapproved proposal leaked onto C:\n{bead_c['linked_tasks']}"
+            )
+
+        trips = _research_trips(mixed)
+        if any(trips.values()):
+            raise AssertionError(f"unexpected trips: {trips!r}")
+
+        return (
+            {
+                "scenario": "approved_plans_proof",
+                "task_a_id": task_a_id,
+                "epic_id": epic_id,
+                "proposal_launches": proposal_launches,
+                "tale_launch": [tale_project_key, tale_plan_ref],
+                "tale_worker_rc": tale_worker_rc,
+                "tale_read_text": tale_read_text,
+                "tale_approved_plans": tale_read_json.get("approved_plans"),
+                "tale_read_command": tale_cmd,
+                "bead_b": bead_b,
+                "epic_launch": [epic_project_key, epic_plan_ref],
+                "epic_worker_rc": epic_worker_rc,
+                "epic_read_text": epic_read_text,
+                "epic_approved_plans": epic_read_json.get("approved_plans"),
+                "epic_read_command": epic_cmd,
+                "bead_c": bead_c,
+                "proposal_title": proposal_title,
+                "proposal_stem": proposal_stem,
+                "trips": trips,
+            },
+            mixed,
+        )
+    finally:
+        live.close()
+
+
 _SCENARIOS = {
+    "approved_plans_proof": run_approved_plans_proof_scenario,
     "tale_delivery": run_tale_delivery_scenario,
     "plan_rejected": run_plan_rejected_scenario,
     "epic_delivery": run_epic_delivery_scenario,
@@ -3087,6 +3650,7 @@ def run_plans_driver(
 
 
 __all__ = [
+    "run_approved_plans_proof_scenario",
     "run_canceled_epic_scenario",
     "run_epic_delivery_scenario",
     "run_failed_monitor_without_worker_scenario",
