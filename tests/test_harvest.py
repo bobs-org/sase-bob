@@ -63,6 +63,7 @@ from bob_sase.sase_api import (
     BeadReturnFacts,
     FakeAdmission,
     FakeResearchClan,
+    FakeTaskSwarms,
     HostCompletionRecord,
     NamedAgentRecord,
     ResearchReportFacts,
@@ -150,6 +151,7 @@ class Harness:
         self.notifier = FakeNotifier()
         self.host_completion = FakeHostCompletion()
         self.research_clan = FakeResearchClan()
+        self.task_swarms = FakeTaskSwarms()
         self.admission = FakeAdmission()
         self.support = READY
         self.plan_support = PLAN_READY
@@ -252,6 +254,7 @@ class Harness:
                 notifier=self.notifier,
                 host_completion=self.host_completion,
                 research_clan=self.research_clan,
+                task_swarms=self.task_swarms,
                 support=self.support,
                 research_support=self.research_support,
                 plan_support=self.plan_support,

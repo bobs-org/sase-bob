@@ -173,6 +173,10 @@ from bob_sase.sase_api import (
     SaseApiError,
     SaseHostCompletion,
     SaseResearchClan,
+    SaseTaskSwarms,
+    TaskSwarmLookup,
+    TaskSwarmMemberRecord,
+    TaskSwarmRecord,
     find_bead,
 )
 from bob_sase.sase_client import SaseClient
@@ -182,6 +186,15 @@ from bob_sase.swarm_owner import (
     research_clan_names,
     research_owner_name,
     research_owner_names,
+)
+from bob_sase.task_swarm import (
+    failed_member,
+    failed_on_a_member,
+    failure_reason,
+    goes_on,
+    has_live_member,
+    is_owned_by,
+    swarm_stage,
 )
 from bob_sase.task_types import BOB_TASK_TYPE, PROSE_FIELDS, is_question_bead
 
@@ -329,6 +342,7 @@ class Harvest:
     notifier: Notifier
     host_completion: HostCompletionLookup | None = None
     research_clan: ResearchClanLookup | None = None
+    task_swarms: TaskSwarmLookup | None = None
     admission: Admission | None = None
     directory: Directory | None = None
     launcher: Launcher | None = None
@@ -345,6 +359,8 @@ class Harvest:
     _grant_decisions: dict[tuple[str, str], dict[str, object]] | None = None
     _enrichment_budget: EnrichmentBudget | None = field(default=None, repr=False)
     _linked_runs: dict[str, BeadRecord] = field(default_factory=dict, init=False)
+    #: How far each task swarm is whose owner has started, by request.
+    _swarm_progress: dict[str, str] = field(default_factory=dict, init=False)
     #: The notes of the runs that a person had logged when this pass began.
     _logged: frozenset[str] = field(default=frozenset(), init=False)
     #: The notes that said their run was at work then.
@@ -437,6 +453,8 @@ class Harvest:
                     self.reads.forget_agent(name)
                 if request.lead_agent is not None:
                     self.reads.forget_agent(request.lead_agent)
+                if request.swarm is not None and request.bead_id is not None:
+                    self.reads.forget_swarm(request.bead_id)
 
     def _harvest_one(self, request: Request) -> None:
         correcting_failed = request.state is S.FAILED
@@ -460,7 +478,7 @@ class Harvest:
         bead: BeadRecord | None = None
         if correcting_failed:
             bead = self.beads.bead(request.destination.key, bead_id)
-            if self._follow_new_worker(request, bead):
+            if self._follow_new_run(request, bead):
                 return
             if not self._failed_card_correction_due(request):
                 return
@@ -625,6 +643,63 @@ class Harvest:
         except SaseApiError:
             return False
         return bead is not None and bead.in_progress
+
+    def _follow_new_run(self, request: Request, bead: BeadRecord | None) -> bool:
+        """Say Running again on a Failed card that somebody works on now.
+
+        ``True`` means that this tick is done with the request.
+        """
+        if failed_on_a_member(request) and bead is not None and bead.assignee:
+            assert request.bead_id is not None
+            swarm = self._swarms().lookup(request.bead_id)
+            if swarm is not None and (
+                swarm.unreadable or is_owned_by(swarm, bead.assignee)
+            ):
+                # The owner still waits, so its own run says nothing about the retry.
+                return self._follow_retried_member(request, bead, swarm)
+        return self._follow_new_worker(request, bead)
+
+    def _follow_retried_member(
+        self, request: Request, bead: BeadRecord, swarm: TaskSwarmRecord
+    ) -> bool:
+        """Follow a task swarm again once the member that failed has a newer run.
+
+        As in :meth:`_follow_new_worker`, the card comes first, and the next tick
+        finishes a job that was interrupted behind it.
+        """
+        assert request.swarm is not None
+        if not bead.in_progress or not _may_resume(self.ledger, request):
+            return False
+        member = failed_member(swarm, request.reason)
+        if member is None:
+            return False
+        interrupted = request.bead_id in self._at_work
+        if not interrupted and (
+            not goes_on(swarm)
+            or not _started_later(request, member)
+            or not self._resume_support
+        ):
+            return False
+        stage = swarm_stage(swarm, request.swarm.agents)
+        written = self._write_note(
+            request,
+            "running",
+            None,
+            facts=_completion_facts(
+                HostCompletionRecord("running", launched_at=stage.launched_at),
+                None,
+                host=host_slug(),
+                now=iso(self.ledger.now()),
+                include_terminal=False,
+            ),
+            progress=stage.progress or "",
+            resume=None if interrupted else member.agent_name,
+        )
+        if not written or not self._fresh(request).has_note:
+            return True
+        self.ledger.resume_swarm(request.request_id)
+        self.counts["harvested"] += 1
+        return True
 
     def _follow_new_worker(self, request: Request, bead: BeadRecord | None) -> bool:
         """Say Running again on a Failed card whose bead a new run works on now.
@@ -1390,6 +1465,8 @@ class Harvest:
         if self.reads is not None:
             for name in _worker_names(request, bead):
                 self.reads.forget_agent(name)
+            if request.swarm is not None:
+                self.reads.forget_swarm(request.bead_id)
         try:
             request, lookup = self._look_up_worker(request, bead)
         except Exception:
@@ -1581,6 +1658,12 @@ class Harvest:
             else:
                 self._map_research(request, lookup, record)
             return
+        if (
+            request.swarm is not None
+            and isinstance(bead, BeadRecord)
+            and self._map_swarm(request, bead)
+        ):
+            return
         if request.mode == "plan":
             record = bead if isinstance(bead, BeadRecord) else None
             self._map_plan(request, lookup, record)
@@ -1610,6 +1693,69 @@ class Harvest:
         # Clear an obsolete launch hold to Queued without claiming liveness.
         self._clear_obsolete_launch_hold(request)
         return
+
+    def _map_swarm(self, request: Request, bead: BeadRecord) -> bool:
+        """Follow a task swarm's members until its owner starts.
+
+        ``False`` leaves the note to the ordinary rules, which follow the owner. They
+        also have the last word on a Failed card, and on a swarm whose bead an outside
+        agent took over.
+        """
+        self._swarm_progress.pop(request.request_id, None)
+        if (
+            request.swarm is None
+            or request.state is S.FAILED
+            or not request.enforced
+            or not self._enforcement_ready()
+        ):
+            return False
+        assert request.bead_id is not None
+        swarm = self._swarms().lookup(request.bead_id)
+        if swarm is None or (
+            request.first_worker is not None
+            and not swarm.unreadable
+            and not is_owned_by(swarm, _worker_agent_for(request))
+        ):
+            return False
+        if bead.is_closed and bead.resolution == CANCELED_RESOLUTION:
+            # No member may be left behind a card that says Dropped.
+            return has_live_member(swarm)
+        stage = swarm_stage(swarm, request.swarm.agents)
+        if stage.kind == "unclear":
+            return True
+        if stage.kind == "owner":
+            known = "" if _shows_epic(request) else request.note_progress or ""
+            self._swarm_progress[request.request_id] = (
+                known if stage.progress is None else stage.progress
+            )
+            return False
+        state, reason = "running", None
+        if stage.kind == "asking":
+            state, reason = "needs_you", WAITING_REASON
+        elif stage.kind == "failed":
+            state, reason = "failed", failure_reason(request.bead_id, stage.members[0])
+        elif stage.kind == "queued" and request.note_state != "running":
+            state = QUEUED
+        self._write_plan_note(
+            request,
+            state,
+            reason,
+            bead,
+            stage.completion(),
+            AgentLookup(),
+            progress="" if state == "failed" else stage.progress or "",
+            unique_ids=(
+                tuple(
+                    member.completion.pending_notification_id or ""
+                    for member in stage.members
+                )
+                if state == "needs_you"
+                else None
+            ),
+            refresh_observation=state != QUEUED or request.note_state != QUEUED,
+            failed_member=stage.members[0] if state == "failed" else None,
+        )
+        return True
 
     def _issue_tree(self, request: Request) -> Sequence[Mapping[str, Any]] | None:
         """Distinguish a validated tree without children from a failed read."""
@@ -1865,7 +2011,7 @@ class Harvest:
                 bare = land is None or (not land.waiting and land.outcome is None)
                 if (
                     request.note_state == "needs_you"
-                    and bool(request.note_progress or retained_closed)
+                    and (_shows_epic(request) or bool(retained_closed))
                     and bare
                 ):
                     if request.note_progress == progress:
@@ -2320,7 +2466,7 @@ class Harvest:
         if (
             request.note_state == "running"
             and not child_execution
-            and request.note_progress is not None
+            and _shows_epic(request)
             and inconclusive_checks
         ):
             # Preserve the last proven child activity through a temporary lookup
@@ -2332,7 +2478,7 @@ class Harvest:
         # written), an old launch failure must not reappear on a gap or wait.
         # Preserve priority for real child questions, live work, child failures
         # and settled delivery.
-        took_over = bool(request.note_progress and "Epic" in request.note_progress)
+        took_over = _shows_epic(request)
         if (
             completion is not None
             and completion.verdict in {"failed", "finalizer_failed"}
@@ -2416,10 +2562,13 @@ class Harvest:
         unique_ids: Sequence[str] | None = None,
         refresh_observation: bool = True,
         plan_questions: Mapping[str, str] | None = None,
+        failed_member: TaskSwarmMemberRecord | None = None,
     ) -> None:
         if self._hold_failure_for_recovery(request, state, reason, completion):
             state = QUEUED
             reason = None
+        if not progress and state in {QUEUED, "running", "needs_you"}:
+            progress = self._swarm_progress.get(request.request_id, progress)
         if request.state is S.FAILED and state not in {
             "review",
             "review_thin",
@@ -2493,7 +2642,9 @@ class Harvest:
             request = self._fresh(request)
         self.counts["harvested"] += 1
         if state == "failed":
-            self._notify_failed_card(request, reason or "plan delivery failed")
+            self._notify_failed_card(
+                request, reason or "plan delivery failed", member=failed_member
+            )
 
     def _map_planned_research(
         self, request: Request, lookup: AgentLookup, bead: BeadRecord | None
@@ -3105,6 +3256,11 @@ class Harvest:
             self.research_clan = SaseResearchClan()
         return self.research_clan
 
+    def _swarms(self) -> TaskSwarmLookup:
+        if self.task_swarms is None:
+            self.task_swarms = SaseTaskSwarms()
+        return self.task_swarms
+
     def _clear_obsolete_launch_hold(self, request: Request) -> bool:
         """Clear a stale ``launch unproven`` or ``not started`` note once proven."""
         if (
@@ -3216,15 +3372,31 @@ class Harvest:
         age = self.ledger.now().timestamp() - completion.ended_at
         return 0 <= age <= 30 * 60
 
-    def _notify_failed_card(self, request: Request, reason: str) -> None:
-        """Say once that a run failed, and once more for each run that took it over."""
+    def _notify_failed_card(
+        self,
+        request: Request,
+        reason: str,
+        *,
+        member: TaskSwarmMemberRecord | None = None,
+    ) -> None:
+        """Say once that a run failed, and once more for each run that took it over.
+
+        When a ``member`` of a task swarm failed, each of its runs counts.
+        """
         key = f"launch_failed:{request.request_id}"
         if request.first_worker is not None:
             key = f"{key}:{request.worker_run}"
+        detail = f"Agent Card: {request.bead_id}"
+        if member is not None:
+            key = f"{key}:{member.agent_name}:{member.completion.launched_at}"
+            detail = (
+                f"{detail}. To retry, run `sase bead work {request.bead_id}`. It "
+                "starts only what failed, and the swarm's owner then runs by itself."
+            )
         self._notify(
             key,
             f"{request.bead_id} failed: {reason}",
-            f"Agent Card: {request.bead_id}",
+            detail,
             request_id=request.request_id,
         )
 
@@ -3852,6 +4024,11 @@ def _epic_progress(
     return f"Epic · {done}/{len(phases)}", phases
 
 
+def _shows_epic(request: Request) -> bool:
+    """Whether the note's progress is a child epic's, and not a task swarm's."""
+    return (request.note_progress or "").startswith("Epic")
+
+
 def _decode_plan_questions(raw: str | None) -> dict[str, str]:
     """Retained per-worker needs_you evidence (v9), keyed by child worker ID."""
     if not raw:
@@ -4116,7 +4293,7 @@ def _correction_due(ledger: Ledger, request: Request) -> bool:
     """Whether a Failed card is recent enough to become a Review after all."""
     if (
         request.state is not S.FAILED
-        or request.reason not in CORRECTABLE_REASONS
+        or not (request.reason in CORRECTABLE_REASONS or failed_on_a_member(request))
         or request.note_state == "dropped"
     ):
         return False
@@ -4163,6 +4340,15 @@ def _is_new_run(request: Request, name: str, agent: NamedAgentRecord) -> bool:
     ended = _rfc3339(facts.get("ended_at"))
     failed_at = request.state_since if ended is None else datetime.fromisoformat(ended)
     return datetime.fromisoformat(started) >= failed_at
+
+
+def _started_later(request: Request, member: TaskSwarmMemberRecord) -> bool:
+    """Whether ``member``'s run began after the failed one that the note tells of."""
+    failed = _rfc3339(json.loads(request.note_facts or "{}").get("launched_at"))
+    started = _rfc3339(member.completion.launched_at)
+    if failed is None or started is None:
+        return False
+    return datetime.fromisoformat(started) > datetime.fromisoformat(failed)
 
 
 def _new_worker_decides(
@@ -4645,14 +4831,15 @@ def _is_interrupted_attach(request: Request) -> bool:
 
 def agents_to_follow(
     ledger: Ledger, beads: Beads, notes: Sequence[AgentNote] = ()
-) -> tuple[set[str], set[str]]:
-    """The agents and research clans that harvest is about to look up.
+) -> tuple[set[str], set[str], set[str]]:
+    """The agents, research clans and task swarms that harvest is about to look up.
 
     A run reads them from sase's index together (:class:`~bob_sase.sase_api.RunReads`).
     It is only a forecast: a name missing here costs one more read.
     """
     names = set(_bound_agents(notes))
     clans: set[str] = set()
+    swarms: set[str] = set()
     logged = _logged_stems(notes)
     for request in ledger.requests():
         bead_id = request.bead_id
@@ -4671,6 +4858,8 @@ def agents_to_follow(
         if ended and (bead is None or not bead.in_progress):
             continue
         names.update(_worker_names(request))
+        if request.swarm is not None:
+            swarms.add(bead_id)
         if request.state is S.FAILED and bead is not None and bead.in_progress:
             names.update(filter(None, (bead.assignee,)))
         if request.mode == "research":
@@ -4680,7 +4869,7 @@ def agents_to_follow(
         if returner is not None:
             names.add(returner)
         names.update(child_plan_agents(read_issue_tree(beads, project), bead_id))
-    return names, clans
+    return names, clans, swarms
 
 
 def child_plan_agents(
@@ -4709,6 +4898,7 @@ def run_harvest(
     notifier: Notifier,
     host_completion: HostCompletionLookup | None = None,
     research_clan: ResearchClanLookup | None = None,
+    task_swarms: TaskSwarmLookup | None = None,
     support: EnforcementSupport | None = None,
     research_support: ResearchSupport | None = None,
     plan_support: PlanSupport | None = None,
@@ -4738,6 +4928,7 @@ def run_harvest(
         notifier=notifier,
         host_completion=host_completion,
         research_clan=research_clan,
+        task_swarms=task_swarms,
         support=support,
         research_support=research_support,
         plan_support=plan_support,

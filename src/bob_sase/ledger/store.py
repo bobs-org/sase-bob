@@ -1133,20 +1133,16 @@ class Ledger:
     ) -> Request:
         """Give a failed request to the run that finishes it, and call it launched.
 
-        This is the only way from ``failed`` back to ``launched``. The caller has proved
-        that the new run works on the request's bead. A swarm's lead changes with the
-        worker. ``first_worker`` keeps the name of the one who had the request first.
+        The caller has proved that the new run works on the request's bead. A swarm's
+        lead changes with the worker. ``first_worker`` keeps the name of the one who had
+        the request first. Only this and :meth:`resume_swarm` lead from ``failed`` back
+        to ``launched``.
         """
         agent, run = worker_agent.strip(), worker_run.strip()
         if not agent or not run:
             raise LedgerError("a takeover needs the new worker and its run")
         with self._write() as conn:
-            req = self.request(request_id)
-            if req is None or req.state is not S.FAILED:
-                raise StaleStateError(f"request {request_id} is no longer failed")
-            current = self.current_request(req.anchor)
-            if current is None or current.request_id != request_id:
-                raise StaleStateError(f"request {request_id} was replaced")
+            req = self._current_failed(request_id)
             if req.worker_run == run:
                 raise IllegalTransitionError(f"run {run} already had the request")
             at = iso(self.now())
@@ -1175,6 +1171,44 @@ class Ledger:
             taken = self.request(request_id)
             assert taken is not None
             return taken
+
+    def resume_swarm(self, request_id: str) -> Request:
+        """Call a failed task swarm launched again, with the owner it has.
+
+        The caller has proved that the member whose failure ended the request has a
+        newer run. The bead never changed hands, so no worker does either.
+        """
+        with self._write() as conn:
+            req = self._current_failed(request_id)
+            if req.swarm is None:
+                raise IllegalTransitionError(f"request {request_id} has no task swarm")
+            at = iso(self.now())
+            self._update(
+                conn,
+                "requests",
+                "request_id",
+                request_id,
+                S.FAILED,
+                {
+                    "state": S.LAUNCHED,
+                    "reason": None,
+                    "state_since": at,
+                    "updated_at": at,
+                },
+            )
+            resumed = self.request(request_id)
+            assert resumed is not None
+            return resumed
+
+    def _current_failed(self, request_id: str) -> Request:
+        """The request, if it is failed and nothing has replaced it."""
+        req = self.request(request_id)
+        if req is None or req.state is not S.FAILED:
+            raise StaleStateError(f"request {request_id} is no longer failed")
+        current = self.current_request(req.anchor)
+        if current is None or current.request_id != request_id:
+            raise StaleStateError(f"request {request_id} was replaced")
+        return req
 
     def annotate(
         self, request_id: str, *, expect: LedgerState, **values: object

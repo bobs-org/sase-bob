@@ -73,6 +73,8 @@ from bob_sase.sase_api import (
     NamedAgentRecord,
     RunReads,
     SaseApiError,
+    SaseTaskSwarms,
+    TaskSwarmLookup,
     find_bead,
     live_updates_on,
 )
@@ -80,6 +82,7 @@ from bob_sase.sase_api import Agents as SaseAgents
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import ScanItem, classify
 from bob_sase.swarm_owner import is_live, research_owner_names
+from bob_sase.task_swarm import member_agents
 from bob_sase.task_types import BOB_TASK_FIELD, BOB_TASK_TYPE
 from bob_sase.visibility import StoreVisibility
 
@@ -173,6 +176,7 @@ class Reactor:
     analyzer: Any | None = None
     cancels: CancelDesk | None = None
     reads: RunReads | None = None
+    task_swarms: TaskSwarmLookup | None = None
     counts: Counter[str] = None  # type: ignore[assignment]
     _agents: Sequence[AgentNote] | None = field(default=None, init=False, repr=False)
     _finder: LinkedTaskFinder | None = field(default=None, init=False, repr=False)
@@ -339,7 +343,16 @@ class Reactor:
             if request.mode == "research"
             else (_worker_agent_for(request),)
         )
-        for name in names:
+        members: frozenset[str] = frozenset()
+        if request.swarm is not None:
+            if self.reads is not None:
+                self.reads.forget_swarm(request.bead_id)
+            swarm = (self.task_swarms or SaseTaskSwarms()).lookup(request.bead_id)
+            if swarm is not None:
+                if swarm.unreadable:
+                    return None
+                members = member_agents(swarm)
+        for name in dict.fromkeys((*names, *sorted(members))):
             if self.reads is not None:
                 self.reads.forget_agent(name)
             try:
@@ -348,7 +361,9 @@ class Reactor:
                 return None
             if lookup.unavailable:
                 return None
-            if _agent_matches_generation(request, lookup.agent) and is_live(lookup):
+            if is_live(lookup) and (
+                name in members or _agent_matches_generation(request, lookup.agent)
+            ):
                 return True
         return None if bead_error else False
 
@@ -1004,6 +1019,7 @@ def run_reactions(
     analyzer: Any | None = None,
     cancels: CancelDesk | None = None,
     reads: RunReads | None = None,
+    task_swarms: TaskSwarmLookup | None = None,
 ) -> dict[str, int]:
     """One reactions pass; counts only, never vault text."""
     return dict(
@@ -1020,6 +1036,7 @@ def run_reactions(
             analyzer=analyzer,
             cancels=cancels,
             reads=reads,
+            task_swarms=task_swarms,
         ).run()
     )
 

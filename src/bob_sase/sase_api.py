@@ -2477,8 +2477,9 @@ class SeenAgent:
     completion: HostCompletionRecord | None = None
 
 
-#: Names the agents and research clans a run is going to look up.
-AgentsToRead = Callable[[], tuple[Iterable[str], Iterable[str]]]
+#: Names the agents, the research clans, and the beads with a task swarm that a run is
+#: going to look up.
+AgentsToRead = Callable[[], tuple[Iterable[str], Iterable[str], Iterable[str]]]
 #: The notes of one project whose readers a run is going to look up.
 NotesToRead = Callable[[str], NotesByBead]
 
@@ -2529,6 +2530,7 @@ class RunReads:
         self._target_cancels: dict[str, set[str]] = {}
         self._agents: dict[str, SeenAgent] = {}
         self._clans: dict[str, ResearchClanRecord | None] = {}
+        self._swarms: dict[str, TaskSwarmRecord | None] = {}
         self._to_read: AgentsToRead | None = None
         self._notes_to_read: NotesToRead | None = None
         self._note_reads: dict[str, dict[str, NoteRead]] = {}
@@ -2647,6 +2649,10 @@ class RunReads:
         """Look ``name`` up again the next time."""
         self._agents.pop(name.strip(), None)
 
+    def forget_swarm(self, bead_id: str) -> None:
+        """Look the swarm of ``bead_id`` up again the next time."""
+        self._swarms.pop(bead_id.strip(), None)
+
     def read_together(self, to_read: AgentsToRead) -> None:
         """Set the agents that the first lookup of the run reads along with its own.
 
@@ -2673,7 +2679,20 @@ class RunReads:
             return None
         return (self._clans[clan],)
 
-    def _observe(self, *, names: Sequence[str] = (), clans: Sequence[str] = ()) -> bool:
+    def swarm(self, bead_id: str) -> tuple[TaskSwarmRecord | None] | None:
+        """The task swarm of one bead, as :meth:`clan` answers for a clan."""
+        bead_id = bead_id.strip()
+        if bead_id not in self._swarms and not self._observe(swarms=(bead_id,)):
+            return None
+        return (self._swarms[bead_id],)
+
+    def _observe(
+        self,
+        *,
+        names: Sequence[str] = (),
+        clans: Sequence[str] = (),
+        swarms: Sequence[str] = (),
+    ) -> bool:
         try:
             from sase.agent.host_completion import observe
         except ImportError:
@@ -2682,23 +2701,32 @@ class RunReads:
         to_read, self._to_read = self._to_read, None
         more_names: Iterable[str] = ()
         more_clans: Iterable[str] = ()
+        more_swarms: Iterable[str] = ()
         if to_read is not None:
             with suppress(Exception):  # only a saving: this name is still read
-                more_names, more_clans = to_read()
+                more_names, more_clans, more_swarms = to_read()
         wanted = {name.strip() for name in (*names, *more_names)} - set(self._agents)
-        swarms = {clan.strip() for clan in (*clans, *more_clans)} - set(self._clans)
-        if not wanted and not swarms:
+        research = {clan.strip() for clan in (*clans, *more_clans)} - set(self._clans)
+        beads = {bead.strip() for bead in (*swarms, *more_swarms)} - set(self._swarms)
+        if beads and not task_swarm_lookup_present():
+            self._swarms.update(dict.fromkeys(beads))
+            beads = set()
+        if not wanted and not research and not beads:
             return True
         self.counts[INDEX_READS] += 1
+        # An older sase does not take the argument.
+        of_swarms = {"swarms": sorted(beads)} if beads else {}
         try:
-            found = observe(sorted(wanted), clans=sorted(swarms))
+            found = observe(sorted(wanted), clans=sorted(research), **of_swarms)
         except Exception:  # an unreadable index proves nothing about anyone
             for name in wanted:
                 self._agents[name] = SeenAgent(
                     AgentLookup(unavailable=True), HostCompletionRecord("unknown")
                 )
-            for clan in swarms:
+            for clan in research:
                 self._clans[clan] = _unknown_clan(clan)
+            for bead_id in beads:
+                self._swarms[bead_id] = TaskSwarmRecord(bead_id)
             self.keep_awake("agent_unavailable")
             return True
         for name in wanted:
@@ -2707,12 +2735,25 @@ class RunReads:
                 SeenAgent(AgentLookup()) if seen is None else _copy_observation(seen)
             )
             self._note_work(self._agents[name].lookup, self._agents[name].completion)
-        for clan in swarms:
-            swarm = _copy_research_clan(clan, found.clans.get(clan))
-            self._clans[clan] = swarm
-            if swarm is not None:
-                for member in (swarm.lead, swarm.linker, *swarm.researchers.values()):
+        for clan in research:
+            seen_clan = _copy_research_clan(clan, found.clans.get(clan))
+            self._clans[clan] = seen_clan
+            if seen_clan is not None:
+                for member in (
+                    seen_clan.lead,
+                    seen_clan.linker,
+                    *seen_clan.researchers.values(),
+                ):
                     self._note_work(AgentLookup(), member)
+        for bead_id in beads:
+            swarm = _copy_task_swarm(bead_id, found.swarms.get(bead_id))
+            self._swarms[bead_id] = swarm
+            if swarm is None:
+                continue
+            if swarm.unreadable:
+                self.keep_awake("agent_unavailable")
+            for each in swarm.members.values():
+                self._note_work(AgentLookup(), each.completion)
         return True
 
     def _note_work(
@@ -4019,6 +4060,130 @@ class FakeResearchClan:
 
     def miss(self, clan: str) -> None:
         self.clans[clan] = None
+
+
+@dataclass(frozen=True)
+class TaskSwarmMemberRecord:
+    """One planned member of a task swarm, as its newest run stands."""
+
+    #: The name that sase planned, with the bead's ID in front.
+    name: str
+    #: Who does its work now: ``name`` itself, or its newest retry.
+    agent_name: str
+    completion: HostCompletionRecord
+
+
+@dataclass(frozen=True)
+class TaskSwarmRecord:
+    """The owner and every launched member of one bead's task swarm."""
+
+    bead_id: str
+    #: ``None`` when the host's records are unreadable or do not agree.
+    owner_name: str | None = None
+    members: Mapping[str, TaskSwarmMemberRecord] = field(default_factory=dict)
+
+    @property
+    def unreadable(self) -> bool:
+        return self.owner_name is None
+
+    @property
+    def owner(self) -> TaskSwarmMemberRecord | None:
+        return None if self.owner_name is None else self.members.get(self.owner_name)
+
+
+class TaskSwarmLookup(Protocol):
+    """``sase.agent.host_completion.lookup_task_swarm`` as the bridge calls it."""
+
+    def lookup(self, bead_id: str) -> TaskSwarmRecord | None: ...
+
+
+def task_swarm_lookup_present() -> bool:
+    """Whether the installed sase can say how each member of a task swarm stands."""
+    try:
+        from sase.agent.host_completion import lookup_task_swarm
+    except ImportError:
+        return False
+    return callable(lookup_task_swarm)
+
+
+def _copy_task_swarm(bead_id: str, found: Any) -> TaskSwarmRecord | None:
+    from sase.agent.host_completion import HostCompletion, TaskSwarmStatus
+
+    if found is None:
+        return None
+    if not isinstance(found, TaskSwarmStatus):
+        return TaskSwarmRecord(bead_id)
+    return TaskSwarmRecord(
+        bead_id=bead_id,
+        owner_name=_optional_text(found.owner_name),
+        members={
+            name: TaskSwarmMemberRecord(
+                name=name,
+                agent_name=_optional_text(member.agent_name) or name,
+                completion=_copy_host_completion(member.completion, HostCompletion),
+            )
+            for name, member in found.members.items()
+        },
+    )
+
+
+class SaseTaskSwarms:
+    """:class:`TaskSwarmLookup` over the installed sase.
+
+    ``None`` means that the bead has no swarm, or that this sase cannot look one up.
+    """
+
+    def __init__(self) -> None:
+        self._reads: RunReads | None = None
+
+    def for_run(self, reads: RunReads) -> SaseTaskSwarms:
+        """A copy that answers from the run's one index read: see :class:`RunReads`."""
+        scoped = copy(self)
+        scoped._reads = reads
+        return scoped
+
+    def lookup(self, bead_id: str) -> TaskSwarmRecord | None:
+        if not task_swarm_lookup_present():
+            return None
+        if self._reads is not None:
+            seen = self._reads.swarm(bead_id)
+            if seen is not None:
+                return seen[0]
+            self._reads.counts[INDEX_READS] += 1
+        from sase.agent.host_completion import lookup_task_swarm
+
+        try:
+            found = lookup_task_swarm(bead_id)
+        except Exception:  # unreadable records prove nothing about anyone
+            return TaskSwarmRecord(bead_id)
+        return _copy_task_swarm(bead_id, found)
+
+
+@dataclass
+class FakeTaskSwarms:
+    """In-memory :class:`TaskSwarmLookup` for unit tests."""
+
+    swarms: dict[str, TaskSwarmRecord | None] = field(default_factory=dict)
+
+    def lookup(self, bead_id: str) -> TaskSwarmRecord | None:
+        return self.swarms.get(bead_id)
+
+    def seed(
+        self, bead_id: str, owner: str, **members: HostCompletionRecord
+    ) -> TaskSwarmRecord:
+        """A swarm by its short names. ``owner`` is one of them."""
+        record = TaskSwarmRecord(
+            bead_id,
+            owner_name=f"{bead_id}.{owner}",
+            members={
+                f"{bead_id}.{name}": TaskSwarmMemberRecord(
+                    f"{bead_id}.{name}", f"{bead_id}.{name}", completion
+                )
+                for name, completion in members.items()
+            },
+        )
+        self.swarms[bead_id] = record
+        return record
 
 
 def _optional_text(value: object) -> str | None:
@@ -5525,6 +5690,8 @@ def _task_swarm_planner_present() -> bool:
         "size" in inspect.signature(plan_task_swarm).parameters
         and optional_rust_binding("analyze_swarm_shape") is not None
         and _sase_block_allow_swarms_supported()
+        # A swarm that nobody can follow must not launch.
+        and task_swarm_lookup_present()
     )
 
 
@@ -5707,6 +5874,7 @@ __all__ = [
     "FakeResearchClan",
     "FakeSaseBlockAnalyzer",
     "FakeTaskSwarmPlanner",
+    "FakeTaskSwarms",
     "FieldProblemError",
     "GateRef",
     "GateState",
@@ -5760,16 +5928,20 @@ __all__ = [
     "SasePlanResolver",
     "SaseResearchClan",
     "SaseRunningBeadClaimer",
+    "SaseTaskSwarms",
     "SeenAgent",
     "StoreOpener",
     "StoredAttachment",
     "TaskImageErrors",
     "TaskSwarmAgentFacts",
     "TaskSwarmCall",
+    "TaskSwarmLookup",
+    "TaskSwarmMemberRecord",
     "TaskSwarmPlanFacts",
     "TaskSwarmPlanner",
     "TaskSwarmPlannerImpl",
     "TaskSwarmPlannerUnavailableError",
+    "TaskSwarmRecord",
     "TaskSwarmRefusalFacts",
     "TaskSwarmSupport",
     "TaskUpdate",
@@ -5823,6 +5995,7 @@ __all__ = [
     "task_attachment_source_provenance",
     "task_image_errors",
     "task_image_source_provenance",
+    "task_swarm_lookup_present",
     "task_type_sections_available",
     "task_updates_available",
     "update_task_in_store",

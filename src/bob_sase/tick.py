@@ -104,6 +104,8 @@ from bob_sase.sase_api import (
     SaseLauncher,
     SaseNotifier,
     SaseResearchClan,
+    SaseTaskSwarms,
+    TaskSwarmLookup,
 )
 from bob_sase.sase_client import SaseClient
 from bob_sase.visibility import VisibilityLookup, VisibilityResolver
@@ -199,6 +201,7 @@ class TickContext:
     notifier: Notifier
     host_completion: HostCompletionLookup | None = None
     research_clan: ResearchClanLookup | None = None
+    task_swarms: TaskSwarmLookup | None = None
     research_support: ResearchSupport | None = None
     plan_support: PlanSupport | None = None
     admission: Admission | None = None
@@ -237,6 +240,7 @@ def _cancels_stage(ctx: TickContext) -> Mapping[str, int]:
         agents=ctx.agents,
         cancels=ctx.cancels,
         research_clan=ctx.research_clan,
+        task_swarms=ctx.task_swarms,
     )
     counts = Counter(ctx.cancels.run()) + Counter(logged.run())
     record_stops(ctx.ledger)
@@ -313,6 +317,7 @@ def _reactions_stage(ctx: TickContext) -> Mapping[str, int]:
         image_uploader=ctx.image_uploader,
         cancels=ctx.cancels,
         reads=ctx.reads,
+        task_swarms=ctx.task_swarms,
     )
 
 
@@ -327,6 +332,7 @@ def _harvest_stage(ctx: TickContext) -> Mapping[str, int]:
         notifier=ctx.notifier,
         host_completion=ctx.host_completion,
         research_clan=ctx.research_clan,
+        task_swarms=ctx.task_swarms,
         research_support=ctx.research_support,
         plan_support=ctx.plan_support,
         admission=ctx.admission,
@@ -428,6 +434,7 @@ class Clients:
     notifier: Notifier | None = None
     host_completion: HostCompletionLookup | None = None
     research_clan: ResearchClanLookup | None = None
+    task_swarms: TaskSwarmLookup | None = None
     research_support: ResearchSupport | None = None
     plan_support: PlanSupport | None = None
     admission: Admission | None = None
@@ -449,6 +456,7 @@ def run_tick(
     notifier: Notifier | None = None,
     host_completion: HostCompletionLookup | None = None,
     research_clan: ResearchClanLookup | None = None,
+    task_swarms: TaskSwarmLookup | None = None,
     research_support: ResearchSupport | None = None,
     plan_support: PlanSupport | None = None,
     admission: Admission | None = None,
@@ -470,6 +478,7 @@ def run_tick(
         notifier=notifier,
         host_completion=host_completion,
         research_clan=research_clan,
+        task_swarms=task_swarms,
         research_support=research_support,
         plan_support=plan_support,
         admission=admission,
@@ -530,6 +539,7 @@ def run_pass(
                 research_clan=_for_run(
                     clients.research_clan or SaseResearchClan(), reads
                 ),
+                task_swarms=_for_run(clients.task_swarms or SaseTaskSwarms(), reads),
                 research_support=clients.research_support,
                 plan_support=clients.plan_support,
                 admission=admission,

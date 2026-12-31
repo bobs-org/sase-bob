@@ -31,6 +31,7 @@ from bob_sase.sase_api import (
     SaseHostCompletion,
     SaseLauncher,
     SaseResearchClan,
+    SaseTaskSwarms,
 )
 from bob_sase.tick import GATES, REACTIONS, Stage, TickContext, TickResult, run_tick
 from fakes.fake_beads import StoredBead
@@ -58,7 +59,10 @@ class Sase:
     broken: set[str] = field(default_factory=set)
     opened: list[str] = field(default_factory=list)
     index_reads: list[tuple[list[str], list[str]]] = field(default_factory=list)
+    swarm_reads: list[list[str]] = field(default_factory=list)
     lookups: list[str] = field(default_factory=list)
+    #: What sase says of a bead's task swarm.
+    swarms: dict[str, Any] = field(default_factory=dict)
 
     @contextmanager
     def open_store(self, project: str) -> Iterator[tuple[Path, Path, Any]]:
@@ -110,8 +114,9 @@ class Sase:
         record = self.h.host_completion.records.get(name)
         return None if record is None else HostCompletion(**vars(record))
 
-    def observe(self, names: Any = (), *, clans: Any = ()) -> Any:
+    def observe(self, names: Any = (), *, clans: Any = (), swarms: Any = ()) -> Any:
         self.index_reads.append((list(names), list(clans)))
+        self.swarm_reads.append(list(swarms))
         agents = {}
         for name in names:
             seeded = self.h.agents.by_name.get(name, AgentLookup())
@@ -121,7 +126,11 @@ class Sase:
                 completion=self.completion(name),
                 unavailable=seeded.unavailable,
             )
-        return SimpleNamespace(agents=agents, clans=dict.fromkeys(clans))
+        return SimpleNamespace(
+            agents=agents,
+            clans=dict.fromkeys(clans),
+            swarms={bead: self.swarms.get(bead) for bead in swarms},
+        )
 
     def tick(self, **kwargs: Any) -> TickResult:
         h = self.h
@@ -593,7 +602,8 @@ def test_only_requests_that_harvest_follows_are_read(
             ("dispatched", "dispatch", True),
         )
     ]
-    names, clans = agents_to_follow(h.ledger, h.beads, _notes(notes))
+    names, clans, swarms = agents_to_follow(h.ledger, h.beads, _notes(notes))
+    assert swarms == set()
     (planned,) = [request for request in requests if request.mode == "plan"]
     epic = f"{planned.bead_id}.1"
     assert names == {
@@ -663,7 +673,7 @@ def test_agents_to_follow_includes_returning_agent_from_run(
         run="20261229110200",
     )
 
-    names, _clans = agents_to_follow(h.ledger, h.beads)
+    names, _clans, _swarms = agents_to_follow(h.ledger, h.beads)
     assert "rescue-failed" in names
     assert "rescue-active" in names
     assert "bryan" not in names
@@ -869,3 +879,73 @@ def test_the_installed_sase_looks_many_agents_up_together() -> None:
     scoped = clans.for_run(reads).lookup_clan("research.nobody")
     assert scoped == clans.lookup_clan("research.nobody")
     assert reads.counts[INDEX_READS] == 2
+
+
+# --------------------------------------------------------------------------- #
+# Task swarms
+# --------------------------------------------------------------------------- #
+
+
+def _status(bead_id: str, **verdicts: str) -> Any:
+    from sase.agent._host_completion_types import TaskSwarmMember
+    from sase.agent.host_completion import HostCompletion, TaskSwarmStatus
+
+    members = {
+        f"{bead_id}.{name}": TaskSwarmMember(
+            f"{bead_id}.{name}", f"{bead_id}.{name}.r1", HostCompletion(verdict)
+        )
+        for name, verdict in verdicts.items()
+    }
+    return TaskSwarmStatus(bead_id, f"{bead_id}.land", members)
+
+
+def test_a_task_swarm_is_part_of_the_one_index_read(sase: Sase) -> None:
+    reads = RunReads()
+    sase.swarms["b-1"] = _status("b-1", opus="running", land="unknown")
+    reads.read_together(lambda: (("b-1.land",), (), ("b-1", "b-2")))
+    swarms = SaseTaskSwarms().for_run(reads)
+    found = swarms.lookup("b-1")
+    assert found is not None and found.owner_name == "b-1.land"
+    member = found.members["b-1.opus"]
+    assert (member.agent_name, member.completion.verdict) == ("b-1.opus.r1", "running")
+    assert swarms.lookup("b-2") is None
+    assert sase.index_reads == [(["b-1.land"], [])]
+    assert sase.swarm_reads == [["b-1", "b-2"]]
+
+    reads.forget_swarm("b-1")
+    sase.swarms["b-1"] = _status("b-1", opus="settled", land="running")
+    again = swarms.lookup("b-1")
+    assert again is not None
+    assert again.members["b-1.opus"].completion.verdict == "settled"
+    assert reads.counts[INDEX_READS] == 2
+
+
+def test_an_unreadable_index_makes_every_task_swarm_unreadable(
+    sase: Sase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sase.agent.host_completion as host_completion
+
+    def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("index busy")
+
+    monkeypatch.setattr(host_completion, "observe", broken)
+    monkeypatch.setattr(host_completion, "lookup_task_swarm", broken)
+    for swarms in (SaseTaskSwarms(), SaseTaskSwarms().for_run(RunReads())):
+        found = swarms.lookup("b-1")
+        assert found is not None and found.unreadable
+
+
+def test_a_sase_that_cannot_look_a_swarm_up_is_not_asked(
+    sase: Sase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sase.agent.host_completion as host_completion
+
+    monkeypatch.delattr(host_completion, "lookup_task_swarm")
+    assert not sase_api.task_swarm_lookup_present()
+    # A swarm that nobody could follow never launches.
+    assert not sase_api._task_swarm_planner_present()
+    reads = RunReads()
+    reads.read_together(lambda: (("b-1.land",), (), ("b-1",)))
+    assert SaseTaskSwarms().for_run(reads).lookup("b-1") is None
+    SaseAgents().for_run(reads).lookup("b-1.land")
+    assert sase.index_reads == [(["b-1.land"], [])] and sase.swarm_reads == [[]]

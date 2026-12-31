@@ -319,6 +319,8 @@ swarm, and nothing in this section applies to it.
   first. Intake decides this once, so changing the key affects later requests only.
 - **Owner.** The ledger keeps the owner as `lead_agent` from the claim on, and harvest
   looks it up by that name. An agent that takes over the bead replaces it.
+- **One card.** The card [follows every agent](#a-task-swarm-on-its-card). This needs a
+  SASE with `lookup_task_swarm`. Without it, no swarm launches.
 - **Running agents.** `sase bob claim` refuses such a task (`swarm_requires_launch`),
   because only a launch can start the other agents.
 
@@ -1916,6 +1918,34 @@ From then on, the new run decides:
 - An agent that takes over a [planning swarm](#plan-requests) delivers its plan and does not wait for
   the research. One from outside a swarm that takes over a research report has to register the
   report itself.
+
+<a id="a-task-swarm-on-its-card"></a>**A task swarm** has one card for all its agents. SASE's
+`lookup_task_swarm` says who owns the [swarm](#task-swarms) and how each agent stands. Until
+the owner starts, the card follows the others:
+
+| What harvest sees | Note |
+| ----------------- | ---- |
+| nobody has started | Queued `0 of 3 done` |
+| agents at work | Running `1 of 3 done` |
+| an agent asks | Needs you, even while others work |
+| an agent failed | Failed `opus failed`, at once |
+| the added land agent at work | Running `2 of 3 done · landing` |
+
+- **Then the owner decides.** Once it has started, the rules above follow it, and the
+  progress stays until a child epic has its own. The owner has started when all other agents
+  are done and it no longer waits for them.
+- **Order.** A question comes first, then a failure.
+- **Count.** Agents that a `%if` left out don't count. A retried agent counts once, as its
+  newest run.
+- **Retry.** The alert gives the command, `sase bead work <bead>`. It starts only what
+  failed, and the owner is still waiting. The card goes back to Running when the agent that
+  failed has a newer run and nobody else failed. If that run fails too, there is another
+  alert.
+- **Unreadable.** If SASE cannot read the swarm, or cannot say how an agent stands, harvest
+  writes nothing.
+- **Stopping.** A canceled task, a canceled bead and a logged run reach every agent, and the
+  card waits until none is left. Dropping the card stops nobody, and it leaves the bead open
+  while any agent is live.
 
 **Questions.** The table's Review rows also depend on the answer when a
 [question's bead](#question-beads) finishes. Harvest asks bob for the task and reads

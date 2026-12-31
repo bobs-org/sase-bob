@@ -19,7 +19,7 @@ from bob_sase.cancel import TASK_CANCELED
 from bob_sase.config import BobSaseConfig, parse_config
 from bob_sase.launch_gate import GateOutcome, answer_gate
 from bob_sase.ledger import Ledger, LedgerState, Request, ledger_path
-from bob_sase.sase_api import FakeAdmission, FakeResearchClan
+from bob_sase.sase_api import FakeAdmission, FakeResearchClan, FakeTaskSwarms
 from bob_sase.sase_client import SaseProject
 from bob_sase.store import MemoryUploader
 from bob_sase.tick import Stage, TickResult, default_stages, run_tick
@@ -91,6 +91,7 @@ class World:
         self.notifier = FakeNotifier()
         self.host_completion = FakeHostCompletion()
         self.research_clan = FakeResearchClan()
+        self.task_swarms = FakeTaskSwarms()
         self.admission = FakeAdmission()
         self.sase = FakeBeadCancels(self.beads)
         self.block: dict[str, Any] = {
@@ -139,6 +140,7 @@ class World:
             notifier=self.notifier,
             host_completion=self.host_completion,
             research_clan=self.research_clan,
+            task_swarms=self.task_swarms,
             admission=self.admission,
             image_uploader=self.uploads,
             cancels=self.sase,

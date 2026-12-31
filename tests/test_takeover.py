@@ -366,10 +366,10 @@ def test_an_old_failed_card_costs_one_look_at_its_bead(
     h.agents.finds.clear()
     h.harvest()
     assert h.agents.finds == []
-    assert agents_to_follow(h.ledger, h.beads) == (set(), set())
+    assert agents_to_follow(h.ledger, h.beads) == (set(), set(), set())
 
     _start(h, tmp_path, req, "coder-2")
-    names, _clans = agents_to_follow(h.ledger, h.beads)
+    names, _clans, _swarms = agents_to_follow(h.ledger, h.beads)
     assert names == {str(req.bead_id), "coder-2"}
 
 
@@ -386,7 +386,7 @@ def test_an_unreadable_store_hides_an_old_failed_card(
     monkeypatch.setattr(h.beads, "bead", broken)
     h.harvest()
     _unchanged(h, failed)
-    assert agents_to_follow(h.ledger, h.beads) == (set(), set())
+    assert agents_to_follow(h.ledger, h.beads) == (set(), set(), set())
 
 
 # --------------------------------------------------------------------------- #

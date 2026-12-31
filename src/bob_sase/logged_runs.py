@@ -63,8 +63,11 @@ from bob_sase.sase_api import (
     BeadRecord,
     Beads,
     ResearchClanLookup,
+    SaseTaskSwarms,
+    TaskSwarmLookup,
 )
 from bob_sase.swarm_owner import is_live
+from bob_sase.task_swarm import member_agents
 
 S = LedgerState
 
@@ -133,6 +136,7 @@ class LogDesk:
     #: It has read the agent notes already, and it knows when the stage's time is up.
     cancels: CancelDesk
     research_clan: ResearchClanLookup | None = None
+    task_swarms: TaskSwarmLookup | None = None
     counts: Counter[str] = field(default_factory=Counter)
 
     def run(self) -> Mapping[str, int]:
@@ -251,7 +255,15 @@ class LogDesk:
             self.counts["deferred"] += 1
             return False
         row = run.request
-        for name in sorted(self._names(run, bead) | child_plan_agents(rows, bead.id)):
+        names = self._names(run, bead) | child_plan_agents(rows, bead.id)
+        if row is None or row.swarm is not None:
+            swarm = (self.task_swarms or SaseTaskSwarms()).lookup(bead.id)
+            if swarm is not None:
+                if swarm.unreadable:
+                    self.counts["deferred"] += 1
+                    return False
+                names |= member_agents(swarm)
+        for name in sorted(names):
             lookup = self.agents.lookup(name)
             if lookup.unavailable:
                 self.counts["deferred"] += 1
