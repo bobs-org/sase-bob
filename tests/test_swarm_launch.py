@@ -122,10 +122,13 @@ def _codes(
 
 
 def test_a_swarm_block_needs_the_switch_and_enforcement() -> None:
-    assert _codes({}) == [SWARMS_NOT_ENABLED_CODE]
-    assert _codes({"enforcement": {"enabled": True}}) == [SWARMS_NOT_ENABLED_CODE]
-    assert _codes({"swarms": {"enabled": True}}) == [SWARM_ENFORCEMENT_REQUIRED_CODE]
-    assert _codes(ON) == []
+    off = {"swarms": {"enabled": False}}
+    assert _codes(off) == [SWARMS_NOT_ENABLED_CODE]
+    assert _codes({"enforcement": {"enabled": True}, **off}) == [
+        SWARMS_NOT_ENABLED_CODE
+    ]
+    assert _codes({}) == [SWARM_ENFORCEMENT_REQUIRED_CODE]
+    assert _codes({"enforcement": {"enabled": True}}) == _codes(ON) == []
     lacking = replace(READY_ALL, enforcement=EnforcementSupport(False, True))
     assert _codes(ON, capabilities=lacking) == ["enforcement_support_unavailable"]
 
@@ -256,11 +259,8 @@ def test_doctor_says_why_swarm_blocks_would_not_launch(fake_bob: FakeBob) -> Non
         (found,) = [item for item in report.checks if item.id == "swarms"]
         return found.status, found.summary
 
-    assert check({}) == ("ok", "swarm blocks are off")
-    assert check({"swarms": {"enabled": True}}) == (
-        "error",
-        "swarm blocks are on but enforcement is off",
-    )
+    assert check({"swarms": {"enabled": False}}) == ("ok", "swarm blocks are off")
+    assert check({}) == ("ok", "swarm blocks need enforcement, which is off")
     assert check(ON, ready=False)[0] == "error"
     assert check(ON, plans=False) == (
         "error",

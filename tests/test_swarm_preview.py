@@ -110,6 +110,8 @@ def _block_request(text: str, **changes: Any) -> AgentRequest:
 
 def _config(**changes: Any) -> Any:
     base: dict[str, Any] = {
+        # Most snapshots here show what a machine with swarms turned off says.
+        "swarms": {"enabled": False},
         "enforcement": {"enabled": True},
         "modes": {"plan": True, "research": True},
     }
@@ -1364,7 +1366,9 @@ def test_preview_cli_uses_real_config_without_leaking_keys(
 
 @pytest.mark.contract
 @needs_task_swarm_planner
+@pytest.mark.parametrize("on", [True, False])
 def test_preview_and_scan_cli_end_to_end_with_real_sase(
+    on: bool,
     fake_bob: Any,
     fake_sase: Any,
     capsys: pytest.CaptureFixture[str],
@@ -1374,7 +1378,8 @@ def test_preview_and_scan_cli_end_to_end_with_real_sase(
     from bob_sase.cli import main
 
     fake_bob.modern()
-    use_config({"enforcement": {"enabled": True}})
+    off = {} if on else {"swarms": {"enabled": False}}
+    use_config({"enforcement": {"enabled": True}, **off})
     repos = [
         repo_row(
             "bob-cli",
@@ -1401,7 +1406,8 @@ def test_preview_and_scan_cli_end_to_end_with_real_sase(
 
     assert main(["preview", "--task", "bob.md#^gkeep-images"], prog="sase bob") == 0
     preview_text = capsys.readouterr().out
-    assert "  sase block · swarm · 3 agents\n" in preview_text
+    allowed = " · ✓ allowed" if on else ""
+    assert f"  sase block · swarm · 3 agents{allowed}\n" in preview_text
     assert "    1  opus    saves a diff\n" in preview_text
     assert "       sonnet  saves a diff\n" in preview_text
     assert (
@@ -1409,9 +1415,8 @@ def test_preview_and_scan_cli_end_to_end_with_real_sase(
         in preview_text
     )
     assert "  ◆ added by SASE, because 2 agents finish last\n" in preview_text
-    assert (
-        "  ✗ refused · swarm blocks are disabled in bob_sase.swarms\n" in preview_text
-    )
+    refused = "  ✗ refused · swarm blocks are disabled in bob_sase.swarms\n"
+    assert (refused in preview_text) is not on
     assert PREVIEW_KEY not in preview_text
 
     assert (
@@ -1424,15 +1429,16 @@ def test_preview_and_scan_cli_end_to_end_with_real_sase(
     assert preview_json["swarm"]["agent_count"] == 3
     assert preview_json["swarm"]["owner"] == "land"
     assert preview_json["swarm"]["owner_added"] is True
-    assert preview_json["swarm"]["refusal"] == {
+    refusal = {
         "code": SWARMS_NOT_ENABLED_CODE,
         "message": SWARMS_NOT_ENABLED_MESSAGE,
     }
+    assert preview_json["swarm"]["refusal"] == (None if on else refusal)
 
     assert main(["scan", "--dry-run"], prog="sase bob") == 0
     scan_text = capsys.readouterr().out
     assert "direct · 3 agents" in scan_text
-    assert SWARMS_NOT_ENABLED_MESSAGE in scan_text
+    assert (SWARMS_NOT_ENABLED_MESSAGE in scan_text) is not on
 
     assert main(["scan", "--dry-run", "-f", "json"], prog="sase bob") == 0
     scan_json = json.loads(capsys.readouterr().out)

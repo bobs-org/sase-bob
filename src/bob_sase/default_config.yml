@@ -107,8 +107,8 @@ bob_sase:
   # `sase` blocks that start several agents. One of them owns the task and is
   # the only one that returns it. Neither key affects #research_swarm.
   swarms:
-    # true launches them. It also needs enforcement.enabled.
-    enabled: false
+    # false refuses them. Launching one also needs enforcement.enabled.
+    enabled: true
     # A swarm with more agents than this waits for your Launch or Drop.
     ask_over: 8
 

@@ -58,7 +58,7 @@ INERT_EVIDENCE_LINKS = {"enabled": True, "budget_seconds": 30}
 INERT_LINKED_TASKS = {"enabled": True}
 INERT_LIVE_UPDATES = {"enabled": False}
 STANDING_TASKS = {"agent": True}
-INERT_SWARMS = {"enabled": False, "ask_over": 8}
+DEFAULT_SWARMS = {"enabled": True, "ask_over": 8}
 
 
 def test_packaged_defaults_are_clean_and_fail_closed() -> None:
@@ -94,7 +94,7 @@ def test_packaged_dispatch_defaults_are_inert() -> None:
     assert defaults.linked_tasks == LinkedTasksConfig(enabled=True)
     assert defaults.live_updates == LiveUpdatesConfig(enabled=False)
     assert defaults.standing_tasks == StandingTasksConfig(agent=True)
-    assert defaults.swarms == SwarmsConfig(enabled=False, ask_over=8)
+    assert defaults.swarms == SwarmsConfig(enabled=True, ask_over=8)
 
 
 def test_default_config_declares_exactly_the_known_keys() -> None:
@@ -144,7 +144,7 @@ def test_packaged_config_schema_matches_the_config_contract() -> None:
     assert set(properties["live_updates"]["properties"]) == set(LIVE_UPDATES_KEYS)
     assert set(properties["standing_tasks"]["properties"]) == set(STANDING_TASKS_KEYS)
     swarms = properties["swarms"]["properties"]
-    assert {key: swarms[key]["default"] for key in SWARMS_KEYS} == INERT_SWARMS
+    assert {key: swarms[key]["default"] for key in SWARMS_KEYS} == DEFAULT_SWARMS
     allow_description = properties["allow_public"]["description"].casefold()
     assert "public" in allow_description
     assert properties["allow_public"]["type"] == "boolean"
@@ -241,7 +241,7 @@ def test_config_schema_rejects_invalid_plugin_values(
         "linked_tasks": dict(INERT_LINKED_TASKS),
         "live_updates": dict(INERT_LIVE_UPDATES),
         "standing_tasks": dict(STANDING_TASKS),
-        "swarms": dict(INERT_SWARMS),
+        "swarms": dict(DEFAULT_SWARMS),
     }
     target = config
     for key in path[:-1]:
@@ -281,7 +281,7 @@ def test_custom_values() -> None:
         "linked_tasks": INERT_LINKED_TASKS,
         "live_updates": INERT_LIVE_UPDATES,
         "standing_tasks": STANDING_TASKS,
-        "swarms": INERT_SWARMS,
+        "swarms": DEFAULT_SWARMS,
         "issues": [],
     }
 
@@ -474,8 +474,8 @@ def test_the_standing_tasks_block() -> None:
 
 
 def test_the_swarms_block() -> None:
-    on = parse_config({"swarms": {"enabled": True, "ask_over": 3}}, source="test")
-    assert on.issues == () and on.swarms == SwarmsConfig(enabled=True, ask_over=3)
+    off = parse_config({"swarms": {"enabled": False, "ask_over": 3}}, source="test")
+    assert off.issues == () and off.swarms == SwarmsConfig(enabled=False, ask_over=3)
     for bad in (
         True,
         {"enabeld": True},

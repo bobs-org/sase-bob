@@ -233,7 +233,7 @@ class SwarmsConfig:
     """
 
     #: ``False`` refuses such a block. ``True`` also needs ``enforcement.enabled``.
-    enabled: bool = False
+    enabled: bool = True
     #: A swarm with more agents than this gets a Launch/Drop gate of its own.
     ask_over: int = 8
 

@@ -257,7 +257,7 @@
             "enabled": {
               "type": "boolean",
               "description": "Launch blocks that start several agents; also requires enforcement.enabled.",
-              "default": false
+              "default": true
             },
             "ask_over": {
               "type": "integer",

@@ -38,6 +38,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "live",
         "agent_log",
         "takeover",
+        "swarms",
     }:
         raise ValueError(f"unsupported e2e driver mode: {mode!r}")
     if mode == "gateway":
@@ -90,6 +91,9 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "TEMP": str(world / "tmp"),
         "SASE_HOME": str(world / "sase-home"),
         "SASE_DISABLE_APPROVED_PLAN_WORKER": "1",
+        # The runners that a case starts stay in the test's own systemd scope. One
+        # that ends must not sweep that scope: it would stop the whole test run.
+        "SASE_DETACH_SCOPE_DISABLE": "1",
         "SASE_PYTEST_SANDBOX_DIR": str(world),
         "SASE_PYTHON_PATH": str(sase_source),
         "SASE_RUST_CORE_PATH": str(core_source),
@@ -132,6 +136,7 @@ def _configure_environment() -> tuple[Path, Path, Path, Path, Path, list[str], s
         "E2E_LIVE_SCENARIO",
         "E2E_AGENT_LOG_SCENARIO",
         "E2E_TAKEOVER_SCENARIO",
+        "E2E_SWARMS_SCENARIO",
         "E2E_WORKS_ON",
         "BOB_E2E_RESEARCH_CAPTURE",
     ):
@@ -381,6 +386,14 @@ def main() -> int:
 
             report, owned = run_takeover_driver(
                 world, bob_bin, os.environ["E2E_TAKEOVER_SCENARIO"]
+            )
+            suite.close()
+            suite = owned
+        elif mode == "swarms":
+            from e2e.real_sase_swarms import run_swarms_driver
+
+            report, owned = run_swarms_driver(
+                world, bob_bin, os.environ["E2E_SWARMS_SCENARIO"]
             )
             suite.close()
             suite = owned

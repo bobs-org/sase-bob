@@ -954,12 +954,8 @@ def _swarms_check(
     if not config.swarms.enabled:
         return Check("swarms", "ok", "swarm blocks are off")
     if not config.enforcement.enabled:
-        return Check(
-            "swarms",
-            "error",
-            "swarm blocks are on but enforcement is off",
-            hint=f"set bob_sase.enforcement.enabled true, {off}",
-        )
+        # Swarms are on by default, so this is no mistake in the config.
+        return Check("swarms", "ok", "swarm blocks need enforcement, which is off")
     if not (support or detect_enforcement_support()).ready:
         return Check(
             "swarms",

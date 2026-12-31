@@ -104,6 +104,27 @@ its bead in a process of its own, so two of them can race. The cases:
 `E2E_TAKEOVER_SCENARIO` names the one case that a driver runs. They skip when that bob has no
 `--resume`.
 
+`test_real_sase_swarms.py` (`E2E_DRIVER_MODE=swarms`) runs task swarms from a Bob task to the
+return. `sase bead work` starts SASE's detached runners, which clone workspaces, wait for each
+other, save diffs, and push commits to bare remotes. A scripted program stands in for the model
+and runs real `sase` commands as the agent. The driver runs axe's `wait_checks` job itself.
+The cases:
+
+- Two diffs saved in the same second survive, and one commit lands. A member that returns,
+  answers, closes or claims the task is refused.
+- A land agent is added for a chain with an agent beside it, and gets the results of both.
+- A block's own last step owns the task.
+- A retry starts only the agent that failed, and a launch that died after its first agent ends
+  with one agent per role.
+- Canceling the task during landing stops every agent.
+- A `#plan` fork asks for one approval.
+- A private task is refused when its swarm could write to a public store.
+
+`E2E_SWARMS_SCENARIO` names the one case that a driver runs. Two rules keep real runners apart
+from everything else on the machine. The driver sets `SASE_DETACH_SCOPE_DISABLE`, because a
+runner that ends would otherwise stop the systemd scope that the tests run in. Each world also
+has a project name of its own, because SASE finds the processes of a run by that name.
+
 `test_real_sase_live.py` drills live updates with only the launch of the agent faked: two
 vault clones with a real `bob vault-sync` and note queue between them, a real bead store,
 and a real SASE session as the agent. The Mac tags a task and edits it while the server

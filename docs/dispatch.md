@@ -62,7 +62,7 @@ bob_sase:
   standing_tasks:
     agent: true # start the runs of a standing task; false waits until you tag them
   swarms:
-    enabled: false # launch blocks that start several agents; requires enforcement
+    enabled: true # launch blocks that start several agents; requires enforcement
     ask_over: 8 # a swarm with more agents than this waits for your Launch or Drop
 ```
 
@@ -293,15 +293,75 @@ the request keeps that real reason and stays retryable instead of holding as
 
 ### Task swarms
 
-A `sase` block can start several agents: a fork (`%{%m:opus | %m:sonnet} Fix it.`), steps
-separated by `---`, or a macro that expands to either. SASE plans them, names them after
-the bead (`<bead>.opus`), and picks one **owner**, the only agent that returns the bead.
-When several agents finish last, it adds an owner named `land`. `sase bob preview` lists
-the agents. A macro that declares its own swarm, such as `#research_swarm`, isn't a task
-swarm, and nothing in this section applies to it.
+A `sase` block can start several agents: a fork, steps separated by `---`, or a macro that
+expands to either. For example, this fork starts three agents:
 
-- **Settings.** `swarms.enabled` is off by default, and it also needs
-  `enforcement.enabled`. `sase bob doctor` says when swarms are on but can't launch.
+````markdown
+- [ ] #task Fix the cache #agent
+  ```sase
+  %{%m:opus | %m:sonnet} Fix the cache.
+  ```
+````
+
+`opus` and `sonnet` each save a diff. The third agent, `land`, waits for both, turns their
+work into one commit, and returns the task. The card counts along: `1 of 3 done`, then
+`2 of 3 done · landing`, then Review. `sase bob preview` lists the agents before you tag the
+task, and marks an added one with `◆`.
+
+A macro that declares its own swarm, such as `#research_swarm`, isn't a task swarm, and
+nothing in this section applies to it.
+
+**Who returns the task.** One agent owns the task, and only that agent can return, answer or
+close it.
+
+- If one agent finishes last, it is the owner, and nothing is added.
+- If several finish last, SASE adds `land`, which waits for all of them. An agent that runs
+  beside the others counts, so its result reaches `land` too.
+
+**What each agent leaves.** The agents of a fork try the same step, so each saves a diff and
+commits nothing. A step with one agent commits its own work. With `#plan` before a fork, each
+agent drafts a plan, and the owner proposes one, so you approve once.
+
+**Your own last step.** End the block with a step that waits for the others, and it becomes
+the owner. A bare `%wait` waits for the whole step before it, here for both agents:
+
+```text
+%{%m:opus | %m:sonnet} Fix the cache.
+---
+%wait
+Pick the smaller diff that includes a regression test.
+```
+
+Use `%wait(build, audit)` to wait for steps that you named with `%id:build` and `%id:audit`.
+
+**Another land prompt.** `land` runs SASE's `#bd/land_task`. To use a prompt of your own, tag
+a macro with `land_task` that takes the bead's ID as `bead_id`. A project's own macro wins over
+SASE's. It has to be one prompt for one agent, without `%id` or `%wait`. Give it `%m:` to
+choose the model, which is otherwise your default.
+
+**Cost.** A two-way fork runs three agents instead of one, and a three-way fork runs four.
+Your own last step costs no more than `land` does.
+
+**What a block can't do.** SASE refuses these, and the warning row on the task says what to
+write instead:
+
+- `%repeat`, `%dispatch`, `%proc`, and a `%if` that runs a script. `%if(should_run=…)` is fine,
+  and an agent that it leaves out doesn't count.
+- Several projects, or a project that is named after the start of the block.
+- `%clan`, `%id(…, session=…)` and other names of your own for the swarm. `%id:<name>` is fine.
+- A standalone `#!workflow`.
+- A macro that declares its own swarm, together with other agents.
+
+**Retrying.** When an agent fails, the card reads `Failed · <agent> failed`, and the alert has
+the command `sase bead work <bead>`. It starts only what failed or never started. The others
+keep their work, and the owner is still waiting. This also finishes a launch that stopped
+halfway.
+
+How dispatch handles a swarm:
+
+- **Settings.** `swarms.enabled` is on by default. It also needs `enforcement.enabled`, and
+  without it a block that starts several agents is refused. `sase bob doctor` reports an error
+  when this SASE can't plan swarms.
 - **Mode and size.** The mode is `plan` when the owner plans, which needs plan mode and
   makes the bead `large`. Otherwise it is `direct`.
 - **Exposure.** The stores of all members count together. If any member could write to a
@@ -324,7 +384,10 @@ swarm, and nothing in this section applies to it.
 - **Running agents.** `sase bob claim` refuses such a task (`swarm_requires_launch`),
   because only a launch can start the other agents.
 
-Real-binary coverage lives in `tests/e2e/test_real_sase_blocks.py` (mode
+`tests/e2e/test_real_sase_swarms.py` runs swarms with real runners, finalizers and Git
+remotes. Only the models are scripted.
+
+Real-binary coverage of the other blocks lives in `tests/e2e/test_real_sase_blocks.py` (mode
 `sase_blocks`): modifier, plan, research-swarm, and planning-swarm dispatch
 whose beads carry Bob's exact payload (structural dedent, framing newline
 removed, meaningful whitespace kept) with size and linker facts that survive
