@@ -22,6 +22,7 @@ import tempfile
 import unicodedata
 from collections.abc import Mapping, Sequence
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import date, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, TextIO
@@ -56,8 +57,8 @@ from bob_sase.mirror import (
 )
 from bob_sase.models import AgentRequest, TaskWait, owner_of
 from bob_sase.relink import RelinkReport, relink_notes
-from bob_sase.sase_api import Admission, LocalBeads
-from bob_sase.sase_client import SaseClient, SaseProject
+from bob_sase.sase_api import Admission, LocalBeads, read_bob_beads, stats_timezone
+from bob_sase.sase_client import SaseClient, SaseError, SaseProject
 from bob_sase.scan import (
     Refusal,
     Route,
@@ -72,6 +73,7 @@ from bob_sase.scan import (
     wait_refusal,
 )
 from bob_sase.start_times import StartTimes
+from bob_sase.stats import collect_stats, stats_text
 from bob_sase.task_types import mode_size, request_tag_mode
 from bob_sase.visibility import (
     StoreVisibility,
@@ -262,6 +264,50 @@ def run_mail(
         )
     else:
         out.write(mail_text(report.mail))
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# stats
+# --------------------------------------------------------------------------- #
+
+
+def run_stats(
+    days: tuple[date, date] | None,
+    *,
+    fmt: str,
+    out: TextIO,
+    err: TextIO,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Count ``bob`` beads opened and closed on ``days`` (yesterday). Read-only.
+
+    A partial result still exits 0: its ``status`` is what a caller checks.
+    """
+    try:
+        zone = stats_timezone()
+        projects = SaseClient(env=env).projects()
+        if not projects:
+            # Zero projects would print a complete zero for a host that knows none.
+            raise SaseError(
+                "sase lists no enabled project",
+                hint="run `sase project list` on this host",
+            )
+    except BobSaseError as exc:
+        return _fail("stats", exc, fmt, out, err)
+    if days is None:
+        yesterday = datetime.now(zone).date() - timedelta(days=1)
+        days = (yesterday, yesterday)
+    stats = collect_stats(
+        [(project.key, project.name) for project in projects],
+        *days,
+        zone=zone,
+        read=read_bob_beads,
+    )
+    if fmt == "json":
+        _dump(stats.to_json(), out)
+    else:
+        out.write(stats_text(stats))
     return 0
 
 

@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Sequence
+from datetime import date
 from typing import TYPE_CHECKING, TextIO
 
 if TYPE_CHECKING:
@@ -289,6 +291,34 @@ def build_parser(prog: str = "sase bob") -> argparse.ArgumentParser:
     )
     _add_format(preview)
 
+    stats = commands.add_parser(
+        "stats",
+        help="Count the Bob beads opened and closed on a local day (read-only)",
+        description=(
+            "Count the bob beads opened and closed on a day, or a range of days, in\n"
+            "every enabled SASE project. Days are the ones `sase stats project` uses.\n"
+            "A closed bead counts whatever its resolution, and still counts on that\n"
+            "day after it is reopened. Each bead store is refreshed first. A project\n"
+            "that cannot be read is named and left out, and the status is then\n"
+            "partial. Writes no bead and commits nothing."
+        ),
+        epilog=(
+            "examples:\n"
+            "  sase bob stats\n"
+            "  sase bob stats -r 2026-12-30 -f json\n"
+            "  sase bob stats -r 2026-12-24..2026-12-30"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_format(stats)
+    stats.add_argument(
+        "-r",
+        "--range",
+        type=_day_range,
+        metavar="DAY[..DAY]",
+        help="a day or an inclusive range, as YYYY-MM-DD (default: yesterday)",
+    )
+
     mail = commands.add_parser(
         "mail",
         help="Read the saved emails a bead's Bob task links (read-only)",
@@ -482,6 +512,10 @@ def main(argv: Sequence[str] | None = None, prog: str = "sase bob") -> int:
     command = args.command or "status"
     fmt = getattr(args, "format", "text")
 
+    # Stats reads no config, so a broken one cannot stop the counts.
+    if command == "stats":
+        return _run_stats(args, fmt)
+
     from bob_sase.config import load_config
 
     if command == "dispatch":
@@ -673,6 +707,29 @@ def _run_area_check(args: argparse.Namespace, fmt: str, config: BobSaseConfig) -
         out=sys.stdout,
         err=sys.stderr,
     )
+
+
+def _run_stats(args: argparse.Namespace, fmt: str) -> int:
+    from bob_sase import commands
+
+    return commands.run_stats(args.range, fmt=fmt, out=sys.stdout, err=sys.stderr)
+
+
+def _day_range(text: str) -> tuple[date, date]:
+    """``YYYY-MM-DD`` or ``START..END``, both days included."""
+    first, separator, last = text.partition("..")
+    days = [first, last if separator else first]
+    try:
+        if not all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) for day in days):
+            raise ValueError
+        start, end = (date.fromisoformat(day) for day in days)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a day (YYYY-MM-DD) or a range (START..END)"
+        ) from None
+    if end < start:
+        raise argparse.ArgumentTypeError(f"{text!r} ends before it starts")
+    return start, end
 
 
 def _add_format(parser: argparse.ArgumentParser) -> None:

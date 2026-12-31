@@ -66,6 +66,8 @@ sase bob scan --dry-run                           # route + classify every #agen
 sase bob dispatch                                 # dispatch counts, the trip, start times, the last tick
 sase bob dispatch pause                           # trip intake off; harvest keeps running
 sase bob dispatch resume --reason "…"             # clear the trip
+sase bob stats                                    # bob beads opened and closed yesterday
+sase bob stats -r 2026-12-30 -f json              # one day as JSON
 ```
 
 `status` and `doctor` are read-only. `status` always exits 0, and ends with a count of
@@ -76,6 +78,9 @@ problems from the last 7 days as a warning.
 
 - **`answer <bead-id> <text>`** puts a question task's answer on the task and records
   the bead's return. The worker of a question runs it; the answer never enters the bead.
+- **`stats`** counts the `bob` beads opened and closed on a local day across every
+  enabled project, and says `partial` when a project could not be read. It writes
+  nothing. See [docs/commands.md](docs/commands.md#sase-bob-stats--r-dayday--f-textjson).
 - **`mail <bead-id>`** prints the saved emails a bead's task links. The worker of an email
   task runs it, because the bead shows only `[private link]`. It writes nothing.
 - **`bind <locator> <agent>`** binds an agent this host launched without `#bob`. It

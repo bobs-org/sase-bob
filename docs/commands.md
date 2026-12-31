@@ -1,4 +1,4 @@
-# `sase bob add`, `answer`, `mail`, `bind`, `claim`, `refresh`, `preview`, `area-check`, `scan`, `dispatch`, and `evidence`
+# `sase bob add`, `answer`, `mail`, `bind`, `claim`, `refresh`, `preview`, `area-check`, `scan`, `dispatch`, `evidence`, and `stats`
 
 Commands that work alongside the [`#bob` macro](macro.md) and the
 [`#agent` dispatch loop](dispatch.md):
@@ -15,6 +15,7 @@ Commands that work alongside the [`#bob` macro](macro.md) and the
 | `sase bob area-check <area>…`  | Verifies life-area stores and synthetic private routing              | visibility cache only       |
 | `sase bob scan --dry-run`      | Classifies every `#agent`-tagged task: route, privacy, refusals      | nothing                     |
 | `sase bob dispatch`            | Status, pause, or resume the `#agent` dispatch loop                  | the ledger trip only        |
+| `sase bob stats`               | Counts the Bob beads opened and closed on a local day                | nothing                     |
 
 Every vault write is a `bob` call: sase-bob never opens a vault file. Each
 command prints text, or one JSON object with `-f json` (`schema_version: 1`, except
@@ -88,11 +89,14 @@ this host:
 | SASE command                 | Used by          | Fields read                                                               |
 | ---------------------------- | ---------------- | ------------------------------------------------------------------------- |
 | `sase agent list -j -a`      | `bind`, `refresh` | `name`, `status`, `status_bucket`, `project`, `model`, `started_at`, `artifacts_dir` |
-| `sase project list --json`   | `add`, `scan`, `preview`, `area-check` | `project_name`, `display_name`, `effective_project_name`, `aliases` |
+| `sase project list --json`   | `add`, `scan`, `preview`, `area-check`, `stats` | `project_name`, `display_name`, `effective_project_name`, `aliases` |
 | `sase repo list --all --json`| `add`, `scan`, `preview`, `area-check` | `repos[]`: `project_key`, `name`, `kind`, `remote_url`, visibility |
 
 `sase bob answer` is the one command here that writes to SASE: it runs
 `sase bead return`.
+
+[`sase bob stats`](#sase-bob-stats--r-dayday--f-textjson) also reads each project's bead
+store through sase's Python surface.
 
 An agent's **run key** is its artifacts dir name, the same key the macro records. Its
 **phase** comes from `status_bucket`: `Starting`, `Running`, `Queued`, and `Waiting`
@@ -826,3 +830,60 @@ display name, per-store visibility, attachment result, and `sentinels_clean`; it
 contains the synthetic sentinel or live task text. Exit 0 means every area passed;
 exit 1 means at least one area is missing, ambiguous, public, unknown, or failed a
 sentinel check.
+
+## `sase bob stats [-r DAY[..DAY]] [-f text|json]`
+
+Counts the `bob` beads opened and closed on a day, across every enabled SASE project.
+It reads bead stores only: it writes no bead, commits nothing, leases no workspace, and
+never calls `bob`.
+
+```bash
+sase bob stats                                  # yesterday
+sase bob stats -r 2026-12-30 -f json
+sase bob stats -r 2026-12-24..2026-12-30        # both days included
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-f`, `--format text\|json` | Print text (default) or one JSON object. |
+| `-r`, `--range DAY[..DAY]` | A day or an inclusive range, as `YYYY-MM-DD`. The default is yesterday. |
+
+**What counts**
+
+- Only beads whose task type is `bob`.
+- `opened`: beads created on those days.
+- `closed`: beads closed on those days, whatever the resolution. A bead that was
+  reopened later still counts on the day it closed. A bead closed more than once in the
+  range counts once, and `closed_by_resolution` uses its last close there.
+- A day runs from midnight to midnight in SASE's configured time zone, the one
+  `sase stats project` uses.
+
+```json
+{
+  "schema_version": 1,
+  "start": "2026-12-30",
+  "end": "2026-12-30",
+  "status": "complete",
+  "opened": 21,
+  "closed": 26,
+  "closed_by_resolution": {"done": 24, "canceled": 2, "superseded": 0, "unknown": 0},
+  "projects_read": 14,
+  "unreadable": []
+}
+```
+
+**When a project cannot be read**
+
+Each project's bead store is refreshed from its remote before it is read. A store with
+no remote, or one that lives inside the project's own repo, is read as it is. A project
+that never held a bead counts as read, with zero beads.
+
+If a refresh or a read fails, or a store that should be on this host is missing, the
+other projects are still counted. `status` is then `partial`, and `unreadable` lists
+`{"project", "reason"}` for each project left out. **A partial result still exits 0**,
+so a script must check `status` before it trusts the counts. Text output ends with one
+`⚠ partial:` line for each project left out.
+
+The command exits 1, with the usual error output, when SASE lists no enabled project or
+cannot list them, and 2 for a bad `--range`.
+

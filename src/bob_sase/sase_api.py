@@ -43,7 +43,7 @@ from collections.abc import (
 from contextlib import AbstractContextManager, contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
@@ -52,6 +52,7 @@ from uuid import uuid4
 from bob_sase.asks import DONE_LEAD, UPDATE_LEAD, note_for_epic
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import BobSaseError
+from bob_sase.stats import BeadClose, BobBead, StoreUnreadable
 from bob_sase.task_types import (
     BOB_DEFAULT_SIZE,
     BOB_TASK_FIELD,
@@ -1372,6 +1373,107 @@ def machine_store(project: str) -> Iterator[tuple[Path, Path, Any]]:
         with suppress(Exception):
             refresh_bead_store(store.beads_dir)
         yield store.context.checkout_dir, store.beads_dir, store.context
+
+
+# --------------------------------------------------------------------------- #
+# Stats: a read that leases nothing and lets no failure pass
+# --------------------------------------------------------------------------- #
+
+
+def stats_timezone() -> tzinfo:
+    """The time zone ``sase stats project`` counts its days in."""
+    try:
+        from sase.core.time import get_timezone
+
+        return get_timezone()
+    except Exception as exc:
+        raise SaseApiError("timezone", exc) from exc
+
+
+def read_bob_beads(project: str) -> tuple[BobBead, ...]:
+    """Every ``bob`` bead in ``project``'s primary bead store, refreshed first.
+
+    Unlike :func:`machine_store`, this leases no workspace, and a refresh that fails
+    raises :class:`~bob_sase.stats.StoreUnreadable` instead of leaving stale beads to
+    be counted. It never writes a bead or commits. A project that never held a bead
+    reads as empty.
+    """
+    try:
+        beads_dir = _refreshed_beads_dir(project)
+        if beads_dir is None:
+            return ()
+        from sase.bead.store_locator import open_bead_project_for_beads_dir
+
+        with open_bead_project_for_beads_dir(beads_dir) as store:
+            # Filtered inside sase's reader: a large store has thousands of others.
+            _, issues = store.list_issue_page(task_types=[BOB_TASK_TYPE])
+        return tuple(_bob_bead(issue) for issue in issues)
+    except StoreUnreadable:
+        raise
+    except Exception as exc:
+        kind = type(exc).__name__
+        raise StoreUnreadable(f"its bead store could not be read ({kind})") from exc
+
+
+def _refreshed_beads_dir(project: str) -> Path | None:
+    """``project``'s refreshed bead store; ``None`` when it never had one.
+
+    A store that should be on this host and is not raises: it is not empty.
+    """
+    from sase.bead.store_locator import canonical_beads_dir_for_project
+    from sase.bead.sync import bead_store_git_root, refresh_bead_store
+    from sase.bead.workspace import resolve_primary_workspace_for_project
+    from sase.sdd.store import resolve_sdd_store, sdd_store_not_applicable
+    from sase.workspace_provider.store import PRIMARY_WORKSPACE_NUM
+
+    primary = resolve_primary_workspace_for_project(project)
+    if primary is None:
+        raise StoreUnreadable("its primary checkout was not found")
+    store = resolve_sdd_store(primary, PRIMARY_WORKSPACE_NUM)
+    if store.is_sidecar_storage and not store.kind_root("beads").is_dir():
+        raise StoreUnreadable("its bead store is not cloned on this host")
+    beads_dir = canonical_beads_dir_for_project(project)
+    if beads_dir is None:
+        if store.is_in_tree or sdd_store_not_applicable(primary):
+            return None
+        raise StoreUnreadable("its bead store is not on this host")
+    # Beads inside the project's own repo are read as checked out: a refresh
+    # would rebase the user's code.
+    if store.is_in_tree:
+        return beads_dir
+    root = bead_store_git_root(beads_dir)
+    if root is None or root.resolve() == primary.resolve():
+        if store.is_sidecar_storage:
+            raise StoreUnreadable("its bead store is not a clone of its own")
+        return beads_dir
+    try:
+        refresh_bead_store(beads_dir)
+    except Exception as exc:
+        status = getattr(exc, "status", None)
+        detail = getattr(status, "value", type(exc).__name__)
+        raise StoreUnreadable(
+            f"its bead store could not be refreshed ({detail})"
+        ) from exc
+    return beads_dir
+
+
+def _bob_bead(issue: Any) -> BobBead:
+    """The times of one bead: its current close and every close that was undone."""
+    closes = [*issue.close_history]
+    if issue.closed_at:
+        closes.append(issue)
+    return BobBead(
+        created_at=issue.created_at,
+        closes=tuple(
+            BeadClose(
+                closed_at=close.closed_at,
+                resolution=(
+                    None if close.resolution is None else _enum_text(close.resolution)
+                ),
+            )
+            for close in closes
+        ),
+    )
 
 
 def _draft_attachment_problems(draft: BeadDraft) -> list[tuple[str, str]]:
