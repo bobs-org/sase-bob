@@ -26,6 +26,7 @@ sidecar-convergence hint.
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import subprocess
@@ -5100,6 +5101,12 @@ class SaseBlockAnalysisFacts:
     linker_requested: bool | None = False
     output_stores: tuple[str, ...] = ("beads", "agents", "primary")
     explicit_project_identity: str | None = field(default=None, repr=False)
+    step_count: int = 0
+    fork_count: int = 0
+
+    @property
+    def is_multi_agent(self) -> bool:
+        return self.step_count > 1 or self.fork_count > 0
 
     @property
     def errors(self) -> tuple[SaseBlockAnalysisDiagnostic, ...]:
@@ -5145,6 +5152,7 @@ class SaseBlockAnalyzer(Protocol):
         include_macros: bool = True,
         project_targets: Sequence[Mapping[str, Any]] | None = None,
         macros: Any | None = None,
+        allow_swarms: bool = False,
     ) -> SaseBlockAnalysisFacts: ...
 
 
@@ -5236,7 +5244,27 @@ def _copy_analysis(analysis: Any) -> SaseBlockAnalysisFacts:
         linker_requested=analysis.linker_requested,
         output_stores=tuple(str(store) for store in analysis.output_stores),
         explicit_project_identity=_optional_text(analysis.explicit_project_identity),
+        step_count=int(getattr(analysis, "step_count", 0) or 0),
+        fork_count=int(getattr(analysis, "fork_count", 0) or 0),
     )
+
+
+def _accepts_allow_swarms(fn: Callable[..., Any]) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "allow_swarms" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _sase_block_allow_swarms_supported() -> bool:
+    try:
+        from sase.macro.sase_block import analyze_sase_block
+    except ImportError:
+        return False
+    return _accepts_allow_swarms(analyze_sase_block)
 
 
 def _sase_block_binding_present() -> bool:
@@ -5265,19 +5293,22 @@ class SaseBlockAnalyzerImpl:
         include_macros: bool = True,
         project_targets: Sequence[Mapping[str, Any]] | None = None,
         macros: Any | None = None,
+        allow_swarms: bool = False,
     ) -> SaseBlockAnalysisFacts:
         try:
             from sase.macro.sase_block import analyze_sase_block
         except ImportError as exc:
             raise SaseBlockAnalyzerUnavailableError("analyze_sase_block", exc) from exc
+        kwargs: dict[str, Any] = {
+            "project": project,
+            "include_macros": include_macros,
+            "project_targets": project_targets,
+            "macros": macros,
+        }
+        if allow_swarms and _accepts_allow_swarms(analyze_sase_block):
+            kwargs["allow_swarms"] = True
         try:
-            analysis = analyze_sase_block(
-                text,
-                project=project,
-                include_macros=include_macros,
-                project_targets=project_targets,
-                macros=macros,
-            )
+            analysis = analyze_sase_block(text, **kwargs)
         except ImportError as exc:
             raise SaseBlockAnalyzerUnavailableError("analyze_sase_block", exc) from exc
         except AttributeError as exc:
@@ -5302,6 +5333,7 @@ class SaseBlockCall:
     project: str | None
     include_macros: bool
     project_targets: tuple[Mapping[str, Any], ...] | None
+    allow_swarms: bool = False
 
 
 @dataclass
@@ -5329,6 +5361,7 @@ class FakeSaseBlockAnalyzer:
         include_macros: bool = True,
         project_targets: Sequence[Mapping[str, Any]] | None = None,
         macros: Any | None = None,
+        allow_swarms: bool = False,
     ) -> SaseBlockAnalysisFacts:
         self.calls.append(
             SaseBlockCall(
@@ -5338,6 +5371,7 @@ class FakeSaseBlockAnalyzer:
                 project_targets=(
                     tuple(project_targets) if project_targets is not None else None
                 ),
+                allow_swarms=allow_swarms,
             )
         )
         if self.unavailable:
@@ -5368,6 +5402,194 @@ def detect_sase_block_support(
     Probes the import and the Rust core binding without running an analysis.
     """
     return SaseBlockSupport(available=(has_analyzer or _sase_block_binding_present)())
+
+
+# --------------------------------------------------------------------------- #
+# Task swarm planning
+# --------------------------------------------------------------------------- #
+
+
+class TaskSwarmPlannerUnavailableError(SaseApiError):
+    """The installed sase has no ``sase.bead.task_swarm_plan`` planner."""
+
+
+@dataclass(frozen=True)
+class TaskSwarmAgentFacts:
+    """One agent of a planned task swarm (no sase types, no prompt text)."""
+
+    name: str
+    full_name: str
+    step: int
+    model: str | None = None
+    waits_for: tuple[str, ...] = ()
+    external_waits: tuple[str, ...] = ()
+    saves_diff: bool = False
+
+
+@dataclass(frozen=True)
+class TaskSwarmRefusalFacts:
+    """Why a block cannot start as a swarm. Never carries ``detail``."""
+
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class TaskSwarmPlanFacts:
+    """``sase.bead.task_swarm_types.TaskSwarmPlan`` without any sase type."""
+
+    bead_id: str
+    agents: tuple[TaskSwarmAgentFacts, ...] = ()
+    owner: str | None = None
+    owner_added: bool = False
+    output_stores: tuple[str, ...] = ()
+    fingerprint: str = ""
+    refusal: TaskSwarmRefusalFacts | None = None
+
+    @property
+    def owner_name(self) -> str | None:
+        """The owner's short name (without the bead ID prefix)."""
+        if self.owner is None:
+            return None
+        for agent in self.agents:
+            if agent.full_name == self.owner:
+                return agent.name
+        prefix = f"{self.bead_id}."
+        return self.owner.removeprefix(prefix) if self.bead_id else self.owner
+
+
+class TaskSwarmPlanner(Protocol):
+    """Read-only planning of a multi-agent ``sase`` block (starts nothing)."""
+
+    def plan(
+        self, block: str, *, bead_id: str, project: str
+    ) -> TaskSwarmPlanFacts | None: ...
+
+
+def _copy_swarm_agent(agent: Any) -> TaskSwarmAgentFacts:
+    return TaskSwarmAgentFacts(
+        name=str(agent.name),
+        full_name=str(agent.full_name),
+        step=int(agent.step),
+        model=_optional_text(agent.model),
+        waits_for=tuple(str(item) for item in (agent.waits_for or ())),
+        external_waits=tuple(str(item) for item in (agent.external_waits or ())),
+        saves_diff=bool(agent.saves_diff),
+    )
+
+
+def _copy_swarm_plan(plan: Any) -> TaskSwarmPlanFacts:
+    refusal = plan.refusal
+    return TaskSwarmPlanFacts(
+        bead_id=str(plan.bead_id),
+        agents=tuple(_copy_swarm_agent(agent) for agent in (plan.agents or ())),
+        owner=_optional_text(plan.owner),
+        owner_added=bool(plan.owner_added),
+        output_stores=tuple(str(store) for store in (plan.output_stores or ())),
+        fingerprint=str(plan.fingerprint or ""),
+        refusal=(
+            None
+            if refusal is None
+            else TaskSwarmRefusalFacts(
+                code=str(refusal.code),
+                message=str(refusal.message),
+            )
+        ),
+    )
+
+
+def _task_swarm_planner_present() -> bool:
+    """True when the installed sase exposes ``plan_task_swarm`` and its core."""
+    try:
+        from sase.bead.task_swarm_plan import plan_task_swarm  # noqa: F401
+        from sase.core.rust import optional_rust_binding
+    except ImportError:
+        return False
+    return (
+        optional_rust_binding("analyze_swarm_shape") is not None
+        and _sase_block_allow_swarms_supported()
+    )
+
+
+class TaskSwarmPlannerImpl:
+    """:class:`TaskSwarmPlanner` over ``sase.bead.task_swarm_plan.plan_task_swarm``.
+
+    sase is imported on the first call, never at module import. A sase without
+    the planner or its core binding raises :class:`TaskSwarmPlannerUnavailableError`;
+    any other failure is a :class:`SaseApiError` that never echoes block text.
+    """
+
+    def plan(
+        self, block: str, *, bead_id: str, project: str
+    ) -> TaskSwarmPlanFacts | None:
+        try:
+            from sase.bead.task_swarm_plan import plan_task_swarm
+        except ImportError as exc:
+            raise TaskSwarmPlannerUnavailableError("plan_task_swarm", exc) from exc
+        try:
+            planned = plan_task_swarm(block, bead_id=bead_id, project=project)
+        except ImportError as exc:
+            raise TaskSwarmPlannerUnavailableError("plan_task_swarm", exc) from exc
+        except (AttributeError, TypeError) as exc:
+            if not _task_swarm_planner_present():
+                raise TaskSwarmPlannerUnavailableError("plan_task_swarm", exc) from exc
+            raise SaseApiError("plan_task_swarm", exc) from exc
+        except Exception as exc:
+            raise SaseApiError("plan_task_swarm", exc) from exc
+        if planned is None:
+            return None
+        try:
+            return _copy_swarm_plan(planned)
+        except Exception as exc:
+            raise SaseApiError("plan_task_swarm", exc) from exc
+
+
+@dataclass(frozen=True)
+class TaskSwarmCall:
+    """One :meth:`FakeTaskSwarmPlanner.plan` call, as a test sees it."""
+
+    block: str = field(repr=False)
+    bead_id: str
+    project: str
+
+
+@dataclass
+class FakeTaskSwarmPlanner:
+    """In-memory :class:`TaskSwarmPlanner` for unit tests."""
+
+    default: TaskSwarmPlanFacts | None = None
+    results: dict[str, TaskSwarmPlanFacts | None] = field(default_factory=dict)
+    unavailable: bool = False
+    failure: BaseException | None = None
+    calls: list[TaskSwarmCall] = field(default_factory=list)
+
+    def plan(
+        self, block: str, *, bead_id: str, project: str
+    ) -> TaskSwarmPlanFacts | None:
+        self.calls.append(TaskSwarmCall(block=block, bead_id=bead_id, project=project))
+        if self.unavailable:
+            raise TaskSwarmPlannerUnavailableError("plan_task_swarm")
+        if self.failure is not None:
+            raise SaseApiError("plan_task_swarm", self.failure)
+        return self.results.get(block, self.default)
+
+
+@dataclass(frozen=True)
+class TaskSwarmSupport:
+    """Whether the installed sase can plan multi-agent ``sase`` blocks."""
+
+    available: bool
+
+    @property
+    def ready(self) -> bool:
+        return self.available
+
+
+def detect_task_swarm_support(
+    *, has_planner: Callable[[], bool] | None = None
+) -> TaskSwarmSupport:
+    """Feature-detect ``sase.bead.task_swarm_plan.plan_task_swarm``."""
+    return TaskSwarmSupport(available=(has_planner or _task_swarm_planner_present)())
 
 
 @dataclass(frozen=True)
@@ -5444,6 +5666,7 @@ __all__ = [
     "FakeAdmission",
     "FakeResearchClan",
     "FakeSaseBlockAnalyzer",
+    "FakeTaskSwarmPlanner",
     "FieldProblemError",
     "GateRef",
     "GateState",
@@ -5501,6 +5724,14 @@ __all__ = [
     "StoreOpener",
     "StoredAttachment",
     "TaskImageErrors",
+    "TaskSwarmAgentFacts",
+    "TaskSwarmCall",
+    "TaskSwarmPlanFacts",
+    "TaskSwarmPlanner",
+    "TaskSwarmPlannerImpl",
+    "TaskSwarmPlannerUnavailableError",
+    "TaskSwarmRefusalFacts",
+    "TaskSwarmSupport",
     "TaskUpdate",
     "TaskUpdated",
     "TurnBeadConflictError",
@@ -5527,6 +5758,7 @@ __all__ = [
     "confirm_prepared_task_image",
     "copy_notes_in_store",
     "detect_sase_block_support",
+    "detect_task_swarm_support",
     "draft_bead",
     "draft_in_store",
     "draft_manifest_matches",

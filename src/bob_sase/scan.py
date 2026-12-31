@@ -145,6 +145,8 @@ class ScanItem:
     research_linker: bool = False
     #: The bead its ``sase`` block names. What that bead is now is checked apart.
     for_bead: ForBead | None = None
+    #: Agent count when the block plans as a multi-agent task swarm.
+    swarm_agent_count: int | None = None
 
     @property
     def works_on(self) -> WorksOn | None:
@@ -167,7 +169,7 @@ class ScanItem:
 
     def to_json(self) -> dict[str, Any]:
         request = self.request
-        return {
+        payload: dict[str, Any] = {
             "locator": request.locator,
             "block_id": request.block_id,
             "digest": request.digest,
@@ -190,6 +192,9 @@ class ScanItem:
             "refusal": self.refusals[0].to_json() if self.refusals else None,
             "refusals": [refusal.to_json() for refusal in self.refusals],
         }
+        if self.swarm_agent_count is not None:
+            payload["agent_count"] = self.swarm_agent_count
+        return payload
 
 
 @dataclass(frozen=True)
@@ -620,6 +625,7 @@ def classify(
     mode: str | None = None,
     capabilities: Any | None = None,
     analyzer: Any | None = None,
+    swarm_planner: Any | None = None,
 ) -> ScanItem:
     """What the task and its block say. A bead they name is not read (:func:`scan`)."""
     effective_mode = request.mode if mode is None else mode
@@ -636,6 +642,7 @@ def classify(
         analyzer=analyzer,
         capabilities=capabilities,
         mode=mode,
+        swarm_planner=swarm_planner,
     )
     route = decision.route
     # A block refused only on its derived mode's prerequisites still reports
@@ -644,6 +651,11 @@ def classify(
     seen = {refusal.code for refusal in refusals}
     refusals.extend(
         refusal for refusal in decision.refusals if refusal.code not in seen
+    )
+    swarm_count = (
+        len(decision.swarm.agents)
+        if decision.swarm is not None and decision.swarm.refusal is None
+        else None
     )
     store: StoreVisibility | None = None
     if resolved is not None and route is not None:
@@ -669,6 +681,7 @@ def classify(
             requires_cmdsub_gate=resolved.has_command_substitution,
             research_linker=resolved.linker_requested,
             for_bead=resolved.for_bead,
+            swarm_agent_count=swarm_count,
         )
     if route is not None:
         store = resolve_store_visibility(visibility, route.project, effective_mode)
@@ -683,6 +696,7 @@ def classify(
         output_stores=(),
         requires_cmdsub_gate=False,
         research_linker=False,
+        swarm_agent_count=swarm_count,
     )
 
 
@@ -719,6 +733,7 @@ def recheck_destination(
     mode: str | None = None,
     capabilities: Any | None = None,
     analyzer: Any | None = None,
+    swarm_planner: Any | None = None,
 ) -> tuple[Refusal, ...]:
     """Re-route ``request`` and re-qualify it against a persisted destination.
 
@@ -735,6 +750,7 @@ def recheck_destination(
         mode=mode,
         capabilities=capabilities,
         analyzer=analyzer,
+        swarm_planner=swarm_planner,
     )
     if item.route is not None and item.route.project.key != destination.key:
         moved = Refusal(
@@ -755,6 +771,7 @@ def scan(
     warnings: Iterable[str] = (),
     analyzer: Any | None = None,
     beads: NamedBeads | None = None,
+    swarm_planner: Any | None = None,
 ) -> ScanReport:
     """Classify every request; pure apart from ``visibility`` and ``beads`` lookups.
 
@@ -773,6 +790,7 @@ def scan(
             visibility=visibility,
             capabilities=capabilities,
             analyzer=analyzer,
+            swarm_planner=swarm_planner,
         )
         if beads is not None and item.for_bead is not None and item.route is not None:
             named = check_bead(beads, item.route.project, item.for_bead)

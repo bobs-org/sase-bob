@@ -630,6 +630,8 @@ JSON lists them all.
 | `multiple_projects_in_sase_block` | more than one `+project` override in one block |
 | `sase_block_unresolved_controls` / `sase_block_invalid_composition` / `sase_block_competing_workers` / `sase_block_forbidden_directive` / `sase_block_diagnostic` | the block fails Pass 2 semantic checks |
 | `sase_block_analyzer_unavailable` | the installed sase cannot analyze blocks (host readiness hold) |
+| `swarm_support_unavailable` | `swarm_support_unavailable · upgrade sase` when a swarm block runs on an older sase (host readiness hold) |
+| `swarms_not_enabled` | `swarm blocks are not on yet` while multi-agent swarm launches are not enabled yet |
 | `for_unreadable` / `for_no_bead` / `for_wrong_project` / `for_ambiguous_project` | the block's `#for` names no single bead of one project |
 | `for_not_a_task` / `for_bob_bead` / `for_closed` / `for_taken` / `for_in_progress` / `for_blocked` / `for_standing_closed` / `for_standing_paused` / `for_standing_keep` | no run may start on the bead that `#for` names, in the words of [its warning row](dispatch.md#working-on-an-existing-bead) |
 | `for_lookup_failed` | sase could not say which project or state the bead has (host readiness hold) |
@@ -648,7 +650,8 @@ indicator and a confirmation gate later.
 swarm `#research_swarm(plan=true)`, and `medium`
 otherwise. **Mode** for a block task is the derived `direct | plan | research`, not
 the literal tag; a planning swarm stays `research` and needs both plan and research
-modes.
+modes. For a planned multi-agent swarm block, the `MODE` column appends the agent
+count (for example `direct · 3 agents`), and JSON adds `agent_count`.
 
 **JSON:** `dry_run: true`, `counts` (`tagged`, `launchable`, `waiting`, `refused`), `warnings[]`
 (config problems and bob's warnings), and `tasks[]`. Each task has `locator`,
@@ -728,6 +731,23 @@ with `#for`:
 | `status` | the bead's status, or `null` as above                                       |
 | `close`  | `when_done` or `never`                                                      |
 | `line`   | the finished sentence, such as `For sase-lk · Flaky under load · closes when done` |
+
+`swarm` is present when the block plans as a multi-agent task swarm (or is refused by
+the swarm planner, or on an older sase without swarm planning). Declared swarms such as
+`#research_swarm` keep the existing layout and omit `swarm`.
+
+| Field         | Value                                                                       |
+| ------------- | --------------------------------------------------------------------------- |
+| `agent_count` | total agents that would start (`0` when refused before planning)            |
+| `steps`       | ordered steps (`step`, `agents[]` with `name`, `model`, `waits_for`, `saves_diff`) |
+| `owner`       | short name of the agent that returns the task, or `null`                    |
+| `owner_added` | `true` when SASE adds a `land` agent because several agents finish last     |
+| `refusal`     | `{code, message}` when refused, else `null`                                 |
+
+In text, a planned swarm lists each step, agent, model (only when it differs from the
+agent's name), and role, marking an added owner with `◆` and its legend line. Until
+swarm launches ship, a planned swarm lists its agents followed by
+`✗ refused · swarm blocks are not on yet`.
 
 Show `line` as it is. It says `stays open` with `keep=true`, `stays open · research only` for
 a swarm that does not plan, and only `For sase-lk` when the bead could not be read. The text

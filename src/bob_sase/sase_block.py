@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bob_sase import sase_api
 from bob_sase.config import BobSaseConfig
@@ -45,7 +45,36 @@ from bob_sase.scan import (
 from bob_sase.task_types import BOB_DEFAULT_SIZE, BOB_PLAN_SIZE, mode_size
 from bob_sase.visibility import MODE_STORES, dispatch_mode
 
+if TYPE_CHECKING:
+    from bob_sase.sase_api import SaseBlockAnalysisFacts, TaskSwarmPlanFacts
+
 SaseBlockMode = Literal["direct", "plan", "research"]
+#: Placeholder bead ID used when planning a swarm block for preview or scan.
+PREVIEW_SWARM_BEAD_ID: Final = "bob-preview"
+#: Refusal code while swarm block launching has not shipped yet.
+SWARMS_NOT_ENABLED_CODE: Final = "swarms_not_enabled"
+SWARMS_NOT_ENABLED_MESSAGE: Final = "swarm blocks are not on yet"
+#: Refusal code when the installed sase lacks ``plan_task_swarm``.
+SWARM_SUPPORT_UNAVAILABLE_CODE: Final = "swarm_support_unavailable"
+SWARM_SUPPORT_UNAVAILABLE_MESSAGE: Final = "swarm_support_unavailable · upgrade sase"
+#: Older-sase diagnostic codes that mark a block with swarm syntax.
+_SWARM_SYNTAX_ERROR_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "raw_segment_separator",
+        "raw_fan_out",
+        "missing_task_dispatch",
+    }
+)
+#: Diagnostic codes that ``plan_task_swarm`` replaces with "what to write instead".
+_SWARM_PLANNER_ERROR_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "unsupported_repeat_directive",
+        "unsupported_dispatch_directive",
+        "unsupported_if_directive",
+        "unsupported_proc_directive",
+        "user_identity_directive",
+    }
+)
 #: A recipe that still names the retired ``%dispatch`` directive.
 #: The retired directive, with the machine it names when it names one.
 _DISPATCH_TOKEN: Final = re.compile(r"(?m)(?:^|\s)%dispatch\b(?::([\w-]+))?")
@@ -83,6 +112,8 @@ class ResolvedSaseBlock:
     sets_model: bool = False
     #: The bead the recipe names with ``#for``.
     for_bead: ForBead | None = None
+    #: The planned task swarm when the block starts several agents.
+    swarm: TaskSwarmPlanFacts | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +130,7 @@ class SaseBlockDecision:
     resolved: ResolvedSaseBlock | None
     refusals: tuple[Refusal, ...]
     derived: ResolvedSaseBlock | None = None
+    swarm: TaskSwarmPlanFacts | None = None
 
     @property
     def facts(self) -> ResolvedSaseBlock | None:
@@ -140,12 +172,34 @@ def _analyzer_unavailable_refusal() -> Refusal:
     )
 
 
+def _swarm_unavailable_refusal() -> Refusal:
+    return Refusal(
+        SWARM_SUPPORT_UNAVAILABLE_CODE,
+        SWARM_SUPPORT_UNAVAILABLE_MESSAGE,
+    )
+
+
+def _swarms_not_enabled_refusal() -> Refusal:
+    return Refusal(
+        SWARMS_NOT_ENABLED_CODE,
+        SWARMS_NOT_ENABLED_MESSAGE,
+    )
+
+
 def _diagnostic_refusal(code: str | None) -> Refusal:
     name = code.strip() if isinstance(code, str) and code.strip() else ""
     if not name:
         name = "sase_block_diagnostic"
     if name == "multiple_models_in_sase_block":
         return Refusal(name, "the sase block sets the model twice · keep one")
+    if name == "multiple_projects_in_sase_block":
+        return Refusal(
+            name,
+            "a sase block runs in one project · write one task per project, and "
+            "name no other project or Patch in a step",
+        )
+    if name in ("multiple_leading_overrides", "misplaced_project_override"):
+        return Refusal(name, "name the project once, at the start of the block")
     return Refusal(
         name,
         f"{name} in sase block · fix the block, or remove the sase block",
@@ -300,6 +354,7 @@ def analyze_request_sase_block(
     analyzer: Any | None = None,
     capabilities: Any | None = None,
     mode: str | None = None,
+    swarm_planner: Any | None = None,
 ) -> tuple[Route | None, ResolvedSaseBlock | None, list[Refusal]]:
     """Route ``request`` through its ``sase`` block (fail closed).
 
@@ -317,6 +372,7 @@ def analyze_request_sase_block(
         analyzer=analyzer,
         capabilities=capabilities,
         mode=mode,
+        swarm_planner=swarm_planner,
     )
     return (decision.route, decision.resolved, list(decision.refusals))
 
@@ -332,6 +388,7 @@ class RoutedBlock:
     named: ForBead | None
     explicit_project: SaseProject | None
     explicit_raw: str | None
+    discovery: SaseBlockAnalysisFacts | None = None
 
 
 def route_sase_block(
@@ -406,7 +463,9 @@ def route_sase_block(
         analyzer = SaseBlockAnalyzerImpl()
     wires = project_target_wires(projects)
     try:
-        discovery = analyzer.analyze(text, include_macros=False, project_targets=wires)
+        discovery = analyzer.analyze(
+            text, include_macros=False, project_targets=wires, allow_swarms=True
+        )
     except SaseBlockAnalyzerUnavailableError:
         return _refused(None, _analyzer_unavailable_refusal())
     except SaseApiError:
@@ -415,9 +474,14 @@ def route_sase_block(
     named = read_for(discovery, text)
     if isinstance(named, Refusal):
         return _refused(None, named)
-    if discovery.has_errors:
-        first = discovery.errors[0]
-        return _refused(None, _diagnostic_refusal(first.code))
+    blocking_errors = [
+        err
+        for err in discovery.errors
+        if err.code not in _SWARM_SYNTAX_ERROR_CODES
+        and err.code not in _SWARM_PLANNER_ERROR_CODES
+    ]
+    if blocking_errors:
+        return _refused(None, _diagnostic_refusal(blocking_errors[0].code))
     top = discovery.top_level_project_refs
     explicit_project: SaseProject | None = None
     explicit_raw: str | None = None
@@ -468,7 +532,14 @@ def route_sase_block(
         route = routed
     assert route is not None
     return RoutedBlock(
-        route, text, analyzer, wires, named, explicit_project, explicit_raw
+        route,
+        text,
+        analyzer,
+        wires,
+        named,
+        explicit_project,
+        explicit_raw,
+        discovery=discovery,
     )
 
 
@@ -480,9 +551,18 @@ def decide_sase_block(
     analyzer: Any | None = None,
     capabilities: Any | None = None,
     mode: str | None = None,
+    swarm_planner: Any | None = None,
 ) -> SaseBlockDecision:
     """The full :class:`SaseBlockDecision` for ``request`` (fail closed)."""
-    from bob_sase.sase_api import SaseApiError, SaseBlockAnalyzerUnavailableError
+    from bob_sase.sase_api import (
+        SaseApiError,
+        SaseBlockAnalyzerImpl,
+        SaseBlockAnalyzerUnavailableError,
+        TaskSwarmPlanFacts,
+        TaskSwarmPlannerImpl,
+        TaskSwarmPlannerUnavailableError,
+        TaskSwarmRefusalFacts,
+    )
 
     first_pass = route_sase_block(
         request, projects=projects, config=config, analyzer=analyzer, mode=mode
@@ -496,14 +576,145 @@ def decide_sase_block(
             project=route.project.key,
             include_macros=True,
             project_targets=first_pass.wires,
+            allow_swarms=True,
         )
     except SaseBlockAnalyzerUnavailableError:
         return _refused(route, _analyzer_unavailable_refusal())
     except SaseApiError:
         return _refused(route, _diagnostic_refusal("sase_block_diagnostic"))
+
+    discovery_errors = (
+        first_pass.discovery.errors if first_pass.discovery is not None else ()
+    )
+    error_codes = {
+        *(err.code for err in discovery_errors),
+        *(err.code for err in analysis.errors),
+    }
+    has_swarm_syntax_error = bool(error_codes & _SWARM_SYNTAX_ERROR_CODES)
+    has_planner_error = bool(error_codes & _SWARM_PLANNER_ERROR_CODES) or (
+        bool(analysis.dispatch_macros) and "competing_workers" in error_codes
+    )
+    is_multi_agent = bool(getattr(analysis, "is_multi_agent", False))
+    needs_swarm_check = (
+        is_multi_agent
+        or has_swarm_syntax_error
+        or has_planner_error
+        or any(d.canonical_name == "if" for d in analysis.directives)
+        or "#!" in text
+        or "{%" in text
+        or "{{" in text
+    )
+    planner = swarm_planner
+    if planner is None and (
+        analyzer is None or isinstance(analyzer, SaseBlockAnalyzerImpl)
+    ):
+        planner = TaskSwarmPlannerImpl()
+
+    swarm: TaskSwarmPlanFacts | None = None
+    if planner is not None and (needs_swarm_check or swarm_planner is not None):
+        try:
+            swarm = planner.plan(
+                text,
+                bead_id=PREVIEW_SWARM_BEAD_ID,
+                project=route.project.key,
+            )
+        except TaskSwarmPlannerUnavailableError:
+            if is_multi_agent or has_swarm_syntax_error:
+                unavailable = _swarm_unavailable_refusal()
+                return SaseBlockDecision(
+                    route,
+                    None,
+                    (unavailable,),
+                    swarm=TaskSwarmPlanFacts(
+                        bead_id=PREVIEW_SWARM_BEAD_ID,
+                        refusal=TaskSwarmRefusalFacts(
+                            unavailable.code, unavailable.message
+                        ),
+                    ),
+                )
+        except SaseApiError:
+            return _refused(route, _diagnostic_refusal("sase_block_diagnostic"))
+
+    if swarm is not None:
+        if swarm.refusal is not None:
+            return SaseBlockDecision(
+                route,
+                None,
+                (Refusal(swarm.refusal.code, swarm.refusal.message),),
+                swarm=swarm,
+            )
+        if named is None and any(
+            macro.resolved_name == FOR_MACRO for macro in analysis.macros
+        ):
+            return SaseBlockDecision(route, None, (unreadable_for(),), swarm=swarm)
+        if analysis.has_unresolved_controls:
+            return SaseBlockDecision(
+                route,
+                None,
+                (_diagnostic_refusal("sase_block_unresolved_controls"),),
+                swarm=swarm,
+            )
+        plan_requested = analysis.plan_requested is True
+        effective_mode = "plan" if plan_requested else "direct"
+        stores = swarm.output_stores or tuple(analysis.output_stores)
+        if not stores:
+            return SaseBlockDecision(
+                route,
+                None,
+                (_diagnostic_refusal("sase_block_diagnostic"),),
+                swarm=swarm,
+            )
+        derived = ResolvedSaseBlock(
+            present=True,
+            digest=sase_block_digest(text),
+            mode=effective_mode,
+            size=block_size(plan_requested=plan_requested),
+            output_stores=stores,
+            plan_requested=plan_requested,
+            linker_requested=False,
+            has_command_substitution=bool(analysis.has_command_substitution),
+            explicit_project=first_pass.explicit_project,
+            explicit_project_raw=first_pass.explicit_raw,
+            sets_model=analysis.sets_model,
+            for_bead=(None if named is None else replace(named, research_only=False)),
+            swarm=swarm,
+        )
+        refusals: list[Refusal] = [_swarms_not_enabled_refusal()]
+        refusals.extend(
+            mode_prerequisite_refusals(
+                effective_mode=effective_mode,
+                is_research_swarm=False,
+                plan_requested=plan_requested,
+                dispatch_resolved=False,
+                config=config,
+                capabilities=capabilities,
+            )
+        )
+        if named is not None and not sase_api.bead_attach_available():
+            refusals.append(cannot_attach())
+        return SaseBlockDecision(route, None, tuple(refusals), derived, swarm=swarm)
+
+    if is_multi_agent and not analysis.dispatch_macros:
+        # Reduced to a single agent (for example by ``%if(should_run=false)``):
+        # verify against the strict single-worker analyzer that launch uses.
+        try:
+            analysis = first_pass.analyzer.analyze(
+                text,
+                project=route.project.key,
+                include_macros=True,
+                project_targets=first_pass.wires,
+                allow_swarms=False,
+            )
+        except SaseBlockAnalyzerUnavailableError:
+            return _refused(route, _analyzer_unavailable_refusal())
+        except SaseApiError:
+            return _refused(route, _diagnostic_refusal("sase_block_diagnostic"))
+
     if analysis.has_errors:
         first = analysis.errors[0]
         return _refused(route, _diagnostic_refusal(first.code))
+    if discovery_errors:
+        return _refused(route, _diagnostic_refusal(discovery_errors[0].code))
     if named is None and any(
         macro.resolved_name == FOR_MACRO for macro in analysis.macros
     ):
@@ -621,7 +832,12 @@ def _refused(route: Route | None, refusal: Refusal) -> SaseBlockDecision:
 
 
 __all__ = [
+    "PREVIEW_SWARM_BEAD_ID",
     "PROJECT_OVERRIDE_CODES",
+    "SWARMS_NOT_ENABLED_CODE",
+    "SWARMS_NOT_ENABLED_MESSAGE",
+    "SWARM_SUPPORT_UNAVAILABLE_CODE",
+    "SWARM_SUPPORT_UNAVAILABLE_MESSAGE",
     "ResolvedSaseBlock",
     "RoutedBlock",
     "SaseBlockDecision",

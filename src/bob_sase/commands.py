@@ -87,6 +87,7 @@ from bob_sase.waits import (
 
 if TYPE_CHECKING:
     from bob_sase.for_bead import CheckedBead, ForBead, NamedBeads
+    from bob_sase.sase_api import TaskSwarmPlanFacts
     from bob_sase.sase_block import ResolvedSaseBlock
 
 COMMANDS_SCHEMA_VERSION: Final = 1
@@ -774,8 +775,12 @@ def _waits_text(waits: Sequence[TaskWait]) -> str:
 def _mode_cell(item: ScanItem) -> str:
     """The derived dispatch mode for ``sase``-block tasks, else the Bob tag."""
     if item.sase_block_digest is not None and item.effective_mode is not None:
-        return item.effective_mode
-    return item.request.mode or "—"
+        base = item.effective_mode
+    else:
+        base = item.request.mode or "—"
+    if item.swarm_agent_count is not None:
+        return f"{base} · {item.swarm_agent_count} agents"
+    return base
 
 
 def _machine_cell(item: ScanItem) -> str:
@@ -894,6 +899,7 @@ def _preview_request(
     config: BobSaseConfig,
     analyzer: Any | None = None,
     beads: NamedBeads | None = None,
+    swarm_planner: Any | None = None,
 ) -> dict[str, Any]:
     from bob_sase.enforcement import detect_mode_capabilities
     from bob_sase.for_bead import check_bead, in_order
@@ -909,6 +915,7 @@ def _preview_request(
         config=config,
         analyzer=analyzer,
         capabilities=capabilities,
+        swarm_planner=swarm_planner,
     )
     route = decision.route
     block_refusals = list(decision.refusals)
@@ -1029,7 +1036,162 @@ def _preview_request(
         report["model"] = _preview_model(resolved, config)
     if named is not None and checked is not None:
         report["for"] = _preview_for(named, checked)
+    if decision.swarm is not None:
+        report["swarm"] = _preview_swarm(decision.swarm, block_refusals=block_refusals)
     return report
+
+
+def _preview_swarm(
+    swarm: TaskSwarmPlanFacts, *, block_refusals: Sequence[Refusal]
+) -> dict[str, Any]:
+    """The preview JSON ``swarm`` object (no block text, no project keys)."""
+    from bob_sase.sase_block import SWARMS_NOT_ENABLED_CODE
+
+    if swarm.refusal is not None:
+        return {
+            "agent_count": 0,
+            "steps": [],
+            "owner": None,
+            "owner_added": False,
+            "refusal": _safe_refusal(
+                Refusal(swarm.refusal.code, swarm.refusal.message)
+            ),
+        }
+    short = {agent.full_name: agent.name for agent in swarm.agents}
+    steps: list[dict[str, Any]] = []
+    for agent in swarm.agents:
+        if not steps or steps[-1]["step"] != agent.step:
+            steps.append({"step": agent.step, "agents": []})
+        waits = [
+            *(short.get(name, name) for name in agent.waits_for),
+            *agent.external_waits,
+        ]
+        steps[-1]["agents"].append(
+            {
+                "name": agent.name,
+                "model": agent.model,
+                "waits_for": waits,
+                "saves_diff": agent.saves_diff,
+            }
+        )
+    swarm_refusal = next(
+        (
+            refusal
+            for refusal in block_refusals
+            if refusal.code == SWARMS_NOT_ENABLED_CODE
+        ),
+        None,
+    )
+    return {
+        "agent_count": len(swarm.agents),
+        "steps": steps,
+        "owner": swarm.owner_name,
+        "owner_added": swarm.owner_added,
+        "refusal": (
+            _safe_refusal(swarm_refusal) if swarm_refusal is not None else None
+        ),
+    }
+
+
+def _swarm_shown_model(agent: Mapping[str, Any]) -> str:
+    """Show a model only when it differs from the agent's name."""
+    model = str(agent.get("model") or "")
+    name = str(agent.get("name") or "")
+    return "" if model.removeprefix("@") == name.rsplit(".", 1)[-1] else model
+
+
+def _swarm_joined(names: Sequence[str]) -> str:
+    if len(names) < 3:
+        return " and ".join(names)
+    return f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def _swarm_agent_role(
+    agent: Mapping[str, Any], *, owner: str | None, any_saves_diff: bool
+) -> str:
+    waits = [str(item) for item in (agent.get("waits_for") or ())]
+    parts = [f"waits for {_swarm_joined(waits)}"] if waits else []
+    if agent.get("saves_diff"):
+        parts.append("saves a diff")
+    if owner is not None and agent.get("name") == owner:
+        if any_saves_diff:
+            parts.append("commits")
+        parts.append("returns the task")
+    return ", ".join(parts)
+
+
+def _swarm_preview_lines(
+    swarm: Mapping[str, Any],
+    block: Mapping[str, Any],
+    decided: Mapping[str, Any],
+) -> list[str]:
+    """Render the swarm table under ``sase block``."""
+    steps = swarm.get("steps") or []
+    rows: list[tuple[int, Mapping[str, Any]]] = [
+        (int(step["step"]), agent)
+        for step in steps
+        for agent in (step.get("agents") or ())
+    ]
+    if not rows:
+        refusal = decided.get("refusal") or swarm.get("refusal")
+        line = "  sase block · ✗ refused"
+        if isinstance(refusal, Mapping) and refusal.get("message"):
+            line += f" · {refusal['message']}"
+        return [line]
+
+    owner = swarm.get("owner")
+    owner_added = bool(swarm.get("owner_added"))
+    any_saves_diff = any(bool(agent.get("saves_diff")) for _, agent in rows)
+    labels = [
+        f"{agent['name']} ◆"
+        if owner_added and owner is not None and agent["name"] == owner
+        else str(agent["name"])
+        for _, agent in rows
+    ]
+    width = max(len(label) for label in labels)
+    models = [_swarm_shown_model(agent) for _, agent in rows]
+    model_width = max(len(model) for model in models)
+    digits = len(str(rows[-1][0]))
+
+    header = f"  sase block · swarm · {swarm.get('agent_count', len(rows))} agents"
+    if block.get("requires_cmdsub_gate"):
+        header += " · $(...) gate"
+    if decided.get("allowed"):
+        header += " · ✓ allowed"
+    lines = [header]
+
+    current_step = 0
+    for (step_num, agent), label, model in zip(rows, labels, models, strict=True):
+        number = str(step_num) if step_num != current_step else ""
+        current_step = step_num
+        cells = [f"    {number:>{digits}}", f"{label:<{width}}"]
+        if model_width:
+            cells.append(f"{model:<{model_width}}")
+        cells.append(
+            _swarm_agent_role(
+                agent,
+                owner=str(owner) if owner is not None else None,
+                any_saves_diff=any_saves_diff,
+            )
+        )
+        lines.append("  ".join(cells).rstrip())
+
+    if owner_added:
+        owner_agent = next(
+            (agent for _, agent in rows if agent.get("name") == owner),
+            rows[-1][1],
+        )
+        loose = len(owner_agent.get("waits_for") or ())
+        lines.append(f"  ◆ added by SASE, because {loose} agents finish last")
+
+    if not decided.get("allowed"):
+        refusal = decided.get("refusal") or swarm.get("refusal")
+        line = "  ✗ refused"
+        if isinstance(refusal, Mapping) and refusal.get("message"):
+            line += f" · {refusal['message']}"
+        lines.append(line)
+
+    return lines
 
 
 def _preview_for(named: ForBead, checked: CheckedBead) -> dict[str, Any]:
@@ -1109,29 +1271,38 @@ def _print_preview(report: Mapping[str, Any], held: Sequence[str], out: TextIO) 
     elif isinstance(current, Mapping) and current.get("reason"):
         out.write(f"  request {current['state']} · {current['reason']}\n")
     block = report.get("sase_block")
+    swarm = report.get("swarm")
     if isinstance(block, Mapping) and block.get("present"):
         block_mode = block.get("mode")
         decided = report["modes"].get(block_mode) if block_mode else None
         if decided is None:
             # Refused before any mode was derived: every row carries why.
             decided = report["modes"]["direct"]
-            line = "  sase block"
+            has_mode = False
         else:
-            stores = block.get("output_stores") or []
-            line = (
-                f"  sase block · {block_mode} · {block.get('size')} · "
-                f"stores {','.join(str(store) for store in stores)}"
-            )
-            if block.get("requires_cmdsub_gate"):
-                line += " · $(...) gate"
-        if decided["allowed"]:
-            line += " · ✓ allowed"
+            has_mode = True
+        if isinstance(swarm, Mapping):
+            for swarm_line in _swarm_preview_lines(swarm, block, decided):
+                out.write(swarm_line + "\n")
         else:
-            line += " · ✗ refused"
-            refusal = decided["refusal"]
-            if refusal:
-                line += f" · {refusal['message']}"
-        out.write(line + "\n")
+            if not has_mode:
+                line = "  sase block"
+            else:
+                stores = block.get("output_stores") or []
+                line = (
+                    f"  sase block · {block_mode} · {block.get('size')} · "
+                    f"stores {','.join(str(store) for store in stores)}"
+                )
+                if block.get("requires_cmdsub_gate"):
+                    line += " · $(...) gate"
+            if decided["allowed"]:
+                line += " · ✓ allowed"
+            else:
+                line += " · ✗ refused"
+                refusal = decided["refusal"]
+                if refusal:
+                    line += f" · {refusal['message']}"
+            out.write(line + "\n")
     named = report.get("for")
     if isinstance(named, Mapping):
         out.write(f"  {named['line']}\n")

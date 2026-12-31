@@ -4327,6 +4327,231 @@ def test_installed_sase_plan_and_command_substitution_flags() -> None:
     assert plain.plan_requested is False and plain.linker_requested is False
 
 
+def test_analyzer_impl_handles_allow_swarms_on_new_and_old_sase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sase.macro.sase_block as module
+
+    seen_new: dict[str, Any] = {}
+
+    def new_analyze(
+        text: str,
+        *,
+        project: str | None = None,
+        include_macros: bool = True,
+        project_targets: Any = None,
+        macros: Any = None,
+        allow_swarms: bool = False,
+    ) -> SimpleNamespace:
+        seen_new.update(allow_swarms=allow_swarms, text=text)
+        base = _fake_sase_analysis()
+        base.step_count = 2
+        base.fork_count = 1
+        return base
+
+    monkeypatch.setattr(module, "analyze_sase_block", new_analyze)
+    facts = sase_api.SaseBlockAnalyzerImpl().analyze("A\n---\nB\n", allow_swarms=True)
+    assert seen_new == {"text": "A\n---\nB\n", "allow_swarms": True}
+    assert (facts.step_count, facts.fork_count, facts.is_multi_agent) == (2, 1, True)
+
+    seen_old: dict[str, Any] = {}
+
+    def old_analyze(
+        text: str,
+        *,
+        project: str | None = None,
+        include_macros: bool = True,
+        project_targets: Any = None,
+        macros: Any = None,
+    ) -> SimpleNamespace:
+        seen_old.update(text=text)
+        return _fake_sase_analysis()
+
+    monkeypatch.setattr(module, "analyze_sase_block", old_analyze)
+    old_facts = sase_api.SaseBlockAnalyzerImpl().analyze("Fix it.\n", allow_swarms=True)
+    assert seen_old == {"text": "Fix it.\n"}
+    assert (old_facts.step_count, old_facts.fork_count, old_facts.is_multi_agent) == (
+        0,
+        0,
+        False,
+    )
+
+
+def test_task_swarm_planner_impl_copies_facts_without_prompt_or_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    seen: dict[str, Any] = {}
+    fake_module = types.ModuleType("sase.bead.task_swarm_plan")
+
+    def fake_plan(block: str, *, bead_id: str, project: str) -> Any:
+        seen.update(block=block, bead_id=bead_id, project=project)
+        if block == "none":
+            return None
+        if block == "refused":
+            return SimpleNamespace(
+                bead_id=bead_id,
+                agents=(),
+                owner=None,
+                owner_added=False,
+                output_stores=(),
+                fingerprint="",
+                refusal=SimpleNamespace(
+                    code="repeat",
+                    message="Use ---.",
+                    detail="SECRET prompt text",
+                ),
+            )
+        return SimpleNamespace(
+            bead_id=bead_id,
+            agents=(
+                SimpleNamespace(
+                    name="opus",
+                    full_name=f"{bead_id}.opus",
+                    step=1,
+                    model="opus",
+                    waits_for=(),
+                    external_waits=("sase-3",),
+                    saves_diff=True,
+                    prompt="SECRET prompt text",
+                ),
+                SimpleNamespace(
+                    name="land",
+                    full_name=f"{bead_id}.land",
+                    step=2,
+                    model=None,
+                    waits_for=(f"{bead_id}.opus",),
+                    external_waits=(),
+                    saves_diff=False,
+                    prompt="",
+                ),
+            ),
+            owner=f"{bead_id}.land",
+            owner_added=True,
+            output_stores=("beads", "agents", "primary"),
+            fingerprint="f" * 64,
+            refusal=None,
+        )
+
+    fake_module.plan_task_swarm = fake_plan  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sase.bead.task_swarm_plan", fake_module)
+
+    planner = sase_api.TaskSwarmPlannerImpl()
+    assert planner.plan("none", bead_id="b-1", project="gh_a__b") is None
+    planned = planner.plan("fork", bead_id="b-1", project="gh_a__b")
+    assert seen == {"block": "fork", "bead_id": "b-1", "project": "gh_a__b"}
+    assert planned is not None
+    assert planned.owner == "b-1.land"
+    assert planned.owner_name == "land"
+    assert planned.owner_added is True
+    assert planned.agents[0].external_waits == ("sase-3",)
+    assert "SECRET" not in repr(planned)
+
+    refused = planner.plan("refused", bead_id="b-1", project="gh_a__b")
+    assert refused is not None and refused.refusal is not None
+    assert refused.refusal.code == "repeat"
+    assert refused.owner_name is None
+    assert "SECRET" not in repr(refused)
+
+    # Fallback owner_name when owner isn't listed in agents.
+    fallback = sase_api.TaskSwarmPlanFacts(bead_id="b-1", owner="b-1.custom")
+    assert fallback.owner_name == "custom"
+
+
+def test_task_swarm_planner_impl_unavailable_and_error_wrapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    monkeypatch.setitem(sys.modules, "sase.bead.task_swarm_plan", None)
+    with pytest.raises(sase_api.TaskSwarmPlannerUnavailableError):
+        sase_api.TaskSwarmPlannerImpl().plan("A\n---\nB", bead_id="b-1", project="p")
+
+    fake_module = types.ModuleType("sase.bead.task_swarm_plan")
+
+    def boom_import(*_a: Any, **_kw: Any) -> Any:
+        raise ImportError("missing sase_core_rs")
+
+    fake_module.plan_task_swarm = boom_import  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sase.bead.task_swarm_plan", fake_module)
+    with pytest.raises(sase_api.TaskSwarmPlannerUnavailableError):
+        sase_api.TaskSwarmPlannerImpl().plan("A\n---\nB", bead_id="b-1", project="p")
+
+    def stale_binding(*_a: Any, **_kw: Any) -> Any:
+        raise AttributeError("analyze_swarm_shape missing")
+
+    fake_module.plan_task_swarm = stale_binding  # type: ignore[attr-defined]
+    monkeypatch.setattr(sase_api, "_task_swarm_planner_present", lambda: False)
+    with pytest.raises(sase_api.TaskSwarmPlannerUnavailableError):
+        sase_api.TaskSwarmPlannerImpl().plan("A\n---\nB", bead_id="b-1", project="p")
+
+    monkeypatch.setattr(sase_api, "_task_swarm_planner_present", lambda: True)
+    with pytest.raises(SaseApiError) as excinfo:
+        sase_api.TaskSwarmPlannerImpl().plan("A\n---\nB", bead_id="b-1", project="p")
+    assert not isinstance(excinfo.value, sase_api.TaskSwarmPlannerUnavailableError)
+
+    def runtime_boom(block: str, **_kw: Any) -> Any:
+        raise RuntimeError(f"cannot plan {block}")
+
+    fake_module.plan_task_swarm = runtime_boom  # type: ignore[attr-defined]
+    with pytest.raises(SaseApiError) as excinfo:
+        sase_api.TaskSwarmPlannerImpl().plan(
+            "PRIVATE-MARKER\n---\nB", bead_id="b-1", project="p"
+        )
+    assert "PRIVATE-MARKER" not in str(excinfo.value)
+
+    fake_module.plan_task_swarm = lambda *_a, **_kw: SimpleNamespace()  # type: ignore[attr-defined]
+    with pytest.raises(SaseApiError, match="plan_task_swarm failed"):
+        sase_api.TaskSwarmPlannerImpl().plan("A\n---\nB", bead_id="b-1", project="p")
+
+
+def test_fake_task_swarm_planner_and_support_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = sase_api.TaskSwarmPlanFacts(bead_id="b-1", owner="b-1.s2")
+    fake = sase_api.FakeTaskSwarmPlanner(results={"A\n---\nB": plan})
+    assert fake.plan("A\n---\nB", bead_id="b-1", project="p") is plan
+    assert fake.plan("other", bead_id="b-1", project="p") is None
+    assert "A\n---\nB" not in repr(fake.calls[0])
+
+    down = sase_api.FakeTaskSwarmPlanner(unavailable=True)
+    with pytest.raises(sase_api.TaskSwarmPlannerUnavailableError):
+        down.plan("A\n---\nB", bead_id="b-1", project="p")
+
+    broken = sase_api.FakeTaskSwarmPlanner(failure=RuntimeError("boom"))
+    with pytest.raises(SaseApiError) as excinfo:
+        broken.plan("A\n---\nB", bead_id="b-1", project="p")
+    assert not isinstance(excinfo.value, sase_api.TaskSwarmPlannerUnavailableError)
+
+    assert sase_api.detect_task_swarm_support(has_planner=lambda: True).ready
+    assert not sase_api.detect_task_swarm_support(has_planner=lambda: False).ready
+    monkeypatch.setitem(sys.modules, "sase.bead.task_swarm_plan", None)
+    assert not sase_api.detect_task_swarm_support().ready
+
+
+@pytest.mark.contract
+@pytest.mark.skipif(
+    not sase_api.detect_task_swarm_support().ready,
+    reason="installed sase lacks plan_task_swarm",
+)
+def test_installed_sase_exposes_plan_task_swarm() -> None:
+    assert sase_api.detect_task_swarm_support().ready
+    import sase.bead.task_swarm_plan as module
+
+    params = inspect.signature(module.plan_task_swarm).parameters
+    for name in ("block", "bead_id", "project"):
+        assert name in params, name
+    planned = sase_api.TaskSwarmPlannerImpl().plan(
+        "%{%m:opus | %m:sonnet} Fix it.",
+        bead_id="bob-preview",
+        project="sase",
+    )
+    assert planned is not None and planned.refusal is None
+    assert [agent.name for agent in planned.agents] == ["opus", "sonnet", "land"]
+    assert planned.owner_name == "land" and planned.owner_added is True
+
+
 # --------------------------------------------------------------------------- #
 # Copies of linked tasks
 # --------------------------------------------------------------------------- #

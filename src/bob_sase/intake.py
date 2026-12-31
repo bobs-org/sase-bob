@@ -243,6 +243,14 @@ _ROW_COPY: Final[Mapping[str, tuple[str, str]]] = {
         "its sase block uses a forbidden directive",
         "remove the identity or repeat directive, or remove the sase block",
     ),
+    "swarms_not_enabled": (
+        "swarm blocks are not on yet",
+        "simplify the block to one agent, or remove the sase block",
+    ),
+    "swarm_support_unavailable": (
+        "installed sase cannot plan swarm blocks",
+        "upgrade sase, or remove the sase block",
+    ),
 }
 _CAPABILITY_REFUSALS: Final = frozenset(
     {
@@ -251,6 +259,7 @@ _CAPABILITY_REFUSALS: Final = frozenset(
         "research_lookup_unavailable",
         "research_swarm_unavailable",
         "sase_block_analyzer_unavailable",
+        "swarm_support_unavailable",
         LOOKUP_FAILED,
     }
 )
