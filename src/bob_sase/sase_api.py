@@ -5285,6 +5285,11 @@ class SaseBlockAnalyzerImpl:
     failure is a :class:`SaseApiError` that never echoes block text.
     """
 
+    @property
+    def swarm_planner(self) -> TaskSwarmPlanner:
+        """The planner of the same sase, for a block that starts several agents."""
+        return TaskSwarmPlannerImpl()
+
     def analyze(
         self,
         text: str,
@@ -5352,6 +5357,8 @@ class FakeSaseBlockAnalyzer:
     unavailable: bool = False
     failure: BaseException | None = None
     calls: list[SaseBlockCall] = field(default_factory=list)
+    #: Plans the blocks that start several agents, as the same sase would.
+    swarm_planner: TaskSwarmPlanner | None = None
 
     def analyze(
         self,
@@ -5424,6 +5431,8 @@ class TaskSwarmAgentFacts:
     waits_for: tuple[str, ...] = ()
     external_waits: tuple[str, ...] = ()
     saves_diff: bool = False
+    #: Writes a plan for the owner to compare, and proposes none.
+    drafts_plan: bool = False
 
 
 @dataclass(frozen=True)
@@ -5442,7 +5451,11 @@ class TaskSwarmPlanFacts:
     agents: tuple[TaskSwarmAgentFacts, ...] = ()
     owner: str | None = None
     owner_added: bool = False
+    #: The owner proposes a plan before anyone does the work.
+    plans: bool = False
+    #: Every store that any of the agents can write to.
     output_stores: tuple[str, ...] = ()
+    #: The same for every bead ID, so a draft can carry it.
     fingerprint: str = ""
     refusal: TaskSwarmRefusalFacts | None = None
 
@@ -5462,7 +5475,7 @@ class TaskSwarmPlanner(Protocol):
     """Read-only planning of a multi-agent ``sase`` block (starts nothing)."""
 
     def plan(
-        self, block: str, *, bead_id: str, project: str
+        self, block: str, *, bead_id: str, project: str, size: str | None = None
     ) -> TaskSwarmPlanFacts | None: ...
 
 
@@ -5475,6 +5488,7 @@ def _copy_swarm_agent(agent: Any) -> TaskSwarmAgentFacts:
         waits_for=tuple(str(item) for item in (agent.waits_for or ())),
         external_waits=tuple(str(item) for item in (agent.external_waits or ())),
         saves_diff=bool(agent.saves_diff),
+        drafts_plan=bool(agent.drafts_plan),
     )
 
 
@@ -5485,6 +5499,7 @@ def _copy_swarm_plan(plan: Any) -> TaskSwarmPlanFacts:
         agents=tuple(_copy_swarm_agent(agent) for agent in (plan.agents or ())),
         owner=_optional_text(plan.owner),
         owner_added=bool(plan.owner_added),
+        plans=bool(plan.plans),
         output_stores=tuple(str(store) for store in (plan.output_stores or ())),
         fingerprint=str(plan.fingerprint or ""),
         refusal=(
@@ -5501,12 +5516,14 @@ def _copy_swarm_plan(plan: Any) -> TaskSwarmPlanFacts:
 def _task_swarm_planner_present() -> bool:
     """True when the installed sase exposes ``plan_task_swarm`` and its core."""
     try:
-        from sase.bead.task_swarm_plan import plan_task_swarm  # noqa: F401
+        from sase.bead.task_swarm_plan import plan_task_swarm
         from sase.core.rust import optional_rust_binding
     except ImportError:
         return False
     return (
-        optional_rust_binding("analyze_swarm_shape") is not None
+        # The first planner had no land agent, and did not say who plans.
+        "size" in inspect.signature(plan_task_swarm).parameters
+        and optional_rust_binding("analyze_swarm_shape") is not None
         and _sase_block_allow_swarms_supported()
     )
 
@@ -5520,14 +5537,16 @@ class TaskSwarmPlannerImpl:
     """
 
     def plan(
-        self, block: str, *, bead_id: str, project: str
+        self, block: str, *, bead_id: str, project: str, size: str | None = None
     ) -> TaskSwarmPlanFacts | None:
         try:
             from sase.bead.task_swarm_plan import plan_task_swarm
         except ImportError as exc:
             raise TaskSwarmPlannerUnavailableError("plan_task_swarm", exc) from exc
         try:
-            planned = plan_task_swarm(block, bead_id=bead_id, project=project)
+            planned = plan_task_swarm(
+                block, bead_id=bead_id, project=project, size=size
+            )
         except ImportError as exc:
             raise TaskSwarmPlannerUnavailableError("plan_task_swarm", exc) from exc
         except (AttributeError, TypeError) as exc:
@@ -5551,6 +5570,7 @@ class TaskSwarmCall:
     block: str = field(repr=False)
     bead_id: str
     project: str
+    size: str | None = None
 
 
 @dataclass
@@ -5564,9 +5584,11 @@ class FakeTaskSwarmPlanner:
     calls: list[TaskSwarmCall] = field(default_factory=list)
 
     def plan(
-        self, block: str, *, bead_id: str, project: str
+        self, block: str, *, bead_id: str, project: str, size: str | None = None
     ) -> TaskSwarmPlanFacts | None:
-        self.calls.append(TaskSwarmCall(block=block, bead_id=bead_id, project=project))
+        self.calls.append(
+            TaskSwarmCall(block=block, bead_id=bead_id, project=project, size=size)
+        )
         if self.unavailable:
             raise TaskSwarmPlannerUnavailableError("plan_task_swarm")
         if self.failure is not None:
@@ -5590,6 +5612,24 @@ def detect_task_swarm_support(
 ) -> TaskSwarmSupport:
     """Feature-detect ``sase.bead.task_swarm_plan.plan_task_swarm``."""
     return TaskSwarmSupport(available=(has_planner or _task_swarm_planner_present)())
+
+
+def swarm_owner_refusal(
+    bead_id: str, *, env: Mapping[str, str] | None = None
+) -> str | None:
+    """Why the calling run may not return ``bead_id``, or ``None`` when it may.
+
+    Only a member of a task swarm that does not own the bead gets a reason. A sase
+    without the check launches no such swarm.
+    """
+    try:
+        from sase.bead.swarm_owner import swarm_owner_refusal as refusal_of
+    except ImportError:
+        return None
+    try:
+        return refusal_of(bead_id, env=env)
+    except Exception as exc:
+        raise SaseApiError("swarm_owner_refusal", exc) from exc
 
 
 @dataclass(frozen=True)
@@ -5778,6 +5818,7 @@ __all__ = [
     "ready_in_store",
     "remind_done_in_store",
     "same_agent_owner",
+    "swarm_owner_refusal",
     "task_attachment_import_available",
     "task_attachment_source_provenance",
     "task_image_errors",

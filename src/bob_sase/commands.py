@@ -190,6 +190,7 @@ def run_answer(
             notes=notes,
             evidence=evidence,
             replace=replace,
+            env=env,
         )
     except BobCommandError as exc:
         # bob's refusals pass through with its own exit code.
@@ -747,6 +748,8 @@ def _reason_cell(item: ScanItem) -> str:
     if not item.refusals:
         if item.requires_cmdsub_gate:
             return "✓ would launch · $(...) gate"
+        if item.swarm_asks:
+            return "✓ would launch · asks first"
         return "✓ would launch"
     first = item.refusals[0].message
     more = len(item.refusals) - 1
@@ -1037,15 +1040,19 @@ def _preview_request(
     if named is not None and checked is not None:
         report["for"] = _preview_for(named, checked)
     if decision.swarm is not None:
-        report["swarm"] = _preview_swarm(decision.swarm, block_refusals=block_refusals)
+        report["swarm"] = _preview_swarm(
+            decision.swarm,
+            block_refusals=block_refusals,
+            ask_over=config.swarms.ask_over,
+        )
     return report
 
 
 def _preview_swarm(
-    swarm: TaskSwarmPlanFacts, *, block_refusals: Sequence[Refusal]
+    swarm: TaskSwarmPlanFacts, *, block_refusals: Sequence[Refusal], ask_over: int
 ) -> dict[str, Any]:
     """The preview JSON ``swarm`` object (no block text, no project keys)."""
-    from bob_sase.sase_block import SWARMS_NOT_ENABLED_CODE
+    from bob_sase.sase_block import SWARM_SETTING_CODES
 
     if swarm.refusal is not None:
         return {
@@ -1053,6 +1060,8 @@ def _preview_swarm(
             "steps": [],
             "owner": None,
             "owner_added": False,
+            "plans": False,
+            "asks_first": False,
             "refusal": _safe_refusal(
                 Refusal(swarm.refusal.code, swarm.refusal.message)
             ),
@@ -1072,14 +1081,11 @@ def _preview_swarm(
                 "model": agent.model,
                 "waits_for": waits,
                 "saves_diff": agent.saves_diff,
+                "drafts_plan": agent.drafts_plan,
             }
         )
     swarm_refusal = next(
-        (
-            refusal
-            for refusal in block_refusals
-            if refusal.code == SWARMS_NOT_ENABLED_CODE
-        ),
+        (refusal for refusal in block_refusals if refusal.code in SWARM_SETTING_CODES),
         None,
     )
     return {
@@ -1087,6 +1093,8 @@ def _preview_swarm(
         "steps": steps,
         "owner": swarm.owner_name,
         "owner_added": swarm.owner_added,
+        "plans": swarm.plans,
+        "asks_first": len(swarm.agents) > ask_over,
         "refusal": (
             _safe_refusal(swarm_refusal) if swarm_refusal is not None else None
         ),
@@ -1107,14 +1115,18 @@ def _swarm_joined(names: Sequence[str]) -> str:
 
 
 def _swarm_agent_role(
-    agent: Mapping[str, Any], *, owner: str | None, any_saves_diff: bool
+    agent: Mapping[str, Any], *, owner: str | None, any_saves_diff: bool, plans: bool
 ) -> str:
     waits = [str(item) for item in (agent.get("waits_for") or ())]
     parts = [f"waits for {_swarm_joined(waits)}"] if waits else []
-    if agent.get("saves_diff"):
+    if agent.get("drafts_plan"):
+        parts.append("drafts a plan")
+    elif agent.get("saves_diff"):
         parts.append("saves a diff")
     if owner is not None and agent.get("name") == owner:
-        if any_saves_diff:
+        if plans:
+            parts.append("proposes a plan")
+        elif any_saves_diff:
             parts.append("commits")
         parts.append("returns the task")
     return ", ".join(parts)
@@ -1156,6 +1168,8 @@ def _swarm_preview_lines(
     header = f"  sase block · swarm · {swarm.get('agent_count', len(rows))} agents"
     if block.get("requires_cmdsub_gate"):
         header += " · $(...) gate"
+    if swarm.get("asks_first"):
+        header += " · asks first"
     if decided.get("allowed"):
         header += " · ✓ allowed"
     lines = [header]
@@ -1172,6 +1186,7 @@ def _swarm_preview_lines(
                 agent,
                 owner=str(owner) if owner is not None else None,
                 any_saves_diff=any_saves_diff,
+                plans=bool(swarm.get("plans")),
             )
         )
         lines.append("  ".join(cells).rstrip())

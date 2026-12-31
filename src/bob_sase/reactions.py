@@ -41,6 +41,7 @@ from bob_sase.block_reservation import (
     recipe_required,
     refusal_hold_reason,
     reservation_drift,
+    reserved_swarm,
 )
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import (
@@ -509,6 +510,7 @@ class Reactor:
                 bead_size=item.size,
                 research_linker=item.research_linker,
                 mode=item.effective_mode or request.mode,
+                swarm=reserved_swarm(item),
             )
         except Exception:
             self.counts["deferred"] += 1
@@ -974,7 +976,7 @@ class Reactor:
 
 def _worker_agent_for(request: Request) -> str:
     """The named SASE agent reactions should look up for this generation."""
-    return request.worker_agent or request.bead_id or ""
+    return request.swarm_owner or request.worker_agent or request.bead_id or ""
 
 
 def _agent_matches_generation(request: Request, agent: NamedAgentRecord | None) -> bool:

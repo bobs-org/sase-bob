@@ -53,6 +53,10 @@ QUESTION_VALUES: Final = ("false", "true")
 REQUEST_DIGEST_PATTERN: Final = "^[0-9a-f]{12}$"
 #: ``sase_block_digest`` is ``sha256:`` plus 64 hex over the exact block text.
 SASE_BLOCK_DIGEST_PATTERN: Final = "^sha256:[0-9a-f]{64}$"
+#: The data field that ties a bead to the agents its block starts.
+SWARM_FINGERPRINT_FIELD: Final = "swarm_fingerprint"
+#: ``swarm_fingerprint`` is 64 hex, exactly as sase computes it.
+SWARM_FINGERPRINT_PATTERN: Final = "^[0-9a-f]{64}$"
 #: The section field holding the complete sanitized task mirror.
 BOB_TASK_FIELD: Final = "bob_task"
 #: The section field holding a redo generation's feedback.
@@ -210,6 +214,14 @@ def task_type_spec(
                 help="SHA-256 digest of the exact sase_block payload (sha256:<64-hex>)",
             ),
             _field(
+                SWARM_FINGERPRINT_FIELD,
+                required=False,
+                type="string",
+                pattern=SWARM_FINGERPRINT_PATTERN,
+                label="Swarm fingerprint",
+                help="Hash of the agents sase_block starts; sase refuses any others",
+            ),
+            _field(
                 QUESTION_FIELD,
                 required=False,
                 type="enum",
@@ -287,6 +299,7 @@ def bob_task_fields(
     linked_tasks: str | None = None,
     previous_run: str | None = None,
     question: bool = False,
+    swarm_fingerprint: str | None = None,
 ) -> dict[str, str]:
     """The ``task_type_fields`` the bridge stores on a drafted ``bob`` bead.
 
@@ -297,6 +310,9 @@ def bob_task_fields(
     The :data:`PROSE_FIELDS` are stored exactly as given, with no length cap;
     pass them only when the spec declares them. A blank value is refused. Errors
     never quote the block or any prose.
+
+    ``swarm_fingerprint`` goes with a block that starts several agents. sase compares it
+    again at the launch, and starts nothing when it differs.
 
     ``question`` marks a question task's bead. An ordinary bead's fields are the
     same as before the marker existed.
@@ -310,6 +326,8 @@ def bob_task_fields(
             raise ValueError("sase_block must not be empty")
         if _sase_block_digest(sase_block) != sase_block_digest:
             raise ValueError("sase_block_digest does not match sase_block")
+    if swarm_fingerprint is not None and sase_block is None:
+        raise ValueError("swarm_fingerprint needs its sase_block")
     prose = {
         BOB_TASK_FIELD: bob_task,
         REQUESTED_CHANGES_FIELD: requested_changes,
@@ -330,6 +348,8 @@ def bob_task_fields(
     if sase_block is not None and sase_block_digest is not None:
         fields["sase_block"] = sase_block
         fields["sase_block_digest"] = sase_block_digest
+    if swarm_fingerprint is not None:
+        fields[SWARM_FINGERPRINT_FIELD] = swarm_fingerprint
     if question:
         fields[QUESTION_FIELD] = "true"
     fields.update({name: value for name, value in prose.items() if value is not None})
@@ -369,6 +389,8 @@ __all__ = [
     "REQUEST_DIGEST_PATTERN",
     "RESEARCH_LINKER_VALUES",
     "SASE_BLOCK_DIGEST_PATTERN",
+    "SWARM_FINGERPRINT_FIELD",
+    "SWARM_FINGERPRINT_PATTERN",
     "BobTaskTypes",
     "bob_task_fields",
     "hookimpl",

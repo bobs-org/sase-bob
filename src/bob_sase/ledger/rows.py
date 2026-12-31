@@ -274,6 +274,19 @@ class BaselineEntry:
 
 
 @dataclass(frozen=True)
+class TaskSwarm:
+    """The agents one ``sase`` block starts, as they were checked at the reservation."""
+
+    #: SASE's hash of the names, models, waits, owner, project, and output stores.
+    fingerprint: str
+    #: The agent that returns the bead, by its name without the bead ID.
+    owner: str
+    agents: int
+    #: More agents than ``swarms.ask_over`` allowed without asking.
+    asks: bool = False
+
+
+@dataclass(frozen=True)
 class Request:
     """One request generation."""
 
@@ -326,8 +339,8 @@ class Request:
     redo_change_id: str | None = None
     #: Dispatch mode (``direct``, ``plan``, ``research``; schema v6).
     mode: str = "direct"
-    #: The bead-owning swarm member of a research clan: its ``.final`` lead, or
-    #: its ``.plan`` planner when it has one (v6).
+    #: The bead-owning swarm member: a research clan's ``.final`` lead, or its ``.plan``
+    #: planner when it has one (v6). For a task swarm, the owner that SASE planned.
     lead_agent: str | None = None
     #: Sparse progress text last written to the agent note (schema v6).
     note_progress: str | None = None
@@ -375,6 +388,19 @@ class Request:
     #: Who worked on the request before another run took it over (v20). ``worker_agent``
     #: and ``worker_run`` are then the new one. ``None`` until that happens.
     first_worker: str | None = None
+    #: The agents its block starts, when there are several and SASE picks the owner
+    #: (v21). A declared swarm such as ``#research_swarm`` has none of this.
+    swarm: TaskSwarm | None = None
+
+    @property
+    def swarm_owner(self) -> str | None:
+        """The agent that returns the bead for a task swarm, by its full name.
+
+        ``lead_agent`` has it from the claim on, and a takeover changes that one.
+        """
+        if self.swarm is None or self.bead_id is None:
+            return None
+        return self.lead_agent or f"{self.bead_id}.{self.swarm.owner}"
 
     @property
     def preclaim(self) -> bool:
@@ -465,7 +491,11 @@ class Request:
     @property
     def requires_individual_gate(self) -> bool:
         """Whether launch authority requires a one-request human gate."""
-        return self.requires_cmdsub_gate or self.gate_only
+        return (
+            self.requires_cmdsub_gate
+            or self.gate_only
+            or (self.swarm is not None and self.swarm.asks)
+        )
 
     @property
     def has_note(self) -> bool:
@@ -582,7 +612,21 @@ class Request:
             withdrawn=bool(_maybe_column_int(row, "withdrawn")),
             admitted_at=maybe_when(_maybe_column(row, "admitted_at")),
             first_worker=_maybe_column(row, "first_worker"),
+            swarm=_maybe_swarm(row),
         )
+
+
+def _maybe_swarm(row: sqlite3.Row) -> TaskSwarm | None:
+    fingerprint = _maybe_column(row, "swarm_fingerprint")
+    owner = _maybe_column(row, "swarm_owner")
+    if fingerprint is None or owner is None:
+        return None
+    return TaskSwarm(
+        fingerprint=fingerprint,
+        owner=owner,
+        agents=_maybe_column_int(row, "swarm_agents", 0),
+        asks=bool(_maybe_column_int(row, "swarm_asks", 0)),
+    )
 
 
 @dataclass(frozen=True)

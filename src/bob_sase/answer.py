@@ -1,6 +1,7 @@
 """``sase bob answer``: put a question bead's answer on its Bob task.
 
-The worker of a question task runs this instead of ``sase bead return``. It
+The worker of a question task runs this instead of ``sase bead return``. In a swarm
+only the owner may, and any other member is refused before it writes anything. It
 does three things in order:
 
 1. finds the task through the bead's agent note, whose ``task`` link bob keeps
@@ -18,13 +19,14 @@ unchanged, and the return is recorded again.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol
 
-from bob_sase.bead_task import NoteBob, task_of_bead
+from bob_sase.bead_task import BeadTaskRefused, NoteBob, task_of_bead
 from bob_sase.errors import BobSaseError
 from bob_sase.models import AnswerResult
+from bob_sase.sase_api import swarm_owner_refusal
 
 #: The return's own words. They never hold the answer, the task's title, or its
 #: locator.
@@ -92,12 +94,18 @@ def answer_bead(
     notes: Sequence[str] = (),
     evidence: Sequence[str] = (),
     replace: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> AnswerReport:
     """Answer ``bead_id``'s question task, then record the bead's return.
 
     Raises bob's own error when it refuses the answer, in which case no return
     is recorded either.
     """
+    refusal = swarm_owner_refusal(bead_id, env=env)
+    if refusal is not None:
+        raise BeadTaskRefused(
+            "not_the_owner", refusal, hint="report your answer to the owner instead"
+        )
     task = task_of_bead(bead_id, bob)
     result = bob.answer_question(task=task, text=text, notes=notes, replace=replace)
     try:

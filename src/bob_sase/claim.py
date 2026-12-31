@@ -880,6 +880,18 @@ def _resolve_route_and_privacy(
         )
     assert block_route is not None
     assert resolved is not None
+    if resolved.swarm is not None:
+        # SASE makes the owner and its helpers at a launch. One running agent is none.
+        return ClaimResult(
+            status="refused",
+            reason="swarm_requires_launch",
+            message=(
+                "the task's sase block starts several agents, so a running agent "
+                "cannot claim it"
+            ),
+            hint="tag the task #agent, or simplify the block to one agent",
+            mode=resolved.mode,
+        )
     routed = block_route
     effective_mode = resolved.mode if resolved.present else resolved_mode
     effective_stores: Sequence[str] | None = (

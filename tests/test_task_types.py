@@ -49,11 +49,18 @@ def test_fields_hold_only_bridge_set_data() -> None:
         "research_linker",
         "sase_block",
         "sase_block_digest",
+        "swarm_fingerprint",
         "question",
     }
     for name in ("request_digest", "mode", "generation"):
         assert fields[name]["required"] is True
-    for name in ("research_linker", "sase_block", "sase_block_digest", "question"):
+    for name in (
+        "research_linker",
+        "sase_block",
+        "sase_block_digest",
+        "swarm_fingerprint",
+        "question",
+    ):
         assert fields[name]["required"] is False
     assert fields["sase_block"]["type"] == "string"
     assert fields["sase_block_digest"]["type"] == "string"
@@ -110,7 +117,7 @@ def test_the_spec_follows_the_probe(no_section_fields: None) -> None:
 def test_each_call_returns_a_fresh_copy() -> None:
     spec = task_type_spec(enforcement=False)
     spec["fields"].clear()
-    assert len(task_type_spec(enforcement=False)["fields"]) == 12
+    assert len(task_type_spec(enforcement=False)["fields"]) == 13
 
 
 def test_the_hook_returns_the_spec() -> None:
@@ -164,6 +171,21 @@ def test_bob_task_fields_stamp_a_paired_sase_block() -> None:
     plain = bob_task_fields(request_digest=digest, generation=1)
     assert "sase_block" not in plain
     assert "sase_block_digest" not in plain
+
+
+def test_a_swarm_block_keeps_its_fingerprint_with_the_block() -> None:
+    text = "Research.\n---\n%wait\nBuild.\n"
+    base = {"request_digest": "0123456789ab", "generation": 1}
+    fields = bob_task_fields(
+        **base,  # type: ignore[arg-type]
+        sase_block=text,
+        sase_block_digest=sase_block_digest(text),
+        swarm_fingerprint="a" * 64,
+    )
+    assert fields["swarm_fingerprint"] == "a" * 64
+    assert "swarm_fingerprint" not in bob_task_fields(**base)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="needs its sase_block"):
+        bob_task_fields(**base, swarm_fingerprint="a" * 64)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("which", ["block", "digest"])

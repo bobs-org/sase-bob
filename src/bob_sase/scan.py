@@ -59,7 +59,7 @@ from bob_sase.waits import refused_row, unfinished
 
 if TYPE_CHECKING:
     from bob_sase.for_bead import ForBead, NamedBeads
-    from bob_sase.sase_api import WorksOn
+    from bob_sase.sase_api import TaskSwarmPlanFacts, WorksOn
 
 SCAN_SCHEMA_VERSION: Final = 1
 #: Every dispatch in the coming #agent loop defaults to this bead size.
@@ -145,12 +145,18 @@ class ScanItem:
     research_linker: bool = False
     #: The bead its ``sase`` block names. What that bead is now is checked apart.
     for_bead: ForBead | None = None
-    #: Agent count when the block plans as a multi-agent task swarm.
-    swarm_agent_count: int | None = None
+    #: The agents the block starts, when SASE plans several of them.
+    swarm: TaskSwarmPlanFacts | None = None
+    #: There are more of them than ``swarms.ask_over``, so a person decides.
+    swarm_asks: bool = False
 
     @property
     def works_on(self) -> WorksOn | None:
         return self.for_bead.works_on if self.for_bead else None
+
+    @property
+    def swarm_agent_count(self) -> int | None:
+        return None if self.swarm is None else len(self.swarm.agents)
 
     @property
     def waiting(self) -> bool:
@@ -194,6 +200,7 @@ class ScanItem:
         }
         if self.swarm_agent_count is not None:
             payload["agent_count"] = self.swarm_agent_count
+            payload["asks_first"] = self.swarm_asks
         return payload
 
 
@@ -652,11 +659,10 @@ def classify(
     refusals.extend(
         refusal for refusal in decision.refusals if refusal.code not in seen
     )
-    swarm_count = (
-        len(decision.swarm.agents)
-        if decision.swarm is not None and decision.swarm.refusal is None
-        else None
-    )
+    swarm = decision.swarm
+    if swarm is not None and swarm.refusal is not None:
+        swarm = None
+    swarm_asks = swarm is not None and len(swarm.agents) > config.swarms.ask_over
     store: StoreVisibility | None = None
     if resolved is not None and route is not None:
         derived = resolved.mode
@@ -681,7 +687,8 @@ def classify(
             requires_cmdsub_gate=resolved.has_command_substitution,
             research_linker=resolved.linker_requested,
             for_bead=resolved.for_bead,
-            swarm_agent_count=swarm_count,
+            swarm=swarm,
+            swarm_asks=swarm_asks,
         )
     if route is not None:
         store = resolve_store_visibility(visibility, route.project, effective_mode)
@@ -696,7 +703,8 @@ def classify(
         output_stores=(),
         requires_cmdsub_gate=False,
         research_linker=False,
-        swarm_agent_count=swarm_count,
+        swarm=swarm,
+        swarm_asks=swarm_asks,
     )
 
 

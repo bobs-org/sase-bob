@@ -316,6 +316,16 @@ _V19: Final = ("ALTER TABLE requests ADD COLUMN withdrawn INTEGER NOT NULL DEFAU
 #: takeover. NULL while its first worker still has it.
 _V20: Final = ("ALTER TABLE requests ADD COLUMN first_worker TEXT",)
 
+#: v21 (task swarms): the swarm a request's block starts, as intake checked it. Its
+#: fingerprint, the owner's name without the bead ID, how many agents it has, and
+#: whether a person has to say yes to that many. NULL or 0 for any other request.
+_V21: Final = (
+    "ALTER TABLE requests ADD COLUMN swarm_fingerprint TEXT",
+    "ALTER TABLE requests ADD COLUMN swarm_owner TEXT",
+    "ALTER TABLE requests ADD COLUMN swarm_agents INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE requests ADD COLUMN swarm_asks INTEGER NOT NULL DEFAULT 0",
+)
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     (1, _V1),
     (2, _V2),
@@ -337,6 +347,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (18, _V18),
     (19, _V19),
     (20, _V20),
+    (21, _V21),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 

@@ -216,6 +216,7 @@ def test_installed_sase_merges_the_plugin_defaults(tmp_path: Path) -> None:
         "linked_tasks": {"enabled": True},
         "live_updates": {"enabled": False},
         "standing_tasks": {"agent": True},
+        "swarms": {"enabled": False, "ask_over": 8},
         "issues": [],
     }
 

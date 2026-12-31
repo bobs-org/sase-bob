@@ -70,6 +70,7 @@ from bob_sase.block_reservation import (
     recipe_recovery_reason,
     recipe_required,
     request_warning,
+    swarm_fingerprint,
 )
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import (
@@ -87,7 +88,7 @@ from bob_sase.intake import (
     refusal_row,
     row_text,
 )
-from bob_sase.ledger import Ledger, LedgerState, LinkedTarget, Request
+from bob_sase.ledger import Ledger, LedgerState, LinkedTarget, Request, TaskSwarm
 from bob_sase.ledger.states import HOLDABLE
 from bob_sase.linked_reports import NO_AUTHORS, Authors
 from bob_sase.linked_section import (
@@ -970,14 +971,42 @@ def _no_plan_delivery_instructions(*, question: bool = False) -> list[str]:
     ]
 
 
+def _swarm_delivery_instructions(swarm: TaskSwarm, *, question: bool) -> list[str]:
+    """Which agent of a task swarm returns the bead, ahead of every other rule."""
+    commands = (
+        "`sase bob answer` or `sase bead close`"
+        if question
+        else "`sase bead return` or `sase bead close`"
+    )
+    return [
+        "Swarm delivery:",
+        f"- This bead starts {swarm.agents} agents. The one whose name ends in "
+        f"`.{swarm.owner}` owns it, and only that agent returns or closes it.",
+        "- Every other agent reports its result to the owner and never runs "
+        f"{commands} on this bead.",
+        "- The delivery rules below are for the owner, or for an agent that takes the "
+        "bead over after a failure.",
+        "",
+    ]
+
+
 def answer_runner(
-    mode: str, *, research_linker: bool = False, research_planner: bool = False
+    mode: str,
+    *,
+    research_linker: bool = False,
+    research_planner: bool = False,
+    swarm: TaskSwarm | None = None,
 ) -> str:
     """Who runs ``sase bob answer`` for a question bead dispatched in ``mode``."""
     if mode == "plan":
         return (
             "The agent that finishes the approved plan runs it: the coder, or the "
             "child epic's land agent."
+        )
+    if swarm is not None:
+        return (
+            f"The swarm's owner (.{swarm.owner}) runs it. If the owner proposes a plan "
+            "instead, the agent that finishes the approved plan runs it."
         )
     if mode != "research":
         return (
@@ -1002,6 +1031,7 @@ def bead_description(
     mode: str = DIRECT_MODE,
     research_linker: bool = False,
     research_planner: bool = False,
+    swarm: TaskSwarm | None = None,
     todo_count: int = 0,
     question: bool = False,
     email: bool = False,
@@ -1027,6 +1057,7 @@ def bead_description(
         mode=mode,
         research_linker=research_linker,
         research_planner=research_planner,
+        swarm=swarm,
         todo_count=todo_count,
         question=question,
         email=email,
@@ -1049,6 +1080,7 @@ def bead_rules_description(
     mode: str = DIRECT_MODE,
     research_linker: bool = False,
     research_planner: bool = False,
+    swarm: TaskSwarm | None = None,
     todo_count: int = 0,
     question: bool = False,
     email: bool = False,
@@ -1076,6 +1108,7 @@ def bead_rules_description(
         mode=mode,
         research_linker=research_linker,
         research_planner=research_planner,
+        swarm=swarm,
         todo_count=todo_count,
         question=question,
         email=email,
@@ -1090,6 +1123,7 @@ def _worker_contract(
     mode: str,
     research_linker: bool,
     research_planner: bool,
+    swarm: TaskSwarm | None,
     todo_count: int,
     question: bool,
     email: bool,
@@ -1100,6 +1134,8 @@ def _worker_contract(
     Gmail Task's (``email``) starts with how to read the email.
     """
     lines = [work_instructions(works_on), ""] if works_on else []
+    if swarm is not None:
+        lines += _swarm_delivery_instructions(swarm, question=question)
     if email:
         lines += email_instructions()
     if mode == "research":
@@ -1115,7 +1151,10 @@ def _worker_contract(
     lines += todo_instructions(todo_count, question=question)
     if question:
         who = answer_runner(
-            mode, research_linker=research_linker, research_planner=research_planner
+            mode,
+            research_linker=research_linker,
+            research_planner=research_planner,
+            swarm=swarm,
         )
         return lines + answer_instructions(who, enforced=enforced)
     return lines + return_instructions(enforced=enforced)
@@ -1192,6 +1231,7 @@ def bead_redo_description(
     mode: str = DIRECT_MODE,
     research_linker: bool = False,
     research_planner: bool = False,
+    swarm: TaskSwarm | None = None,
     todo_count: int = 0,
     question: bool = False,
     email: bool = False,
@@ -1211,6 +1251,7 @@ def bead_redo_description(
         mode=mode,
         research_linker=research_linker,
         research_planner=research_planner,
+        swarm=swarm,
         todo_count=todo_count,
         question=question,
         email=email,
@@ -1315,6 +1356,7 @@ def _bead_draft(
             mode=mode,
             research_linker=use_linker,
             research_planner=use_planner,
+            swarm=request.swarm,
             todo_count=line.todo_count,
             question=question,
             email=email,
@@ -1330,6 +1372,7 @@ def _bead_draft(
             mode=mode,
             research_linker=use_linker,
             research_planner=use_planner,
+            swarm=request.swarm,
             todo_count=line.todo_count,
             question=question,
             email=email,
@@ -1346,6 +1389,7 @@ def _bead_draft(
             mode=mode,
             research_linker=use_linker,
             research_planner=use_planner,
+            swarm=request.swarm,
             todo_count=line.todo_count,
             question=question,
             email=email,
@@ -1374,6 +1418,7 @@ def _bead_draft(
             linked_tasks=linked_tasks,
             previous_run=previous_run,
             question=question,
+            swarm_fingerprint=swarm_fingerprint(request.swarm),
         ),
         size=request.effective_size,
         # A declared swarm picks a model for each role.

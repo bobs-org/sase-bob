@@ -53,7 +53,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from bob_sase import preclaim
-from bob_sase.block_reservation import GONE_CODES
+from bob_sase.block_reservation import GONE_CODES, reserved_swarm
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import (
     BobCommandError,
@@ -73,6 +73,7 @@ from bob_sase.ledger import (
     Observation,
     ObservedLine,
     Request,
+    TaskSwarm,
     request_fingerprint,
 )
 from bob_sase.ledger.rows import CHANGED, STOPS, WAITS, iso, when
@@ -244,8 +245,12 @@ _ROW_COPY: Final[Mapping[str, tuple[str, str]]] = {
         "remove the identity or repeat directive, or remove the sase block",
     ),
     "swarms_not_enabled": (
-        "swarm blocks are not on yet",
-        "simplify the block to one agent, or remove the sase block",
+        "swarm blocks are disabled",
+        "enable bob_sase.swarms, or simplify the block to one agent",
+    ),
+    "swarm_enforcement_required": (
+        "swarm blocks need enforcement enabled",
+        "enable bob_sase.enforcement, or simplify the block to one agent",
     ),
     "swarm_support_unavailable": (
         "installed sase cannot plan swarm blocks",
@@ -321,6 +326,8 @@ class Qualified:
     requires_cmdsub_gate: bool = False
     research_linker: bool = False
     output_stores: tuple[str, ...] = ()
+    #: The agents the block starts, when there are several.
+    swarm: TaskSwarm | None = None
 
 
 Decision = Qualified | Refusal
@@ -711,6 +718,7 @@ class Intake:
             requires_cmdsub_gate=item.requires_cmdsub_gate,
             research_linker=item.research_linker,
             output_stores=item.output_stores,
+            swarm=reserved_swarm(item),
         )
 
     def _anchor(self, obs: Observation, line: AgentRequest) -> Observation | None:
@@ -794,6 +802,7 @@ class Intake:
             requires_cmdsub_gate=ok.requires_cmdsub_gate,
             bead_size=ok.size,
             research_linker=ok.research_linker,
+            swarm=ok.swarm,
         )
 
     def _hand_to(
@@ -809,6 +818,7 @@ class Intake:
         requires_cmdsub_gate: bool = False,
         bead_size: str | None = None,
         research_linker: bool = False,
+        swarm: TaskSwarm | None = None,
     ) -> None:
         assert line.intent_digest is not None
         fingerprint = request_fingerprint(
@@ -831,6 +841,7 @@ class Intake:
                 requires_cmdsub_gate=requires_cmdsub_gate,
                 bead_size=bead_size,
                 research_linker=research_linker,
+                swarm=swarm,
             )
         except DigestCollisionError:
             # Never reuse another request's digest; draw again next tick.

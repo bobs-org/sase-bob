@@ -51,9 +51,15 @@ if TYPE_CHECKING:
 SaseBlockMode = Literal["direct", "plan", "research"]
 #: Placeholder bead ID used when planning a swarm block for preview or scan.
 PREVIEW_SWARM_BEAD_ID: Final = "bob-preview"
-#: Refusal code while swarm block launching has not shipped yet.
+#: Refusal code while ``bob_sase.swarms.enabled`` is false.
 SWARMS_NOT_ENABLED_CODE: Final = "swarms_not_enabled"
-SWARMS_NOT_ENABLED_MESSAGE: Final = "swarm blocks are not on yet"
+SWARMS_NOT_ENABLED_MESSAGE: Final = "swarm blocks are disabled in bob_sase.swarms"
+#: Refusal code when swarm blocks are on, but nothing would check their return.
+SWARM_ENFORCEMENT_REQUIRED_CODE: Final = "swarm_enforcement_required"
+#: Refusals that come from this machine's settings, not from the block.
+SWARM_SETTING_CODES: Final[frozenset[str]] = frozenset(
+    {SWARMS_NOT_ENABLED_CODE, SWARM_ENFORCEMENT_REQUIRED_CODE}
+)
 #: Refusal code when the installed sase lacks ``plan_task_swarm``.
 SWARM_SUPPORT_UNAVAILABLE_CODE: Final = "swarm_support_unavailable"
 SWARM_SUPPORT_UNAVAILABLE_MESSAGE: Final = "swarm_support_unavailable · upgrade sase"
@@ -184,6 +190,43 @@ def _swarms_not_enabled_refusal() -> Refusal:
         SWARMS_NOT_ENABLED_CODE,
         SWARMS_NOT_ENABLED_MESSAGE,
     )
+
+
+def _swarm_setting_refusals(
+    config: BobSaseConfig, capabilities: Any | None, *, plans: bool
+) -> list[Refusal]:
+    """Why this machine does not launch swarm blocks, whatever the block says.
+
+    One agent answers for the work of several, so its return has to be checked. A
+    swarm that ``plans`` gets the check of the installed sase with its mode.
+    """
+    if not config.swarms.enabled:
+        return [_swarms_not_enabled_refusal()]
+    if not config.enforcement.enabled:
+        if plans:
+            return []  # Plan mode names the same setting.
+        return [
+            Refusal(
+                SWARM_ENFORCEMENT_REQUIRED_CODE,
+                "swarm blocks need enforcement enabled",
+            )
+        ]
+    if plans:
+        return []
+    support = getattr(capabilities, "enforcement", None)
+    if support is None:
+        from bob_sase.enforcement import detect_enforcement_support
+
+        support = detect_enforcement_support()
+    if support.ready:
+        return []
+    return [
+        Refusal(
+            "enforcement_support_unavailable",
+            "installed sase lacks the return and host-completion support "
+            "required for swarm blocks",
+        )
+    ]
 
 
 def _diagnostic_refusal(code: str | None) -> Refusal:
@@ -556,10 +599,8 @@ def decide_sase_block(
     """The full :class:`SaseBlockDecision` for ``request`` (fail closed)."""
     from bob_sase.sase_api import (
         SaseApiError,
-        SaseBlockAnalyzerImpl,
         SaseBlockAnalyzerUnavailableError,
         TaskSwarmPlanFacts,
-        TaskSwarmPlannerImpl,
         TaskSwarmPlannerUnavailableError,
         TaskSwarmRefusalFacts,
     )
@@ -605,10 +646,9 @@ def decide_sase_block(
         or "{{" in text
     )
     planner = swarm_planner
-    if planner is None and (
-        analyzer is None or isinstance(analyzer, SaseBlockAnalyzerImpl)
-    ):
-        planner = TaskSwarmPlannerImpl()
+    if planner is None:
+        # The one that comes with the analyzer reads the same sase.
+        planner = getattr(first_pass.analyzer, "swarm_planner", None)
 
     swarm: TaskSwarmPlanFacts | None = None
     if planner is not None and (needs_swarm_check or swarm_planner is not None):
@@ -618,6 +658,14 @@ def decide_sase_block(
                 bead_id=PREVIEW_SWARM_BEAD_ID,
                 project=route.project.key,
             )
+            if swarm is not None and swarm.plans:
+                # A bead that plans is large, and its size decides who drafts.
+                swarm = planner.plan(
+                    text,
+                    bead_id=PREVIEW_SWARM_BEAD_ID,
+                    project=route.project.key,
+                    size=block_size(plan_requested=True),
+                )
         except TaskSwarmPlannerUnavailableError:
             if is_multi_agent or has_swarm_syntax_error:
                 unavailable = _swarm_unavailable_refusal()
@@ -654,15 +702,22 @@ def decide_sase_block(
                 (_diagnostic_refusal("sase_block_unresolved_controls"),),
                 swarm=swarm,
             )
-        plan_requested = analysis.plan_requested is True
+        # Only the owner can plan, so this is the mode of the whole swarm.
+        plan_requested = swarm.plans
         effective_mode = "plan" if plan_requested else "direct"
-        stores = swarm.output_stores or tuple(analysis.output_stores)
+        # Everything that any member could write to decides who may see the task.
+        stores = tuple(dict.fromkeys((*swarm.output_stores, *analysis.output_stores)))
         if not stores:
             return SaseBlockDecision(
                 route,
                 None,
                 (_diagnostic_refusal("sase_block_diagnostic"),),
                 swarm=swarm,
+            )
+        if not swarm.fingerprint or swarm.owner_name is None:
+            # Nothing could say later that the same agents start, or who returns.
+            return SaseBlockDecision(
+                route, None, (_swarm_unavailable_refusal(),), swarm=swarm
             )
         derived = ResolvedSaseBlock(
             present=True,
@@ -679,7 +734,7 @@ def decide_sase_block(
             for_bead=(None if named is None else replace(named, research_only=False)),
             swarm=swarm,
         )
-        refusals: list[Refusal] = [_swarms_not_enabled_refusal()]
+        refusals = _swarm_setting_refusals(config, capabilities, plans=plan_requested)
         refusals.extend(
             mode_prerequisite_refusals(
                 effective_mode=effective_mode,
@@ -692,7 +747,13 @@ def decide_sase_block(
         )
         if named is not None and not sase_api.bead_attach_available():
             refusals.append(cannot_attach())
-        return SaseBlockDecision(route, None, tuple(refusals), derived, swarm=swarm)
+        return SaseBlockDecision(
+            route,
+            None if refusals else derived,
+            tuple(refusals),
+            derived,
+            swarm=swarm,
+        )
 
     if is_multi_agent and not analysis.dispatch_macros:
         # Reduced to a single agent (for example by ``%if(should_run=false)``):
@@ -836,6 +897,8 @@ __all__ = [
     "PROJECT_OVERRIDE_CODES",
     "SWARMS_NOT_ENABLED_CODE",
     "SWARMS_NOT_ENABLED_MESSAGE",
+    "SWARM_ENFORCEMENT_REQUIRED_CODE",
+    "SWARM_SETTING_CODES",
     "SWARM_SUPPORT_UNAVAILABLE_CODE",
     "SWARM_SUPPORT_UNAVAILABLE_MESSAGE",
     "ResolvedSaseBlock",

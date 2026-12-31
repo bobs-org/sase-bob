@@ -66,10 +66,13 @@ from bob_sase import preclaim
 from bob_sase.block_reservation import (
     BEAD_CHANGED,
     BEAD_UNAVAILABLE,
+    SWARM_CHANGED,
     bead_recipe_matches,
     live_block_matches,
     recheck_mode,
     reservation_drift,
+    reserved_swarm,
+    swarm_fingerprint,
 )
 from bob_sase.config import BobSaseConfig
 from bob_sase.draft import GONE_CODES, DispatchBob
@@ -233,6 +236,8 @@ class GateMember:
     sase_block_text: str | None = None
     sase_block_digest: str | None = None
     block_digest: str | None = None
+    #: The agents of a swarm that needs a yes for its size, in launch order.
+    swarm_agents: tuple[str, ...] = ()
 
     @property
     def destination(self) -> str:
@@ -265,12 +270,32 @@ def batch_gate_id(bead_ids: Iterable[str]) -> str:
 
 def gate_title(members: Sequence[GateMember]) -> str:
     if len(members) == 1:
+        if members[0].swarm_agents:
+            count = len(members[0].swarm_agents)
+            return f"Launch {count} agents for {members[0].bead_id}?"
         return f"Launch {members[0].bead_id}?"
     return f"Launch {len(members)} agent requests?"
 
 
 def gate_notes(members: Sequence[GateMember]) -> list[str]:
-    return [f"{member.bead_id} {member.destination}" for member in members]
+    notes = []
+    for member in members:
+        if member.swarm_agents:
+            names = ", ".join(member.swarm_agents)
+            notes.append(f"{len(member.swarm_agents)} agents: {names}")
+        notes.append(f"{member.bead_id} {member.destination}")
+    return notes
+
+
+def swarm_agent_names(item: ScanItem) -> tuple[str, ...]:
+    """Each agent of ``item``'s swarm as a gate lists it, with the owner marked."""
+    if item.swarm is None:
+        return ()
+    owner = item.swarm.owner_name
+    return tuple(
+        f"{agent.name} (owner)" if agent.name == owner else agent.name
+        for agent in item.swarm.agents
+    )
 
 
 def command_body(option: str, gate_id: str) -> str:
@@ -327,6 +352,8 @@ def gate_spec(
     cmdsub_members = [member for member in members if member.requires_cmdsub_gate]
     if cmdsub_members and len(members) != 1:
         raise ValueError("command-substitution gates must be individual")
+    if len(members) != 1 and any(member.swarm_agents for member in members):
+        raise ValueError("swarm-size gates must be individual")
     payload: dict[str, Any] = {
         "source": "bob_dispatch",
         "beads": [member.bead_id for member in members],
@@ -338,6 +365,8 @@ def gate_spec(
         "notes": gate_notes(members),
         "tags": ["bob", "dispatch"],
     }
+    if members[0].swarm_agents:
+        payload["swarm_agents"] = len(members[0].swarm_agents)
     if cmdsub_members:
         member = cmdsub_members[0]
         if (
@@ -348,7 +377,7 @@ def gate_spec(
             raise ValueError("command-substitution gate requires exact block facts")
         presentation["title"] = f"Confirm $(...) launch {member.bead_id}?"
         presentation["notes"] = [
-            f"{member.bead_id} {member.destination}",
+            *gate_notes(members),
             "This SASE block contains $(...) shell command substitution and "
             "requires manual review.",
             f"sase_block_digest: {member.sase_block_digest}",
@@ -937,13 +966,22 @@ class LaunchDesk:
             self._hold(request, BEAD_CHANGED)
             return None
         member = GateMember.of(request, bead)
-        if not request.requires_cmdsub_gate:
+        asks = request.swarm is not None and request.swarm.asks
+        if not request.requires_cmdsub_gate and not asks:
             return member
         try:
             reason = self.recheck(request)
             line = None
+            agents: tuple[str, ...] = ()
             if reason is None:
                 line = self.bob.request_for_task(request.anchor)
+                if asks:
+                    item = self._classify(request, line)
+                    agents = swarm_agent_names(item)
+                    if swarm_fingerprint(reserved_swarm(item)) != swarm_fingerprint(
+                        request.swarm
+                    ):
+                        reason = SWARM_CHANGED
         except UNDECIDED:
             self.counts["deferred"] += 1
             return None
@@ -966,6 +1004,9 @@ class LaunchDesk:
         if not self._bead_matches(request, bead):
             self._hold(request, BEAD_CHANGED)
             return None
+        member = replace(member, swarm_agents=agents)
+        if not request.requires_cmdsub_gate:
+            return member
         return replace(
             member,
             requires_cmdsub_gate=True,
@@ -1763,4 +1804,5 @@ __all__ = [
     "persist_owned_grant",
     "read_admission_status",
     "run_gates",
+    "swarm_agent_names",
 ]

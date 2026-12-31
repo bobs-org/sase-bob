@@ -248,6 +248,24 @@
               "default": true
             }
           }
+        },
+        "swarms": {
+          "type": "object",
+          "description": "sase blocks that start several agents. Neither key affects #research_swarm.",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Launch blocks that start several agents; also requires enforcement.enabled.",
+              "default": false
+            },
+            "ask_over": {
+              "type": "integer",
+              "description": "Ask before launching a swarm with more agents than this.",
+              "minimum": 0,
+              "default": 8
+            }
+          }
         }
       }
     }

@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from bob_sase.errors import BobCommandError
 from bob_sase.ledger import LedgerState as S
+from bob_sase.ledger import TaskSwarm
 from bob_sase.ledger.rows import CHANGED
 from bob_sase.models import (
     CLOSED_LANES,
@@ -31,7 +32,7 @@ from bob_sase.models import (
 from bob_sase.preclaim import GONE_CODES
 from bob_sase.sase_api import SaseApiError, live_updates_on
 from bob_sase.scan import INVALID_INSTRUCTIONS, classify
-from bob_sase.task_types import request_tag_mode
+from bob_sase.task_types import SWARM_FINGERPRINT_FIELD, request_tag_mode
 
 if TYPE_CHECKING:
     from bob_sase.config import BobSaseConfig
@@ -51,6 +52,8 @@ EMAIL_UNREADABLE: Final = "bob cannot read the email"
 EMAIL_NEEDS_PRIVATE: Final = "email needs a private project"
 INSTRUCTIONS_UNREADABLE: Final = "agent instructions unreadable"
 BEAD_CHANGED: Final = "bead changed"
+#: The task's block reads the same, but it would start other agents now.
+SWARM_CHANGED: Final = "the swarm changed"
 BEAD_UNAVAILABLE: Final = "bead unavailable"
 
 _REFUSAL_REASONS: Final = {
@@ -104,6 +107,23 @@ def recheck_mode(request: Request) -> str | None:
     return None if request.sase_block_digest is not None else request.mode
 
 
+def reserved_swarm(item: ScanItem) -> TaskSwarm | None:
+    """What a reservation keeps of the agents that ``item``'s block starts."""
+    plan = item.swarm
+    if plan is None or not plan.fingerprint or plan.owner_name is None:
+        return None
+    return TaskSwarm(
+        fingerprint=plan.fingerprint,
+        owner=plan.owner_name,
+        agents=len(plan.agents),
+        asks=item.swarm_asks,
+    )
+
+
+def swarm_fingerprint(swarm: TaskSwarm | None) -> str | None:
+    return None if swarm is None else swarm.fingerprint
+
+
 def live_block_matches(request: Request, line: AgentRequest) -> bool:
     """The live task carries exactly the reserved recipe (or none, as reserved)."""
     block = line.sase_block
@@ -138,13 +158,16 @@ def bead_recipe_matches(request: Request, bead: BeadRecord) -> bool:
     """The stored bead still carries the reserved recipe and its derived facts.
 
     For a reserved block this also checks the stored size and research linker
-    the recipe derived. Legacy beads keep their mode-derived facts unchecked.
+    the recipe derived, and the agents it starts. Legacy beads keep their mode-derived
+    facts unchecked.
     """
     if not stored_block_matches(request, bead.fields):
         return False
     if request.sase_block_digest is None:
         return True
     if bead.size and bead.size != request.effective_size:
+        return False
+    if bead.fields.get(SWARM_FINGERPRINT_FIELD) != swarm_fingerprint(request.swarm):
         return False
     linker = bead.fields.get("research_linker") == "true"
     return linker == (request.mode == "research" and request.research_linker)
@@ -156,7 +179,8 @@ def reservation_drift(request: Request, item: ScanItem) -> str | None:
     ``None`` means the live task still qualifies for exactly the reserved
     recipe, destination, and exposure. A changed recipe (edited, removed, or
     added block, or any derived fact) is ``task changed``; a route or exposure
-    change keeps its specific reason.
+    change keeps its specific reason. The same block can start other agents once a
+    macro that it calls changed, which is ``the swarm changed``.
 
     A bead keeps the instructions it was drafted with, so once ``request`` has one,
     a parent note whose instructions became unreadable no longer stops it.
@@ -176,6 +200,8 @@ def reservation_drift(request: Request, item: ScanItem) -> str | None:
         return NOT_DISPATCHABLE
     if item.store.visibility != request.visibility:
         return VISIBILITY_CHANGED
+    if swarm_fingerprint(reserved_swarm(item)) != swarm_fingerprint(request.swarm):
+        return SWARM_CHANGED
     if (
         item.sase_block_digest != request.sase_block_digest
         or item.effective_mode != request.mode
@@ -312,6 +338,7 @@ def request_warning(request: Request) -> tuple[str, str] | None:
         *_REFUSAL_REASONS.values(),
         CHANGED,
         SETTINGS_CHANGED,
+        SWARM_CHANGED,
         CLAIM_FOUND,
         ID_COLLISION,
         BEAD_CHANGED,
@@ -340,6 +367,7 @@ __all__ = [
     "PUBLIC_OUTPUT_OFF",
     "SETTINGS_CHANGED",
     "STORE_VISIBILITY_UNKNOWN",
+    "SWARM_CHANGED",
     "VISIBILITY_CHANGED",
     "Recheck",
     "bead_recipe_matches",
@@ -353,5 +381,7 @@ __all__ = [
     "refusal_hold_reason",
     "request_warning",
     "reservation_drift",
+    "reserved_swarm",
     "stored_block_matches",
+    "swarm_fingerprint",
 ]

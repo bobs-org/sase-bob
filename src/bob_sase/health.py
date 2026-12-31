@@ -57,9 +57,11 @@ from bob_sase.models import (
 from bob_sase.paths import vault_dir
 from bob_sase.sase_api import (
     SaseBlockSupport,
+    TaskSwarmSupport,
     bead_attach_available,
     check_model,
     detect_sase_block_support,
+    detect_task_swarm_support,
     live_updates_on,
     task_updates_available,
 )
@@ -194,6 +196,7 @@ def collect(
     gateway_support: GatewaySupport | None = None,
     sase_block_support: SaseBlockSupport | None = None,
     bead_attach: bool | None = None,
+    task_swarm_support: TaskSwarmSupport | None = None,
 ) -> HealthReport:
     """Run every check. ``deep`` adds doctor-only analyzer and host checks."""
     client = client or BobClient(config.bob_bin, env=env)
@@ -233,6 +236,9 @@ def collect(
             plan_support=plan_support,
             research_swarm_macro=research_swarm_macro,
         )
+    )
+    checks.append(
+        _swarms_check(config, support=mode_support, planner=task_swarm_support)
     )
     gateway_found = gateway_support
     if config.gateway.gate_id and gateway_found is None:
@@ -935,6 +941,44 @@ def _modes_checks(
                     )
                 )
     return checks
+
+
+def _swarms_check(
+    config: BobSaseConfig,
+    *,
+    support: EnforcementSupport | None = None,
+    planner: TaskSwarmSupport | None = None,
+) -> Check:
+    """Report swarm blocks that are on, but that this host would refuse anyway."""
+    off = "or set bob_sase.swarms.enabled false"
+    if not config.swarms.enabled:
+        return Check("swarms", "ok", "swarm blocks are off")
+    if not config.enforcement.enabled:
+        return Check(
+            "swarms",
+            "error",
+            "swarm blocks are on but enforcement is off",
+            hint=f"set bob_sase.enforcement.enabled true, {off}",
+        )
+    if not (support or detect_enforcement_support()).ready:
+        return Check(
+            "swarms",
+            "error",
+            "swarm blocks are on but enforcement support is unavailable",
+            hint=f"upgrade sase, {off}",
+        )
+    if not (planner or detect_task_swarm_support()).ready:
+        return Check(
+            "swarms",
+            "error",
+            "swarm blocks are on but this sase cannot plan them",
+            hint=f"upgrade sase, {off}",
+        )
+    return Check(
+        "swarms",
+        "ok",
+        f"swarm blocks are on; more than {config.swarms.ask_over} agents ask first",
+    )
 
 
 def _gateway_check(

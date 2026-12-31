@@ -26,6 +26,7 @@ from bob_sase.ledger.rows import (
     ObservedLine,
     Request,
     Reservation,
+    TaskSwarm,
     Trip,
     aware,
     default_request_id,
@@ -558,6 +559,7 @@ class Ledger:
         requires_cmdsub_gate: bool = False,
         bead_size: str | None = None,
         research_linker: bool = False,
+        swarm: TaskSwarm | None = None,
     ) -> Reservation:
         """Hand an anchored observation to a request, in one transaction.
 
@@ -609,6 +611,7 @@ class Ledger:
                 bead_size=bead_size,
                 research_linker=research_linker,
                 tag_arrived_at=obs.arrived_at,
+                swarm=swarm,
             )
             self._hand_off(conn, obs, made.request.request_id, at)
             return made
@@ -717,6 +720,7 @@ class Ledger:
         bead_size: str | None = None,
         research_linker: bool | None = None,
         mode: str | None = None,
+        swarm: TaskSwarm | None = None,
     ) -> Reservation:
         """Reserve generation N+1 for a redo change request, idempotently.
 
@@ -765,6 +769,7 @@ class Ledger:
                     if research_linker is None
                     else research_linker
                 ),
+                swarm=swarm,
             )
 
     def _insert_request(
@@ -793,6 +798,7 @@ class Ledger:
         bead_size: str | None = None,
         research_linker: bool = False,
         tag_arrived_at: datetime | None = None,
+        swarm: TaskSwarm | None = None,
     ) -> Reservation:
         """Draw one identity inside the caller's transaction.
 
@@ -815,9 +821,10 @@ class Ledger:
             "visibility, fingerprint, budget_day, state, created_at, "
             "state_since, updated_at, redo_change_id, mode, claim_source, "
             "worker_agent, worker_run, lead_agent, sase_block_digest, "
-            "requires_cmdsub_gate, bead_size, research_linker, tag_arrived_at) "
+            "requires_cmdsub_gate, bead_size, research_linker, tag_arrived_at, "
+            "swarm_fingerprint, swarm_owner, swarm_agents, swarm_asks) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?, ?)",
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 request_id,
                 digest12,
@@ -846,6 +853,10 @@ class Ledger:
                 bead_size,
                 int(research_linker),
                 None if tag_arrived_at is None else iso(tag_arrived_at),
+                None if swarm is None else swarm.fingerprint,
+                None if swarm is None else swarm.owner,
+                0 if swarm is None else swarm.agents,
+                0 if swarm is None else int(swarm.asks),
             ),
         )
         if counted:
@@ -937,6 +948,9 @@ class Ledger:
                 values["failure_count"] = req.failure_count + 1
             if to is S.CLAIMED and req.note_state is None:
                 values["note_state"] = CLAIMED_NOTE
+            if to is S.CLAIMED and req.swarm is not None and req.lead_agent is None:
+                # The claim confirmed the bead's ID, so the owner has its name now.
+                values["lead_agent"] = f"{bead}.{req.swarm.owner}"
             if enforced is not None:
                 values["enforced"] = int(bool(enforced))
             self._update(conn, "requests", "request_id", request_id, req.state, values)
@@ -1150,7 +1164,11 @@ class Ledger:
                     "updated_at": at,
                     "worker_agent": agent,
                     "worker_run": run,
-                    "lead_agent": agent if req.mode == "research" else req.lead_agent,
+                    "lead_agent": (
+                        agent
+                        if req.mode == "research" or req.swarm is not None
+                        else req.lead_agent
+                    ),
                     "first_worker": first or req.bead_id,
                 },
             )

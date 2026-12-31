@@ -170,6 +170,7 @@ After a refusal, no return is recorded. These codes are sase-bob's own:
 | --- | --- | --- |
 | `not_a_task_bead` | 2 | The name belongs to an agent note, but not to a Bob task's bead |
 | `no_task` | 2 | The agent note no longer names a task |
+| `not_the_owner` | 2 | Another agent of the [task swarm](dispatch.md#task-swarms) owns the bead. The answer is not written |
 | `return_failed` | 1 | The answer is on the task, but the return is not recorded |
 
 An older bob without `bob questions` exits 1 and says to update it.
@@ -313,7 +314,8 @@ sase bob claim plan:202612/fix_images.md
    intake. A planning swarm needs what its dispatch would: plan and research modes,
    enforcement, research lookup, and delegated parent close. Without a `sase` block it
    checks the stores of both modes. A block that disagrees with the running swarm about
-   having a planner is refused (`swarm_recipe_conflict`).
+   having a planner is refused (`swarm_recipe_conflict`). A block that starts
+   [several agents](dispatch.md#task-swarms) is refused (`swarm_requires_launch`).
 4. **Fresh task locator — machine check, task mirroring & atomic attach:** verifies via `bob agents anchor`
    that this host owns the task before mutating the ledger or bead store (`not_writer`
    and `wrong_machine` return `status: "skipped"`, exit 0 with `--if-writer` and exit 2
@@ -631,7 +633,8 @@ JSON lists them all.
 | `sase_block_unresolved_controls` / `sase_block_invalid_composition` / `sase_block_competing_workers` / `sase_block_forbidden_directive` / `sase_block_diagnostic` | the block fails Pass 2 semantic checks |
 | `sase_block_analyzer_unavailable` | the installed sase cannot analyze blocks (host readiness hold) |
 | `swarm_support_unavailable` | `swarm_support_unavailable · upgrade sase` when a swarm block runs on an older sase (host readiness hold) |
-| `swarms_not_enabled` | `swarm blocks are not on yet` while multi-agent swarm launches are not enabled yet |
+| `swarms_not_enabled` | `swarm blocks are disabled in bob_sase.swarms`: the block starts several agents, and [`swarms.enabled`](dispatch.md#task-swarms) is off |
+| `swarm_enforcement_required` | `swarm blocks need enforcement enabled` |
 | `for_unreadable` / `for_no_bead` / `for_wrong_project` / `for_ambiguous_project` | the block's `#for` names no single bead of one project |
 | `for_not_a_task` / `for_bob_bead` / `for_closed` / `for_taken` / `for_in_progress` / `for_blocked` / `for_standing_closed` / `for_standing_paused` / `for_standing_keep` | no run may start on the bead that `#for` names, in the words of [its warning row](dispatch.md#working-on-an-existing-bead) |
 | `for_lookup_failed` | sase could not say which project or state the bead has (host readiness hold) |
@@ -651,7 +654,8 @@ swarm `#research_swarm(plan=true)`, and `medium`
 otherwise. **Mode** for a block task is the derived `direct | plan | research`, not
 the literal tag; a planning swarm stays `research` and needs both plan and research
 modes. For a planned multi-agent swarm block, the `MODE` column appends the agent
-count (for example `direct · 3 agents`), and JSON adds `agent_count`.
+count (for example `direct · 3 agents`), and JSON adds `agent_count` and `asks_first`. A
+swarm with more than `swarms.ask_over` agents reads `✓ would launch · asks first`.
 
 **JSON:** `dry_run: true`, `counts` (`tagged`, `launchable`, `waiting`, `refused`), `warnings[]`
 (config problems and bob's warnings), and `tasks[]`. Each task has `locator`,
@@ -739,15 +743,18 @@ the swarm planner, or on an older sase without swarm planning). Declared swarms 
 | Field         | Value                                                                       |
 | ------------- | --------------------------------------------------------------------------- |
 | `agent_count` | total agents that would start (`0` when refused before planning)            |
-| `steps`       | ordered steps (`step`, `agents[]` with `name`, `model`, `waits_for`, `saves_diff`) |
+| `steps`       | ordered steps (`step`, `agents[]` with `name`, `model`, `waits_for`, `saves_diff`, `drafts_plan`) |
 | `owner`       | short name of the agent that returns the task, or `null`                    |
 | `owner_added` | `true` when SASE adds a `land` agent because several agents finish last     |
+| `plans`       | `true` when the owner proposes a plan                                       |
+| `asks_first`  | `true` when it has more than `swarms.ask_over` agents                       |
 | `refusal`     | `{code, message}` when refused, else `null`                                 |
 
 In text, a planned swarm lists each step, agent, model (only when it differs from the
-agent's name), and role, marking an added owner with `◆` and its legend line. Until
-swarm launches ship, a planned swarm lists its agents followed by
-`✗ refused · swarm blocks are not on yet`.
+agent's name), and role, marking an added owner with `◆` and its legend line. `asks first`
+in the header means that it waits for your Launch or Drop. While
+[`swarms.enabled`](dispatch.md#task-swarms) is off, the agents are followed by
+`✗ refused · swarm blocks are disabled in bob_sase.swarms`.
 
 Show `line` as it is. It says `stays open` with `keep=true`, `stays open · research only` for
 a swarm that does not plan, and only `For sase-lk` when the bead could not be read. The text

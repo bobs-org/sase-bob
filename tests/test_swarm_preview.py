@@ -319,11 +319,11 @@ def test_preview_snapshot_fork(monkeypatch: pytest.MonkeyPatch) -> None:
         "       sonnet  saves a diff\n"
         "    2  land ◆  waits for opus and sonnet, commits, returns the task\n"
         "  ◆ added by SASE, because 2 agents finish last\n"
-        "  ✗ refused · swarm blocks are not on yet\n"
+        "  ✗ refused · swarm blocks are disabled in bob_sase.swarms\n"
         "  recipe controls model\n"
-        "  #agent · medium · private · ✗ refused · swarm blocks are not on yet\n"
-        "  #agent · large · private · ✗ refused · swarm blocks are not on yet\n"
-        "  #agent · medium · private · ✗ refused · swarm blocks are not on yet\n"
+        f"  #agent · medium · private · ✗ refused · {SWARMS_NOT_ENABLED_MESSAGE}\n"
+        f"  #agent · large · private · ✗ refused · {SWARMS_NOT_ENABLED_MESSAGE}\n"
+        f"  #agent · medium · private · ✗ refused · {SWARMS_NOT_ENABLED_MESSAGE}\n"
     )
     assert report["swarm"] == {
         "agent_count": 3,
@@ -336,12 +336,14 @@ def test_preview_snapshot_fork(monkeypatch: pytest.MonkeyPatch) -> None:
                         "model": "opus",
                         "waits_for": [],
                         "saves_diff": True,
+                        "drafts_plan": False,
                     },
                     {
                         "name": "sonnet",
                         "model": "sonnet",
                         "waits_for": [],
                         "saves_diff": True,
+                        "drafts_plan": False,
                     },
                 ],
             },
@@ -353,12 +355,15 @@ def test_preview_snapshot_fork(monkeypatch: pytest.MonkeyPatch) -> None:
                         "model": None,
                         "waits_for": ["opus", "sonnet"],
                         "saves_diff": False,
+                        "drafts_plan": False,
                     }
                 ],
             },
         ],
         "owner": "land",
         "owner_added": True,
+        "plans": False,
+        "asks_first": False,
         "refusal": {
             "code": SWARMS_NOT_ENABLED_CODE,
             "message": SWARMS_NOT_ENABLED_MESSAGE,
@@ -423,11 +428,11 @@ def test_preview_snapshot_chain_omits_added_mark_and_legend(
         "    1  s1\n"
         "    2  s2  waits for s1\n"
         "    3  s3  waits for s2, returns the task\n"
-        "  ✗ refused · swarm blocks are not on yet\n"
+        "  ✗ refused · swarm blocks are disabled in bob_sase.swarms\n"
         "  model @medium (by size)\n"
-        "  #agent · medium · private · ✗ refused · swarm blocks are not on yet\n"
-        "  #agent · large · private · ✗ refused · swarm blocks are not on yet\n"
-        "  #agent · medium · private · ✗ refused · swarm blocks are not on yet\n"
+        f"  #agent · medium · private · ✗ refused · {SWARMS_NOT_ENABLED_MESSAGE}\n"
+        f"  #agent · large · private · ✗ refused · {SWARMS_NOT_ENABLED_MESSAGE}\n"
+        f"  #agent · medium · private · ✗ refused · {SWARMS_NOT_ENABLED_MESSAGE}\n"
     )
     assert "◆" not in text
     assert report["swarm"]["owner"] == "s3"
@@ -451,11 +456,11 @@ def test_preview_snapshot_loose_end(monkeypatch: pytest.MonkeyPatch) -> None:
         "    3  audit\n"
         "    4  land ◆    waits for build and audit, returns the task\n"
         "  ◆ added by SASE, because 2 agents finish last\n"
-        "  ✗ refused · swarm blocks are not on yet\n"
+        "  ✗ refused · swarm blocks are disabled in bob_sase.swarms\n"
         "  model @medium (by size)\n"
-        "  #agent · medium · private · ✗ refused · swarm blocks are not on yet\n"
-        "  #agent · large · private · ✗ refused · swarm blocks are not on yet\n"
-        "  #agent · medium · private · ✗ refused · swarm blocks are not on yet\n"
+        f"  #agent · medium · private · ✗ refused · {SWARMS_NOT_ENABLED_MESSAGE}\n"
+        f"  #agent · large · private · ✗ refused · {SWARMS_NOT_ENABLED_MESSAGE}\n"
+        f"  #agent · medium · private · ✗ refused · {SWARMS_NOT_ENABLED_MESSAGE}\n"
     )
     assert report["swarm"]["agent_count"] == 4
     assert report["swarm"]["owner"] == "land"
@@ -488,14 +493,20 @@ def test_preview_snapshot_shows_model_only_when_it_differs_from_agent_name(
         "    3  land ◆              waits for impl.opus, impl.sonnet and s2, "
         "commits, returns the task\n"
         "  ◆ added by SASE, because 3 agents finish last\n"
-        "  ✗ refused · swarm blocks are not on yet\n"
+        "  ✗ refused · swarm blocks are disabled in bob_sase.swarms\n"
         "  recipe controls model\n"
-        "  #agent · medium · private · ✗ refused · swarm blocks are not on yet\n"
-        "  #agent · large · private · ✗ refused · swarm blocks are not on yet\n"
-        "  #agent · medium · private · ✗ refused · swarm blocks are not on yet\n"
+        f"  #agent · medium · private · ✗ refused · {SWARMS_NOT_ENABLED_MESSAGE}\n"
+        f"  #agent · large · private · ✗ refused · {SWARMS_NOT_ENABLED_MESSAGE}\n"
+        f"  #agent · medium · private · ✗ refused · {SWARMS_NOT_ENABLED_MESSAGE}\n"
     )
     assert report["swarm"]["steps"][1]["agents"] == [
-        {"name": "s2", "model": "haiku", "waits_for": [], "saves_diff": False}
+        {
+            "name": "s2",
+            "model": "haiku",
+            "waits_for": [],
+            "saves_diff": False,
+            "drafts_plan": False,
+        }
     ]
 
 
@@ -519,11 +530,11 @@ def test_preview_snapshot_undeclared_macro_swarm(
         "    1  s1\n"
         "    2  s2  waits for s1\n"
         "    3  s3  waits for s2, returns the task\n"
-        "  ✗ refused · swarm blocks are not on yet\n"
+        "  ✗ refused · swarm blocks are disabled in bob_sase.swarms\n"
         "  model @medium (by size)\n"
-        "  #agent · medium · private · ✗ refused · swarm blocks are not on yet\n"
-        "  #agent · large · private · ✗ refused · swarm blocks are not on yet\n"
-        "  #agent · medium · private · ✗ refused · swarm blocks are not on yet\n"
+        f"  #agent · medium · private · ✗ refused · {SWARMS_NOT_ENABLED_MESSAGE}\n"
+        f"  #agent · large · private · ✗ refused · {SWARMS_NOT_ENABLED_MESSAGE}\n"
+        f"  #agent · medium · private · ✗ refused · {SWARMS_NOT_ENABLED_MESSAGE}\n"
     )
     assert report["swarm"]["agent_count"] == 3
     assert report["swarm"]["owner"] == "s3"
@@ -622,6 +633,8 @@ def test_older_sase_gives_swarm_support_unavailable(
         "steps": [],
         "owner": None,
         "owner_added": False,
+        "plans": False,
+        "asks_first": False,
         "refusal": {
             "code": SWARM_SUPPORT_UNAVAILABLE_CODE,
             "message": SWARM_SUPPORT_UNAVAILABLE_MESSAGE,
@@ -690,6 +703,8 @@ def test_swarm_block_validation_edge_cases(monkeypatch: pytest.MonkeyPatch) -> N
                 owner=_fork_plan().owner,
                 owner_added=True,
                 output_stores=("beads", "plans", "agents", "primary"),
+                fingerprint="e" * 64,
+                plans=True,
             )
         }
     )
@@ -800,8 +815,8 @@ def test_intake_row_copy_and_capability_hold_for_swarm_refusals() -> None:
     assert refusal_row(
         Refusal(SWARMS_NOT_ENABLED_CODE, SWARMS_NOT_ENABLED_MESSAGE)
     ) == (
-        "swarm blocks are not on yet",
-        "simplify the block to one agent, or remove the sase block",
+        "swarm blocks are disabled",
+        "enable bob_sase.swarms, or simplify the block to one agent",
     )
     assert refusal_row(
         Refusal(SWARM_SUPPORT_UNAVAILABLE_CODE, SWARM_SUPPORT_UNAVAILABLE_MESSAGE)
@@ -883,6 +898,7 @@ def pinned_sase_catalogs(
     from sase.agent import macro_swarm
     from sase.macro import loader, local_trust, processor
     from sase.macro.models import InputArg, InputType, Macro, macro_to_workflow
+    from sase.macro.tags import MacroTag
     from sase.macro.task_dispatch import TaskDispatch
     from sase.macro.workflow_models import Workflow, WorkflowStep
     from sase.project_tags.catalog import ProjectTagCatalog, ProjectTagTarget
@@ -956,6 +972,14 @@ def pinned_sase_catalogs(
             "other_project_macro": macro_to_workflow(
                 Macro(name="other_project_macro", content="#git:dev Run elsewhere.")
             ),
+            "bd/land_task": macro_to_workflow(
+                Macro(
+                    name="bd/land_task",
+                    tags=frozenset({MacroTag.land_task}),
+                    inputs=[InputArg(name="bead_id", type=InputType.WORD)],
+                    content="Combine the results of {{ bead_id }}.",
+                )
+            ),
             "untrusted_local": macro_to_workflow(
                 Macro(name="untrusted_local", content="Do it.")
             ),
@@ -1008,7 +1032,7 @@ def pinned_sase_catalogs(
                 "       sonnet  saves a diff",
                 "    2  land ◆  waits for opus and sonnet, commits, returns the task",
                 "  ◆ added by SASE, because 2 agents finish last",
-                "  ✗ refused · swarm blocks are not on yet",
+                "  ✗ refused · swarm blocks are disabled in bob_sase.swarms",
             ],
         ),
         (
@@ -1018,7 +1042,7 @@ def pinned_sase_catalogs(
                 "    1  s1",
                 "    2  s2  waits for s1",
                 "    3  s3  waits for s2, returns the task",
-                "  ✗ refused · swarm blocks are not on yet",
+                "  ✗ refused · swarm blocks are disabled in bob_sase.swarms",
             ],
         ),
         (
@@ -1030,7 +1054,7 @@ def pinned_sase_catalogs(
                 "    3  audit",
                 "    4  land ◆    waits for build and audit, returns the task",
                 "  ◆ added by SASE, because 2 agents finish last",
-                "  ✗ refused · swarm blocks are not on yet",
+                "  ✗ refused · swarm blocks are disabled in bob_sase.swarms",
             ],
         ),
         (
@@ -1040,7 +1064,7 @@ def pinned_sase_catalogs(
                 "    1  s1",
                 "    2  s2  waits for s1",
                 "    3  s3  waits for s2, returns the task",
-                "  ✗ refused · swarm blocks are not on yet",
+                "  ✗ refused · swarm blocks are disabled in bob_sase.swarms",
             ],
         ),
         (
@@ -1051,7 +1075,7 @@ def pinned_sase_catalogs(
                 "       sonnet  saves a diff",
                 "    2  land ◆  waits for opus and sonnet, commits, returns the task",
                 "  ◆ added by SASE, because 2 agents finish last",
-                "  ✗ refused · swarm blocks are not on yet",
+                "  ✗ refused · swarm blocks are disabled in bob_sase.swarms",
             ],
         ),
         (
@@ -1237,7 +1261,7 @@ def test_real_sase_preview_snapshots_for_all_shapes(
         (
             "#three_phase\n---\nSECRET\n",
             "invalid_block",
-            "The block calls a macro with invalid arguments.",
+            "Supply the missing macro input `topic`.",
         ),
     ],
 )
@@ -1272,6 +1296,8 @@ def test_real_sase_preview_snapshots_for_every_refusal(
             "steps": [],
             "owner": None,
             "owner_added": False,
+            "plans": False,
+            "asks_first": False,
             "refusal": {"code": expected_code, "message": expected_message},
         }
 
@@ -1307,6 +1333,8 @@ def test_preview_snapshot_wait_cycle_refusal(
         "steps": [],
         "owner": None,
         "owner_added": False,
+        "plans": False,
+        "asks_first": False,
         "refusal": {"code": "wait_cycle", "message": msg},
     }
 
@@ -1381,7 +1409,9 @@ def test_preview_and_scan_cli_end_to_end_with_real_sase(
         in preview_text
     )
     assert "  ◆ added by SASE, because 2 agents finish last\n" in preview_text
-    assert "  ✗ refused · swarm blocks are not on yet\n" in preview_text
+    assert (
+        "  ✗ refused · swarm blocks are disabled in bob_sase.swarms\n" in preview_text
+    )
     assert PREVIEW_KEY not in preview_text
 
     assert (

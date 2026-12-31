@@ -104,6 +104,13 @@ bob_sase:
   standing_tasks:
     # false makes the task without #agent, so nothing starts until you tag it.
     agent: true
+  # `sase` blocks that start several agents. One of them owns the task and is
+  # the only one that returns it. Neither key affects #research_swarm.
+  swarms:
+    # true launches them. It also needs enforcement.enabled.
+    enabled: false
+    # A swarm with more agents than this waits for your Launch or Drop.
+    ask_over: 8
 
 # The `#agent` dispatch tick, an axe routine for each machine in bob's
 # agents.machines. Its job ships disabled: that machine's own sase config

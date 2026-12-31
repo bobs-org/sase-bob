@@ -4196,7 +4196,7 @@ def _worker_agent_for(request: Request) -> str:
     """
     if request.mode == "research" and request.bead_id is not None:
         return research_owner_name(request, None)
-    return request.worker_agent or request.bead_id or ""
+    return request.swarm_owner or request.worker_agent or request.bead_id or ""
 
 
 def _worker_names(request: Request, bead: BeadRecord | None = None) -> tuple[str, ...]:

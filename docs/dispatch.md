@@ -61,6 +61,9 @@ bob_sase:
     enabled: false # send an edited task's new text to its bead, and tell the agent
   standing_tasks:
     agent: true # start the runs of a standing task; false waits until you tag them
+  swarms:
+    enabled: false # launch blocks that start several agents; requires enforcement
+    ask_over: 8 # a swarm with more agents than this waits for your Launch or Drop
 ```
 
 | Key                            | Type                | Meaning                                                                    |
@@ -83,6 +86,8 @@ bob_sase:
 | `linked_tasks.enabled`         | `true` / `false`    | the kill switch for [linked tasks](bob-contracts.md#linked-tasks): off writes no bead links, no Linked Tasks section, and no copies, never checks for later links, and shows links as Bob does |
 | `live_updates.enabled`         | `true` / `false`    | [live updates](#live-updates): an edited task updates its bead and tells the agent. Off, a bead keeps the text it was drafted with, and an edit before the claim starts a new generation if the request is unused |
 | `standing_tasks.agent`         | `true` / `false`    | whether the task for a [run of a standing task](#runs-of-a-standing-task) gets `#agent` |
+| `swarms.enabled`               | `true` / `false`    | launch [task swarms](#task-swarms); requires enforcement. `#research_swarm` ignores it |
+| `swarms.ask_over`              | whole number ≥ 0    | a task swarm with more agents than this gets an individual Launch/Drop gate |
 
 A bad value never crashes anything: that one key keeps its default and
 `sase bob doctor` names the problem. An unknown key under `dispatch:` is reported with
@@ -220,7 +225,8 @@ sase-bob reads it fail-closed and never stores its text in the ledger.
    project. With neither, routing falls back to the normal scan route.
 5. **Pass 2 (`include_macros=True`, effective project).** Refuses syntax errors,
    unresolved controls, competing workers/swarms, forbidden directives
-   (`%id`, `%clan`, `%repeat`), and unmet mode prerequisites. Planning and
+   (`%id`, `%clan`, `%repeat`), and unmet mode prerequisites. A block that starts
+   several agents follows the rules for [task swarms](#task-swarms) instead. Planning and
    research are checked independently: research delivery needs
    `modes.research`, `enforcement`, research lookup, and the `#research_swarm`
    macro; planning needs `modes.plan`, `enforcement`, and delegated parent
@@ -284,6 +290,37 @@ request, and `approved` answers only gates whose members all require
 confirmation. When the gate's recheck defers (for example, dispatch is paused),
 the request keeps that real reason and stays retryable instead of holding as
 `task changed`; after any recovery it still needs its own individual gate.
+
+### Task swarms
+
+A `sase` block can start several agents: a fork (`%{%m:opus | %m:sonnet} Fix it.`), steps
+separated by `---`, or a macro that expands to either. SASE plans them, names them after
+the bead (`<bead>.opus`), and picks one **owner**, the only agent that returns the bead.
+When several agents finish last, it adds an owner named `land`. `sase bob preview` lists
+the agents. A macro that declares its own swarm, such as `#research_swarm`, isn't a task
+swarm, and nothing in this section applies to it.
+
+- **Settings.** `swarms.enabled` is off by default, and it also needs
+  `enforcement.enabled`. `sase bob doctor` says when swarms are on but can't launch.
+- **Mode and size.** The mode is `plan` when the owner plans, which needs plan mode and
+  makes the bead `large`. Otherwise it is `direct`.
+- **Exposure.** The stores of all members count together. If any member could write to a
+  public store, the task is judged as public.
+- **Bead text.** The delivery rules start with who owns the bead, and say that no other
+  agent returns or closes it. The owner of a question runs `sase bob answer`, which
+  refuses any other member.
+- **Same agents.** The reservation and the bead (`swarm_fingerprint`) keep SASE's hash of
+  the agents' names, models and waits, the owner, the project, and the stores. A macro
+  that changed can make the same block start other agents. Every re-check then holds the
+  request as `the swarm changed`, and SASE compares once more when it launches. A redo
+  saves a new hash.
+- **Size gate.** A swarm with more than `swarms.ask_over` agents gets its own gate, even
+  under `approved` authority: `Launch <n> agents for <bead>?`, with the agents listed
+  first. Intake decides this once, so changing the key affects later requests only.
+- **Owner.** The ledger keeps the owner as `lead_agent` from the claim on, and harvest
+  looks it up by that name. An agent that takes over the bead replaces it.
+- **Running agents.** `sase bob claim` refuses such a task (`swarm_requires_launch`),
+  because only a launch can start the other agents.
 
 Real-binary coverage lives in `tests/e2e/test_real_sase_blocks.py` (mode
 `sase_blocks`): modifier, plan, research-swarm, and planning-swarm dispatch
@@ -1635,6 +1672,7 @@ a no-op. Then, for each, it **re-checks at execution**, cheap checks first:
 | it still routes to the persisted destination                                           | `destination changed` |
 | destination exposure still passes                                                     | `public output off`, `store visibility unknown`, `private source`, or `not dispatchable: <code>` |
 | store visibility still matches the reservation                                         | `visibility changed` |
+| the block still starts the same [agents](#task-swarms)                                 | `the swarm changed` |
 | bob accepts dispatch writes from this host (a no-op `bob agents anchor` replay)        | `not writer`      |
 | the bead can be found after refreshing the store                                       | `bead unavailable` |
 | the bead is still open, `bob`, and this generation's (`external_ref`, `request_digest`, `generation`) | `bead changed` |
@@ -2367,7 +2405,7 @@ The rules the moves enforce:
   `failed` counts a failed launch.
 - Only `take_over` moves `failed` to `launched`, and only for the current request of its
   task. In the same transaction it replaces `worker_agent`, `worker_run` and a swarm's
-  `lead_agent`. It refuses the run that the request already had.
+  `lead_agent` (a research swarm's or a [task swarm's](#task-swarms)). It refuses the run that the request already had.
 - A new intent restarts the settle clock unless the line is reserved. Withdrawal
   atomically drops the unclaimed request and resets only its own observations.
   A tagged open task keeps its anchor and starts with one fresh sighting. A
@@ -2390,6 +2428,11 @@ changes a state, a reason, or an identity:
 | `cancel_seen_at`                      | when the task was first seen canceled; empty while it reads open (v14) |
 | `gate_only`                           | recovered revoked grant must return through an individual gate       |
 | `admitted_at`                         | when SASE first admitted the launch (v18)                            |
+
+Schema v21 adds what intake learned about a [task swarm](#task-swarms). `reserve` writes
+these once, and they are empty for every other request: `swarm_fingerprint`,
+`swarm_owner` (without the bead ID), `swarm_agents` (how many), and `swarm_asks` (more
+than `swarms.ask_over`).
 
 ### Identity and generations
 
@@ -2445,6 +2488,7 @@ exist only when the installed sase supports section fields (see [Draft](#draft))
 | `generation`        | integer                  | the request generation                             |
 | `sase_block`        | string                   | the exact vault block text (only when reserved with one) |
 | `sase_block_digest` | string, `^sha256:[0-9a-f]{64}$` | SHA-256 of the block text (paired with `sase_block`) |
+| `swarm_fingerprint` | string, `^[0-9a-f]{64}$` | SASE's hash of the agents that the block starts ([task swarms](#task-swarms) only) |
 | `question`          | enum                     | `true` when the task is a [question](#question-beads), else absent |
 | `bob_task`          | string, section, quoted data, mutable, headed | the complete sanitized task mirror; [live updates](#live-updates) replace it |
 | `requested_changes` | string, section, quoted data | the redo's feedback, on one line (redo only)    |

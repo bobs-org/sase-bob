@@ -38,6 +38,7 @@ KNOWN_KEYS = (
     "linked_tasks",
     "live_updates",
     "standing_tasks",
+    "swarms",
 )
 #: Retired enrollment lists: accepted for back-compat, ignored, one issue each.
 RETIRED_KEYS: tuple[str, ...] = (
@@ -79,6 +80,8 @@ LINKED_TASKS_KEYS = ("enabled",)
 LIVE_UPDATES_KEYS = ("enabled",)
 #: Keys of the ``bob_sase.standing_tasks:`` block, in ``default_config.yml`` order.
 STANDING_TASKS_KEYS = ("agent",)
+#: Keys of the ``bob_sase.swarms:`` block, in ``default_config.yml`` order.
+SWARMS_KEYS = ("enabled", "ask_over")
 
 
 def _empty_routes() -> Mapping[str, str]:
@@ -223,6 +226,22 @@ class StandingTasksConfig:
 
 
 @dataclass(frozen=True)
+class SwarmsConfig:
+    """The ``bob_sase.swarms:`` block: ``sase`` blocks that start several agents.
+
+    Neither key affects a declared swarm such as ``#research_swarm``.
+    """
+
+    #: ``False`` refuses such a block. ``True`` also needs ``enforcement.enabled``.
+    enabled: bool = False
+    #: A swarm with more agents than this gets a Launch/Drop gate of its own.
+    ask_over: int = 8
+
+    def summary(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class BobSaseConfig:
     """Effective ``bob_sase:`` settings plus any problems found reading them."""
 
@@ -239,6 +258,7 @@ class BobSaseConfig:
     linked_tasks: LinkedTasksConfig = field(default_factory=LinkedTasksConfig)
     live_updates: LiveUpdatesConfig = field(default_factory=LiveUpdatesConfig)
     standing_tasks: StandingTasksConfig = field(default_factory=StandingTasksConfig)
+    swarms: SwarmsConfig = field(default_factory=SwarmsConfig)
     source: str = "defaults"
     issues: tuple[str, ...] = ()
 
@@ -259,6 +279,7 @@ class BobSaseConfig:
             "linked_tasks": self.linked_tasks.summary(),
             "live_updates": self.live_updates.summary(),
             "standing_tasks": self.standing_tasks.summary(),
+            "swarms": self.swarms.summary(),
             "issues": list(self.issues),
         }
 
@@ -299,6 +320,7 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
     linked_tasks = _read_linked_tasks(block.get("linked_tasks"), issues)
     live_updates = _read_live_updates(block.get("live_updates"), issues)
     standing_tasks = _read_standing_tasks(block.get("standing_tasks"), issues)
+    swarms = _read_swarms(block.get("swarms"), issues)
     return BobSaseConfig(
         bob_bin=bob_bin,
         allow_public=allow_public,
@@ -313,6 +335,7 @@ def parse_config(block: object, *, source: str) -> BobSaseConfig:
         linked_tasks=linked_tasks,
         live_updates=live_updates,
         standing_tasks=standing_tasks,
+        swarms=swarms,
         source=source,
         issues=tuple(issues),
     )
@@ -475,6 +498,27 @@ def _read_standing_tasks(block: object, issues: list[str]) -> StandingTasksConfi
             issues.append(_unknown_key_issue(str(key), STANDING_TASKS_KEYS, where))
     agent = _read(block, "agent", defaults.agent, _as_bool, issues, where=where)
     return replace(defaults, agent=agent)
+
+
+def _read_swarms(block: object, issues: list[str]) -> SwarmsConfig:
+    """Validate ``bob_sase.swarms:``; a bad key keeps its default."""
+    defaults = SwarmsConfig()
+    if block is None:
+        return defaults
+    where = f"{CONFIG_KEY}.swarms"
+    if not isinstance(block, Mapping):
+        issues.append(
+            f"{where}: expected a mapping, got {_type_name(block)}; using the defaults"
+        )
+        return defaults
+    for key in block:
+        if key not in SWARMS_KEYS:
+            issues.append(_unknown_key_issue(str(key), SWARMS_KEYS, where))
+    enabled = _read(block, "enabled", defaults.enabled, _as_bool, issues, where=where)
+    ask_over = _read(
+        block, "ask_over", defaults.ask_over, _as_count(0), issues, where=where
+    )
+    return replace(defaults, enabled=enabled, ask_over=ask_over)
 
 
 def _read_evidence_links(block: object, issues: list[str]) -> EvidenceLinksConfig:
@@ -687,12 +731,14 @@ __all__ = [
     "RESEARCH_KEYS",
     "RETIRED_DISPATCH_KEYS",
     "RETIRED_KEYS",
+    "SWARMS_KEYS",
     "BobSaseConfig",
     "DispatchConfig",
     "EnforcementConfig",
     "GatewayConfig",
     "ModesConfig",
     "ResearchConfig",
+    "SwarmsConfig",
     "load_config",
     "load_packaged_defaults",
     "parse_config",

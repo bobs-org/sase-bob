@@ -4385,8 +4385,10 @@ def test_task_swarm_planner_impl_copies_facts_without_prompt_or_detail(
     seen: dict[str, Any] = {}
     fake_module = types.ModuleType("sase.bead.task_swarm_plan")
 
-    def fake_plan(block: str, *, bead_id: str, project: str) -> Any:
-        seen.update(block=block, bead_id=bead_id, project=project)
+    def fake_plan(
+        block: str, *, bead_id: str, project: str, size: str | None = None
+    ) -> Any:
+        seen.update(block=block, bead_id=bead_id, project=project, size=size)
         if block == "none":
             return None
         if block == "refused":
@@ -4397,6 +4399,7 @@ def test_task_swarm_planner_impl_copies_facts_without_prompt_or_detail(
                 owner_added=False,
                 output_stores=(),
                 fingerprint="",
+                plans=False,
                 refusal=SimpleNamespace(
                     code="repeat",
                     message="Use ---.",
@@ -4414,6 +4417,7 @@ def test_task_swarm_planner_impl_copies_facts_without_prompt_or_detail(
                     waits_for=(),
                     external_waits=("sase-3",),
                     saves_diff=True,
+                    drafts_plan=False,
                     prompt="SECRET prompt text",
                 ),
                 SimpleNamespace(
@@ -4424,6 +4428,7 @@ def test_task_swarm_planner_impl_copies_facts_without_prompt_or_detail(
                     waits_for=(f"{bead_id}.opus",),
                     external_waits=(),
                     saves_diff=False,
+                    drafts_plan=False,
                     prompt="",
                 ),
             ),
@@ -4431,6 +4436,7 @@ def test_task_swarm_planner_impl_copies_facts_without_prompt_or_detail(
             owner_added=True,
             output_stores=("beads", "agents", "primary"),
             fingerprint="f" * 64,
+            plans=True,
             refusal=None,
         )
 
@@ -4440,11 +4446,19 @@ def test_task_swarm_planner_impl_copies_facts_without_prompt_or_detail(
     planner = sase_api.TaskSwarmPlannerImpl()
     assert planner.plan("none", bead_id="b-1", project="gh_a__b") is None
     planned = planner.plan("fork", bead_id="b-1", project="gh_a__b")
-    assert seen == {"block": "fork", "bead_id": "b-1", "project": "gh_a__b"}
+    assert seen == {
+        "block": "fork",
+        "bead_id": "b-1",
+        "project": "gh_a__b",
+        "size": None,
+    }
+    planner.plan("fork", bead_id="b-1", project="gh_a__b", size="large")
+    assert seen["size"] == "large"
     assert planned is not None
     assert planned.owner == "b-1.land"
     assert planned.owner_name == "land"
     assert planned.owner_added is True
+    assert planned.plans is True
     assert planned.agents[0].external_waits == ("sase-3",)
     assert "SECRET" not in repr(planned)
 
