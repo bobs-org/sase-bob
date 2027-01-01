@@ -300,14 +300,23 @@ class Swarm:
         self.cards.append(card)
         return card
 
-    def bead_facts(self) -> dict[str, Any]:
+    def events(self, operation: str) -> list[dict[str, Any]]:
+        """Published events for this task, including any duplicate writes."""
         _sync_sase_beads(self.w, "pull")
-        bead = self.w.beads.bead(SASE_KEY, self.bead)
-        assert bead is not None
         assert self.w.sase_beads_dir is not None
         streams = (self.w.sase_beads_dir / "events").rglob("*.jsonl")
-        events = [json.loads(row) for path in streams for row in path.open()]
-        returns = [row for row in events if row["operation"] == "return_recorded"]
+        return [
+            event
+            for path in streams
+            for row in path.read_text().splitlines()
+            if (event := json.loads(row))["operation"] == operation
+            and event["issue_id"] == self.bead
+        ]
+
+    def bead_facts(self) -> dict[str, Any]:
+        returns = self.events("return_recorded")
+        bead = self.w.beads.bead(SASE_KEY, self.bead)
+        assert bead is not None
         return {"status": str(bead.status), "returns": len(returns)}
 
     def commits(self) -> list[str]:
@@ -683,6 +692,7 @@ def _plan(s: Swarm) -> dict[str, Any]:
     """``#plan`` on a fork: both draft, and the owner asks to approve one plan."""
     from sase.gate_turn.store import list_gate_turns
 
+    s.env["SASE_FEATURE_FLAGS"] = json.dumps({"bead_contributions": True})
     bead = s.dispatch(f"#plan {FORK}")
 
     def draft(name: str, text: str) -> str:
@@ -768,9 +778,11 @@ SCENARIOS: dict[str, Callable[[Swarm], dict[str, Any]]] = {
 def run_swarms_driver(
     root: Path, bob_bin: Path, scenario: str
 ) -> tuple[dict[str, Any], MixedSaseWorld]:
+    from e2e.real_sase_followers import FOLLOWER_SCENARIOS
+
     swarm = Swarm(root, bob_bin)
     try:
-        report = SCENARIOS[scenario](swarm)
+        report = (SCENARIOS | FOLLOWER_SCENARIOS)[scenario](swarm)
     except BaseException:
         if hasattr(swarm, "bead"):
             print(swarm.dump(), file=sys.stderr)

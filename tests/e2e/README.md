@@ -119,6 +119,16 @@ The cases:
 - Canceling the task during landing stops every agent.
 - A `#plan` fork asks for one approval.
 - A private task is refused when its swarm could write to a public store.
+- An edit in Bob reaches four researchers and their waiting lead, and four branches of a
+  fork and their land agent. The tests pause the scripted turns to check reminders, what
+  peers can see, and when the Agent Card says read. One follower ignores the edit under
+  `enforce`. Its miss is recorded and the swarm still delivers.
+- A research linker returns the task and contributes after closing it. With
+  `bead_contributions` off, a separate fork leaves no contribution events.
+
+Set `BOB_E2E_LEGACY_BIN` to the absolute path of a second Bob built before contributions
+(e.g. bob-cli `ffaf0708a`) to also read the finished research page with the old parser.
+Its evidence must match the current Bob's even with a report link in the callout.
 
 `E2E_SWARMS_SCENARIO` names the one case that a driver runs. Two rules keep real runners apart
 from everything else on the machine. The driver sets `SASE_DETACH_SCOPE_DISABLE`, because a

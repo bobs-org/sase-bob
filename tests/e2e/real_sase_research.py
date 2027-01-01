@@ -997,6 +997,7 @@ def _publish_and_register_report(
     expect_canonical: bool = True,
 ) -> dict[str, Any]:
     from sase.agent.host_completion import lookup_research_report
+    from sase.workflows.utils import get_project_file_path
 
     assert mixed.sase_root is not None
     open_proc = mixed._run(
@@ -1031,7 +1032,9 @@ def _publish_and_register_report(
     extra = {
         "SASE_AGENT": "1",
         "SASE_ARTIFACTS_DIR": str(publisher_artifacts_dir),
-        "SASE_AGENT_PROJECT_FILE": meta["project_file"],
+        # Detached runners omit the project file that the seeded clan supplies.
+        "SASE_AGENT_PROJECT_FILE": meta.get("project_file")
+        or str(get_project_file_path(SASE_KEY)),
         "SASE_PROJECT_DIR": meta["workspace_dir"],
     }
     if bead_id:

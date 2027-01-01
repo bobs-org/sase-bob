@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -158,6 +160,8 @@ def test_a_fork_with_a_plan_asks_for_one_approval(scenario: Scenario) -> None:
         assert "Do not run `sase plan propose`" in prompts[member]
     assert "Propose one plan before you change anything." in prompts["land"]
     assert report["runs"]["land--code"] == 1
+    assert "> [!abstract]- Contributions (2)" in report["note"]
+    assert "> **land--code**" not in report["note"]
     assert report["failures"] == []
     _landed_once(report, "planned")
 
@@ -171,3 +175,121 @@ def test_a_private_task_starts_no_agent_that_could_write_publicly(
     refused = note.index("- [ ] #task plans #agent ^plans")
     assert "AGENT: body is a private source" in note[refused + 1]
     assert report["public_beads"] == 0
+
+
+@pytest.mark.parametrize(
+    ("kind", "members", "owner"),
+    [
+        ("research", ("cdx", "cld", "grk", "gem"), "final"),
+        ("fork", ("opus", "sonnet", "haiku", "gpt_6"), "land"),
+    ],
+)
+def test_live_edit_reaches_every_follower_and_then_the_owner(
+    scenario: Scenario, kind: str, members: tuple[str, ...], owner: str
+) -> None:
+    report = scenario(f"followers_{kind}")
+    assert report["failures"] == []
+    bead, readers = report["bead"], report["readers"]
+    first, peer, _, ignores = members
+    rows = {row["name"].split(".")[-1]: row for row in report["rows"]}
+    assert set(rows) == set(members) | ({"linker"} if kind == "research" else set())
+
+    # The note from another agent causes no interruption. The edit in Bob
+    # gives one full notice, then one short reminder up to the audited read.
+    notice = f"◈ BEAD CHANGED · {bead} (the bead you follow) · 1 unread change"
+    for name in members:
+        log = readers[name]
+        assert "BEAD CHANGED" not in log[0]
+        assert notice in log[1] and "+ note from the user" in log[1]
+        assert notice in log[2] and "+ note from" not in log[2]
+        assert rows[name]["state"] == "done"
+        if name != ignores:
+            assert "Fix cache invalidation" in log[3]
+            assert "BEAD CHANGED" not in log[4]
+            assert rows[name]["unread"] == []
+
+    # The fourth agent even ignored its extra turn. It still succeeded,
+    # and the fifth started with both the agent note and the edit unread.
+    assert report["retried"]
+    (miss,) = report["missed"]
+    assert miss["event"] == "would_fail" and miss["role"] == "follower"
+    assert miss["session_id"].endswith(f".{ignores}")
+    (change,) = miss["changes"]
+    assert change["origin"] == "bridge"
+    assert rows[ignores]["unread"] == [change["event_id"]]
+    assert f"Finished without reading note 2: {ignores}" in report["visible"]
+    notice, read, quiet = readers[owner][:3]
+    assert f"◈ BEAD CHANGED · {bead} · 2 unread changes" in notice
+    assert "Checking the index." in read and "Fix cache invalidation" in read
+    assert "BEAD CHANGED" not in quiet
+    assert report["before"]["task_changes_state"] == "sent"
+    assert report["after"]["task_changes_state"] == "read"
+    assert report["after"]["task_changes_sent"] == 1
+
+    # A published result is visible to the person and the owner. It neither
+    # notifies a peer nor escapes through a second, unfiltered field in JSON.
+    finding = "The stale entry lives in the secondary cache."
+    assert finding in read and finding in report["visible"]
+    quiet, text, wire = readers[peer][-3:]
+    assert "BEAD CHANGED" not in quiet
+    assert "(hidden while you work)" in text
+    hidden = next(
+        row
+        for row in json.loads(wire)["followers"]
+        if row["name"].endswith(f".{first}")
+    )
+    assert (hidden["results_hidden"], hidden["summary"], hidden["refs"]) == (
+        True,
+        None,
+        [],
+    )
+    for output in (text, wire):
+        assert finding not in output and "cache__cdx.md" not in output
+
+    assert (report["status"], report["returns"]) == ("closed", 1)
+    assert report["cards"][-1][0] == "review"
+    assert report["saved"] == len(rows)
+    page = report["page"]
+    assert page["agent_count"] == len(rows) + 1
+    assert finding in report["note"]
+    if kind == "research":
+        assert report["closed"] == report["finished"]
+        assert "cache__cdx.md" in read
+        assert "> - research:202612/cache/cache__cdx.md" in report["note"]
+        assert page["evidence_items"] and "cache__cdx.md" not in str(
+            page["evidence_items"]
+        )
+        if legacy := os.environ.get("BOB_E2E_LEGACY_BIN"):
+            _check_old_reader(Path(legacy), report)
+
+
+def _check_old_reader(binary: Path, report: dict[str, Any]) -> None:
+    """Read the actual agent page again with a Bob that predates the callout."""
+    assert binary.is_absolute()
+    root = Path(report["world_root"])
+    old = subprocess.run(
+        [str(binary), "agents", "show", "--agent", report["bead"], "-f", "json"],
+        cwd=root,
+        env={
+            "HOME": str(root / "home"),
+            "BOB_DIR": str(root / "vault"),
+            "BOB_CONFIG_FILE": str(root / "bob-config.yml"),
+            "HOSTNAME": "athena",
+            "PATH": "/usr/bin:/bin",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    note = json.loads(old.stdout)["agent_note"]
+    assert "contributions" not in note
+    assert note["evidence_items"] == report["page"]["evidence_items"]
+
+
+def test_no_follower_event_when_contributions_are_off(scenario: Scenario) -> None:
+    report = scenario("followers_off")
+    assert report["failures"] == []
+    assert (report["status"], report["returns"]) == ("closed", 1)
+    assert "The stale entry lives in the secondary cache." in report["visible"]
+    assert report["saved"] == 0
