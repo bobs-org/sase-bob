@@ -1681,3 +1681,69 @@ def test_redo_never_binds_a_drafted_bead_whose_recipe_was_tampered(
     assert made.reason == CHANGED
     assert not _claimed_by(h, made)
     assert len(_beads_for(h, made)) == 1
+
+
+@pytest.mark.parametrize("stopped", [None, "reserved", "drafted", "bound"])
+def test_an_interrupted_redo_follows_its_task_and_leaves_a_new_one_alone(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, stopped: str | None
+) -> None:
+    """The task moves, and a new one takes its block ID, before the redo is bound."""
+    prior = _prepare_redo(h)
+    assert prior.bead_id is not None
+    _path, old = h.vault.resolve(prior.anchor)
+    with monkeypatch.context() as crash:
+        if stopped == "reserved":
+            crash.setattr(h.beads, "draft", _fail)
+        else:
+            claim = h.vault.claim
+
+            def bind(**kwargs: Any) -> Any:
+                if stopped == "bound":
+                    claim(**kwargs)
+                raise h.vault._error("bind", "lock_busy", "busy", exit=1)
+
+            crash.setattr(h.vault, "claim", bind)
+        if stopped is not None:
+            h.react()
+    redo = h.ledger.request_for_change("change-safety")
+    if stopped is None:
+        assert redo is None
+    else:
+        assert redo is not None
+        assert redo.state is (S.RESERVED if stopped == "reserved" else S.DRAFTED)
+
+    h.vault.notes["bob.md"].remove(old)
+    h.vault.add("garden.md", old)
+    at = h.vault.locator("garden.md", old)
+    for bead in (prior.bead_id, redo and redo.bead_id):
+        if bead in h.vault.claims:
+            h.vault.claims[bead]["task"] = at
+    (new,) = h.vault.add("bob.md", tagged("Buy a hose", block_id=old.block_id))
+    for _ in range(2):
+        # The redo comes first, while its address still names the new task.
+        h.react()
+        assert new.links == [] and "hose" not in _bead_text(h)
+        h.intake()
+    h.react()
+    h.draft_and_claim()
+
+    made = h.ledger.request_for_change("change-safety")
+    assert made is not None
+    assert redo is None or made.request_id == redo.request_id
+    assert (made.anchor, made.generation, made.state) == (at, 2, S.CLAIMED)
+    assert old.links == [f"agents/2026/{made.bead_id}"]
+    assert h.beads.get(made.bead_id).derives_from == prior.bead_id
+    assert "Pictures copy" in h.beads.get(made.bead_id).fields["bob_task"]
+    own = h.ledger.current_request(prior.anchor)
+    assert own is not None and own.generation == 1 and own.redo_change_id is None
+    assert new.links == [f"agents/2026/{own.bead_id}"]
+    assert "requested_changes" not in h.beads.get(own.bead_id).fields
+    assert len(h.beads.all()) == 3
+
+
+def _fail(*_args: Any, **_kwargs: Any) -> Any:
+    raise SaseApiError("bead_draft")
+
+
+def _bead_text(h: Harness) -> str:
+    return "\n".join(f"{bead.title}\n{bead.fields}" for bead in h.beads.all())

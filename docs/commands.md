@@ -346,6 +346,10 @@ sase bob claim plan:202612/fix_images.md
    at work, the claim is `refused` with reason `run_stopping`, and the message names the run
    and its machine. Claim the task again once it has stopped. The bead then derives from the
    last run and quotes it, as a dispatched one does.
+   A task may have the block ID of one that was archived or moved. The claim then starts
+   fresh. When the old task's run
+   [cannot make way](dispatch.md#claim), it returns `status: "conflict"` with reason
+   `block_id_reused`: give the task another block ID.
 5. **Delivery instructions:** `attached` and `already_attached` give the bead's owner
    its instructions (`delivery_instructions` in the JSON): the
    [email rules](dispatch.md#email-tasks) for an email task, how to deliver in this mode,

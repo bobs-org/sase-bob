@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, TextIO
 from unittest.mock import patch
 
+from bob_sase import run_home
 from bob_sase.answer import AnswerReport, ReturnNotRecorded, answer_bead
 from bob_sase.bead_task import BeadTaskRefused
 from bob_sase.bob_client import BobClient
@@ -902,7 +903,7 @@ def run_preview(
 
     resolver = VisibilityResolver(repos, env=env)
     report = _preview_request(request, projects, resolver, config, beads=LocalBeads())
-    report["request"] = _live_request(request, env)
+    report["request"] = _live_request(request, env, bob)
     if fmt == "json":
         _dump(report, out)
     else:
@@ -1297,7 +1298,7 @@ def _preview_model_line(model: Mapping[str, Any]) -> str:
 
 
 def _live_request(
-    request: AgentRequest, env: Mapping[str, str] | None
+    request: AgentRequest, env: Mapping[str, str] | None, bob: run_home.HomeBob
 ) -> dict[str, str | None] | None:
     """Best effort only. Preview neither creates nor migrates a dispatch ledger."""
     from bob_sase.block_reservation import request_warning
@@ -1305,7 +1306,7 @@ def _live_request(
 
     try:
         with readonly_ledger(ledger_path(env)) as ledger:
-            current = ledger.current_request(request.locator) if ledger else None
+            current = run_home.own_request(ledger, bob, request) if ledger else None
             if current and not current.is_terminal:
                 warning = request_warning(current)
                 return {
@@ -1442,14 +1443,14 @@ def _mirror_failure(fmt: str, out: TextIO, err: TextIO) -> int:
 
 
 def _read_only_stored_digest(
-    request: AgentRequest, env: Mapping[str, str] | None
+    request: AgentRequest, env: Mapping[str, str] | None, bob: run_home.HomeBob
 ) -> str | None:
     """Best-effort stored mirror digest; ``None`` when no ledger row exists."""
     from bob_sase.ledger import ledger_path, readonly_ledger
 
     try:
         with readonly_ledger(ledger_path(env)) as ledger:
-            current = ledger.current_request(request.locator) if ledger else None
+            current = run_home.own_request(ledger, bob, request) if ledger else None
     except Exception:
         return None
     return current.mirror_digest if current is not None else None
@@ -1602,7 +1603,7 @@ def run_mirror(
         digest = projection.digest()
     else:
         digest = mirror_digest(render)
-    stored = _read_only_stored_digest(request, env)
+    stored = _read_only_stored_digest(request, env, bob)
     instructions = _mirror_instructions(
         request, private_sources=private_sources, linked=linked
     )

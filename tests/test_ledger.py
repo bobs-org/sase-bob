@@ -53,7 +53,9 @@ from bob_sase.ledger import (
 )
 from bob_sase.ledger.rows import WAITS, merged_facts
 from bob_sase.ledger.states import HOLDABLE
+from bob_sase.models import AgentRequest
 from bob_sase.scan import Destination
+from fakes.fake_vault import FakeVault, tagged
 
 S = LedgerState
 ROOT = Path(__file__).resolve().parent.parent
@@ -2450,3 +2452,83 @@ def test_legacy_drop_with_launch_evidence_still_needs_a_link(ledger: Ledger) -> 
     assert ledger.claimed_request(req.anchor) is None
     ledger.annotate(req.request_id, expect=S.DROPPED, launch_proc_id="p")
     assert ledger.claimed_request(req.anchor) is not None
+
+
+# --------------------------------------------------------------------------- #
+# Requests follow a task that moved
+# --------------------------------------------------------------------------- #
+
+HOME = "done/bob_done.md#^fix-2"
+
+
+def _home(block_id: str | None = "fix-2") -> AgentRequest:
+    vault = FakeVault()
+    (task,) = vault.add("done/bob_done.md", tagged("Fix", block_id=block_id))
+    return vault.request_for_task(vault.locator("done/bob_done.md", task))
+
+
+def _generations(ledger: Ledger) -> list[Request]:
+    """Two runs of one task, the second a redo, and one of the task after it."""
+    first = _reserved(ledger)
+    _force(ledger, first.request_id, S.REVIEW, bead_id="sase-1", grant_state="granted")
+    first = ledger.request(first.request_id) or first
+    redo = ledger.reserve_redo(
+        first, destination=DEST, visibility="private", fingerprint="f", change_id="c"
+    ).request
+    _force(ledger, redo.request_id, S.REVIEW, bead_id="sase-2")
+    newest = _attach(ledger, supersedes=redo.request_id)
+    return [ledger.request(row.request_id) or row for row in (first, redo, newest)]
+
+
+def test_a_run_and_the_ones_before_it_move_to_the_tasks_new_place(
+    ledger: Ledger,
+) -> None:
+    first, redo, newest = _generations(ledger)
+    assert ledger.move_requests(redo, _home())
+    for before in (first, redo):
+        # The address changes, and nothing that a gate or a grant compares.
+        assert ledger.request(before.request_id) == replace(
+            before, anchor=HOME, block_id="fix-2", residence="done/bob_done.md"
+        )
+        assert ledger.request_for_digest(before.digest12) == ledger.request(
+            before.request_id
+        )
+    assert ledger.request(newest.request_id) == newest
+    assert ledger.current_request(newest.anchor) == newest
+    assert ledger.previous(newest) is None
+    moved = ledger.current_request(HOME)
+    assert moved is not None and moved.request_id == redo.request_id
+    previous = ledger.previous(moved)
+    assert previous is not None and previous.request_id == first.request_id
+    assert ledger.redo_chain(moved) == {"sase-1": first.external_ref}
+
+
+def test_a_new_place_with_requests_changes_nothing(ledger: Ledger) -> None:
+    rows = _generations(ledger)
+    _attach(ledger, anchor=HOME, block_id="fix-2")
+    observations = ledger.observations()
+    assert not ledger.move_requests(rows[1], _home())
+    assert [ledger.request(row.request_id) for row in rows] == rows
+    assert ledger.observations() == observations
+
+
+def test_a_move_forgets_only_the_tag_that_the_moved_run_had(ledger: Ledger) -> None:
+    moved, other = _reserved(ledger), _reserved(ledger, "other")
+    fresh = ledger.observe(ObservedLine(moved.anchor, 1, "bob.md", "fresh"))
+    assert {obs.request_id for obs in ledger.observations(S.RESERVED)} == {
+        moved.request_id,
+        other.request_id,
+    }
+    assert ledger.move_requests(moved, _home())
+    (kept,) = ledger.observations(S.RESERVED)
+    assert kept.request_id == other.request_id
+    assert ledger.observation(fresh.id) == fresh
+
+
+def test_a_move_needs_a_block_id_and_the_run_where_it_was(ledger: Ledger) -> None:
+    request = _reserved(ledger)
+    with pytest.raises(LedgerError, match="block ID"):
+        ledger.move_requests(request, _home(None))
+    assert ledger.move_requests(request, _home())
+    with pytest.raises(StaleStateError, match="no longer there"):
+        ledger.move_requests(request, _home())

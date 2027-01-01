@@ -30,10 +30,11 @@ every tagged task bob reports through:
    nothing more happens to it until bob says that the other task has landed. Any
    other line is reserved, which draws its request ID and counts it for the day.
 
-A live generation owns its anchor. Draft rechecks an unclaimed task for
-withdrawal. Intake holds a changed claim. On a re-tag it requires the previous
-claim's link, or that its run was logged, looking past verified withdrawals once
-cleanup finishes.
+A live generation owns its anchor for as long as its task is there. When bob finds that
+task at another address, its requests follow it and the tag is a new task's
+(:mod:`bob_sase.run_home`). Draft rechecks an unclaimed task for withdrawal. Intake
+holds a changed claim. On a re-tag it requires the previous claim's link, or that its
+run was logged, looking past verified withdrawals once cleanup finishes.
 
 Every write goes through bob, which accepts it only from the machine that owns
 the task. A ``not_writer`` refusal (this host is not a configured machine, or
@@ -52,7 +53,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
-from bob_sase import preclaim
+from bob_sase import preclaim, run_home
 from bob_sase.block_reservation import GONE_CODES, reserved_swarm
 from bob_sase.config import BobSaseConfig
 from bob_sase.errors import (
@@ -81,6 +82,7 @@ from bob_sase.ledger.states import HOLDABLE
 from bob_sase.models import (
     CLOSED_LANES,
     AgentList,
+    AgentNote,
     AgentRequest,
     AnchorResult,
     RefuseResult,
@@ -283,6 +285,8 @@ class IntakeBob(Protocol):
     """The ``bob`` verbs intake calls (:class:`~bob_sase.bob_client.BobClient`)."""
 
     def list_agents(self) -> AgentList: ...
+
+    def show_agent(self, stem: str) -> AgentNote: ...
 
     def vault_sync(self) -> VaultSync: ...
 
@@ -590,6 +594,10 @@ class Intake:
             # Even before the tag can join a request, which may be this very run's.
             self._wait(obs, line, f"{STOPS}{stopping.agent}\t{stopping.owner or ''}")
             return
+        if line.block_id and not run_home.make_way(self.ledger, self.bob, line):
+            # Never let the tag join a run that may be another task's.
+            self._write_row(obs, line, retag_refusal())
+            return
         current = self.ledger.current_request(line.locator) if line.block_id else None
         if current is not None and (
             current.cleanup_pending
@@ -867,7 +875,7 @@ class Intake:
         request = self.ledger.request(obs.request_id)
         if request is None:
             return
-        if request.never_claimed:
+        if request.never_claimed or self._has_left(line):
             self.ledger.forget(obs.id, expect=S.RESERVED)
             self.ledger.observe(_observed_line(line))
             return
@@ -890,6 +898,19 @@ class Intake:
                 self.ledger.record_warning(obs, None)
         if not request.preclaim:
             self._check_same(request, line)
+
+    def _has_left(self, line: AgentRequest) -> bool:
+        """Whether the run that ``line`` was handed to is, or may be, another task's.
+
+        The tag can go and come back on a new task before intake sees it gone. Until
+        bob can say whose run it is, the tag has to settle again, so nothing binds it.
+        """
+        try:
+            found = run_home.displaced(self.ledger, self.bob, line)
+        except BobCommandError:
+            self._counts["deferred"] += 1
+            return True
+        return found is not None
 
     def _check_same(self, request: Request, line: AgentRequest) -> None:
         """Hold ``request`` when its line asks for something else than it reserved.
@@ -915,7 +936,8 @@ class Intake:
         A sync can restore a line without its block ID or link. Such a line
         **is** the live request with the same residence and intent whose
         anchored line has vanished. A twin whose anchored sibling still
-        exists is a separate request.
+        exists is a separate request, and so is one whose sibling bob finds at
+        another address.
         """
         assert line.intent_digest is not None
         for request in self.ledger.live_requests_matching(
@@ -925,10 +947,16 @@ class Intake:
                 continue
             try:
                 self.bob.request_for_task(request.anchor)
+                continue
             except BobCommandError as exc:
-                if exc.error_code == "task_not_found":
-                    return "owner", request
+                if exc.error_code != "task_not_found":
+                    return "unknown", None
+            try:
+                moved = run_home.displaced(self.ledger, self.bob, line, run=request)
+            except BobCommandError:
                 return "unknown", None
+            if moved is None:
+                return "owner", request
         return "twin", None
 
     def _hold(self, request: Request) -> None:

@@ -8,7 +8,9 @@ from typing import Any
 import pytest
 
 from bob_sase.errors import BobCommandError
-from bob_sase.ledger import Ledger
+from bob_sase.ledger import Ledger, Request
+from bob_sase.ledger import LedgerState as S
+from bob_sase.linked_reports import Authors
 from bob_sase.linked_tasks import (
     GATHER_SECONDS,
     LINKED_TASK_LIMIT,
@@ -16,8 +18,9 @@ from bob_sase.linked_tasks import (
     LinkStrength,
     task_links,
 )
-from fakes.fake_vault import present_block
+from fakes.fake_vault import link_mirror, present_block
 from fakes.linked_world import LinkWorld
+from fakes.reservation import reserve
 
 
 @pytest.fixture
@@ -183,15 +186,8 @@ def test_the_ledger_knows_a_bead_without_an_agent_note(
     if listing == "failing":
         monkeypatch.setattr(world.vault, "list_agents", _broken)
 
-    class Row:
-        bead_id, visibility = "sase-9", "private"
-
     ledger = Ledger.connect(tmp_path / "ledger.sqlite")
-    monkeypatch.setattr(
-        ledger,
-        "claimed_request",
-        lambda anchor: Row if anchor == "peers.md#^peer" else None,
-    )
+    _drafted(ledger)
     try:
         found = world.find(world.finder(ledger=ledger))
     finally:
@@ -199,12 +195,67 @@ def test_the_ledger_knows_a_bead_without_an_agent_note(
     assert found.bound_beads == {"peers.md#^peer": "sase-9"}
 
 
+def _drafted(ledger: Ledger, bead: str = "sase-9") -> Request:
+    """A run at the peer's address, which has its bead but no agent note yet."""
+    run = reserve(ledger, "peers.md#^peer")
+    return ledger.transition(
+        run.request_id, expect=S.RESERVED, to=S.DRAFTED, bead_id=bead
+    )
+
+
+def _reused(world: LinkWorld, ledger: Ledger) -> None:
+    """The peer's ID belonged to an archived task, whose run the ledger has here."""
+    run = _drafted(ledger)
+    old = world.peer("old", bead="sase-9", path="done/peers_done.md")
+    at = world.vault.locator("done/peers_done.md", old)
+    world.vault.claims["sase-9"] |= {"request": run.request_id, "task": at}
+
+
+def test_a_new_task_has_no_bead_of_the_archived_one_whose_id_it_has(
+    world: LinkWorld, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.link(("links", world.vault.target(world.peer())))
+    ledger = Ledger.connect(tmp_path / "ledger.sqlite")
+    try:
+        _reused(world, ledger)
+        found = world.find(world.finder(ledger=ledger))
+        assert found.bound_beads == {} and len(found.tasks) == 1
+
+        # Nobody can tell whose run it is, so the link is only counted.
+        def busy(_stem: str) -> Any:
+            raise world.vault._error("show", "lock_busy", "busy", exit=1)
+
+        monkeypatch.setattr(world.vault, "show_agent", busy)
+        found = world.find(world.finder(ledger=ledger))
+        assert found.tasks == () and found.unreadable == 1
+    finally:
+        ledger.close()
+
+
+def test_a_preview_has_no_authors_of_the_archived_task(
+    world: LinkWorld, tmp_path: Path
+) -> None:
+    peer, other = world.peer(), world.peer("other")
+    link_mirror(peer, ("links", world.vault.target(other)))
+    line = world.vault.request_for_task("peers.md#^peer")
+    ledger = Ledger.connect(tmp_path / "ledger.sqlite")
+    try:
+        run = _drafted(ledger)
+        finder = world.finder(ledger=ledger)
+        assert finder.preview_authors(line) == Authors.for_request(run)
+    finally:
+        ledger.close()
+    ledger = Ledger.connect(tmp_path / "other.sqlite")
+    try:
+        _reused(world, ledger)
+        assert world.finder(ledger=ledger).preview_authors(line) == Authors()
+    finally:
+        ledger.close()
+
+
 def test_ledger_fallback_looks_past_withdrawals(
     world: LinkWorld, tmp_path: Path
 ) -> None:
-    from bob_sase.ledger import LedgerState as S
-    from fakes.reservation import reserve
-
     peer = world.peer()
     world.link(("links", world.vault.target(peer)))
     ledger = Ledger.connect(tmp_path / "ledger.sqlite")
@@ -428,9 +479,6 @@ def test_a_withdrawn_draft_is_never_a_link_target(
     world: LinkWorld, tmp_path: Path
 ) -> None:
     from contextlib import closing
-
-    from bob_sase.ledger import LedgerState as S
-    from fakes.reservation import reserve
 
     peer = world.peer()
     world.link(("links", world.vault.target(peer)))

@@ -18,6 +18,7 @@ from bob_sase.commands import _held_lines, _print_scan
 from bob_sase.draft import PREVIOUS_LEAD_IN
 from bob_sase.errors import BobCommandError
 from bob_sase.harvest import dispatch_status
+from bob_sase.launch_gate import GateOutcome
 from bob_sase.ledger import Ledger, LedgerState, Request
 from bob_sase.mirror import leaks_links
 from bob_sase.models import AgentRequest, LoggedEvidence, LoggedRun, TaskWait
@@ -609,3 +610,341 @@ def test_a_bob_that_is_busy_is_asked_again(
             find_previous_run(_line(vault, task), bob=vault, ledger=ledger)
     finally:
         ledger.close()
+
+
+# --------------------------------------------------------------------------- #
+# A new task with the block ID of one that has left
+# --------------------------------------------------------------------------- #
+
+OLD_PLACE = "bob.md#^water-the-plants"
+ARCHIVED = "done/bob_done.md#^water-the-plants"
+
+
+def _archive(world: World) -> Task:
+    """``bob task archive``: the done task leaves, and its agent note follows it."""
+    task = world.task
+    world.vault.claims[BEAD]["task"] = world.vault.archive(task)
+    task.closed = True
+    return task
+
+
+def _move(world: World, path: str = "garden.md") -> Task:
+    """``bob task move``: the same for an open task, to another live note."""
+    task = world.task
+    world.vault.notes["bob.md"].remove(task)
+    world.vault.add(path, task)
+    world.vault.claims[BEAD]["task"] = world.vault.locator(path, task)
+    return task
+
+
+def _reuse(world: World, *, ticks: int = 2, **changes: Any) -> Task:
+    """A new tagged task in the old place, with the old task's block ID."""
+    (task,) = world.vault.add(
+        "bob.md",
+        tagged("Water them again", **{"block_id": "water-the-plants"} | changes),
+    )
+    for _ in range(ticks):
+        world.tick()
+    return task
+
+
+def _of(world: World, bead: str) -> Request:
+    (found,) = [row for row in world.requests if row.bead_id == bead]
+    return found
+
+
+def _assert_own_run(world: World, task: Task) -> None:
+    """The new task got a first run that knows nothing of the old one."""
+    request = _of(world, NEXT)
+    assert request.anchor == world.vault.locator("bob.md", task)
+    assert (request.generation, request.state) == (1, S.GATED)
+    assert task.row is None and task.links == [f"agents/2026/{NEXT}"]
+    bead = world.beads.get(NEXT)
+    assert bead.derives_from is None and "previous_run" not in bead.fields
+
+
+def _assert_refused(world: World, task: Task) -> None:
+    assert [row.bead_id for row in world.requests] == [BEAD]
+    assert world.request.anchor == OLD_PLACE
+    assert task.row is not None and "already ran" in task.row
+    assert task.mode == "agent" and world.beads.creates() == 1
+
+
+def test_a_new_task_may_reuse_the_id_of_an_archived_one(world: World) -> None:
+    _over(world)
+    _archive(world)
+    world.tick()
+    task = _reuse(world)
+    _assert_own_run(world, task)
+    old = _of(world, BEAD)
+    assert (old.anchor, old.block_id) == (ARCHIVED, "water-the-plants")
+    assert (old.residence, old.generation) == ("done/bob_done.md", 1)
+    assert old.state is S.REVIEW
+
+
+def test_every_earlier_run_of_the_archived_task_goes_with_it(world: World) -> None:
+    _over(world)
+    _tag(world)
+    second = _last(world)
+    ledger = world.ledger()
+    try:
+        ledger.transition(second.request_id, expect=S.GATED, to=S.DROPPED)
+    finally:
+        ledger.close()
+    task = world.task
+    world.vault.claims[NEXT]["task"] = world.vault.archive(task)
+    task.closed = True
+    new = _reuse(world)
+    assert [(_of(world, bead).anchor) for bead in (BEAD, NEXT)] == [ARCHIVED] * 2
+    third = _of(world, "bob-cli-3")
+    assert (third.anchor, third.generation) == (OLD_PLACE, 1)
+    assert new.links == ["agents/2026/bob-cli-3"]
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_an_agent_still_at_work_goes_on_with_the_moved_task(
+    world: World, live: bool
+) -> None:
+    world.block["live_updates"] = {"enabled": live}
+    world.running()
+    _move(world)
+    task = _reuse(world)
+    _assert_own_run(world, task)
+    assert _of(world, BEAD).anchor == "garden.md#^water-the-plants"
+
+    # An edit to the new task is none of the old bead's business.
+    before = (world.bead.title, world.bead.description, dict(world.bead.fields))
+    task.title = "Water them twice"
+    for _ in range(4):
+        world.tick()
+    assert (world.bead.title, world.bead.description, world.bead.fields) == before
+    world.finish_agent()
+    world.tick()
+    assert _of(world, BEAD).state in (S.REVIEW, S.REVIEW_THIN)
+    assert world.vault.note(BEAD)[0] in ("review", "review_thin")
+
+
+def test_a_tag_that_came_back_on_a_new_task_settles_afresh(world: World) -> None:
+    """Intake never saw the old tag gone, so it still has it with the old run."""
+    world.gated()
+    moved = _move(world)
+    task = _reuse(world, ticks=1)
+    assert task.mode == "agent" and task.links == []
+    assert moved.links == [f"agents/2026/{BEAD}"]
+    world.tick()
+    _assert_own_run(world, task)
+    old = _of(world, BEAD)
+    assert (old.anchor, old.state) == ("garden.md#^water-the-plants", S.GATED)
+
+    assert world.answer() == GateOutcome("ok", "launched 1")
+    launched = _of(world, BEAD)
+    assert launched.state in (S.LAUNCHING, S.LAUNCHED)
+    assert _of(world, NEXT).state is S.GATED
+
+
+@pytest.mark.parametrize("verb", ["show_agent", "request_for_task"])
+def test_a_busy_bob_never_binds_a_returned_tag_to_the_old_run(
+    world: World, monkeypatch: pytest.MonkeyPatch, verb: str
+) -> None:
+    world.gated()
+    _move(world)
+    with monkeypatch.context() as busy:
+        _busy(world, busy, verb)
+        task = _reuse(world, ticks=3)
+        assert (task.mode, task.links, task.row) == ("agent", [], None)
+        assert len(world.requests) == 1
+    world.tick()
+    world.tick()
+    _assert_own_run(world, task)
+
+
+def _busy(world: World, patch: pytest.MonkeyPatch, verb: str) -> None:
+    """Bob cannot read the old run's note, or its task at its new place, for now."""
+    original = getattr(world.vault, verb)
+
+    def read(key: str) -> Any:
+        if key == BEAD or not key.startswith("bob.md"):
+            raise world.vault._error(verb, "lock_busy", "busy", exit=1)
+        return original(key)
+
+    patch.setattr(world.vault, verb, read)
+
+
+@pytest.mark.parametrize("verb", ["show_agent", "request_for_task"])
+def test_an_error_that_can_pass_writes_no_row(
+    world: World, monkeypatch: pytest.MonkeyPatch, verb: str
+) -> None:
+    _over(world)
+    _archive(world)
+    world.tick()
+    with monkeypatch.context() as busy:
+        _busy(world, busy, verb)
+        task = _reuse(world, ticks=3)
+        assert (task.mode, task.row) == ("agent", None)
+        assert len(world.requests) == 1
+    world.tick()
+    _assert_own_run(world, task)
+
+
+def test_bob_may_mint_the_freed_id_itself(world: World) -> None:
+    _over(world)
+    _archive(world)
+    world.tick()
+    (task,) = world.vault.add("bob.md", tagged("Water the plants"))
+    world.tick()
+    world.tick()
+    assert task.block_id == "water-the-plants"
+    _assert_own_run(world, task)
+
+
+def test_an_identical_line_without_an_id_is_new_once_the_run_is_elsewhere(
+    world: World,
+) -> None:
+    world.running()
+    _move(world)
+    (task,) = world.vault.add("bob.md", tagged("Water the plants"))
+    world.tick()
+    world.tick()
+    _assert_own_run(world, task)
+    assert _of(world, BEAD).state is S.LAUNCHED
+
+
+def test_an_identical_line_without_an_id_waits_while_the_run_has_no_other_home(
+    world: World,
+) -> None:
+    world.running()
+    world.vault.notes["bob.md"].clear()
+    (task,) = world.vault.add("bob.md", tagged("Water the plants"))
+    for _ in range(3):
+        world.tick()
+    assert len(world.requests) == 1
+    assert (task.mode, task.block_id, task.links) == ("agent", None, [])
+
+
+def test_the_rows_get_the_id_that_the_archive_gave_the_task(world: World) -> None:
+    _over(world)
+    old = world.task
+    old.block_id = "water-the-plants-2"
+    world.vault.claims[BEAD]["task"] = world.vault.archive(old)
+    old.closed = True
+    _assert_own_run(world, _reuse(world))
+    row = _of(world, BEAD)
+    assert (row.anchor, row.block_id) == (f"{ARCHIVED}-2", "water-the-plants-2")
+
+
+def test_a_logged_run_of_the_archived_task_proves_the_move_too(world: World) -> None:
+    _over(world)
+    world.vault.file_run(world.task, BEAD)
+    _archive(world)
+    _assert_own_run(world, _reuse(world))
+    assert _of(world, BEAD).anchor == ARCHIVED
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no note",
+        "still here",
+        "no link",
+        "lost entry",
+        "other request",
+        "other bead",
+        "damaged note",
+        "task gone",
+        "ambiguous task",
+        "no id",
+    ],
+)
+def test_without_proof_the_tag_stays_refused(
+    world: World, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    _over(world)
+    old = world.task
+    if case == "lost entry":
+        world.vault.file_run(old, BEAD)
+        old.lost_entries.add(BEAD)
+    _archive(world)
+    note = world.vault.claims[BEAD]
+    if case == "no note":
+        del world.vault.claims[BEAD]
+    elif case == "still here":
+        note["task"] = OLD_PLACE
+    elif case == "no link":
+        old.links.clear()
+    elif case == "other request":
+        note["request"] = "another"
+    elif case == "other bead":
+        note["bead"] = "bob-cli-9"
+    elif case == "task gone":
+        world.vault.notes["done/bob_done.md"].clear()
+    elif case == "no id":
+        old.block_id = None
+        note["task"] = world.vault.locator("done/bob_done.md", old)
+    elif case in ("damaged note", "ambiguous task"):
+        verb, code = {
+            "damaged note": ("show_agent", "agent_note_damaged"),
+            "ambiguous task": ("request_for_task", "ambiguous_task"),
+        }[case]
+        original = getattr(world.vault, verb)
+
+        def read(key: str) -> Any:
+            if key in (BEAD, ARCHIVED):
+                raise world.vault._error(verb, code, "unclear")
+            return original(key)
+
+        monkeypatch.setattr(world.vault, verb, read)
+    _assert_refused(world, _reuse(world, ticks=3))
+
+
+def test_a_new_place_with_runs_of_its_own_keeps_the_tag_refused(world: World) -> None:
+    _over(world)
+    _archive(world)
+    ledger = world.ledger()
+    try:
+        ledger.reserve_attached(
+            anchor=ARCHIVED,
+            block_id="water-the-plants",
+            residence="done/bob_done.md",
+            intent_digest="x",
+            destination=world.request.destination,
+            visibility="private",
+            claim_source="cli",
+            worker_agent="w",
+            worker_run="r",
+        )
+    finally:
+        ledger.close()
+    task = _reuse(world, ticks=3)
+    assert _of(world, BEAD).anchor == OLD_PLACE and len(world.requests) == 2
+    assert task.row is not None and "already ran" in task.row
+    assert task.mode == "agent" and world.beads.creates() == 1
+
+
+def test_a_line_with_an_earlier_link_may_be_a_copy_of_the_old_task(
+    world: World,
+) -> None:
+    _over(world)
+    _tag(world)
+    ledger = world.ledger()
+    try:
+        ledger.transition(_last(world).request_id, expect=S.GATED, to=S.DROPPED)
+    finally:
+        ledger.close()
+    old = world.task
+    world.vault.claims[NEXT]["task"] = world.vault.archive(old)
+    old.closed = True
+    task = _reuse(world, ticks=3, links=[f"agents/2026/{BEAD}"])
+    assert {row.anchor for row in world.requests} == {OLD_PLACE}
+    assert len(world.requests) == 2
+    assert task.row is not None and "already ran" in task.row
+
+
+def test_a_normal_re_tag_asks_bob_nothing_more(world: World) -> None:
+    _over(world)
+    world.task.mode = "agent"
+    world.tick()
+    before = len(world.vault.calls)
+    stages = [stage for stage in default_stages() if stage is INTAKE]
+    world.tick(stages=stages)
+    assert _last(world).generation == 2
+    assert "show" not in {call[0] for call in world.vault.calls[before:]}

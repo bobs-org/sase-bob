@@ -54,7 +54,7 @@ from bob_sase.ledger.states import (
     StaleStateError,
     check_transition,
 )
-from bob_sase.models import ACTIVE_AGENT_STATES
+from bob_sase.models import ACTIVE_AGENT_STATES, AgentRequest
 from bob_sase.scan import Destination
 from bob_sase.task_types import BOB_MODES
 from bob_sase.visibility import Visibility
@@ -1064,6 +1064,52 @@ class Ledger:
             request.generation - 1,
         )
         return Request.from_row(row) if row else None
+
+    def generations_up_to(self, request: Request) -> tuple[Request, ...]:
+        """``request`` and every earlier generation at its anchor, newest first."""
+        rows = self._conn.execute(
+            "SELECT * FROM requests WHERE anchor = ? AND generation <= ? "
+            "ORDER BY generation DESC",
+            (request.anchor, request.generation),
+        )
+        return tuple(Request.from_row(row) for row in rows)
+
+    def move_requests(self, run: Request, home: AgentRequest) -> bool:
+        """File ``run`` and its earlier generations under ``home``, where its task is.
+
+        The caller has proved the move (:mod:`bob_sase.run_home`). Only the address
+        changes: a request keeps its identity, generation, state and every fact that a
+        gate or a grant compares. Newer generations stay, because they belong to the
+        task that has the old address now. A tag there that was handed to one of the
+        moved requests is forgotten and has to settle again.
+
+        ``False``, with nothing changed, when ``home`` already has requests.
+        """
+        if home.block_id is None:
+            raise LedgerError("a moved request needs the block ID of its task")
+        with self._write() as conn:
+            now = self.request(run.request_id)
+            if (
+                now is None
+                or (now.anchor, now.generation) != (run.anchor, run.generation)
+                or now.anchor == home.locator
+            ):
+                raise StaleStateError(f"request {run.request_id} is no longer there")
+            if self.current_request(home.locator) is not None:
+                return False
+            old = (now.anchor, now.generation)
+            conn.execute(
+                "DELETE FROM observations WHERE locator = ? AND state = ? "
+                "AND request_id IN (SELECT request_id FROM requests "
+                "WHERE anchor = ? AND generation <= ?)",
+                (now.anchor, S.RESERVED, *old),
+            )
+            conn.execute(
+                "UPDATE requests SET anchor = ?, block_id = ?, residence = ? "
+                "WHERE anchor = ? AND generation <= ?",
+                (home.locator, home.block_id, home.residence, *old),
+            )
+        return True
 
     def stage_gate(
         self, request_id: str, *, expect: LedgerState, gate_request_id: str

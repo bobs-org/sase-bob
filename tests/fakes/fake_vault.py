@@ -629,7 +629,7 @@ class FakeVault:
                     "state": claimed.get("state", "claimed"),
                     "reason": claimed.get("reason") or None,
                     "origin": "dispatch",
-                    "bead": claimed["bead"],
+                    "bead": claimed.get("bead", stem),
                     "request": claimed["request"],
                     "task": claimed.get("task"),
                     "ended_at": claimed.get("ended_at"),

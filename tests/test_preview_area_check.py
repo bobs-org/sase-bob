@@ -1321,3 +1321,47 @@ def test_preview_keeps_eligibility_separate_from_preclaim_holds(
         assert data["request"] is None and "  request " not in text
     if stage == "missing":
         assert not path.exists()
+
+
+@pytest.mark.parametrize("moved", [True, False])
+def test_preview_shows_no_request_of_an_archived_task_with_this_id(
+    fake_bob: FakeBob,
+    fake_sase: FakeCli,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    moved: bool,
+) -> None:
+    from bob_sase.bob_client import BobClient
+    from bob_sase.ledger import LedgerState as S
+    from bob_sase.ledger import open_ledger
+    from fakes.fake_vault import FakeVault, tagged
+    from fakes.reservation import reserve
+
+    fake_bob.modern()
+    key = "gh_bobs-org__bob-cli"
+    _sase_world(
+        fake_sase, projects=[project_row(key, "bob-cli")], repos=_repos("bob-cli", key)
+    )
+    with open_ledger() as ledger:
+        run = reserve(ledger, "bob.md#^gkeep-images")
+        ledger.transition(
+            run.request_id, expect=S.RESERVED, to=S.DRAFTED, bead_id="bob-cli-1"
+        )
+    vault = FakeVault()
+    links = ["agents/2026/bob-cli-1"]
+    vault.add("bob.md", tagged("New", block_id="gkeep-images"))
+    vault.add("garden.md", tagged("Old", block_id="gkeep-images", links=links))
+    if moved:
+        vault.claimed_elsewhere("bob-cli-1", "private")
+        vault.claims["bob-cli-1"] |= {
+            "request": run.request_id,
+            "task": "garden.md#^gkeep-images",
+        }
+    for verb in ("show_agent", "request_for_task"):
+        monkeypatch.setattr(
+            BobClient, verb, lambda self, at, verb=verb: getattr(vault, verb)(at)
+        )
+    argv = ["preview", "--task", "bob.md#^gkeep-images", "-f", "json"]
+    assert main(argv, prog="sase bob") == 0
+    request = json.loads(capsys.readouterr().out)["request"]
+    assert request == (None if moved else {"state": "drafted", "reason": None})

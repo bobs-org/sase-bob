@@ -49,7 +49,7 @@ from functools import cached_property, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
-from bob_sase import preclaim
+from bob_sase import preclaim, run_home
 from bob_sase.block_reservation import BEAD_UNAVAILABLE
 from bob_sase.bob_client import WAIT_LABELS_INVALID
 from bob_sase.bridge import refresh
@@ -3607,12 +3607,12 @@ class Harvest:
     def _question_line(self, request: Request) -> AgentRequest | None:
         """The bead's task, or ``None`` when it is gone.
 
-        A task that moved after its claim is no longer at the anchor, but bob
-        keeps the agent note pointing at it. Trouble that can pass, such as a
-        timeout, raises, so the next tick asks again.
+        A task that moved after its claim is no longer at the anchor, where another
+        one may be by now, but bob keeps the agent note pointing at it. Trouble that
+        can pass, such as a timeout, raises, so the next tick asks again.
         """
         try:
-            return self.bob.request_for_task(request.anchor)
+            return self._task_of(request)
         except BobCommandError as exc:
             _require_refusal(exc)
         try:
@@ -3621,6 +3621,13 @@ class Harvest:
         except BobCommandError as exc:
             _require_refusal(exc)
         return None
+
+    def _task_of(self, request: Request) -> AgentRequest:
+        """The request's task: the line at its anchor, unless that is another one."""
+        line = self.bob.request_for_task(request.anchor)
+        if run_home.shows(line, request):
+            return line
+        return run_home.find_home(self.ledger, self.bob, request) or line
 
     def _enforcement_ready(self) -> bool:
         if self.support is None:
@@ -3834,7 +3841,7 @@ class Harvest:
         ):
             return False
         try:
-            line = self.bob.request_for_task(request.anchor)
+            line = self._task_of(request)
         except BobCommandError as exc:
             return exc.error_code == "task_closed"
         if self.cancels is not None and self.cancels.undecided(request, line):
@@ -3888,7 +3895,7 @@ class Harvest:
         ):
             return None
         try:
-            line = self.bob.request_for_task(request.anchor)
+            line = self._task_of(request)
         except BobCommandError:
             return None
         if owner_of(line).owned:

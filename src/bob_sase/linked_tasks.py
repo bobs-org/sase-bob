@@ -26,7 +26,7 @@ from enum import IntEnum
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
-from bob_sase import sase_api
+from bob_sase import run_home, sase_api
 from bob_sase.config import BobSaseConfig
 from bob_sase.linked_reports import (
     NO_AUTHORS,
@@ -59,7 +59,7 @@ from bob_sase.visibility import GH_TIMEOUT_SECONDS, StoreVisibility, VisibilityR
 
 if TYPE_CHECKING:
     from bob_sase.intake import Directory
-    from bob_sase.ledger import Ledger
+    from bob_sase.ledger import Ledger, Request
     from bob_sase.linked_copies import LinkedCopy
 
 #: Linked tasks read for one bead. The rest are only counted.
@@ -77,6 +77,8 @@ class LinkBob(Protocol):
     def request_for_task(self, locator: str) -> AgentRequest: ...
 
     def list_agents(self) -> AgentList: ...
+
+    def show_agent(self, stem: str) -> AgentNote: ...
 
 
 class TimeBudget:
@@ -429,7 +431,8 @@ class LinkedTaskFinder:
         """A mirror has no dispatch request in hand. Prefer the current ledger row.
 
         A run in the task's Agent Log is over. The preview is of the next run's bead,
-        which may name the reports of that one.
+        which may name the reports of that one. Nor does a run count that another task
+        left at this address.
         """
         if not self._config.linked_tasks.enabled or not any(
             link.target.report or link.target.kind == "task"
@@ -438,7 +441,7 @@ class LinkedTaskFinder:
             return NO_AUTHORS
         if self._ledger is not None:
             try:
-                current = self._ledger.current_request(line.locator)
+                current = run_home.own_request(self._ledger, self._bob, line)
             except Exception:
                 current = None
             logged = {run.bead for run in line.logged_runs}
@@ -755,10 +758,20 @@ class LinkedTaskFinder:
                 return _TaskBead(note.bead, note.visibility)
         if self._ledger is not None and locator is not None:
             current = self._ledger.claimed_request(locator)
-            if current is not None and current.bead_id is not None:
+            if (
+                current is not None
+                and current.bead_id is not None
+                and (current.bead_id in stems or not self._has_left(current))
+            ):
                 # The claim writes this same visibility to the agent note.
                 return _TaskBead(current.bead_id, current.visibility)
         return None
+
+    def _has_left(self, run: Request) -> bool:
+        """Whether ``run`` is of a task that has moved, so that a new one is here."""
+        assert self._ledger is not None
+        home = run_home.find_home(self._ledger, self._bob, run)
+        return home is not None and home.locator != run.anchor
 
     def _agent_notes(self) -> Mapping[str, AgentNote]:
         if self._notes is None:

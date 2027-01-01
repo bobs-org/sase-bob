@@ -32,7 +32,9 @@ generation. ``digest12`` (12 hex of SHA-256 over that ID) is a lookup key
 only, the bead's ``external_ref`` ``bob:req:<digest12>``. A new generation of
 an anchored block is created only when the caller names the terminal
 generation an explicit re-tag supersedes; every other reappearance belongs to
-the current generation.
+the current generation, for as long as that generation's task is at the anchor.
+``anchor`` is where the task was last found. When another task needs the address,
+:meth:`Ledger.move_requests` files the old task's generations under its new one.
 
 The ledger never stores vault text: only locators, block IDs, digests, and
 the project identity a request routes to.

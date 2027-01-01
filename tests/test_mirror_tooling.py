@@ -533,3 +533,33 @@ def test_mirror_confirms_only_another_agents_report(
     assert FACTS in text and FACTS in data["linked_tasks"]["text"]
     assert data["linked_tasks"]["text"].count("report in") == 1
     assert [args[8:] for args in fake_sase.argvs()] == [[item], [item]]
+
+
+@pytest.mark.usefixtures("use_config")
+@pytest.mark.parametrize("moved", [True, False])
+def test_run_mirror_shows_no_digest_of_an_archived_task_with_this_id(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], moved: bool
+) -> None:
+    from bob_sase.bob_client import BobClient
+    from bob_sase.ledger import open_ledger
+    from fakes.reservation import reserve
+
+    world = LinkWorld(project="project")
+    _preview_world(monkeypatch, world)
+    monkeypatch.setattr(
+        BobClient, "show_agent", lambda self, stem: world.vault.show_agent(stem)
+    )
+    with open_ledger() as ledger:
+        run = reserve(ledger, "work.md#^ship")
+        ledger.transition(
+            run.request_id, expect=S.RESERVED, to=S.DRAFTED, bead_id="project-1"
+        )
+        ledger.record_mirror_digest(run.request_id, "d" * 64)
+    if moved:
+        old = world.peer("old", bead="project-1", path="done/work_done.md")
+        world.vault.claims["project-1"] |= {
+            "request": run.request_id,
+            "task": world.vault.locator("done/work_done.md", old),
+        }
+    _text, data = _mirror(capsys, "work.md#^ship")
+    assert data["stored_mirror_digest"] == (None if moved else "d" * 64)

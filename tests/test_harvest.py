@@ -1000,6 +1000,25 @@ def test_a_question_that_moved_is_found_through_its_agent_note(
     assert h.vault.note(req.bead_id) == expected
 
 
+@pytest.mark.parametrize("answered_here", [True, False])
+def test_a_moved_question_is_not_judged_by_the_task_that_has_its_old_id(
+    h: Harness, answered_here: bool
+) -> None:
+    req, task = _finish_question(h, "direct")
+    task.question = UNANSWERED if answered_here else answered()
+    h.vault.notes["bob.md"].remove(task)
+    h.vault.add("garden.md", task)
+    assert req.bead_id is not None
+    h.vault.claims[req.bead_id]["task"] = h.vault.locator("garden.md", task)
+    other = tagged("Another question", mode=None, block_id=task.block_id)
+    other.question = answered() if answered_here else UNANSWERED
+    h.vault.add("bob.md", other)
+    assert h.vault.locator("bob.md", other) == req.anchor
+    h.harvest()
+    expected = ("failed", "no answer") if answered_here else ("review", "")
+    assert h.vault.note(req.bead_id) == expected
+
+
 def test_a_deleted_question_keeps_the_ordinary_mapping(h: Harness) -> None:
     req, task = _finish_question(h, "direct")
     h.vault.notes["bob.md"].remove(task)

@@ -937,6 +937,14 @@ in the task's Agent Log.
   machine that never saw the old run, and after the task moved. A run whose log entry
   somebody deleted still holds the next one, but does not stand for its link.
 - **The new bead knows the last run.** See [the previous run](#the-previous-run).
+- **A new task may have the block ID of one that left.** Once a task is archived or moved,
+  its old ID is free in that note, and bob may even give it out itself. A new task with
+  that ID gets a first run of its own, and the old run goes on with the old task. Bob has
+  to prove the move: the old run's agent note names a task at another address, and that
+  task links the run or has it in its Agent Log. Without that proof the tag gets the
+  `already ran` row. So it does when the old task was **deleted**, because nothing tells
+  the two tasks apart then, and when the ledger has runs at the old task's new address.
+  Another block ID always helps.
 
 A bob that logs no runs sends no `logged_runs`. Nothing is held then, and a new tag needs
 the link.
@@ -1180,6 +1188,10 @@ A Done or Cancelled task keeps its row: bob never edits a closed task.
 **Identity at intake.** These follow the ledger's rules
 ([identity and generations](#identity-and-generations)):
 
+- Before anything is matched to a line, a run whose task has left that address
+  [makes way](#identity-and-generations). A line may never join a run that cannot.
+  While bob cannot say, the tag waits for the next tick. A tag that intake had already
+  handed to such a run has to settle again.
 - A line with a live generation joins it without another count. Draft and claim
   recheck a reserved or drafted request in the same pass. A changed intent after
   claim still holds the request as `task changed` unless live updates cover the edit.
@@ -1196,7 +1208,7 @@ A Done or Cancelled task keeps its row: bob never edits a closed task.
 - An id-less line matching a live request whose anchor disappeared may be a copy
   restored by sync. It waits for recovery of the old draft and safe withdrawal.
   A claimed owner stays protected. A twin whose anchored sibling still exists
-  is its own request.
+  is its own request, and so is one whose sibling bob finds at another address.
 
 **Machine check.** A `not_writer` refusal from bob stops intake for the tick: the tick's
 outcome is `refused`, and nothing is posted. Harvest owns notifications. A
@@ -1660,6 +1672,13 @@ bob agents bind --task <path#^id> --agent <bead> --run <request-id> \
   (outcome `refused`). `wrong_machine` follows the same ownership check as draft.
   Other bob refusals defer the request to the next tick.
 
+**A claim by a running agent.** `sase bob claim` and `#bob(...)` let a run whose task has
+left the address [make way](#identity-and-generations), too, before and after they anchor
+the line. When it cannot, the claim is a `conflict` with reason `block_id_reused`: give the
+task another block ID. A retry does the same for the run before its own unbound draft, so
+it never supersedes another task's run. A dry run gives the same answers and moves nothing,
+but it cannot know an ID that bob has yet to mint.
+
 **Re-claim.** When a claimed request's tag reappears on its anchored line, intake hands
 the line back to its live generation (`joined`). Claim re-runs the same bind only when
 the line reads exactly as the request did (a sync restored the pre-claim copy), and bob
@@ -1851,7 +1870,8 @@ so a dropped note never gets overwritten. Counts only, never vault text.
   claim with `bind --supersedes <N stem>` plus size and visibility, then leave
   launch to the gates stage (a gate under `gate`, a grant under `approved`).
   Idempotent by change-request ID across crashes (after reserve, after draft,
-  after claim); a redo of a non-terminal generation is ignored.
+  after claim); a redo of a non-terminal generation is ignored. The task has to link
+  N still, or N+1 once that is bound. A new task at its old address never does.
 - **A [logged run](#logged-runs)** gets no reaction, whatever its note says.
 - **Size and visibility.** Claims write both (`large` for plan, `medium` otherwise,
   plus the request's visibility). Reactions backfill them on any non-terminal or review-state
@@ -2628,6 +2648,21 @@ more write may follow.
   The dispatcher checks ownership and unused status under the bead store lock
   on each close attempt and waits for confirmed closure before replacing a draft.
 - **A replay** returns the request it already made.
+
+**Rows follow their task.** `anchor` is where the ledger last found the task, not where it
+is now: nothing updates it when the task is archived or moved. Only when another line needs
+the address does sase-bob ask bob where the run's task is (`bob_sase.run_home`). With
+[proof](#the-next-run-on-a-task) of the move, the newest claimed run there and every
+generation before it get the task's new `anchor`, `block_id` and `residence`, in one
+transaction. Everything else stays, such as the request IDs, generations, states, gates and
+grants, so an old launch gate still launches its own task. Newer rows stay at the old
+address, which belongs to the new task from then on. A redo that is not bound yet moves
+with the run it repeats.
+
+Nothing moves when the ledger already has requests at the new address, or when the line
+still shows an earlier run of the moved task, since it may be a restored copy of it. Reads
+before the move, such as previews, mirrors, linked tasks, redos and harvest, make the same
+check and ignore or follow the old run.
 
 `digest12` is the first 12 hex of SHA-256 over the request ID. It is a lookup key only:
 the bead's `external_ref` is `bob:req:<digest12>`. A fresh ID whose `digest12` is

@@ -19,7 +19,8 @@ the ``/bob_claim`` skill, and the upgraded ``#bob(<locator>)`` macro:
    ``gmail_private_required``, and ``public_store`` without requiring
    ``dispatch.enabled``.
 4. **Machine check & atomic attach:** under the ledger lock (or read-only on
-   ``--dry-run``), reject trips, a logged run of the task that may still have
+   ``--dry-run``), reject trips, let the runs of an archived or moved task that had
+   this block ID follow it, reject a logged run of the task that may still have
    agents at work, foreign ``agent_links``, and active generations; verify via
    ``bob agents anchor`` that this host owns the task before any ledger or bead
    mutation; reserve without counting it for the day, draft and assign the
@@ -40,7 +41,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
-from bob_sase import fanout, preclaim
+from bob_sase import fanout, preclaim, run_home
 from bob_sase.block_reservation import bead_recipe_matches, live_block_matches
 from bob_sase.bob_client import WAIT_LABELS_INVALID, BobClient
 from bob_sase.config import BobSaseConfig, load_config
@@ -153,6 +154,8 @@ ClaimStatus = Literal[
 
 #: Claim refusal while a logged run of the task may still have agents at work.
 RUN_STOPPING: Final = "run_stopping"
+#: Claim conflict while the run of a task that had this block ID before cannot make way.
+BLOCK_ID_REUSED: Final = "block_id_reused"
 DEFAULT_LOCK_WAIT_SECONDS: Final = 15.0
 #: Under ``allow_scheduled_blocked = date_and_priority``, only these ``[?]``
 #: blocked reasons may be pulled forward manually.
@@ -456,7 +459,10 @@ def claim_for_running_agent(
     if isinstance(line, ClaimResult):
         return line
 
-    caller = _keep_claimed_owner(caller, line=line, env=source_env)
+    kept = _keep_claimed_owner(caller, line=line, env=source_env, bob=bob_client)
+    if isinstance(kept, ClaimResult):
+        return kept
+    caller = kept
     dir_client = directory or default_directory(source_env)
     target = _resolve_route_and_privacy(
         line=line,
@@ -685,27 +691,37 @@ def _verify_caller(
 
 
 def _keep_claimed_owner(
-    caller: _CallerContext, *, line: AgentRequest, env: Mapping[str, str]
-) -> _CallerContext:
+    caller: _CallerContext, *, line: AgentRequest, env: Mapping[str, str], bob: ClaimBob
+) -> _CallerContext | ClaimResult:
     """Replay an active claim under the swarm member it was made for.
 
     A swarm claimed before its planner was visible belongs to ``.final``, whose
     prompt already carries the delivery contract. A later member that does see
-    the planner must not move that claim, so it replays as the claim stands.
+    the planner must not move that claim, so it replays as the claim stands. A claim
+    of the task that had this address before does not count.
     """
     if not caller.is_fanout or not line.block_id:
         return caller
     with readonly_ledger(ledger_path(env)) as ledger:
         current = None if ledger is None else ledger.current_request(line.locator)
-    if (
-        current is None
-        or current.is_terminal
-        or current.claim_source == "intake"
-        or current.mode != "research"
-        or current.lead_agent == caller.lead_agent
-        or current.lead_agent not in caller.owner_candidates
-    ):
-        return caller
+        if (
+            ledger is None
+            or current is None
+            or current.is_terminal
+            or current.claim_source == "intake"
+            or current.mode != "research"
+            or current.lead_agent == caller.lead_agent
+            or current.lead_agent not in caller.owner_candidates
+        ):
+            return caller
+        try:
+            if run_home.displaced(ledger, bob, line) is not None:
+                return caller
+        except BobCommandError as exc:
+            refusal = _bob_refusal_result(exc)
+            if refusal is not None:
+                return refusal
+            raise
     assert caller.facts.clan is not None
     return replace(
         caller,
@@ -1042,6 +1058,7 @@ def _run_dry_run(
             requested_mode=requested_mode,
             target=target,
             caller=caller,
+            dry_run=True,
         )
     if isinstance(inspected, ClaimResult):
         return inspected
@@ -1086,6 +1103,7 @@ def _inspect_ledger_state(
     target: _ResolvedTarget,
     caller: _CallerContext,
     defer_identity_conflicts: bool = False,
+    dry_run: bool = False,
 ) -> _InspectedState | ClaimResult:
     if ledger is not None:
         trip = ledger.active_trip()
@@ -1099,11 +1117,17 @@ def _inspect_ledger_state(
                 visibility=target.store.visibility,
             )
 
-    current = (
-        ledger.current_request(line.locator)
-        if (ledger is not None and line.block_id)
-        else None
-    )
+    current: Request | None = None
+    if ledger is not None and line.block_id:
+        refused = _make_way(ledger, bob, line, target=target, dry_run=dry_run)
+        if refused is not None:
+            return refused
+        # A dry run moves nothing, so it has to look past what a claim would move.
+        current = (
+            run_home.own_request(ledger, bob, line)
+            if dry_run
+            else ledger.current_request(line.locator)
+        )
     same_caller = False
     if current is not None and not current.is_terminal:
         claimed_or_taken = (
@@ -1121,6 +1145,21 @@ def _inspect_ledger_state(
                 and current.worker_agent == target.worker_agent
                 and current.worker_run == caller.facts.run
             )
+
+    if (
+        ledger is not None
+        and current is not None
+        and same_caller
+        and current.claim_source != "intake"
+        and current.state in (S.RESERVED, S.DRAFTED)
+        and not run_home.shows(line, current)
+    ):
+        # An attachment that never reached the task hides the run before it.
+        refused = _make_way_for_retry(
+            ledger, bob, beads, line, current, target=target, dry_run=dry_run
+        )
+        if refused is not None:
+            return refused
 
     # A run that is attached already goes on, unless it is the one that was logged.
     own = current.bead_id if current is not None and same_caller else None
@@ -1251,6 +1290,72 @@ def _inspect_ledger_state(
         supersedes=supersedes,
         supersedes_stem=supersedes_stem,
     )
+
+
+def _make_way(
+    ledger: Ledger,
+    bob: ClaimBob,
+    line: AgentRequest,
+    *,
+    target: _ResolvedTarget,
+    dry_run: bool,
+    run: Request | None = None,
+) -> ClaimResult | None:
+    """Let the run of a task that left this address follow it, or say why it cannot.
+
+    A dry run only says so.
+    """
+    try:
+        if dry_run:
+            found = run_home.displaced(ledger, bob, line, run=run)
+            free = found is None or run_home.can_move(ledger, line, found)
+        else:
+            free = run_home.make_way(ledger, bob, line, run=run)
+    except BobCommandError as exc:
+        refusal = _bob_refusal_result(exc, mode=target.mode, target=target)
+        if refusal is not None:
+            return refusal
+        raise
+    if free:
+        return None
+    return ClaimResult(
+        status="conflict",
+        reason=BLOCK_ID_REUSED,
+        message="a task that is elsewhere now already ran with this block ID",
+        hint="give the task another block ID, then claim it again",
+        mode=target.mode,
+        project=target.route.project.name,
+        visibility=target.store.visibility,
+    )
+
+
+def _make_way_for_retry(
+    ledger: Ledger,
+    bob: ClaimBob,
+    beads: Beads,
+    line: AgentRequest,
+    current: Request,
+    *,
+    target: _ResolvedTarget,
+    dry_run: bool,
+) -> ClaimResult | None:
+    """:func:`_make_way` for the run that an unbound attachment would supersede."""
+    try:
+        prior = preclaim.prior_claim(ledger, bob, beads, ledger.previous(current))
+    except BobCommandError as exc:
+        refusal = _bob_refusal_result(exc, mode=target.mode, target=target)
+        if refusal is not None:
+            return refusal
+        raise
+    except BobSaseError:
+        return ClaimResult(
+            status="refused",
+            reason="withdrawal_pending",
+            message="the previous draft has not finished closing",
+        )
+    if prior is None:
+        return None
+    return _make_way(ledger, bob, line, target=target, dry_run=dry_run, run=prior)
 
 
 def _check_foreign_links(

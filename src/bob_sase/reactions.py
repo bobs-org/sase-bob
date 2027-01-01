@@ -123,6 +123,8 @@ class ReactionBob(Protocol):
 
     def list_agents(self) -> AgentList: ...
 
+    def show_agent(self, stem: str) -> AgentNote: ...
+
     def request_for_task(self, locator: str) -> AgentRequest: ...
 
     def claim(
@@ -564,6 +566,9 @@ class Reactor:
             return None, None, "route unavailable"
         try:
             line = self.bob.request_for_task(request.anchor)
+            if not self._is_task_of(request, line):
+                # No item: nothing may draft the old task's redo from this text.
+                return line, None, CHANGED
             if not owner_of(line).owned:
                 return line, None, moved_reason(owner_of(line))
             projects = list(self.directory.projects())
@@ -587,6 +592,16 @@ class Reactor:
         if item.store.visibility != request.visibility:
             return line, item, VISIBILITY_CHANGED
         return line, item, None
+
+    def _is_task_of(self, request: Request, line: AgentRequest) -> bool:
+        """Whether ``line`` is still the task of ``request``, and not a new one there.
+
+        The line links the run that is redone until the redo is bound. Bob may have
+        finished that bind before a crash, so the redo's own link counts as well.
+        """
+        prior = self.ledger.previous(request) if request.redo_change_id else None
+        stems = {run.bead_id for run in (request, prior) if run is not None}
+        return not stems.isdisjoint(line.link_stems)
 
     def _reserved_check(self, made: Request) -> tuple[ScanItem | None, str | None]:
         """The live task re-checked against the reserved generation ``made``.

@@ -3165,3 +3165,191 @@ def test_an_attached_agent_goes_on_unless_its_own_run_was_logged(
     assert again.status == "already_attached" and again.bead_id == first.bead_id
     h.vault.file_run(task, "bob-cli-1", settled=False)
     assert h.claim("bob.md#^t1").reason == "run_stopping"
+
+
+# --------------------------------------------------------------------------- #
+# A task with the block ID of one that was archived or moved
+# --------------------------------------------------------------------------- #
+
+
+def _reused(
+    h: ClaimHarness, *, at_work: bool = False, block_id: str | None = "t1"
+) -> Task:
+    """Worker 1 ran a task that has left ``bob.md``. Another one is there now."""
+    if at_work:
+        (old,) = h.vault.add("bob.md", tagged("Task", block_id="t1"))
+        assert h.claim("bob.md#^t1").bead_id == "bob-cli-1"
+    else:
+        old = _ran(h)
+    old.closed = not at_work
+    h.vault.claims["bob-cli-1"]["task"] = h.vault.archive(old)
+    (new,) = h.vault.add("bob.md", tagged("t1", block_id=block_id))
+    return new
+
+
+def _rows(h: ClaimHarness) -> dict[str | None, tuple[str, int]]:
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        return {row.bead_id: (row.anchor, row.generation) for row in ledger.requests()}
+
+
+def _left_over(
+    h: ClaimHarness, monkeypatch: pytest.MonkeyPatch, env: dict[str, str]
+) -> None:
+    """The unbound draft that a claim left before sase-bob knew of moved tasks."""
+    from bob_sase import run_home
+
+    with monkeypatch.context() as older:
+        older.setattr(run_home, "displaced", lambda *_args, **_kwargs: None)
+        refused = h.claim("bob.md#^t1", env=env)
+    assert (refused.status, refused.reason) == ("conflict", "request_conflict")
+    assert _rows(h)["bob-cli-2"] == ("bob.md#^t1", 2)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("at_work", [True, False])
+def test_a_claim_of_a_new_task_ignores_the_run_of_an_archived_one(
+    h: ClaimHarness, at_work: bool, dry_run: bool
+) -> None:
+    new = _reused(h, at_work=at_work)
+    before = _rows(h)
+    result = h.claim("bob.md#^t1", env=_second_worker(h), dry_run=dry_run)
+    if dry_run:
+        assert (result.status, result.reason) == ("dry_run", "would_attach")
+        assert result.bead_id is None and _rows(h) == before
+        return
+    assert result.status == "attached" and result.bead_id == "bob-cli-2"
+    assert new.links == ["agents/2026/bob-cli-2"]
+    assert _rows(h) == {
+        "bob-cli-1": ("done/bob_done.md#^t1", 1),
+        "bob-cli-2": ("bob.md#^t1", 1),
+    }
+    bead = h.beads.get("bob-cli-2")
+    assert bead.derives_from is None and "previous_run" not in bead.fields
+    assert "next" not in h.vault.claims["bob-cli-1"]
+
+
+def test_a_claim_of_a_task_that_bob_gives_the_freed_id(h: ClaimHarness) -> None:
+    new = _reused(h, block_id=None)
+    at = h.vault.locator("bob.md", new)
+    env = _second_worker(h)
+    assert h.claim(at, env=env, dry_run=True).reason == "would_attach"
+    result = h.claim(at, env=env)
+    assert new.block_id == "t1"
+    assert result.status == "attached" and result.bead_id == "bob-cli-2"
+    assert _rows(h)["bob-cli-2"] == ("bob.md#^t1", 1)
+    assert h.beads.get("bob-cli-2").derives_from is None
+
+
+def test_an_agent_at_work_on_the_moved_task_cannot_claim_the_new_one(
+    h: ClaimHarness,
+) -> None:
+    _reused(h, at_work=True)
+    for dry_run in (True, False):
+        result = h.claim("bob.md#^t1", dry_run=dry_run)
+        assert (result.status, result.reason) == ("conflict", "worker_already_attached")
+    assert h.beads.creates() == 1
+
+
+def test_a_swarm_at_work_on_the_moved_task_cannot_claim_the_new_one(
+    h: ClaimHarness,
+) -> None:
+    (old,) = h.vault.add("bob.md", tagged("Compare editors", block_id="t1"))
+    h.setup_swarm(agent="research.s1.cdx", generation="G1")
+    first = h.claim("bob.md#^t1", source="macro")
+    assert first.lead_agent == "research.s1.final"
+    h.vault.claims["bob-cli-1"]["task"] = h.vault.archive(old)
+    h.vault.add("bob.md", tagged("Compare shells", block_id="t1"))
+    h.setup_swarm(agent="research.s1.plan", generation="G1")
+    for dry_run in (True, False):
+        result = h.claim("bob.md#^t1", source="macro", dry_run=dry_run)
+        assert (result.status, result.reason) == ("conflict", "worker_already_attached")
+        # Its old claim is another task's, so it does not choose the owner here.
+        assert result.lead_agent == "research.s1.plan"
+
+
+def test_a_retry_finishes_the_draft_that_an_older_claim_left(
+    h: ClaimHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new = _reused(h)
+    env = _second_worker(h)
+    _left_over(h, monkeypatch, env)
+    before = _rows(h)
+    assert h.claim("bob.md#^t1", env=env, dry_run=True).bead_id == "bob-cli-2"
+    assert _rows(h) == before
+
+    claim, superseded = h.vault.claim, []
+
+    def bind(**kwargs: Any) -> Any:
+        superseded.append(kwargs["supersedes"])
+        return claim(**kwargs)
+
+    monkeypatch.setattr(h.vault, "claim", bind)
+    result = h.claim("bob.md#^t1", env=env)
+    assert result.status == "attached" and result.bead_id == "bob-cli-2"
+    assert superseded == [None] and h.beads.creates() == 2
+    assert new.links == ["agents/2026/bob-cli-2"]
+    assert _rows(h) == {
+        "bob-cli-1": ("done/bob_done.md#^t1", 1),
+        "bob-cli-2": ("bob.md#^t1", 2),
+    }
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("retry", [True, False])
+def test_a_claim_says_when_the_old_run_cannot_make_way(
+    h: ClaimHarness, monkeypatch: pytest.MonkeyPatch, retry: bool, dry_run: bool
+) -> None:
+    _reused(h)
+    env = _second_worker(h)
+    if retry:
+        _left_over(h, monkeypatch, env)
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        old = ledger.request_for_bead("bob-cli-1")
+        assert old is not None
+        ledger.reserve_attached(
+            anchor="done/bob_done.md#^t1",
+            block_id="t1",
+            residence="done/bob_done.md",
+            intent_digest="x",
+            destination=old.destination,
+            visibility="private",
+            claim_source="cli",
+            worker_agent="worker-3",
+            worker_run="run-3",
+        )
+    before, creates, writes = _rows(h), h.beads.creates(), h.vault.writes()
+    result = h.claim("bob.md#^t1", env=env, dry_run=dry_run)
+    assert (result.status, result.reason) == ("conflict", "block_id_reused")
+    assert "another block ID" in (result.hint or "")
+    assert _rows(h) == before
+    assert h.beads.creates() == creates and h.vault.writes() == writes
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_a_tripped_ledger_moves_nothing(h: ClaimHarness, dry_run: bool) -> None:
+    _reused(h)
+    with open_ledger(h.env, clock=h.clock) as ledger:
+        ledger.trip("incident")
+    before = _rows(h)
+    result = h.claim("bob.md#^t1", env=_second_worker(h), dry_run=dry_run)
+    assert result.reason == "dispatch_tripped" and _rows(h) == before
+
+
+def test_a_claim_passes_on_why_bob_cannot_read_the_old_run(
+    h: ClaimHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _reused(h)
+    env = _second_worker(h)
+    before = _rows(h)
+    for code, exit_code in (("invalid_config", 2), ("lock_busy", 1)):
+
+        def show(_stem: str, code: str = code, exit_code: int = exit_code) -> Any:
+            raise h.vault._error("show", code, "no", exit=exit_code)
+
+        monkeypatch.setattr(h.vault, "show_agent", show)
+        if exit_code == 2:
+            assert h.claim("bob.md#^t1", env=env).reason == code
+        else:
+            with pytest.raises(BobCommandError):
+                h.claim("bob.md#^t1", env=env)
+    assert _rows(h) == before and h.beads.creates() == 1
