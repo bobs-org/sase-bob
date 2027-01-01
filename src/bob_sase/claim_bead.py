@@ -8,10 +8,10 @@ The takeover rule itself lives in SASE (:func:`sase.agent.running_bead_claim` an
 :func:`sase.agent.bead_takeover.refuse_held_bead`), and plan resolution shares
 :func:`sase.plan_target.resolve_plan_target` with ``sase plan approve`` and
 ``#coder:<plan>``. After a takeover, this binds the running turn to the bead,
-resumes a Failed card through ``bob agents update --resume`` (skipped when bob
-lacks ``--resume``) and points the ledger at the new run through
-:meth:`bob_sase.ledger.Ledger.take_over`, and prints the same return instructions
-that a fresh claim prints.
+resumes a Failed card, or one whose approved plan got no coder, through
+``bob agents update --resume`` (skipped when bob cannot do that) and points the ledger
+at the new run through :meth:`bob_sase.ledger.Ledger.take_over`, and prints the same
+return instructions that a fresh claim prints.
 
 SASE's refusals and its takeover notice are printed word for word. They name commands
 to run and places to look at, and a bead ID, an agent name or a path may hold a
@@ -30,7 +30,6 @@ from bob_sase.config import BobSaseConfig
 from bob_sase.draft import FENCED_INSTRUCTIONS_LEAD_IN
 from bob_sase.enforcement import is_research_planner
 from bob_sase.errors import BobCommandError
-from bob_sase.gateway import bob_supports_resume
 from bob_sase.intake import DIRECT_MODE, Directory
 from bob_sase.launch import host_slug, project_label
 from bob_sase.ledger import (
@@ -59,6 +58,7 @@ from bob_sase.sase_api import (
     TurnBeadConflictError,
     same_agent_owner,
 )
+from bob_sase.takeover import bob_can_resume, may_resume, note_may_resume
 from bob_sase.task_types import (
     AGENT_INSTRUCTIONS_FIELD,
     BOB_MODES,
@@ -218,7 +218,7 @@ def claim_existing_for_running_agent(
     with readonly_ledger(ledger_path(env)) as ledger:
         if ledger is not None:
             req = ledger.request_for_bead(bead_id)
-            can_resume = req is not None and _may_resume_card(ledger, req, note)
+            can_resume = req is not None and _may_resume_card(ledger, bob, req, note)
             active_conflict = _other_active_request(
                 ledger,
                 bead_id=bead_id,
@@ -248,7 +248,7 @@ def claim_existing_for_running_agent(
         req.anchor if req is not None else None
     )
 
-    if _is_declined(bead, req, note):
+    if _is_declined(bead, req, note, can_resume=can_resume):
         return ClaimResult(
             status="refused",
             reason="declined",
@@ -324,9 +324,8 @@ def claim_existing_for_running_agent(
         and any(same_agent_owner(bead.assignee, item) for item in owner_names)
     )
     turn_bound = not caller_owns_bead or disk_bead_id == bead_id
-    needs_resume = can_resume and bob_supports_resume(bob)
 
-    if owner_matches and turn_bound and not needs_resume:
+    if owner_matches and turn_bound and not can_resume:
         if dry_run:
             return ClaimResult(
                 status="dry_run",
@@ -814,9 +813,7 @@ def _resume_card_and_ledger(
     env: Mapping[str, str],
 ) -> Request | None:
     req = ledger.request_for_bead(bead_id)
-    if req is None or not _may_resume_card(ledger, req, note):
-        return req
-    if not bob_supports_resume(bob):
+    if req is None or not _may_resume_card(ledger, bob, req, note):
         return req
     stamp = iso(ledger.now())
     resumed_already = note is not None and note.is_active
@@ -854,31 +851,25 @@ def _resume_card_and_ledger(
     if req.note_progress:
         annotations["note_progress"] = ""
     try:
-        ledger.annotate(req.request_id, expect=S.FAILED, **annotations)
+        ledger.annotate(req.request_id, expect=req.state, **annotations)
         return ledger.take_over(
             req.request_id,
             worker_agent=worker_agent,
             worker_run=worker_run,
+            expect=req.state,
         )
     except (StaleStateError, IllegalTransitionError):
         return ledger.request(req.request_id)
 
 
-def _may_resume_card(ledger: Ledger, request: Request, note: AgentNote | None) -> bool:
-    if (
-        request.state is not S.FAILED
-        or request.bead_id is None
-        or not request.has_note
-        or request.note_state == "dropped"
-        or request.cancel_seen_at is not None
-    ):
-        return False
-    if note is not None and (
-        note.state == "dropped" or note.is_logged or note.next is not None
-    ):
-        return False
-    current = ledger.current_request(request.anchor)
-    return current is not None and current.request_id == request.request_id
+def _may_resume_card(
+    ledger: Ledger, bob: ClaimBob, request: Request, note: AgentNote | None
+) -> bool:
+    return (
+        may_resume(ledger, request)
+        and note_may_resume(request, note)
+        and bob_can_resume(bob, request)
+    )
 
 
 def _other_active_request(
@@ -943,12 +934,19 @@ def _not_a_bob_bead_refusal(bead: BeadRecord, *, project_name: str) -> ClaimResu
     )
 
 
-def _is_declined(bead: BeadRecord, req: Request | None, note: AgentNote | None) -> bool:
-    return (
-        (bead.return_record is not None and bead.return_record.declined)
-        or (req is not None and req.state is S.DECLINED)
-        or (note is not None and note.state == "declined")
-    )
+def _is_declined(
+    bead: BeadRecord, req: Request | None, note: AgentNote | None, *, can_resume: bool
+) -> bool:
+    """Whether the run was declined, and not just left without a coder.
+
+    ``can_resume`` rules the second case in: see :mod:`bob_sase.takeover`.
+    """
+    if bead.return_record is not None and bead.return_record.declined:
+        return True
+    in_ledger = req is not None and req.state is S.DECLINED
+    if in_ledger and can_resume:
+        return False
+    return in_ledger or (note is not None and note.state == "declined")
 
 
 def _closed_bead_message(bead: BeadRecord) -> str:

@@ -1017,11 +1017,15 @@ tick retries.
 
 #### Resumed runs
 
-Bob refuses to move a failed run back to an active state (`state_regression`). With
+Bob refuses to move an ended run back to an active state (`state_regression`). With
 `resume=<agent>`, `BobClient.dispatch_update` adds `--resume <agent>`, which allows it for the
-same request. Bob then clears the old end time, reason and result, and names the agent in the
-timeline. It refuses a note that is dropped, logged, replaced, or in any other state.
-`gateway.bob_supports_resume` looks for the flag in `bob agents update --help`.
+same request when the run failed, or was declined without an outcome. Bob then clears the old
+end time, reason and result, and names the agent in the timeline. It refuses a note that is
+dropped, logged, replaced, or in any other state.
+
+`gateway.bob_supports_resume` looks for the flag in `bob agents update --help`. An older bob
+resumes failed runs only, so `gateway.bob_supports_coderless_resume` also looks for the phrase
+`declined without an outcome`, across line breaks.
 [A new agent takes over](dispatch.md#a-new-agent-takes-over) says when harvest uses it.
 
 #### Contributions

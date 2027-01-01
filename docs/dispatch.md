@@ -1930,7 +1930,7 @@ fresh timestamp.
 | `running` | any | Running (with run facts) |
 | `needs_you` | any | Needs you; plan gates say `plan approval`, questions and other gates say `waiting` |
 | `unknown` + `waiting=true` or `gate_answered` | any | Queued while the next worker or child becomes visible |
-| `unknown` + `plan_committed` | no closed-done bead and return | Declined · plan committed without coder |
+| `unknown` + `plan_committed` | no closed-done bead and return | Declined · plan committed without coder, until [a coder starts](#a-new-agent-takes-over) |
 | `unknown` + `plan_committed` | closed-done bead and return | Queued until settled proof arrives |
 | `settled` | closed `done`, return with evidence | Review |
 | `settled` | closed `done`, return `no_evidence` | Review · thin (reason from `no_evidence`, inert, ≤ 60 characters) |
@@ -1940,6 +1940,8 @@ fresh timestamp.
 | `finalizer_failed` | any | Failed · finalizer failed |
 | `failed` | any | Failed · run failed (or the host reason) |
 | bare `unknown` or no session match, with a confirmed stop and no child plan | matching sponsor closed `canceled` | Dropped · bead canceled |
+| `unknown` or no session match | `in_progress`, held by another agent that is running | Running, and [that agent decides](#a-new-agent-takes-over) |
+| `unknown` or no session match | closed `done` by another agent that holds it | That agent's verdict decides |
 | unavailable named lookup or other gaps without a current marker | any | Preserve the note without renewing `observed_at` |
 
 **Returns from a different agent.** When the recorded worker has failed or ended without
@@ -1953,26 +1955,49 @@ still running never produces Review early). A return recorded without an agent r
 agent. The normal rules for evidence, answers to questions, declined returns, and the
 7-day window still apply, and dropped or logged cards stay untouched.
 
-<a id="a-new-agent-takes-over"></a>**A new agent takes over.** A Failed card goes back to
-Running when a new run works on its bead. It then follows that run as it would any other: to
-Review, or to Failed again. All of this has to hold:
+<a id="a-new-agent-takes-over"></a>**A new agent takes over.** A card follows a new run that
+works on its bead, and shows Running. It then follows that run as it would any other: to
+Review, or to Failed. This works for three kinds of card:
 
-- The card is Failed and is the task's current one. It was not dropped, logged or replaced,
-  and its task was not seen canceled.
-- The bead is `in_progress`.
-- Its assignee is another agent, or the same agent session with a newer run. The run's own
-  metadata names this bead.
+| Card | Which new run counts |
+| ---- | -------------------- |
+| Failed | one of another agent, or a newer one in the same agent session |
+| Declined · plan committed without coder | the same, and also a coder that joined the planner's session, which leaves the bead with the planner |
+| Running, Queued or Needs you | one of another agent session |
+
+All of this has to hold:
+
+- The card is the task's current one. It was not dropped, logged or replaced, and its task
+  was not seen canceled.
+- The bead is `in_progress`, and its assignee is the new agent.
+- The run's own metadata names this bead.
 - That agent is running now.
 
-How long ago the first run failed does not matter. For a Failed card older than 7 days,
-harvest first reads the bead, and it goes on only when that is `in_progress`.
+The last two kinds need a request with one worker, in direct or plan mode, and a bead
+without a child epic. A swarm and an epic keep their own rules. A duplicate bead or a private
+link [stops dispatch](#trips) instead of moving such a card.
 
-Harvest writes the card first, with `bob agents update --resume <agent>`. Bob refuses that
-for a dropped, logged or replaced card, and then the ledger stays as it is. Next the ledger
-gives the request to the new run and moves it to `launched`. If harvest stops between the
-two, the next tick finishes the job. A bob without `--resume` in its update help leaves the
-card and the ledger Failed. The return of the new agent still corrects the card, as described
-above.
+How long ago the first run ended does not matter. For a Failed card older than 7 days, and
+for a Declined one, harvest first reads the bead, and it goes on only when somebody works on
+that or has returned it.
+
+Harvest writes the card first. A Failed or Declined card needs
+`bob agents update --resume <agent>`. Bob refuses that for a dropped, logged or replaced
+card, and then the ledger stays as it is. Next the ledger gives the request to the new run
+and moves it to `launched`. If harvest stops between the two, the next tick finishes the job.
+
+- **A bob without `--resume`** in its update help leaves the card and the ledger Failed. The
+  return of the new agent still corrects the card, as described above.
+- **A bob whose help does not say `declined without an outcome`** resumes only Failed cards.
+  A Declined card then stays as it is.
+- **An agent that declined the task** is never resumed. Its card has its own reason, or its
+  bead has the `declined` return.
+
+<a id="a-coder-between-ticks"></a>**The new agent can finish between two ticks**, before
+harvest ever sees it at work. Its return then decides for a Declined card without a coder, and
+for a launched request whose own worker has no verdict. The return has to name its agent and
+its run, that run's metadata has to name this bead, and the agent's session has to hold the
+bead. The card waits until that agent has settled, and goes straight to Review.
 
 From then on, the new run decides:
 
@@ -2090,7 +2115,7 @@ launch unproven, revoked, a refusal held more than a day, and `not_writer` while
 intake is enabled. A held strand-recovery failure and a late correction from Failed to
 Review, Review · thin, or Declined post nothing. Successes stay quiet.
 
-**Trips.** Duplicate live agents (or two open beads for one request), a Review write
+<a id="trips"></a>**Trips.** Duplicate live agents (or two open beads for one request), a Review write
 without `done.json` (or, for an enforced generation, without `settled` plus a return),
 an update that reports a closed task lane, and leftover link syntax (`[[`, `![[`,
 `mailto:`, a URL) in the bead description, `bob_task`, `requested_changes`,
@@ -2192,8 +2217,9 @@ needs its land agent to settle, and Review requires the sponsoring `bob` bead cl
 `done` with its return recorded. Missing host observations do not dismiss a current
 phase question. If the approval commits the plan without starting a coder, the selected
 behavior is `Declined · plan committed without coder`, with no failure alert and no
-change to the bead. A closed-done bead with a return instead waits in Queued until
-settled proof is available.
+change to the bead. The card moves on when somebody [starts the coder
+later](#a-new-agent-takes-over). A closed-done bead with a return instead waits in
+Queued until settled proof is available.
 
 **Planning swarms.** `#research_swarm(plan=true)` keeps research mode for its output
 stores and per-role models, but its planner, `<bead-id>.plan`, owns the bead: it is the
@@ -2508,7 +2534,7 @@ legal move._
 | `revoked`   | `launched`, `review`, `review_thin`, `declined`, `failed`, `dropped`          |
 | `review`    | `accepted`, `dropped`                                                         |
 | `review_thin` | `accepted`, `dropped`                                                       |
-| `declined`  | `dropped`                                                                    |
+| `declined`  | `dropped`, and for a plan without a coder also `launched` (only through `take_over`), `review`, `review_thin` (only through `correct_coderless`) |
 | `failed`    | `review`, `review_thin`, `declined` (late return correction), `dropped`, `launched` (only through `take_over`) |
 | terminal    | nothing: `dropped`, `accepted`                                               |
 
@@ -2522,9 +2548,13 @@ The rules the moves enforce:
   resumes it.
 - Entering `launching` counts a launch attempt. Leaving it for `gated`, `revoked`, or
   `failed` counts a failed launch.
-- Only `take_over` moves `failed` to `launched`, and only for the current request of its
-  task. In the same transaction it replaces `worker_agent`, `worker_run` and a swarm's
+- Only `take_over` and, for a task swarm, `resume_swarm` move `failed` to `launched`, and
+  only for the current request of its task. `take_over` also moves `declined` there, once the
+  card is at work again, and gives a `launched` request a new worker without changing its
+  state. In the same transaction it replaces `worker_agent`, `worker_run` and a swarm's
   `lead_agent` (a research swarm's or a [task swarm's](#task-swarms)). It refuses the run that the request already had.
+- Only `correct_coderless` moves `declined` to `review` or `review_thin`, and only behind a
+  card that says so already.
 - A new intent restarts the settle clock unless the line is reserved. Withdrawal
   atomically drops the unclaimed request and resets only its own observations.
   A tagged open task keeps its anchor and starts with one fresh sighting. A

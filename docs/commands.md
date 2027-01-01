@@ -259,8 +259,9 @@ plan through the same guarded engine used by `#bob(<locator>)` and `#coder:<plan
 - **Bob bead ID** (for example `bob-cli-1`) or **plan** (`plan:202612/my_plan.md`, path,
   or name): resolves a plan through SASE (`sase.plan_target.resolve_plan_target`),
   applies SASE's takeover rule (`claim_bead_for_running_agent`), binds the running turn
-  to that bead, resumes a Failed Agent Card through `bob agents update --resume` (skipped
-  when `bob` lacks `--resume`) and points the ledger at the new run through
+  to that bead, resumes a Failed Agent Card, or one that is Declined only because its
+  approved plan got no coder, through `bob agents update --resume` (skipped for a Failed
+  card when `bob` lacks `--resume`) and points the ledger at the new run through
   `Ledger.take_over`, and prints the same return instructions a fresh claim prints.
 
 The bead also becomes the one the agent counts as launched for, so
@@ -291,7 +292,9 @@ sase bob claim plan:202612/fix_images.md
    - **Bead checks:** refuses any bead that is not a `bob` task (`not_a_bob_bead`) and
      says what to do instead (`sase bead work <id>` or `%id(bead=<id>)`); refuses a bead
      belonging to another project (`project_mismatch`); refuses a declined run
-     (`declined`) and points to **Request changes** on the Agent Card in Bob; and refuses
+     (`declined`) and points to **Request changes** on the Agent Card in Bob, except for a
+     card that says `plan committed without coder` when no agent returned `declined` and
+     `bob` [can resume it](dispatch.md#a-new-agent-takes-over); and refuses
      a closed bead (`bead_closed`), showing how it ended and suggesting
      `sase bead open <id>`.
    - **Takeover rule:** applies SASE's rule under its machine-wide bead lock. Live
@@ -302,13 +305,13 @@ sase bob claim plan:202612/fix_images.md
      bead whose earlier agent is proven dead is claimed.
    - **Turn binding, card resume & replay:** after a claim or takeover, binds
      `agent_meta.json["bead_id"]` and, when the local ledger holds a Failed current
-     request whose card is not dropped, logged, or replaced and `bob` supports
-     `--resume`, moves the card back to `running` and points the ledger at the new worker
-     via `Ledger.take_over`. Without `--resume`, card and ledger stay Failed until the
-     return corrects the card. A takeover also surfaces SASE's takeover notice (`notice`
-     in JSON) naming the earlier agent and any saved work. Repeating the command after
-     success prints the return instructions again (`already_attached`) and changes
-     nothing.
+     request, or a Declined one without a coder, whose card is not dropped, logged, or
+     replaced and `bob` can resume it, moves the card back to `running` and points the
+     ledger at the new worker via `Ledger.take_over`. Without `--resume`, a Failed card
+     and its ledger stay Failed until the return corrects the card. A takeover also
+     surfaces SASE's takeover notice (`notice` in JSON) naming the earlier agent and any
+     saved work. Repeating the command after success prints the return instructions again
+     (`already_attached`) and changes nothing.
 3. **Fresh task locator — route & privacy checks:** refuses closed lanes, `^prj`, recurring, and
    blocked tasks (permitting `[?]` tasks blocked only by `date` or `priority`), and an
    [email task](dispatch.md#email-tasks) when this bob cannot read its email (`gmail`).

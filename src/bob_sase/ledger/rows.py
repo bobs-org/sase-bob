@@ -488,6 +488,11 @@ class Request:
         return self.state in TERMINAL_STATES
 
     @property
+    def single_worker(self) -> bool:
+        """Whether one agent at a time delivers this, in direct or plan mode."""
+        return self.mode in ("direct", "plan") and self.swarm is None
+
+    @property
     def grant_backed(self) -> bool:
         """This generation recorded a grant intent or journal grant fact."""
         return self.grant_state is not None

@@ -279,9 +279,11 @@ class FakeVault:
         self.invalid_routing = False
         #: False plays a bob whose update help has no ``--resume``.
         self.resumes = True
+        #: False plays a bob that resumes failed runs only.
+        self.resumes_coderless = True
         #: True plays a bob whose update help has ``--contributions-json``.
         self.shows_contributions = False
-        #: Each card that went from failed back to work, and the agent it names.
+        #: Each card that went from an ended run back to work, and the agent it names.
         self.resumed: list[tuple[str, str]] = []
         #: Claimed agent notes by agent (bead) name: request, bead, and task.
         self.claims: dict[str, dict[str, Any]] = claims if claims is not None else {}
@@ -625,6 +627,7 @@ class FakeVault:
                 {
                     "stem": stem,
                     "state": claimed.get("state", "claimed"),
+                    "reason": claimed.get("reason") or None,
                     "origin": "dispatch",
                     "bead": claimed["bead"],
                     "request": claimed["request"],
@@ -786,8 +789,15 @@ class FakeVault:
 
     def agents_update_help(self) -> str | None:
         """Supports bead outcomes. Tests inject GatewaySupport for gate IDs."""
+        # Both versions of the help say "declined" elsewhere, and bob wraps its lines.
+        runs = "a failed run"
+        if self.resumes_coderless:
+            runs += ", or one declined\n          without an outcome,"
+        resume = f"--resume <AGENT>\n          Resume {runs} to an active state"
         return (
-            f"{'--resume <AGENT>' if self.resumes else ''}\n"
+            f"{resume if self.resumes else ''}\n"
+            "--outcome <OUTCOME>\n          done, partial, or declined\n"
+            "--reason <REASON>\n          Why it failed or declined without words\n"
             f"{'--contributions-json <FILE>' if self.shows_contributions else ''}\n"
             "--for-bead <ID>\n--for-bead-state <STATE>\n"
             "[possible values: closed, closed_elsewhere, open, working]"
@@ -1187,7 +1197,7 @@ class FakeVault:
         if not older:
             note["state"], note["reason"] = state, reason or ""
             saved_facts = dict(note.get("facts") or {})
-            if resume is not None and before[0] == "failed":
+            if resume is not None and before[0] in ("failed", "declined"):
                 self.resumed.append((agent, resume))
                 note["returned"] = {}
                 for key in ("ended_at", "host_outcome", "host_commits"):
@@ -1235,7 +1245,7 @@ class FakeVault:
         """bob never moves a failed run back to work, unless an update resumes it."""
         before = note.get("state", "claimed")
         if resume is None:
-            if before == "failed" and state in ACTIVE_AGENT_STATES:
+            if before in ("failed", "declined") and state in ACTIVE_AGENT_STATES:
                 raise self._error("update", "state_regression", "the run has ended")
             return
         if not self.resumes:
@@ -1245,6 +1255,10 @@ class FakeVault:
             raise self._error("update", "run_logged", "the run was logged")
         if note.get("next"):
             raise self._error("update", "state_conflict", "the run was replaced")
+        if before == "declined" and self.resumes_coderless:
+            if "outcome" not in (note.get("returned") or {}):
+                return
+            raise self._error("update", "state_conflict", "the agent declined the task")
         if before != "failed" and (agent, resume) not in self.resumed:
             raise self._error("update", "state_conflict", f"the note is {before}")
 

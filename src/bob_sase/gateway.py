@@ -20,6 +20,9 @@ from bob_sase.sase_api import HostCompletionRecord
 #: Opaque SASE notification IDs the Agent Note ``gate_id`` key may hold.
 _NOTIFICATION_ID: Final = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
+#: How the help of ``--resume`` says that it also takes a run that declined nothing.
+_CODERLESS_RESUME: Final = "declined without an outcome"
+
 
 @dataclass(frozen=True)
 class GatewaySupport:
@@ -80,6 +83,16 @@ def bob_supports_gate_id(bob: object | None) -> bool:
 def bob_supports_resume(bob: object | None) -> bool:
     """True when this Bob can move a failed card back to an active state."""
     return "--resume" in _update_help(bob).split()
+
+
+def bob_supports_coderless_resume(bob: object | None) -> bool:
+    """True when this Bob can also resume a declined card that has no outcome.
+
+    An older Bob says ``declined`` in other places of the same help, so only the whole
+    phrase counts. The help wraps at any space.
+    """
+    words = _update_help(bob).split()
+    return "--resume" in words and _CODERLESS_RESUME in " ".join(words)
 
 
 def bob_supports_contributions(bob: object | None) -> bool:
@@ -146,6 +159,7 @@ def detect_gateway_support(
 __all__ = [
     "ForBeadSupport",
     "GatewaySupport",
+    "bob_supports_coderless_resume",
     "bob_supports_contributions",
     "bob_supports_for_bead",
     "bob_supports_gate_id",

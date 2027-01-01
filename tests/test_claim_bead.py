@@ -21,7 +21,7 @@ from bob_sase.claim_bead import (
 from bob_sase.cli import main
 from bob_sase.commands import _print_claim
 from bob_sase.errors import BobCommandError
-from bob_sase.ledger import LedgerState, ledger_path, open_ledger
+from bob_sase.ledger import Ledger, LedgerState, ledger_path, open_ledger
 from bob_sase.sase_api import (
     BeadReturnFacts,
     BeadTakeoverRefused,
@@ -32,6 +32,7 @@ from bob_sase.sase_api import (
     TurnBeadConflictError,
     WorksOn,
 )
+from bob_sase.takeover import CODERLESS
 from bob_sase.task_types import AGENT_INSTRUCTIONS_FIELD, QUESTION_FIELD
 from fakes.fake_beads import FakeBeads, StoredBead
 from fakes.fake_vault import UNANSWERED, tagged
@@ -269,6 +270,17 @@ class BeadClaimHarness(ClaimHarness):
         self.agents.seed("worker-1", artifacts_dir=self.artifacts_dir, is_done=True)
         self.switch_worker("worker-2")
         return bead_id, request_id, fresh.delivery_instructions
+
+    def seed_coderless_run(self, *, reason: str = CODERLESS) -> tuple[str, str]:
+        """A plan that was approved without its coder, so its card says Declined."""
+        bead_id, request_id, _ = self.seed_failed_run(mode="plan")
+        self.vault.set_note_state(bead_id, "declined", reason)
+        with open_ledger(self.env, clock=self.clock) as ledger:
+            ledger.transition(request_id, expect=S.FAILED, to=S.DECLINED)
+            ledger.annotate(
+                request_id, expect=S.DECLINED, note_state="declined", note_reason=reason
+            )
+        return bead_id, request_id
 
 
 @pytest.fixture
@@ -665,6 +677,68 @@ def test_refuses_declined_run_and_points_to_request_changes(
     assert "Request changes" in (refused.hint or "")
     assert bh.claimer.claims == []
     assert "bead_id" not in bh.read_meta()
+
+
+@pytest.mark.parametrize("crash", [None, "annotate", "take_over"])
+def test_claims_a_plan_that_was_approved_without_its_coder(
+    bh: BeadClaimHarness, monkeypatch: pytest.MonkeyPatch, crash: str | None
+) -> None:
+    bead_id, request_id = bh.seed_coderless_run()
+    assert bh.claim_target(bead_id, dry_run=True).reason == "would_attach"
+    if crash is not None:
+
+        def stop(*_args: Any, **_kwargs: Any) -> None:
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Ledger, crash, stop)
+            with pytest.raises(KeyboardInterrupt):
+                bh.claim_target(bead_id)
+        assert bh.vault.note(bead_id) == ("running", "")
+        with open_ledger(bh.env, clock=bh.clock) as ledger:
+            assert ledger.request(request_id).state is S.DECLINED
+
+    assert bh.claim_target(bead_id).status == "attached"
+    assert bh.vault.note(bead_id) == ("running", "")
+    assert bh.vault.resumed == [(bead_id, "worker-2")]
+    with open_ledger(bh.env, clock=bh.clock) as ledger:
+        taken = ledger.request(request_id)
+    assert (taken.state, taken.worker_agent) == (S.LAUNCHED, "worker-2")
+    assert bh.claim_target(bead_id).status == "already_attached"
+
+
+@pytest.mark.parametrize(
+    "change", ["return", "outcome", "note", "ledger", "old bob", "replaced"]
+)
+def test_refuses_a_declined_plan_without_proof_that_only_its_coder_is_missing(
+    bh: BeadClaimHarness, change: str
+) -> None:
+    reason = "out of scope" if change == "ledger" else CODERLESS
+    bead_id, request_id = bh.seed_coderless_run(reason=reason)
+    match change:
+        case "return":
+            bh.beads.get(bead_id).return_record = BeadReturnFacts(
+                outcome="declined", summary="Need clarification"
+            )
+        case "outcome":
+            bh.vault.claims[bead_id]["returned"] = {"outcome": "declined"}
+        case "note":
+            bh.vault.set_note_state(bead_id, "declined", "out of scope")
+        case "old bob":
+            bh.vault.resumes_coderless = False
+        case "replaced":
+            with open_ledger(bh.env, clock=bh.clock) as ledger:
+                declined = ledger.request(request_id)
+                ledger.reserve_redo(
+                    declined,
+                    destination=declined.destination,
+                    visibility=declined.visibility,
+                    fingerprint=declined.fingerprint,
+                    change_id="change-1",
+                )
+    refused = bh.claim_target(bead_id)
+    assert (refused.status, refused.reason) == ("refused", "declined")
+    assert bh.claimer.claims == [] and bh.vault.resumed == []
 
 
 @pytest.mark.parametrize(

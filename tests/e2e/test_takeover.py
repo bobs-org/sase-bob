@@ -1,4 +1,4 @@
-"""A new agent finishes a failed run, on a card that a real ``bob`` guards."""
+"""A new agent goes on with a run that ended, on a card that a real ``bob`` guards."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from dataclasses import replace
 
 import pytest
 
+from bob_sase.gateway import bob_supports_coderless_resume
 from bob_sase.ledger import Ledger, LedgerState
 from e2e.harness import SETTLE, CrashInjected, Suite
 from fakes.fake_host_completion import FakeHostCompletion
@@ -48,8 +49,8 @@ def _end(e2e: Suite, name: str, verdict: str) -> None:
     )
 
 
-def _failed(e2e: Suite) -> str:
-    """The first agent's run fails."""
+def _running(e2e: Suite) -> str:
+    """The first agent works on the task."""
     e2e.host_completion = FakeHostCompletion()
     e2e.write_tasks(TASK)
     e2e.tick()
@@ -62,6 +63,12 @@ def _failed(e2e: Suite) -> str:
     e2e.host_completion.seed(bead_id, "running")
     _tick(e2e)
     assert _state(e2e, bead_id) == "running"
+    return bead_id
+
+
+def _failed(e2e: Suite) -> str:
+    """The first agent's run fails."""
+    bead_id = _running(e2e)
     _end(e2e, bead_id, "failed")
     _tick(e2e)
     assert _state(e2e, bead_id) == "failed"
@@ -157,3 +164,42 @@ def test_a_tick_that_stops_after_the_card_is_finished_by_the_next(
     _tick(e2e)
     assert e2e.request().state is S.LAUNCHED
     assert e2e.agent_note_text(bead_id).count("resumed by coder-2") == 1
+
+
+@pytest.mark.parametrize("seen", [True, False])
+def test_a_coder_started_later_moves_a_declined_card_to_review(
+    e2e: Suite, seen: bool
+) -> None:
+    if not bob_supports_coderless_resume(e2e.bob()):
+        pytest.skip("this bob resumes failed runs only")
+    bead_id = _running(e2e)
+    assert e2e.host_completion is not None
+    _end(e2e, bead_id, "unknown")
+    e2e.host_completion.seed(bead_id, "unknown", outcome="plan_committed")
+    _tick(e2e)
+    assert _state(e2e, bead_id) == "declined"
+
+    _take_over(e2e, bead_id, "coder-2")
+    if seen:
+        _tick(e2e)
+        assert _state(e2e, bead_id) == "running"
+        assert e2e.request().state is S.LAUNCHED
+        assert "resumed by coder-2" in e2e.agent_note_text(bead_id)
+    recorded = replace(DONE_RETURN, recorded_by="coder-2", run="coder-2")
+    e2e.beads.close_done(bead_id, return_record=recorded)
+    _end(e2e, "coder-2", "settled")
+    _tick(e2e)
+    assert _state(e2e, bead_id) == "review"
+    assert e2e.request().state is S.REVIEW
+    assert DONE_RETURN.summary in e2e.agent_note_text(bead_id)
+    assert _alerts(e2e) == 0
+
+
+def test_a_running_card_follows_the_agent_that_took_its_bead(e2e: Suite) -> None:
+    bead_id = _running(e2e)
+    _end(e2e, bead_id, "unknown")
+    _take_over(e2e, bead_id, "coder-2")
+    _tick(e2e)
+    assert _state(e2e, bead_id) == "running"
+    assert e2e.request().worker_agent == "coder-2"
+    assert "resumed by" not in e2e.agent_note_text(bead_id)

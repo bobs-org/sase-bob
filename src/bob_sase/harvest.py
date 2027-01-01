@@ -93,7 +93,6 @@ from bob_sase.gateway import (
     ForBeadSupport,
     GatewaySupport,
     bob_supports_contributions,
-    bob_supports_resume,
     detect_for_bead_support,
     detect_gateway_support,
     resolve_pending_gate_id,
@@ -183,6 +182,7 @@ from bob_sase.sase_api import (
     TaskSwarmRecord,
     contributions_available,
     find_bead,
+    same_agent_owner,
 )
 from bob_sase.sase_client import SaseClient
 from bob_sase.start_times import StartTimes, load_start_times
@@ -191,6 +191,13 @@ from bob_sase.swarm_owner import (
     research_clan_names,
     research_owner_name,
     research_owner_names,
+)
+from bob_sase.takeover import (
+    CODERLESS,
+    bob_can_resume,
+    is_coderless,
+    is_current,
+    may_resume,
 )
 from bob_sase.task_swarm import (
     failed_member,
@@ -389,8 +396,15 @@ class Harvest:
         return detect_for_bead_support(self.bob)
 
     @cached_property
-    def _resume_support(self) -> bool:
-        return bob_supports_resume(self.bob)
+    def _resume_support(self) -> dict[LedgerState, bool]:
+        """What :meth:`_can_resume` learned from bob's help, by the request's state."""
+        return {}
+
+    def _can_resume(self, request: Request) -> bool:
+        known = self._resume_support
+        if request.state not in known:
+            known[request.state] = bob_can_resume(self.bob, request)
+        return known[request.state]
 
     @cached_property
     def _shares_contributions(self) -> bool:
@@ -497,6 +511,10 @@ class Harvest:
                 self._drop_closed(request)
             return
 
+        if is_coderless(request):
+            self._follow_coderless(request)
+            return
+
         bead: BeadRecord | None = None
         if correcting_failed:
             bead = self.beads.bead(request.destination.key, bead_id)
@@ -537,18 +555,15 @@ class Harvest:
             and self._canceled_in_sase(request, bead)
         ):
             return
+        if self._follow_replacement(request, bead):
+            return
         if request.mode != "research" and not agent_matches_generation(
             request, lookup.agent
         ):
             if self._privacy_leak(request, bead):
                 self._trip(TRIP_PRIVACY)
                 return
-            has_returner = (
-                correcting_failed
-                and _return_agent_name(bead, exclude=_worker_agent_for(request))
-                is not None
-            )
-            if request.mode != "plan" and not has_returner:
+            if request.mode != "plan" and not _has_returner(request, bead):
                 # A recycled name with a different run/bead is not this
                 # generation: leave the old observation untouched instead of
                 # renewing observed_at via Checking.
@@ -653,18 +668,19 @@ class Harvest:
     def _is_followed(self, request: Request) -> bool:
         """Whether this pass has to look at the request at all.
 
-        A new agent may take over a failed run at any age. So an old Failed card costs
-        one look at its bead, and nothing more while nobody works on that.
+        A new agent may take over a failed run at any age, or a plan that got no coder.
+        So such an old card costs one look at its bead, and nothing more while nobody
+        works on that.
         """
         if not request.is_terminal or self._failed_card_correction_due(request):
             return True
-        if request.bead_id in self._logged or not _may_resume(self.ledger, request):
+        if request.bead_id in self._logged or not _may_move_on(self.ledger, request):
             return False
         try:
             bead = self.beads.bead(request.destination.key, request.bead_id or "")
         except SaseApiError:
             return False
-        return bead is not None and bead.in_progress
+        return _is_worked_on(request, bead)
 
     def _follow_new_run(self, request: Request, bead: BeadRecord | None) -> bool:
         """Say Running again on a Failed card that somebody works on now.
@@ -690,7 +706,7 @@ class Harvest:
         finishes a job that was interrupted behind it.
         """
         assert request.swarm is not None
-        if not bead.in_progress or not _may_resume(self.ledger, request):
+        if not bead.in_progress or not may_resume(self.ledger, request):
             return False
         member = failed_member(swarm, request.reason)
         if member is None:
@@ -699,7 +715,7 @@ class Harvest:
         if not interrupted and (
             not goes_on(swarm)
             or not _started_later(request, member)
-            or not self._resume_support
+            or not self._can_resume(request)
         ):
             return False
         stage = swarm_stage(swarm, request.swarm.agents)
@@ -724,7 +740,7 @@ class Harvest:
         return True
 
     def _follow_new_worker(self, request: Request, bead: BeadRecord | None) -> bool:
-        """Say Running again on a Failed card whose bead a new run works on now.
+        """Say Running again on an ended card whose bead a new run works on now.
 
         The run belongs to another agent that holds the bead, or to the same agent
         session after a restart. Its own record has to name the bead. ``True`` means
@@ -732,15 +748,63 @@ class Harvest:
 
         The card comes first: bob knows best whether it was dropped, logged or replaced
         meanwhile, and a refusal leaves the ledger alone. A crash between the two leaves
-        a card that says it is at work on a failed request. The next tick then finishes
+        a card that says it is at work on an ended request. The next tick then finishes
         the job, even if the new run has ended by that time.
         """
-        assert request.bead_id is not None
+        if not may_resume(self.ledger, request):
+            return False
+        found = self._new_worker(request, bead)
+        if found is None:
+            return False
+        interrupted = request.bead_id in self._at_work
+        if not interrupted and not (
+            _is_uniquely_live(found.lookup) and self._can_resume(request)
+        ):
+            return False
+        return self._hand_over(request, found, bead, resume=not interrupted)
+
+    def _follow_replacement(self, request: Request, bead: BeadRecord | None) -> bool:
+        """Follow the agent that took the bead of a launched request over.
+
+        The first worker can be gone without a verdict, as a planner is whose coder
+        never started. Its card would say Running for good. ``True`` means that this
+        tick is done with the request.
+
+        The card is at work either way, so that proves no interrupted takeover. Only a
+        run that is live now counts. :meth:`_credit_returner` handles one that ended.
+        """
+        if (
+            request.state is not S.LAUNCHED
+            or not request.single_worker
+            or bead is None
+            or not _is_held_by_another(request, bead)
+            or not is_current(self.ledger, request)
+        ):
+            return False
+        found = self._new_worker(request, bead)
+        if (
+            found is None
+            or not _is_uniquely_live(found.lookup)
+            or self._may_have_child_plan(request)
+        ):
+            return False
+        return self._hand_over(request, found, bead, resume=False)
+
+    def _new_worker(
+        self, request: Request, bead: BeadRecord | None
+    ) -> _NewWorker | None:
+        """The run that holds the bead now, if it is not the one the card tells of."""
         if bead is None or not bead.in_progress or not bead.assignee:
-            return False
-        if not _may_resume(self.ledger, request):
-            return False
+            return None
         name = bead.assignee.strip()
+        found = self._new_run(request, name)
+        if found is None and is_coderless(request):
+            # A coder that joins the planner's session leaves the bead with the planner.
+            latest = self._latest_turn(name)
+            found = None if latest is None else self._new_run(request, latest)
+        return found
+
+    def _new_run(self, request: Request, name: str) -> _NewWorker | None:
         lookup = self.agents.lookup(name)
         agent = lookup.agent
         if (
@@ -750,15 +814,31 @@ class Harvest:
             or not agent_matches_bead(request.bead_id, agent)
             or not _is_new_run(request, name, agent)
         ):
-            return False
-        interrupted = request.bead_id in self._at_work
-        if not interrupted and (
-            not agent.is_live or lookup.live_count > 1 or not self._resume_support
-        ):
-            return False
+            return None
+        return _NewWorker(name, agent.artifacts_dir.name, lookup)
+
+    def _latest_turn(self, name: str) -> str | None:
+        """The newest member of ``name``'s session, if that is another one."""
+        completion = self._host().lookup(name)
+        latest = None if completion is None else completion.latest_turn
+        if latest is None or latest == name or not _same_agent_session(latest, name):
+            return None
+        return latest
+
+    def _hand_over(
+        self,
+        request: Request,
+        found: _NewWorker,
+        bead: BeadRecord | None,
+        *,
+        resume: bool,
+    ) -> bool:
+        """Write the new run to the card, and then to the ledger. Always ``True``."""
+        if request.state is not S.FAILED and self._trips(request, bead):
+            return True
         facts = _completion_facts(
-            self._host().lookup(name),
-            agent,
+            self._host().lookup(found.name),
+            found.lookup.agent,
             host=host_slug(),
             now=iso(self.ledger.now()),
             include_terminal=False,
@@ -769,17 +849,74 @@ class Harvest:
             None,
             facts=facts,
             progress="" if request.note_progress else None,
-            resume=None if interrupted else name,
+            resume=found.name if resume else None,
         )
         if not written or not self._fresh(request).has_note:
             return True
         self.ledger.take_over(
             request.request_id,
-            worker_agent=name,
-            worker_run=agent.artifacts_dir.name,
+            worker_agent=found.name,
+            worker_run=found.run,
+            expect=request.state,
         )
         self.counts["harvested"] += 1
         return True
+
+    def _may_have_child_plan(self, request: Request) -> bool:
+        """Whether an epic may deliver the bead. Without the tree, nobody can say."""
+        rows = self._issue_tree(request)
+        return rows is None or child_plan(rows, request.bead_id or "") is not None
+
+    def _trips(self, request: Request, bead: BeadRecord | None) -> bool:
+        """Stop dispatch when the bead has a duplicate or tells of a private note."""
+        if self._duplicate_beads(request):
+            self._trip(TRIP_DUPLICATE)
+        elif self._privacy_leak(request, bead):
+            self._trip(TRIP_PRIVACY)
+        else:
+            return False
+        return True
+
+    def _follow_coderless(self, request: Request) -> None:
+        """Follow the coder that somebody started after all for an approved plan.
+
+        A bob that cannot resume such a card leaves it as it is, return or not.
+        """
+        if not is_current(self.ledger, request) or not self._can_resume(request):
+            return
+        bead = self.beads.bead(request.destination.key, request.bead_id or "")
+        if (
+            bead is None
+            or (bead.return_record is not None and bead.return_record.declined)
+            or self._may_have_child_plan(request)
+            or self._follow_new_worker(request, bead)
+            or not bead.finished
+        ):
+            return
+        found = self._returning_run(request, bead)
+        if found is None or self._trips(request, bead):
+            return
+        self._correct_card(request, self._host().lookup(found.name), found.lookup, bead)
+
+    def _returning_run(self, request: Request, bead: BeadRecord) -> _NewWorker | None:
+        """The new run that returned the bead, if its holder's session did.
+
+        The record of the run has to name this bead and be the one that the return
+        names. A name alone proves nothing.
+        """
+        recorded = bead.return_record
+        name = _return_agent_name(bead)
+        if (
+            recorded is None
+            or name is None
+            or not _same_agent_session(name, bead.assignee or "")
+        ):
+            return None
+        found = self._new_run(request, name)
+        if found is None or found.run != recorded.run:
+            latest = self._latest_turn(name)
+            found = None if latest is None else self._new_run(request, latest)
+        return found if found is not None and found.run == recorded.run else None
 
     def _credit_returner(
         self,
@@ -789,6 +926,7 @@ class Harvest:
         completion: HostCompletionRecord | None,
         lookup: AgentLookup,
         bead: BeadRecord | None,
+        sole_worker: bool = False,
     ) -> _CreditedRun:
         """Judge a failed or ended worker's card by who recorded the bead's return.
 
@@ -798,6 +936,9 @@ class Harvest:
         A return without ``run`` (recorded by hand or by an older SASE) stays
         with the first agent. An agent whose own run does not name this bead
         is rejected, and its return never credits an earlier settled worker.
+
+        With ``sole_worker``, no child epic decides. A launched worker that the host
+        cannot judge then gives way, too, but only to the run that took its bead over.
         """
         returner = _return_agent_name(bead, exclude=worker_name)
         if returner is None:
@@ -807,6 +948,17 @@ class Harvest:
             and completion.verdict in {"failed", "finalizer_failed", "settled"}
         )
         if not worker_ended:
+            if (
+                sole_worker
+                and bead is not None
+                and _was_taken_over(request, bead, completion)
+                and not self._may_have_child_plan(request)
+            ):
+                found = self._returning_run(request, bead)
+                if found is not None:
+                    return _CreditedRun(
+                        self._host().lookup(found.name), found.lookup, bead
+                    )
             return _CreditedRun(completion, lookup, bead)
         ret_lookup = self.agents.lookup(returner)
         if ret_lookup.unavailable:
@@ -888,7 +1040,16 @@ class Harvest:
         )
         if credited.inconclusive:
             return
-        completion, lookup, bead = credited.completion, credited.lookup, credited.bead
+        self._correct_card(request, credited.completion, credited.lookup, credited.bead)
+
+    def _correct_card(
+        self,
+        request: Request,
+        completion: HostCompletionRecord | None,
+        lookup: AgentLookup,
+        bead: BeadRecord | None,
+    ) -> None:
+        """Move an ended card to where the return of a settled run puts it."""
         mapped = self._judge_answer(request, bead, map_enforced_note(completion, bead))
         if mapped.checking or mapped.state not in REVIEW_NOTES | {"declined"}:
             return
@@ -917,11 +1078,14 @@ class Harvest:
             return
         target = _ledger_state(mapped.state)
         if target is not None:
-            self.ledger.transition(
-                request.request_id,
-                expect=S.FAILED,
-                to=target,
-            )
+            if request.state is S.DECLINED:
+                self.ledger.correct_coderless(request.request_id, to=target)
+            else:
+                self.ledger.transition(
+                    request.request_id,
+                    expect=S.FAILED,
+                    to=target,
+                )
         self.counts["harvested"] += 1
 
     def _recover_owned_grants(self) -> None:
@@ -1811,10 +1975,7 @@ class Harvest:
             if issue_rows is None:
                 return
         child_epic = child_plan(issue_rows, request.bead_id)
-        has_returner = (
-            request.state is S.FAILED
-            and _return_agent_name(bead, exclude=worker_name) is not None
-        )
+        has_returner = _has_returner(request, bead)
         if not worker_matched and child_epic is None and not has_returner:
             return
         if already_read:
@@ -1835,6 +1996,7 @@ class Harvest:
                 completion=completion,
                 lookup=lookup,
                 bead=bead,
+                sole_worker=True,
             )
             if credited.inconclusive:
                 return
@@ -1929,7 +2091,7 @@ class Harvest:
                         self._write_plan_note(
                             request,
                             "declined",
-                            "plan committed without coder",
+                            CODERLESS,
                             bead,
                             completion,
                             lookup,
@@ -2854,10 +3016,7 @@ class Harvest:
         worker_matched = request.worker_run is None or agent_matches_generation(
             request, lookup.agent
         )
-        has_returner = (
-            request.state is S.FAILED
-            and _return_agent_name(bead, exclude=worker_name) is not None
-        )
+        has_returner = _has_returner(request, bead)
         if not worker_matched and not has_returner:
             return
         completion = self._host().lookup(worker_name) if worker_matched else None
@@ -2895,6 +3054,7 @@ class Harvest:
             completion=completion,
             lookup=lookup,
             bead=bead,
+            sole_worker=True,
         )
         if credited.inconclusive:
             return
@@ -2964,7 +3124,7 @@ class Harvest:
                     self._write_plan_note(
                         request,
                         "declined",
-                        "plan committed without coder",
+                        CODERLESS,
                         bead,
                         completion,
                         lookup,
@@ -4478,20 +4638,6 @@ def _correction_due(ledger: Ledger, request: Request) -> bool:
     return current is not None and current.request_id == request.request_id
 
 
-def _may_resume(ledger: Ledger, request: Request) -> bool:
-    """Whether a new run may still move this Failed card, as far as the ledger knows."""
-    if (
-        request.state is not S.FAILED
-        or request.bead_id is None
-        or not request.has_note
-        or request.note_state == "dropped"
-        or request.cancel_seen_at is not None
-    ):
-        return False
-    current = ledger.current_request(request.anchor)
-    return current is not None and current.request_id == request.request_id
-
-
 def _is_new_run(request: Request, name: str, agent: NamedAgentRecord) -> bool:
     """Whether ``agent``, found as ``name``, is not the run that failed.
 
@@ -4514,6 +4660,54 @@ def _is_new_run(request: Request, name: str, agent: NamedAgentRecord) -> bool:
     ended = _rfc3339(facts.get("ended_at"))
     failed_at = request.state_since if ended is None else datetime.fromisoformat(ended)
     return datetime.fromisoformat(started) >= failed_at
+
+
+def _is_uniquely_live(lookup: AgentLookup) -> bool:
+    return lookup.agent is not None and lookup.agent.is_live and lookup.live_count <= 1
+
+
+def _is_held_by_another(request: Request, bead: BeadRecord) -> bool:
+    """Whether the bead belongs to another agent session than the card's worker."""
+    holder, worker = (bead.assignee or "").strip(), _worker_agent_for(request)
+    return bool(holder) and not (
+        _same_agent_session(holder, worker) or same_agent_owner(holder, worker)
+    )
+
+
+def _was_taken_over(
+    request: Request, bead: BeadRecord, completion: HostCompletionRecord | None
+) -> bool:
+    """Whether another agent has the bead of a launched worker without a verdict."""
+    return (
+        request.state is S.LAUNCHED
+        and request.single_worker
+        and (completion is None or completion.verdict in ("", "unknown"))
+        and _is_held_by_another(request, bead)
+    )
+
+
+def _has_returner(request: Request, bead: BeadRecord | None) -> bool:
+    """Whether another agent's return may decide for a worker that cannot be found."""
+    if _return_agent_name(bead, exclude=_worker_agent_for(request)) is None:
+        return False
+    assert bead is not None
+    return request.state is S.FAILED or _was_taken_over(request, bead, None)
+
+
+def _may_move_on(ledger: Ledger, request: Request) -> bool:
+    """Whether the work of another agent can still move this ended card."""
+    if is_coderless(request):
+        return is_current(ledger, request)
+    return may_resume(ledger, request)
+
+
+def _is_worked_on(request: Request, bead: BeadRecord | None) -> bool:
+    """Whether somebody works on the bead of an ended card, or has returned it."""
+    if bead is None:
+        return False
+    return bead.in_progress or (
+        is_coderless(request) and bead.finished and _return_agent_name(bead) is not None
+    )
 
 
 def _started_later(request: Request, member: TaskSwarmMemberRecord) -> bool:
@@ -4603,6 +4797,15 @@ def _plan_failure_reason(completion: HostCompletionRecord) -> str:
     if outcome == "followup_failed":
         return "followup failed"
     return "run failed"
+
+
+@dataclass(frozen=True)
+class _NewWorker:
+    """A run that goes on with a request, under the name that found it."""
+
+    name: str
+    run: str
+    lookup: AgentLookup
 
 
 @dataclass(frozen=True)
@@ -4997,9 +5200,10 @@ def _logged_stems(notes: Iterable[AgentNote]) -> frozenset[str]:
 
 def _is_interrupted_attach(request: Request) -> bool:
     """Whether the request still belongs to the worker that claims it by hand."""
-    return request.claim_source != "intake" and request.state not in (
-        S.LAUNCHED,
-        S.FAILED,
+    return (
+        request.claim_source != "intake"
+        and request.state not in (S.LAUNCHED, S.FAILED)
+        and not is_coderless(request)
     )
 
 
@@ -5020,7 +5224,7 @@ def agents_to_follow(
         if bead_id is None or bead_id in logged or request.note_state == "dropped":
             continue
         ended = request.is_terminal and not _correction_due(ledger, request)
-        if ended and not _may_resume(ledger, request):
+        if ended and not _may_move_on(ledger, request):
             continue
         if _is_interrupted_attach(request):
             continue
@@ -5029,17 +5233,20 @@ def agents_to_follow(
             bead = beads.bead(project, bead_id)
         except SaseApiError:
             bead = None
-        if ended and (bead is None or not bead.in_progress):
+        if ended and not _is_worked_on(request, bead):
             continue
         names.update(_worker_names(request))
         if request.swarm is not None:
             swarms.add(bead_id)
-        if request.state is S.FAILED and bead is not None and bead.in_progress:
-            names.update(filter(None, (bead.assignee,)))
+        if bead is not None and bead.in_progress and bead.assignee:
+            replaceable = request.state is S.LAUNCHED and request.single_worker
+            if ended or request.state is S.FAILED or replaceable:
+                names.add(bead.assignee)
         if request.mode == "research":
             names.update(research_owner_names(request, bead))
             clans.update(research_clan_names(request, bead))
-        returner = _return_agent_name(bead, exclude=_worker_agent_for(request))
+        worker = "" if is_coderless(request) else _worker_agent_for(request)
+        returner = _return_agent_name(bead, exclude=worker)
         if returner is not None:
             names.add(returner)
         names.update(child_plan_agents(read_issue_tree(beads, project), bead_id))

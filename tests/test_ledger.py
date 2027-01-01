@@ -1551,6 +1551,79 @@ def test_no_other_state_can_be_taken_over(ledger: Ledger, state: LedgerState) ->
     assert ledger.request(request.request_id) == before
 
 
+def test_a_launched_request_changes_hands_and_stays_launched(
+    ledger: Ledger, clock: Clock
+) -> None:
+    request = _reserved(ledger)
+    _force(ledger, request.request_id, S.LAUNCHED)
+    before = ledger.request(request.request_id)
+    assert before is not None
+    clock.advance(hours=1)
+    for name, run in (("coder-2", "run-2"), ("coder-3", "run-3")):
+        taken = ledger.take_over(
+            request.request_id, worker_agent=name, worker_run=run, expect=S.LAUNCHED
+        )
+        assert (taken.worker_agent, taken.worker_run) == (name, run)
+        assert (taken.state, taken.state_since) == (S.LAUNCHED, before.state_since)
+        assert taken.first_worker == before.bead_id
+    with pytest.raises(StaleStateError):
+        ledger.take_over(request.request_id, worker_agent="a", worker_run="r")
+
+
+@pytest.mark.parametrize("note", ["running", "declined", None])
+def test_a_declined_request_goes_on_only_when_its_card_does(
+    ledger: Ledger, note: str | None
+) -> None:
+    request = _reserved(ledger)
+    _force(ledger, request.request_id, S.DECLINED, note_state=note)
+    takeover = {"worker_agent": "coder-2", "worker_run": "r2", "expect": S.DECLINED}
+    if note == "running":
+        taken = ledger.take_over(request.request_id, **takeover)
+        assert (taken.state, taken.worker_agent) == (S.LAUNCHED, "coder-2")
+        return
+    with pytest.raises(IllegalTransitionError, match="not at work"):
+        ledger.take_over(request.request_id, **takeover)
+
+
+@pytest.mark.parametrize("expect", [S.LAUNCHED, S.DECLINED])
+def test_a_swarm_that_did_not_fail_keeps_its_worker(
+    ledger: Ledger, expect: LedgerState
+) -> None:
+    request = _reserved(ledger)
+    _force(ledger, request.request_id, expect, mode="research", note_state="running")
+    with pytest.raises(IllegalTransitionError, match="swarm"):
+        ledger.take_over(
+            request.request_id, worker_agent="a", worker_run="r", expect=expect
+        )
+
+
+def test_a_reviewed_request_has_no_worker_to_replace(ledger: Ledger) -> None:
+    request = _reserved(ledger)
+    _force(ledger, request.request_id, S.REVIEW)
+    with pytest.raises(IllegalTransitionError, match="cannot be taken over"):
+        ledger.take_over(
+            request.request_id, worker_agent="a", worker_run="r", expect=S.REVIEW
+        )
+
+
+@pytest.mark.parametrize("to", [S.REVIEW, S.REVIEW_THIN])
+def test_a_declined_request_is_corrected_only_behind_its_card(
+    ledger: Ledger, to: LedgerState
+) -> None:
+    request = _reserved(ledger)
+    rid = request.request_id
+    _force(ledger, rid, S.DECLINED, note_state="declined", reason="r")
+    with pytest.raises(IllegalTransitionError, match="does not say"):
+        ledger.correct_coderless(rid, to=to)
+    ledger.annotate(rid, expect=S.DECLINED, note_state=str(to))
+    with pytest.raises(IllegalTransitionError, match="not a legal move"):
+        ledger.correct_coderless(rid, to=S.LAUNCHED)
+    corrected = ledger.correct_coderless(rid, to=to)
+    assert (corrected.state, corrected.reason) == (to, None)
+    with pytest.raises(StaleStateError):
+        ledger.correct_coderless(rid, to=to)
+
+
 def test_a_replaced_or_unnamed_takeover_is_refused(ledger: Ledger) -> None:
     failed = _failed(ledger)
     for agent, run in (("", "run-2"), ("coder-2", " ")):

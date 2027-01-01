@@ -12,6 +12,7 @@ import pytest
 
 from bob_sase.gateway import (
     GatewaySupport,
+    bob_supports_coderless_resume,
     bob_supports_for_bead,
     bob_supports_gate_id,
     bob_supports_resume,
@@ -154,6 +155,30 @@ def test_bob_supports_resume_reads_the_update_help(
     bob = SimpleNamespace(agents_update_help=lambda: text)
     assert bob_supports_resume(bob) is known
     assert bob_supports_resume(None) is False
+
+
+@pytest.mark.parametrize(
+    ("text", "known"),
+    [
+        (
+            "--resume <AGENT>\n  A failed run, or one declined without an outcome",
+            True,
+        ),
+        (
+            "--resume <AGENT>\n  or one declined\n          without an\n  outcome, to",
+            True,
+        ),
+        ("--resume <AGENT>\n  Resume a failed run\n--outcome done, or declined", False),
+        ("--reason <WHY>\n  declined without an outcome", False),
+        (None, False),
+    ],
+)
+def test_bob_supports_coderless_resume_needs_the_whole_phrase(
+    text: str | None, known: bool
+) -> None:
+    bob = SimpleNamespace(agents_update_help=lambda: text)
+    assert bob_supports_coderless_resume(bob) is known
+    assert bob_supports_coderless_resume(None) is False
 
 
 def test_for_bead_probe_reads_flags_and_state_choices_together() -> None:

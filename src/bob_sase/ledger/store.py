@@ -54,6 +54,7 @@ from bob_sase.ledger.states import (
     StaleStateError,
     check_transition,
 )
+from bob_sase.models import ACTIVE_AGENT_STATES
 from bob_sase.scan import Destination
 from bob_sase.task_types import BOB_MODES
 from bob_sase.visibility import Visibility
@@ -104,6 +105,8 @@ LAUNCH_AUTHORITIES: Final = frozenset({"gate", "approved"})
 LAUNCH_ROLLBACK_KEY: Final = "launch_rollback"
 #: The agent-note state a claim writes (``bob agents bind --state claimed``).
 CLAIMED_NOTE: Final = "claimed"
+#: The states a request can have when :meth:`Ledger.take_over` gives it a new worker.
+_TAKEN_OVER_FROM: Final = frozenset({S.LAUNCHED, S.DECLINED, S.FAILED})
 
 
 class LedgerBusyError(LedgerError):
@@ -1131,48 +1134,88 @@ class Ledger:
             return updated
 
     def take_over(
-        self, request_id: str, *, worker_agent: str, worker_run: str
+        self,
+        request_id: str,
+        *,
+        worker_agent: str,
+        worker_run: str,
+        expect: LedgerState = S.FAILED,
     ) -> Request:
-        """Give a failed request to the run that finishes it, and call it launched.
+        """Give a request to the run that goes on with it, and call it launched.
 
         The caller has proved that the new run works on the request's bead. A swarm's
         lead changes with the worker. ``first_worker`` keeps the name of the one who had
-        the request first. Only this and :meth:`resume_swarm` lead from ``failed`` back
-        to ``launched``.
+        the request first.
+
+        ``expect`` is the state the caller saw. A ``launched`` request only changes
+        hands. Only this leads from ``declined`` back to ``launched``, and only once the
+        card is at work again, which bob refuses when an agent declined the task. Only
+        this and :meth:`resume_swarm` lead from ``failed`` there.
         """
         agent, run = worker_agent.strip(), worker_run.strip()
         if not agent or not run:
             raise LedgerError("a takeover needs the new worker and its run")
+        if expect not in _TAKEN_OVER_FROM:
+            raise IllegalTransitionError(f"a {expect} request cannot be taken over")
         with self._write() as conn:
-            req = self._current_failed(request_id)
+            req = self._current_in(request_id, expect)
             if req.worker_run == run:
                 raise IllegalTransitionError(f"run {run} already had the request")
+            if expect is not S.FAILED and not req.single_worker:
+                raise IllegalTransitionError(f"request {request_id} has a swarm")
+            if expect is S.DECLINED and req.note_state not in ACTIVE_AGENT_STATES:
+                raise IllegalTransitionError(
+                    f"the card of declined request {request_id} is not at work"
+                )
             at = iso(self.now())
             first = req.first_worker or req.lead_agent or req.worker_agent
+            values: dict[str, object] = {
+                "updated_at": at,
+                "worker_agent": agent,
+                "worker_run": run,
+                "lead_agent": (
+                    agent
+                    if req.mode == "research" or req.swarm is not None
+                    else req.lead_agent
+                ),
+                "first_worker": first or req.bead_id,
+            }
+            if expect is not S.LAUNCHED:
+                values |= {"state": S.LAUNCHED, "reason": None, "state_since": at}
+            self._update(conn, "requests", "request_id", request_id, expect, values)
+            taken = self.request(request_id)
+            assert taken is not None
+            return taken
+
+    def correct_coderless(self, request_id: str, *, to: LedgerState) -> Request:
+        """Move a declined request to review, for a coder that nobody saw at work.
+
+        This is no ordinary move: a request that an agent declined only leads to
+        ``dropped``. The caller has proved that the plan had no coder at first and that
+        one has returned the work since. The card has to say so already.
+        """
+        if to not in (S.REVIEW, S.REVIEW_THIN):
+            raise IllegalTransitionError(f"{S.DECLINED} -> {to} is not a legal move")
+        with self._write() as conn:
+            req = self._current_in(request_id, S.DECLINED)
+            if not req.single_worker:
+                raise IllegalTransitionError(f"request {request_id} has a swarm")
+            if req.note_state != to:
+                raise IllegalTransitionError(
+                    f"the card of declined request {request_id} does not say {to}"
+                )
+            at = iso(self.now())
             self._update(
                 conn,
                 "requests",
                 "request_id",
                 request_id,
-                S.FAILED,
-                {
-                    "state": S.LAUNCHED,
-                    "reason": None,
-                    "state_since": at,
-                    "updated_at": at,
-                    "worker_agent": agent,
-                    "worker_run": run,
-                    "lead_agent": (
-                        agent
-                        if req.mode == "research" or req.swarm is not None
-                        else req.lead_agent
-                    ),
-                    "first_worker": first or req.bead_id,
-                },
+                S.DECLINED,
+                {"state": to, "reason": None, "state_since": at, "updated_at": at},
             )
-            taken = self.request(request_id)
-            assert taken is not None
-            return taken
+            corrected = self.request(request_id)
+            assert corrected is not None
+            return corrected
 
     def resume_swarm(self, request_id: str) -> Request:
         """Call a failed task swarm launched again, with the owner it has.
@@ -1181,7 +1224,7 @@ class Ledger:
         newer run. The bead never changed hands, so no worker does either.
         """
         with self._write() as conn:
-            req = self._current_failed(request_id)
+            req = self._current_in(request_id, S.FAILED)
             if req.swarm is None:
                 raise IllegalTransitionError(f"request {request_id} has no task swarm")
             at = iso(self.now())
@@ -1202,11 +1245,11 @@ class Ledger:
             assert resumed is not None
             return resumed
 
-    def _current_failed(self, request_id: str) -> Request:
-        """The request, if it is failed and nothing has replaced it."""
+    def _current_in(self, request_id: str, state: LedgerState) -> Request:
+        """The request, if it is in ``state`` and nothing has replaced it."""
         req = self.request(request_id)
-        if req is None or req.state is not S.FAILED:
-            raise StaleStateError(f"request {request_id} is no longer failed")
+        if req is None or req.state is not state:
+            raise StaleStateError(f"request {request_id} is no longer {state}")
         current = self.current_request(req.anchor)
         if current is None or current.request_id != request_id:
             raise StaleStateError(f"request {request_id} was replaced")
