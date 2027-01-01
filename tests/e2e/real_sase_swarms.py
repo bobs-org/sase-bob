@@ -692,7 +692,6 @@ def _plan(s: Swarm) -> dict[str, Any]:
     """``#plan`` on a fork: both draft, and the owner asks to approve one plan."""
     from sase.gate_turn.store import list_gate_turns
 
-    s.env["SASE_FEATURE_FLAGS"] = json.dumps({"bead_contributions": True})
     bead = s.dispatch(f"#plan {FORK}")
 
     def draft(name: str, text: str) -> str:

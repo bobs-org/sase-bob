@@ -285,11 +285,3 @@ def _check_old_reader(binary: Path, report: dict[str, Any]) -> None:
     note = json.loads(old.stdout)["agent_note"]
     assert "contributions" not in note
     assert note["evidence_items"] == report["page"]["evidence_items"]
-
-
-def test_no_follower_event_when_contributions_are_off(scenario: Scenario) -> None:
-    report = scenario("followers_off")
-    assert report["failures"] == []
-    assert (report["status"], report["returns"]) == ("closed", 1)
-    assert "The stale entry lives in the secondary cache." in report["visible"]
-    assert report["saved"] == 0

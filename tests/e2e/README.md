@@ -123,8 +123,7 @@ The cases:
   fork and their land agent. The tests pause the scripted turns to check reminders, what
   peers can see, and when the Agent Card says read. One follower ignores the edit under
   `enforce`. Its miss is recorded and the swarm still delivers.
-- A research linker returns the task and contributes after closing it. With
-  `bead_contributions` off, a separate fork leaves no contribution events.
+- A research linker returns the task and contributes after closing it.
 
 Set `BOB_E2E_LEGACY_BIN` to the absolute path of a second Bob built before contributions
 (e.g. bob-cli `ffaf0708a`) to also read the finished research page with the old parser.

@@ -9,14 +9,14 @@ from typing import Any
 from e2e.real_sase_blocks import _tick
 from e2e.real_sase_live import _bead, _enable_live_updates, _facts
 from e2e.real_sase_research import _publish_and_register_report, _sync_sase_beads
-from e2e.real_sase_swarms import FORK, Swarm, run, signal, wait_for
+from e2e.real_sase_swarms import Swarm, run, signal, wait_for
 
 RESEARCH = "#research_swarm(grok=true, gemini=true, linker=true)"
 FORK_FOUR = "%{%m:opus | %m:sonnet | %m:haiku | %m:codex/gpt-6} Fix the cache."
 FINDING = "The stale entry lives in the secondary cache."
 
 
-def _configure(s: Swarm, *, enabled: bool) -> None:
+def _configure(s: Swarm) -> None:
     from sase.bead.changes.enforcement import get_bead_change_enforcement
     from sase.config.core import clear_config_cache
 
@@ -27,7 +27,6 @@ def _configure(s: Swarm, *, enabled: bool) -> None:
     path.write_text(json.dumps(config))
     clear_config_cache()
     assert get_bead_change_enforcement() == "enforce"
-    s.env["SASE_FEATURE_FLAGS"] = json.dumps({"bead_contributions": enabled})
 
 
 def _published(s: Swarm, *members: str) -> None:
@@ -133,7 +132,7 @@ def _script_readers(s: Swarm, members: tuple[str, ...]) -> None:
 
 
 def _edit(s: Swarm, *, research: bool) -> dict[str, Any]:
-    _configure(s, enabled=True)
+    _configure(s)
     bead = s.dispatch(RESEARCH if research else FORK_FOUR)
     members = (
         ("cdx", "cld", "grk", "gem")
@@ -232,20 +231,7 @@ def _edit(s: Swarm, *, research: bool) -> dict[str, Any]:
     )
 
 
-def _flag_off(s: Swarm) -> dict[str, Any]:
-    _configure(s, enabled=False)
-    bead = s.dispatch(FORK)
-    s.turn("opus", run("sase", "bead", "contribute", bead, "-s", FINDING))
-    s.turn("sonnet")
-    s.turn("land", *s.returns())
-    s.work()
-    s.until(s.ended("land"), "the owner closes with contributions off")
-    s.tick(2)
-    return s.report(saved=len(s.events("contribution_recorded")), visible=_show(s))
-
-
 FOLLOWER_SCENARIOS = {
     "followers_research": lambda s: _edit(s, research=True),
     "followers_fork": lambda s: _edit(s, research=False),
-    "followers_off": _flag_off,
 }
