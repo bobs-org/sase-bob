@@ -1043,7 +1043,8 @@ private note by then sends neither.
 ### Sent, read, and missed
 
 SASE says which agents on this machine have to read a note, and which of them did. A change is
-**read** when all of them have. An agent that began to finish before the note came does not
+**read** when all that own the bead have. In a swarm that is the one agent that returns the
+task: a helper neither makes a change read nor holds that back. An agent that began to finish before the note came does not
 count, but then the next agent on the bead has to read it. Once a note is on an epic, the
 epic's agents count and not the bead's.
 
@@ -2010,6 +2011,31 @@ the owner starts, the card follows the others:
   card waits until none is left. Dropping the card stops nobody, and it leaves the bead open
   while any agent is live.
 
+<a id="contributions"></a>**Contributions.** One agent returns the task. In a swarm, the card
+also shows what each of the others did, in Bob's folded Contributions callout, and how many
+agents there were. SASE lists them as the
+[followers](https://sase.sh/reference/work-units/bead-cli-inspection/#followers) of the
+bead. Harvest copies those that ended: name, model, time, tries, result, one sentence, and
+references.
+
+- **Two writes at most.** One goes out with the return. If another agent still works then,
+  one more follows when the last of them has ended, and only if it changes the card.
+  Harvest waits up to 7 days for that, and the machine does not [rest](#resting) meanwhile.
+- **A failed run** has no return, so its card gets them in the second write.
+- **A logged or dropped run** is not written again. An accepted one is, and stays accepted.
+- **Links** resolve as those of the evidence do. The lead of a research swarm moves the
+  other reports next to its own, and can rename them alike. So for a report that is gone,
+  harvest looks in the folder of the final report: for the same file name, then for the final
+  report's name with the agent's suffix, as in `demo__cdx.md` next to `demo__final.md`. The
+  card then names that file. Without a match, the text has no link.
+- **Privacy.** A sentence or reference with a link into the vault, a mail link, or the like
+  is left out. The ledger keeps only a digest, and no notification quotes an agent.
+- **Never in the way.** If SASE cannot say who followed the bead, or Bob refuses the
+  contributions, the return is written without them.
+
+This needs a SASE with `sase.bead.followers` and a Bob whose `bob agents update --help` lists
+`--contributions-json`. With an older one of either, the card looks as it did before.
+
 **Questions.** The table's Review rows also depend on the answer when a
 [question's bead](#question-beads) finishes. Harvest asks bob for the task and reads
 whether it has one, never what it says:
@@ -2526,6 +2552,10 @@ Schema v21 adds what intake learned about a [task swarm](#task-swarms). `reserve
 these once, and they are empty for every other request: `swarm_fingerprint`,
 `swarm_owner` (without the bead ID), `swarm_agents` (how many), and `swarm_asks` (more
 than `swarms.ask_over`).
+
+Schema v22 adds what the agent note says about the other agents of a swarm
+([contributions](#contributions)): `contributions_digest`, and `contributions_open` while one
+more write may follow.
 
 ### Identity and generations
 

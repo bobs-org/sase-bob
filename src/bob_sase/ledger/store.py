@@ -92,6 +92,8 @@ ANNOTATIONS: Final = frozenset(
         "gate_only",
         "cancel_seen_at",
         "admitted_at",
+        "contributions_digest",
+        "contributions_open",
     }
 )
 #: Which path may launch a request. ``gate`` until the handoff phase commits

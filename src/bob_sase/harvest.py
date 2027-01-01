@@ -39,12 +39,13 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
@@ -54,6 +55,7 @@ from bob_sase.bob_client import WAIT_LABELS_INVALID
 from bob_sase.bridge import refresh
 from bob_sase.cancel import BEAD_CANCELED, CancelDesk, Stop, slow_stops
 from bob_sase.config import BobSaseConfig
+from bob_sase.contributions import CONTRIBUTIONS_INVALID, Shared, share
 from bob_sase.draft import leaks_links
 from bob_sase.enforcement import (
     REASON_NO_ANSWER,
@@ -81,6 +83,7 @@ from bob_sase.evidence_links import (
     DEFAULT_CALL_TIMEOUT_SECONDS,
     EnrichmentBudget,
     PreparedEvidence,
+    downgraded,
     is_evidence_invalid,
     mark_downgraded,
     prepare_evidence,
@@ -89,6 +92,7 @@ from bob_sase.for_bead import bead_note_facts
 from bob_sase.gateway import (
     ForBeadSupport,
     GatewaySupport,
+    bob_supports_contributions,
     bob_supports_resume,
     detect_for_bead_support,
     detect_gateway_support,
@@ -177,6 +181,7 @@ from bob_sase.sase_api import (
     TaskSwarmLookup,
     TaskSwarmMemberRecord,
     TaskSwarmRecord,
+    contributions_available,
     find_bead,
 )
 from bob_sase.sase_client import SaseClient
@@ -211,6 +216,12 @@ WAITING_REASON: Final = "waiting"
 REFUSAL_HOLD: Final = timedelta(days=1)
 #: Agent-note states in which bob refuses to log a run.
 _NEVER_LOGGED: Final = frozenset({"claimed", "queued", "running"})
+#: The states of a run whose card can still get the contributions of other agents.
+_TAKES_CONTRIBUTIONS: Final = frozenset(
+    {S.REVIEW, S.REVIEW_THIN, S.DECLINED, S.FAILED, S.ACCEPTED}
+)
+#: How long after the end of a run harvest waits for the last of them.
+CONTRIBUTIONS_WAIT: Final = timedelta(days=7)
 #: Agent-note states that need a ``done.json`` (a write without one is a trip).
 REVIEW_NOTES: Final = frozenset({"review", "review_thin"})
 #: Failed reasons a later tick may still correct to a Review.
@@ -315,12 +326,17 @@ class HarvestBob(GateBob, Protocol):
         summary: str | None = None,
         verify: str | None = None,
         evidence: object | None = None,
+        contributions: Mapping[str, object] | None = None,
         progress: str | None = None,
         report_artifact: str | None = None,
         gate_id: str | None = None,
         for_bead: str | None = None,
         for_bead_state: str | None = None,
         resume: str | None = None,
+    ) -> UpdateResult: ...
+
+    def record_contributions(
+        self, *, agent: str, request: str, contributions: Mapping[str, object]
     ) -> UpdateResult: ...
 
 
@@ -376,6 +392,11 @@ class Harvest:
     def _resume_support(self) -> bool:
         return bob_supports_resume(self.bob)
 
+    @cached_property
+    def _shares_contributions(self) -> bool:
+        """Whether this sase lists a bead's followers and this bob can show them."""
+        return contributions_available() and bob_supports_contributions(self.bob)
+
     def run(self) -> Mapping[str, int]:
         self._enrichment_budget = EnrichmentBudget(
             self.config.evidence_links.budget_seconds
@@ -413,6 +434,7 @@ class Harvest:
                 raise
             except (BobSaseError, SaseApiError, LedgerError):
                 self.counts["deferred"] += 1
+        self._share_late_contributions()
         with self._others_may_write():
             # This writes agent notes that no request in the ledger tracks.
             self._refresh_binds()
@@ -3703,6 +3725,18 @@ class Harvest:
                 "evidence": prepared.enriched,
             }
         )
+        shared: Shared | None = None
+        if self._shares_contributions and _ledger_state(state) in _TAKES_CONTRIBUTIONS:
+            # A failed owner returns nothing. Its card gets them in the later write.
+            more = True
+            if state != "failed":
+                # No trouble may hold up a return: the later write is another try.
+                with suppress(BobSaseError):
+                    shared, more = self._contributions(request)
+            annotations["contributions_open"] = int(more)
+            if shared is not None:
+                kwargs["contributions"] = shared.payload
+                annotations["contributions_digest"] = shared.digest
         if progress is not None:
             kwargs["progress"] = progress
         if report_artifact is not None:
@@ -3712,7 +3746,16 @@ class Harvest:
         if resume is not None:
             kwargs["resume"] = resume
         try:
-            result = self.bob.dispatch_update(**kwargs)  # type: ignore[arg-type]
+            try:
+                result = self.bob.dispatch_update(**kwargs)  # type: ignore[arg-type]
+            except BobCommandError as exc:
+                if shared is None or exc.error_code != CONTRIBUTIONS_INVALID:
+                    raise
+                # The return must reach the card whatever bob thinks of the rest.
+                del kwargs["contributions"]
+                annotations["contributions_open"] = 0
+                annotations["contributions_digest"] = None
+                result = self.bob.dispatch_update(**kwargs)  # type: ignore[arg-type]
         except TypeError:
             if resume is not None:
                 self.counts["deferred"] += 1
@@ -3753,6 +3796,137 @@ class Harvest:
         )
         self.counts["notes"] += 1
         return True
+
+    # ------------------------------------------------------------------ #
+    # Contributions
+    # ------------------------------------------------------------------ #
+
+    def _contributions(
+        self, request: Request, *, wait: bool = False
+    ) -> tuple[Shared | None, bool]:
+        """What the other agents did so far, and whether more can come.
+
+        The first is ``None`` when nobody else worked on the bead, and with ``wait``
+        while one of them still does.
+        """
+        assert request.bead_id is not None
+        project = request.destination.key
+        followers = self.beads.followers(project, request.bead_id)
+        more = any(each.may_go_on for each in followers)
+        if not followers or (more and wait):
+            return None, more
+        shared = share(
+            request.bead_id,
+            followers,
+            resolve=partial(self._resolve_refs, project),
+            final_reports=self._final_reports(request),
+        )
+        return shared, more
+
+    def _resolve_refs(
+        self, project: str, refs: Sequence[str]
+    ) -> Mapping[str, Any] | None:
+        """The host's answer about ``refs``, within this pass's budget for links."""
+        if self.sase is None or not self.config.evidence_links.enabled:
+            return None
+        budget = self._enrichment_budget or EnrichmentBudget()
+        if budget.exhausted or downgraded():
+            return None
+        start = time.monotonic()
+        try:
+            answer = self.sase.resolve_evidence(
+                project, refs, timeout=budget.timeout_for(DEFAULT_CALL_TIMEOUT_SECONDS)
+            )
+        except Exception:
+            return None
+        finally:
+            budget.spend(time.monotonic() - start)
+        if answer is None or answer.get("project", project) != project:
+            return None
+        return answer
+
+    def _final_reports(self, request: Request) -> Iterator[str]:
+        """References to what the swarm delivered, which tell where its reports went."""
+        bead = self.beads.bead(request.destination.key, request.bead_id or "")
+        if bead is not None and bead.return_record is not None:
+            yield from bead.return_record.evidence
+        if request.mode == "research" and request.lead_agent is not None:
+            # A return can cite the report by its ID, which names no folder.
+            for report in self._research().lookup_report(request.lead_agent):
+                yield report.label
+
+    def _share_late_contributions(self) -> None:
+        """Write contributions once more when the last agent of a swarm has ended.
+
+        Each write is a vault commit, so there is none while somebody still works, and
+        none when the card says the same already.
+        """
+        if not self._shares_contributions:
+            return
+        for request in self.ledger.requests():
+            if not self._waits_for_contributions(request):
+                continue
+            with self._others_may_write():
+                pass
+            request = self._fresh(request)
+            if not self._waits_for_contributions(request):
+                continue
+            try:
+                self._share_late(request)
+            except NotWriterError:
+                self._notify_not_writer()
+                raise
+            except (BobSaseError, LedgerError):
+                self.counts["deferred"] += 1
+                self._keep_awake("contributions")
+
+    def _waits_for_contributions(self, request: Request) -> bool:
+        return (
+            request.contributions_open
+            and request.state in _TAKES_CONTRIBUTIONS
+            and request.has_note
+            and request.note_state != "dropped"
+            and request.bead_id not in self._logged
+        )
+
+    def _share_late(self, request: Request) -> None:
+        assert request.bead_id is not None
+        expired = self.ledger.now() - request.state_since >= CONTRIBUTIONS_WAIT
+        try:
+            shared, more = self._contributions(request, wait=not expired)
+        except BobSaseError:
+            if not expired:
+                raise
+            shared, more = None, False
+        if more and not expired:
+            self._keep_awake("contributions")
+            return
+        digest = request.contributions_digest
+        if shared is not None and shared.says_more_than(digest):
+            if self._logged_meanwhile(request):
+                return
+            try:
+                result = self.bob.record_contributions(
+                    agent=request.bead_id,
+                    request=request.request_id,
+                    contributions=shared.payload,
+                )
+            except BobCommandError as exc:
+                if exc.error_code == "not_writer":
+                    raise NotWriterError(exc.message, hint=exc.hint) from exc
+                if exc.error_code not in (CONTRIBUTIONS_INVALID, "agent_note_missing"):
+                    raise
+                # Another try would end the same way.
+            else:
+                if result.raw.get("stale_run") is not True:
+                    digest = shared.digest
+                    self.counts["notes"] += 1
+        self.ledger.annotate(
+            request.request_id,
+            expect=request.state,
+            contributions_digest=digest,
+            contributions_open=0,
+        )
 
     def _logged_meanwhile(self, request: Request) -> bool:
         """Whether a person logged the run after this pass read the notes.

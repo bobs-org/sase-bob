@@ -721,6 +721,7 @@ class BobClient:
         summary: str | None = None,
         verify: str | None = None,
         evidence: object | None = None,
+        contributions: Mapping[str, object] | None = None,
         size: str | None = None,
         visibility: str | None = None,
         progress: str | None = None,
@@ -737,8 +738,9 @@ class BobClient:
         request the note was claimed for (whose ID is also the note's run).
         ``reason=None`` clears the reason. Harvest also supplies host-attested
         run facts when it has them, and the bead return (outcome, summary,
-        verify, evidence) when one was recorded. bob accepts it only from the
-        note's ``dispatch_host``, wherever the task points now; an update for
+        verify, evidence) when one was recorded, with what the other agents of a
+        swarm contributed (only for a bob that knows the option). bob accepts it only
+        from the note's ``dispatch_host``, wherever the task points now; an update for
         another request is an older generation and never regresses the note.
         ``log_settled`` confirms that nothing is left of a logged run. ``resume`` names
         the agent that took over a failed run, and is the only way to move its card back
@@ -770,13 +772,37 @@ class BobClient:
         )
         if log_settled:
             args.append("--log-settled")
-        if evidence is None:
+        return self._update_from_files(
+            args,
+            {"--evidence-json": evidence, "--contributions-json": contributions},
+        )
+
+    def record_contributions(
+        self, *, agent: str, request: str, contributions: Mapping[str, object]
+    ) -> UpdateResult:
+        """``bob agents update --origin dispatch``: only what the other agents did.
+
+        Like :meth:`record_task_changes`, it names no state, so a card that Bryan has
+        answered in the meantime stays answered.
+        """
+        args = ["--agent", agent, "--run", request, "--request", request]
+        args += ["--origin", DISPATCH_ORIGIN]
+        return self._update_from_files(args, {"--contributions-json": contributions})
+
+    def _update_from_files(
+        self, args: Sequence[str], files: Mapping[str, object | None]
+    ) -> UpdateResult:
+        """One ``agents update``. Each value travels in a file that is then deleted."""
+        given = {option: value for option, value in files.items() if value is not None}
+        if not given:
             data, version = self._run_json("agents update", args)
             return UpdateResult.from_json(data, version)
         with tempfile.TemporaryDirectory(prefix="sase-bob-") as tmp:
-            evidence_path = Path(tmp) / "evidence.json"
-            evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
-            args += ["--evidence-json", f"@{evidence_path}"]
+            args = list(args)
+            for option, value in given.items():
+                path = Path(tmp) / f"{option.strip('-')}.json"
+                path.write_text(json.dumps(value), encoding="utf-8")
+                args += [option, f"@{path}"]
             data, version = self._run_json("agents update", args)
         return UpdateResult.from_json(data, version)
 

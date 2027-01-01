@@ -936,6 +936,37 @@ class NoteRead:
 NotesByBead = Mapping[str, Collection[str]]
 
 
+@dataclass(frozen=True)
+class FollowerRecord:
+    """One agent that works on a bead without returning it. All its tries count as one.
+
+    ``state`` is sase's word. Only an agent that ended has a result.
+    """
+
+    name: str
+    state: str
+    model: str | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+    tries: int = 1
+    summary: str | None = None
+    refs: tuple[str, ...] = ()
+    more_refs: int = 0
+
+    @property
+    def ended(self) -> bool:
+        return self.state in ("done", "failed", "stopped")
+
+    @property
+    def may_go_on(self) -> bool:
+        """Whether this machine still expects a result from it.
+
+        Nobody here learns the end of an agent on another machine, or of one whose run
+        record is gone, unless it is saved on the bead. Then the state says so.
+        """
+        return self.state in ("working", "asking", "waiting")
+
+
 class Beads(Protocol):
     """The bead calls the dispatch stages make (:class:`SaseBeads`)."""
 
@@ -1007,6 +1038,8 @@ class Beads(Protocol):
     ) -> NotesCopied: ...
 
     def note_reads(self, project: str, notes: NotesByBead) -> dict[str, NoteRead]: ...
+
+    def followers(self, project: str, bead_id: str) -> tuple[FollowerRecord, ...]: ...
 
 
 def find_bead(beads: Beads, project: str, bead_id: str) -> BeadRecord | None:
@@ -1111,7 +1144,6 @@ def task_updates_available() -> bool:
     has read a note. The answer is cached for the process, and any failure means no.
     """
     try:
-        from sase.bead.changes.followers import bead_followers
         from sase.bead.changes.origin import bead_event_origin
         from sase.bead.changes.signals import publish_changes
         from sase.task_types import mutable_task_type_field_names
@@ -1121,9 +1153,26 @@ def task_updates_available() -> bool:
         return False
     return (
         BOB_TASK_FIELD in mutable
-        and callable(bead_followers)
+        and _note_deliveries() is not None
         and callable(bead_event_origin)
         and callable(publish_changes)
+    )
+
+
+@lru_cache(maxsize=1)
+def contributions_available() -> bool:
+    """True when the installed sase can say what each follower of a bead did.
+
+    The answer is cached for the process, and any failure means no.
+    """
+    try:
+        from sase.bead.changes.followers import bead_readers, first_try
+        from sase.bead.changes.session import change_session_name
+        from sase.bead.followers import load_followers
+    except Exception:
+        return False
+    return all(
+        map(callable, (bead_readers, first_try, change_session_name, load_followers))
     )
 
 
@@ -2351,27 +2400,108 @@ def _attachment_wires(note: Any) -> list[dict[str, Any]]:
     ]
 
 
+#: The agents of one bead that have to read a note, and those that started with it.
+NoteDeliveries = Callable[
+    [str, Path, Collection[str]], Iterator[tuple[str, list[Any], list[str]]]
+]
+
+
+def _note_deliveries() -> NoteDeliveries | None:
+    """How this sase tells which owners have a note. ``None`` when it cannot."""
+    try:
+        from sase.bead.changes.followers import bead_readers
+    except ImportError:
+        pass
+    else:
+        return partial(_owner_deliveries, bead_readers)
+    try:
+        # An older sase does not tell owners from followers, or lists only owners.
+        from sase.bead.changes.followers import bead_followers
+    except ImportError:
+        return None
+    return partial(_all_deliveries, bead_followers)
+
+
+def _owner_deliveries(
+    read: Callable[[str], Any], bead_id: str, beads_dir: Path, note_ids: Collection[str]
+) -> Iterator[tuple[str, list[Any], list[str]]]:
+    readers = read(bead_id)
+    owners = {name for name, record in readers.records if record.role == "owner"}
+    for note_id, found in readers.deliveries(beads_dir, note_ids).items():
+        yield (
+            note_id,
+            [agent for agent in found.agents if agent.role == "owner"],
+            [name for name in found.started_with if name in owners],
+        )
+
+
+def _all_deliveries(
+    read: Callable[[str], Any], bead_id: str, beads_dir: Path, note_ids: Collection[str]
+) -> Iterator[tuple[str, list[Any], list[str]]]:
+    for note_id, found in read(bead_id).deliveries(beads_dir, note_ids).items():
+        yield note_id, list(found.agents), list(found.started_with)
+
+
 def note_reads_in_store(beads_dir: Path, notes: NotesByBead) -> dict[str, NoteRead]:
-    """Which notes have been read, by the agents that this machine knows.
+    """Which notes have been read, by the agents that own the bead on this machine.
 
-    An agent that began to finish before a note came never sees it. The note is read
-    once another agent has it, for instance the coder that follows a planner.
+    A helper in a swarm neither makes a note read nor holds that back. An agent that
+    began to finish before a note came never sees it. The note is read once another
+    agent has it, for instance the coder that follows a planner.
     """
-    from sase.bead.changes.followers import bead_followers
-
+    deliveries = _note_deliveries()
+    if deliveries is None:
+        raise SaseApiError("bead_note_reads")
     found: dict[str, NoteRead] = {}
     for bead_id, note_ids in notes.items():
-        deliveries = bead_followers(bead_id).deliveries(beads_dir, note_ids)
-        for note_id, delivery in deliveries.items():
-            waiting = [agent for agent in delivery.agents if agent.step != "too_late"]
+        for note_id, agents, started_with in deliveries(bead_id, beads_dir, note_ids):
+            waiting = [agent for agent in agents if agent.step != "too_late"]
             found[note_id] = NoteRead(
                 read=all(agent.step == "read" for agent in waiting)
-                and bool(waiting or delivery.started_with),
+                and bool(waiting or started_with),
                 at=max(
                     filter(None, (_instant(a.read_at) for a in waiting)), default=None
                 ),
             )
     return found
+
+
+def followers_of(
+    issue: Any, beads_dir: Path | None = None
+) -> tuple[FollowerRecord, ...]:
+    """What each follower of ``issue`` did, or does now, in launch order.
+
+    sase's own view logs what it cannot read and lists nobody. Here that raises, so a
+    failed look never passes for a bead without followers.
+    """
+    from sase.bead.changes.followers import bead_readers, first_try
+    from sase.bead.changes.session import change_session_name
+    from sase.bead.followers import load_followers
+
+    roles = {name: record.role for name, record in bead_readers(issue.id).records}
+    for saved in getattr(issue, "contributions", None) or ():
+        roles.setdefault(change_session_name(saved.agent), "follower")
+    # A follower that took the bead over, or whose retry did, is its owner now.
+    owners = {first_try(name, roles) for name, role in roles.items() if role == "owner"}
+    if all(first_try(name, roles) in owners for name in roles):
+        return ()
+    rows = load_followers(issue, None, beads_dir=beads_dir).followers
+    if not rows:
+        raise SaseApiError("bead_followers")
+    return tuple(
+        FollowerRecord(
+            name=str(row.name),
+            state=str(row.state),
+            model=_optional_text(row.model),
+            started_at=_optional_text(row.started_at),
+            finished_at=_optional_text(row.finished_at),
+            tries=int(row.tries),
+            summary=_optional_text(row.summary),
+            refs=tuple(map(str, row.refs)),
+            more_refs=int(row.more_refs),
+        )
+        for row in rows
+    )
 
 
 def _instant(text: str | None) -> datetime | None:
@@ -3229,6 +3359,30 @@ class SaseBeads:
             raise
         except Exception as exc:
             raise SaseApiError("bead_note_reads", exc) from exc
+
+    def followers(self, project: str, bead_id: str) -> tuple[FollowerRecord, ...]:
+        """The followers of a bead. Nobody, when this sase does not know of any."""
+        if not contributions_available():
+            return ()
+        try:
+            issues = self._run_issues("bead_followers", project)
+            if issues is not None:
+                issue = next((item for item in issues if item.id == bead_id), None)
+                return () if issue is None else followers_of(issue)
+            with self._open_store(project) as (checkout, beads_dir, _context):
+                issue = next(
+                    (
+                        item
+                        for item in all_issues_in_store(checkout)
+                        if item.id == bead_id
+                    ),
+                    None,
+                )
+                return () if issue is None else followers_of(issue, beads_dir)
+        except SaseApiError:
+            raise
+        except Exception as exc:
+            raise SaseApiError("bead_followers", exc) from exc
 
     def _changing[Result](
         self, operation: str, project: str, change: Callable[[Path, Any], Result]
@@ -5978,6 +6132,7 @@ __all__ = [
     "FakeTaskSwarmPlanner",
     "FakeTaskSwarms",
     "FieldProblemError",
+    "FollowerRecord",
     "GateRef",
     "GateState",
     "Gates",
@@ -6070,6 +6225,7 @@ __all__ = [
     "complete_verified_research_in_store",
     "confirm_prepared_task_attachment",
     "confirm_prepared_task_image",
+    "contributions_available",
     "copy_notes_in_store",
     "detect_sase_block_support",
     "detect_task_swarm_support",
@@ -6077,6 +6233,7 @@ __all__ = [
     "draft_in_store",
     "draft_manifest_matches",
     "find_bead",
+    "followers_of",
     "gate_state",
     "issue_tree_in_store",
     "issues_in_store",

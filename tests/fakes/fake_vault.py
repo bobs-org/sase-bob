@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -278,6 +279,8 @@ class FakeVault:
         self.invalid_routing = False
         #: False plays a bob whose update help has no ``--resume``.
         self.resumes = True
+        #: True plays a bob whose update help has ``--contributions-json``.
+        self.shows_contributions = False
         #: Each card that went from failed back to work, and the agent it names.
         self.resumed: list[tuple[str, str]] = []
         #: Claimed agent notes by agent (bead) name: request, bead, and task.
@@ -785,6 +788,7 @@ class FakeVault:
         """Supports bead outcomes. Tests inject GatewaySupport for gate IDs."""
         return (
             f"{'--resume <AGENT>' if self.resumes else ''}\n"
+            f"{'--contributions-json <FILE>' if self.shows_contributions else ''}\n"
             "--for-bead <ID>\n--for-bead-state <STATE>\n"
             "[possible values: closed, closed_elsewhere, open, working]"
         )
@@ -1113,6 +1117,7 @@ class FakeVault:
         summary: str | None = None,
         verify: str | None = None,
         evidence: object | None = None,
+        contributions: Mapping[str, object] | None = None,
         size: str | None = None,
         visibility: str | None = None,
         progress: str | None = None,
@@ -1149,6 +1154,8 @@ class FakeVault:
         self._note_writer("update", note)
         before = (note.get("state", "claimed"), note.get("reason", ""))
         older = note["request"] != request
+        if contributions is not None:
+            self._contributions(note, contributions, older=older)
         if not older:
             self._check_resume(agent, note, state, resume)
         if log_settled and not older:
@@ -1240,6 +1247,33 @@ class FakeVault:
             raise self._error("update", "state_conflict", "the run was replaced")
         if before != "failed" and (agent, resume) not in self.resumed:
             raise self._error("update", "state_conflict", f"the note is {before}")
+
+    def _contributions(
+        self, note: dict[str, Any], said: Mapping[str, object], *, older: bool
+    ) -> None:
+        if not self.shows_contributions:
+            message = "unexpected argument '--contributions-json' found"
+            raise self._error("update", "usage", message)
+        self._injected("contributions")
+        if not older:
+            note["contributions"] = json.loads(json.dumps(said))
+
+    def record_contributions(
+        self, *, agent: str, request: str, contributions: Mapping[str, object]
+    ) -> UpdateResult:
+        """What the other agents of a swarm did, alone. The state stays as it is."""
+        self.calls.append(("contributions", agent, request))
+        self._writer("update")
+        note = self.claims.get(agent)
+        if note is None:
+            raise self._error("update", "agent_note_missing", "no agent note")
+        self._note_writer("update", note)
+        older = note["request"] != request
+        self._contributions(note, contributions, older=older)
+        state = note.get("state", "claimed")
+        data = {"changed": not older, "state": state, "stale_run": older}
+        data["agent_note"] = {"stem": agent, "state": state, "request": request}
+        return UpdateResult.from_json(data, 1)
 
     def record_task_changes(
         self, *, agent: str, request: str, changes: TaskChanges

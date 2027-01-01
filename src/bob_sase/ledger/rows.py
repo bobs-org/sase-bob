@@ -391,6 +391,10 @@ class Request:
     #: The agents its block starts, when there are several and SASE picks the owner
     #: (v21). A declared swarm such as ``#research_swarm`` has none of this.
     swarm: TaskSwarm | None = None
+    #: What the agent note says about the other agents of the swarm, and whether harvest
+    #: still has to look at them once more (v22, :mod:`bob_sase.contributions`).
+    contributions_digest: str | None = None
+    contributions_open: bool = False
 
     @property
     def swarm_owner(self) -> str | None:
@@ -613,6 +617,8 @@ class Request:
             admitted_at=maybe_when(_maybe_column(row, "admitted_at")),
             first_worker=_maybe_column(row, "first_worker"),
             swarm=_maybe_swarm(row),
+            contributions_digest=_maybe_column(row, "contributions_digest"),
+            contributions_open=bool(_maybe_column_int(row, "contributions_open")),
         )
 
 

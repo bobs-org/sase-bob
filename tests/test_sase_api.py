@@ -1333,6 +1333,10 @@ needs_task_updates = pytest.mark.skipif(
     not sase_api.task_updates_available(),
     reason="this sase cannot change a bead's task text",
 )
+needs_contributions = pytest.mark.skipif(
+    not sase_api.contributions_available(),
+    reason="this sase does not say what the followers of a bead did",
+)
 WET, DRY = "Water the plants", "Water the plants\n\nNotes:\n- Not the cactus."
 CHANGED_NOTE = f"{UPDATE_LEAD}\n\n+ Not the cactus."
 
@@ -1739,6 +1743,161 @@ def test_a_note_that_came_too_late_is_read_by_the_next_agent(store: Path) -> Non
     assert reads(_beads_dir(store), wanted) == {note: sase_api.NoteRead()}
     update_session_record(coder, own, baseline_event_ids=_event_ids(store, own))
     assert reads(_beads_dir(store), wanted) == {note: sase_api.NoteRead(read=True)}
+
+
+@pytest.mark.contract
+@needs_contributions
+def test_only_the_owner_makes_a_note_read(store: Path) -> None:
+    from sase.bead.changes.session import change_session_id
+    from sase.core.bead_changes_facade import update_session_record
+
+    own = _drafted(store, 3, **_with_task(3))
+    before = _event_ids(store, own)
+    (note,) = sase_api.update_task_in_store(
+        store, own, _changed(launched=True)
+    ).note_ids
+    beads_dir = _beads_dir(store)
+
+    def step(agent: str, role: Any, **events: list[str]) -> None:
+        steps: dict[str, Any] = {
+            f"{name}_event_ids": ids for name, ids in events.items()
+        }
+        update_session_record(change_session_id(agent), own, role=role, **steps)
+
+    def read() -> bool:
+        return sase_api.note_reads_in_store(beads_dir, {own: [note]})[note].read
+
+    step("helper", "follower", baseline=before)
+    step("helper", "follower", read=[note])
+    step("late", "follower", baseline=_event_ids(store, own))
+    # Helpers that have it do not make it read before the owner has started.
+    assert not read()
+    step("idle", "follower", baseline=before)
+    step("lead", "owner", baseline=before)
+    assert not read()
+    # An idle helper does not hold it back either.
+    step("lead", "owner", read=[note])
+    assert read()
+
+
+@pytest.mark.parametrize("sase", ["older", "without either"])
+def test_an_older_sase_is_asked_the_old_way(
+    monkeypatch: pytest.MonkeyPatch, sase: str
+) -> None:
+    from types import ModuleType, SimpleNamespace
+
+    asked: list[str] = []
+
+    def deliveries(_dir: Path, note_ids: Any) -> dict[str, Any]:
+        agent = SimpleNamespace(agent="lead", step="read", read_at=None)
+        return {
+            note_id: SimpleNamespace(agents=(agent,), started_with=())
+            for note_id in note_ids
+        }
+
+    def bead_followers(bead_id: str) -> Any:
+        asked.append(bead_id)
+        return SimpleNamespace(deliveries=deliveries)
+
+    fake = ModuleType("sase.bead.changes.followers")
+    if sase == "older":
+        fake.bead_followers = bead_followers  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sase.bead.changes.followers", fake)
+    if sase == "older":
+        found = sase_api.note_reads_in_store(Path(), {"demo-1": ["n1"]})
+        assert found == {"n1": sase_api.NoteRead(read=True)} and asked == ["demo-1"]
+    else:
+        with pytest.raises(SaseApiError):
+            sase_api.note_reads_in_store(Path(), {"demo-1": ["n1"]})
+    sase_api.contributions_available.cache_clear()
+    try:
+        # Nor does that sase know what the followers did.
+        assert not sase_api.contributions_available()
+        assert SaseBeads().followers("gh_o__p", "demo-1") == ()
+    finally:
+        sase_api.contributions_available.cache_clear()
+
+
+@pytest.mark.contract
+@needs_contributions
+def test_the_followers_of_a_bead_are_what_sase_shows(store: Path) -> None:
+    from sase.bead.changes.session import change_session_id
+    from sase.bead.cli_common import bead_store_mutation
+    from sase.bead.model import BeadContribution, ContributionOutcome
+    from sase.core.bead_changes_facade import update_session_record
+    from sase.core.bead_mutation_facade import record_contribution
+
+    own, other = _drafted(store, 3), _drafted(store, 4)
+    helper = f"{own}.cdx"
+    for agent, role in (("lead", "owner"), (helper, "follower")):
+        update_session_record(
+            change_session_id(agent),
+            own,
+            role=role,  # type: ignore[arg-type]
+            baseline_event_ids=_event_ids(store, own),
+        )
+    with _opener_for(store) as (opener, calls):
+        beads = SaseBeads(open_store=opener)
+        (row,) = beads.followers("gh_o__p", own)
+        # It has no run on this machine, so nobody can wait for it.
+        assert (row.name, row.state) == (helper, "unknown")
+        assert not row.ended and not row.may_go_on
+        with bead_store_mutation(cwd=store, no_push=True) as mutation:
+            record_contribution(
+                mutation.project.beads_dir,
+                own,
+                BeadContribution(
+                    agent=change_session_id(helper),
+                    outcome=ContributionOutcome.DONE,
+                    summary="Order by creation date",
+                    model="gpt",
+                    started_at="2026-12-24T12:00:00-05:00",
+                    finished_at="2026-12-24T12:06:00-05:00",
+                    refs=("research:202612/demo__cdx.md",),
+                    more_refs=2,
+                ),
+            )
+            mutation.commit("contribution")
+        (row,) = beads.followers("gh_o__p", own)
+        assert row.ended and row.state == "done" and row.name == helper
+        assert (row.summary, row.model) == ("Order by creation date", "gpt")
+        assert row.refs == ("research:202612/demo__cdx.md",) and row.more_refs == 2
+        assert beads.followers("gh_o__p", other) == ()
+        assert beads.followers("gh_o__p", "demo-404") == ()
+        calls.clear()
+        scoped = beads.for_run(sase_api.RunReads())
+        assert scoped.followers("gh_o__p", other) == ()
+        assert scoped.followers("gh_o__p", other) == ()
+        # A run that has read the project's beads does not open the store again.
+        assert calls == ["gh_o__p"]
+
+
+@pytest.mark.contract
+@needs_contributions
+def test_followers_that_sase_cannot_list_are_an_error(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sase.bead.followers as view
+    from sase.bead.changes.session import change_session_id
+    from sase.core.bead_changes_facade import update_session_record
+
+    own = _drafted(store, 3)
+    events = _event_ids(store, own)
+    update_session_record(
+        change_session_id("helper"), own, role="follower", baseline_event_ids=events
+    )
+
+    def broken(*_: Any, **__: Any) -> Any:
+        raise OSError("no index")
+
+    monkeypatch.setattr(view, "query_bead_changes", broken)
+    with _opener_for(store) as (opener, _calls):
+        with pytest.raises(SaseApiError) as excinfo:
+            SaseBeads(open_store=opener).followers("gh_o__p", own)
+        assert excinfo.value.operation == "bead_followers"
+        # Once it owns the bead, nobody follows it, and that is an answer.
+        update_session_record(change_session_id("helper"), own, role="owner")
+        assert SaseBeads(open_store=opener).followers("gh_o__p", own) == ()
 
 
 @pytest.mark.contract
@@ -2162,6 +2321,7 @@ def test_the_update_probe_needs_a_sase_that_knows_the_mark(
         ("sase.bead.changes.signals", "publish_changes"),
         ("sase.bead.changes.followers", "bead_followers"),
     ):
+        # An older sase can tell who has read a note by this one function alone.
         fake = ModuleType(module)
         setattr(fake, function, lambda *_: None)
         monkeypatch.setitem(sys.modules, module, fake)

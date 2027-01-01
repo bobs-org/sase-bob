@@ -1258,6 +1258,32 @@ def test_dispatch_update_passes_the_bead_return(fake_bob: FakeBob) -> None:
     assert evidence_flag.startswith("@")
 
 
+def test_contributions_travel_next_to_the_evidence(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "update"], fixture="agents_update_dispatch.json")
+    said = {"agent_count": 2, "contributions": [{"name": "cdx", "outcome": "done"}]}
+    _client().dispatch_update(
+        agent="sase-q1",
+        request=CLAIM_REQUEST,
+        state="review",
+        evidence=["abc1234"],
+        contributions=said,
+    )
+    _client().record_contributions(
+        agent="sase-q1", request=CLAIM_REQUEST, contributions=said
+    )
+    both, alone = fake_bob.calls()
+    assert both["evidence"] == ["abc1234"]
+    assert both["contributions"] == alone["contributions"] == said
+    # Alone, they leave the state of the card as it is.
+    assert "--state" not in alone["argv"] and "--evidence-json" not in alone["argv"]
+    assert alone["argv"][alone["argv"].index("--origin") + 1] == "dispatch"
+    files = [
+        call["argv"][call["argv"].index("--contributions-json") + 1]
+        for call in (both, alone)
+    ]
+    assert not any(Path(file.removeprefix("@")).exists() for file in files)
+
+
 def test_dispatch_update_for_an_older_request_changes_no_state(
     fake_bob: FakeBob,
 ) -> None:

@@ -157,7 +157,7 @@ def _force(ledger: Ledger, request_id: str, state: LedgerState, **extra: Any) ->
 
 def test_a_fresh_ledger_is_migrated_and_in_wal_mode(ledger: Ledger) -> None:
     conn = _raw(ledger)
-    assert ledger.schema_version == SCHEMA_VERSION == 21
+    assert ledger.schema_version == SCHEMA_VERSION == 22
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     tables = {
         row[0]
@@ -272,7 +272,7 @@ def test_v4_seeds_gate_authority_and_nullable_grant_facts(tmp_path: Path) -> Non
     assert "grant_state" not in names and "granted_at" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 21
+    assert ledger.schema_version == SCHEMA_VERSION == 22
     assert ledger.launch_authority() == "gate"
     assert ledger.launch_decisions_enabled()
     conn = _raw(ledger)
@@ -292,7 +292,7 @@ def test_v5_adds_redo_change_id_defaulting_to_null(tmp_path: Path) -> None:
     assert "redo_change_id" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 21
+    assert ledger.schema_version == SCHEMA_VERSION == 22
     conn = _raw(ledger)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(requests)")}
     assert "redo_change_id" in columns
@@ -339,7 +339,7 @@ def test_v6_migrates_v5_rows_with_default_mode_and_null_research_columns(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 21
+    assert ledger.schema_version == SCHEMA_VERSION == 22
     migrated = ledger.request("req-v5")
     assert migrated is not None
     assert migrated.mode == "direct"
@@ -444,7 +444,7 @@ def test_migrates_intake_rows_preserving_gateway_ids(
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 21
+    assert ledger.schema_version == SCHEMA_VERSION == 22
     migrated = ledger.request("req-v6")
     assert migrated is not None
     assert migrated.gate_notification_id == ("pending" if version == 7 else None)
@@ -474,7 +474,7 @@ def test_v9_adds_nullable_plan_question_defaulting_to_null(tmp_path: Path) -> No
     assert "plan_question" not in names
     conn.close()
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 21
+    assert ledger.schema_version == SCHEMA_VERSION == 22
     names = {row[1] for row in ledger._conn.execute("PRAGMA table_info(requests)")}
     assert "plan_question" in names
     req = _reserved(ledger)
@@ -508,7 +508,7 @@ def test_v10_adds_sase_block_dispatch_facts(tmp_path: Path) -> None:
     conn.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 21
+    assert ledger.schema_version == SCHEMA_VERSION == 22
     legacy = _reserved(ledger)
     assert legacy.sase_block_digest is None
     assert legacy.requires_cmdsub_gate is False
@@ -664,14 +664,37 @@ def test_v16_keeps_what_v15_knew(tmp_path: Path) -> None:
 
     ledger = Ledger.connect(path)
     noon = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
-    assert ledger.schema_version == SCHEMA_VERSION == 21
+    assert ledger.schema_version == SCHEMA_VERSION == 22
     assert ledger.live_text("r") == LiveText("r", checked_at=noon)
     assert ledger.live_notes("r") == (LiveNote("n1", noon),)
     assert ledger.live_copies("r") == ()
     ledger.close()
 
 
+V22_COLUMNS = ("contributions_digest", "contributions_open")
 V21_COLUMNS = ("swarm_fingerprint", "swarm_owner", "swarm_agents", "swarm_asks")
+
+
+def test_v22_starts_with_no_contributions(tmp_path: Path) -> None:
+    path = tmp_path / "dispatch.sqlite"
+    old = Ledger.connect(path)
+    rid = _failed(old).request_id
+    conn = _raw(old)
+    for column in V22_COLUMNS:
+        conn.execute(f"ALTER TABLE requests DROP COLUMN {column}")
+    conn.execute("PRAGMA user_version = 21")
+    old.close()
+
+    ledger = Ledger.connect(path)
+    kept = ledger.request(rid)
+    # A run that ended before the upgrade is never looked at again.
+    assert kept is not None and not kept.contributions_open
+    assert kept.contributions_digest is None
+    wrote = ledger.annotate(
+        rid, expect=S.FAILED, contributions_digest="a:b", contributions_open=1
+    )
+    assert wrote.contributions_open and wrote.contributions_digest == "a:b"
+    ledger.close()
 
 
 def test_v21_starts_with_no_swarm(tmp_path: Path) -> None:
@@ -679,7 +702,7 @@ def test_v21_starts_with_no_swarm(tmp_path: Path) -> None:
     old = Ledger.connect(path)
     rid = _failed(old).request_id
     conn = _raw(old)
-    for column in V21_COLUMNS:
+    for column in (*V21_COLUMNS, *V22_COLUMNS):
         conn.execute(f"ALTER TABLE requests DROP COLUMN {column}")
     conn.execute("PRAGMA user_version = 20")
     old.close()
@@ -701,13 +724,13 @@ def test_v20_keeps_a_failed_request_with_its_first_worker(tmp_path: Path) -> Non
     rid = _failed(old).request_id
     conn = _raw(old)
     conn.execute("ALTER TABLE requests DROP COLUMN first_worker")
-    for column in V21_COLUMNS:
+    for column in (*V21_COLUMNS, *V22_COLUMNS):
         conn.execute(f"ALTER TABLE requests DROP COLUMN {column}")
     conn.execute("PRAGMA user_version = 19")
     old.close()
 
     ledger = Ledger.connect(path)
-    assert ledger.schema_version == SCHEMA_VERSION == 21
+    assert ledger.schema_version == SCHEMA_VERSION == 22
     kept = ledger.request(rid)
     assert kept is not None and kept.state is S.FAILED and kept.first_worker is None
     ledger.close()

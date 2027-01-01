@@ -82,6 +82,11 @@ def bob_supports_resume(bob: object | None) -> bool:
     return "--resume" in _update_help(bob).split()
 
 
+def bob_supports_contributions(bob: object | None) -> bool:
+    """True when this Bob can show what the other agents of a swarm did."""
+    return "--contributions-json" in _update_help(bob).split()
+
+
 @dataclass(frozen=True)
 class ForBeadSupport:
     """Which facts about a named bead this Bob can store."""
@@ -141,6 +146,7 @@ def detect_gateway_support(
 __all__ = [
     "ForBeadSupport",
     "GatewaySupport",
+    "bob_supports_contributions",
     "bob_supports_for_bead",
     "bob_supports_gate_id",
     "bob_supports_resume",

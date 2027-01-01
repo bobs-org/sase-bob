@@ -326,6 +326,13 @@ _V21: Final = (
     "ALTER TABLE requests ADD COLUMN swarm_asks INTEGER NOT NULL DEFAULT 0",
 )
 
+#: v22 (contributions): what the agent note says about the other agents of the swarm, as
+#: a digest, and whether one more write may follow once the last of them has ended.
+_V22: Final = (
+    "ALTER TABLE requests ADD COLUMN contributions_digest TEXT",
+    "ALTER TABLE requests ADD COLUMN contributions_open INTEGER NOT NULL DEFAULT 0",
+)
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     (1, _V1),
     (2, _V2),
@@ -348,6 +355,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     (19, _V19),
     (20, _V20),
     (21, _V21),
+    (22, _V22),
 )
 SCHEMA_VERSION: Final = MIGRATIONS[-1][0]
 

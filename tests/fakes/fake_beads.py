@@ -13,10 +13,11 @@ renames the bead at publication, and ``fail_next`` fails the next call.
 Every draft call is appended to :attr:`FakeBeads.calls`.
 
 The other calls (``bead``, ``named_bead``, ``close``, ``hand_to_triage``,
-``add_late_links``, ``update_task``, ``remind_done``, ``copy_notes``, ``note_reads``)
-act on the same stores and are appended to :attr:`FakeBeads.ops`; ``fail_ops`` fails
-every one of them while set, ``fail_op`` fails one of them, and ``crash_after_update``
-lets one of the three that write a note reach the store and then fails.
+``add_late_links``, ``update_task``, ``remind_done``, ``copy_notes``, ``note_reads``,
+``followers``) act on the same stores and are appended to :attr:`FakeBeads.ops`;
+``fail_ops`` fails every one of them while set, ``fail_op`` fails one of them, and
+``crash_after_update`` lets one of the three that write a note reach the store and then
+fails.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ from bob_sase.sase_api import (
     BeadRecord,
     BeadReturnFacts,
     DraftResult,
+    FollowerRecord,
     LateLinks,
     LateResult,
     NamedBead,
@@ -215,6 +217,8 @@ class FakeBeads:
     crash_after_update: bool = False
     #: Who has read what, by the ID of the note. An absent one is unread.
     reads: dict[str, NoteRead] = field(default_factory=dict)
+    #: The agents that work on a bead without returning it, by its ID.
+    team: dict[str, tuple[FollowerRecord, ...]] = field(default_factory=dict)
     #: Every update that changed a bead.
     updates: list[TaskUpdate] = field(default_factory=list)
     #: Projects whose ``issues`` listing raises the next time they are read.
@@ -549,6 +553,10 @@ class FakeBeads:
             for note_ids in notes.values()
             for note_id in note_ids
         }
+
+    def followers(self, project: str, bead_id: str) -> tuple[FollowerRecord, ...]:
+        self._op("followers", project, bead_id)
+        return self.team.get(bead_id, ())
 
     def read(self, *note_ids: str, at: datetime | None = None) -> None:
         """Every agent that has to read these notes does."""

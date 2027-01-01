@@ -1024,6 +1024,43 @@ timeline. It refuses a note that is dropped, logged, replaced, or in any other s
 `gateway.bob_supports_resume` looks for the flag in `bob agents update --help`.
 [A new agent takes over](dispatch.md#a-new-agent-takes-over) says when harvest uses it.
 
+#### Contributions
+
+What the [other agents of a swarm](dispatch.md#contributions) did goes along with the return
+as `--contributions-json @file`. A later write has nothing else
+(`BobClient.record_contributions`), and no `--state`, so an accepted card stays accepted:
+
+```bash
+bob agents update --agent <bead> --run <request-id> --request <request-id> \
+  --origin dispatch --contributions-json @<file> -f json
+```
+
+```json
+{
+  "agent_count": 3,
+  "contributions": [
+    {
+      "name": "cdx",
+      "model": "gpt",
+      "outcome": "done",
+      "duration": "6m",
+      "tries": 1,
+      "summary": "Order by creation date",
+      "refs": [{"text": "research:202612/demo/demo__cdx.md", "link": {"status": "linked"}}],
+      "more_refs": 0
+    }
+  ]
+}
+```
+
+- `agent_count` is always sent. It counts the owner and the agents that still work, so it can
+  be higher than the list is long.
+- `outcome` is `done`, `failed`, or `stopped`. A ref is a string or an
+  [evidence object](#evidence-links).
+- Each write replaces the whole callout.
+- `contributions_invalid` with a return: harvest sends the return again without them.
+- `gateway.bob_supports_contributions` looks for the flag in `bob agents update --help`.
+
 #### Task changes
 
 [Live updates](dispatch.md#sent-read-and-missed) write what became of the edits to a task
