@@ -473,7 +473,7 @@ def test_a_resume_that_stopped_after_the_card_is_finished(
         def crash(_request_id: str) -> None:
             raise KeyboardInterrupt
 
-        patch.setattr(card.h.ledger, "resume_swarm", crash)
+        patch.setattr(card.h.ledger, "resume", crash)
         with pytest.raises(KeyboardInterrupt):
             card.show(opus=again, sonnet=SETTLED, land=WAITING)
     assert card.note == ("running", "") and card.request.state is S.FAILED
@@ -483,7 +483,7 @@ def test_a_resume_that_stopped_after_the_card_is_finished(
 
 def test_only_the_current_failed_swarm_resumes(card: Card) -> None:
     with pytest.raises(StaleStateError):
-        card.h.ledger.resume_swarm(card.request_id)
+        card.h.ledger.resume(card.request_id)
 
 
 def test_an_outsider_that_takes_the_bead_over_decides(
@@ -744,3 +744,28 @@ def test_a_followed_swarm_is_read_with_the_others(card: Card) -> None:
     assert names == {f"{card.bead_id}.land"}
     assert (clans, swarms) == (set(), {card.bead_id})
     assert json.loads(card.request.note_facts or "{}")["launched_at"]
+
+
+@pytest.mark.parametrize("owner_started", [True, False])
+def test_an_owner_whose_epic_goes_on_brings_the_card_back(
+    h: Harness, owner_started: bool
+) -> None:
+    card = Card(h, plan=True)
+    epic = _seed_plan_epic(h, card.request)
+    phase = _seed_plan_phase(h, card.request, epic)
+    failed = replace(FAILED, launched_at="20261215120000")
+    h.host_completion.records[phase.id] = failed
+    done = {"opus": SETTLED, "sonnet": SETTLED, "land": SETTLED}
+    assert card.show(**done) == ("failed", "phase failed")
+
+    h.host_completion.records[phase.id] = replace(RUNNING, launched_at=LATER)
+    if not owner_started:
+        # A member works again, so the next tick would not read the epic.
+        card.show(opus=RUNNING, sonnet=SETTLED, land=WAITING)
+        assert card.request.state is S.FAILED and h.vault.resumed == []
+        return
+    for _ in range(2):
+        assert card.show(**done) == ("running", "")
+    assert card.progress == "Epic · 0/1"
+    assert h.vault.resumed == [(card.bead_id, phase.id)]
+    assert card.request.lead_agent == f"{card.bead_id}.land"

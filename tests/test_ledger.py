@@ -1488,7 +1488,7 @@ def test_terminal_states_never_move() -> None:
     assert REQUEST_FLOW[S.REVIEW] == frozenset({S.ACCEPTED, S.DROPPED})
     assert REQUEST_FLOW[S.REVIEW_THIN] == frozenset({S.ACCEPTED, S.DROPPED})
     assert REQUEST_FLOW[S.DECLINED] == frozenset({S.DROPPED})
-    # Only `Ledger.take_over` moves a failed request back to launched.
+    # Only `Ledger.take_over` and `Ledger.resume` move a failed request to launched.
     assert REQUEST_FLOW[S.FAILED] == frozenset(
         {S.REVIEW, S.REVIEW_THIN, S.DECLINED, S.DROPPED}
     )
@@ -1502,7 +1502,7 @@ def _failed(ledger: Ledger, block: str = "fix", **extra: Any) -> Request:
     return found
 
 
-def test_only_a_takeover_moves_a_failed_request_back_to_launched(
+def test_a_takeover_moves_a_failed_request_back_to_launched(
     ledger: Ledger, clock: Clock
 ) -> None:
     failed = _failed(ledger)
@@ -1639,6 +1639,41 @@ def test_a_replaced_or_unnamed_takeover_is_refused(ledger: Ledger) -> None:
     with pytest.raises(StaleStateError, match="replaced"):
         ledger.take_over(failed.request_id, worker_agent="a", worker_run="r")
     assert ledger.request(failed.request_id) == failed
+
+
+def test_a_resumed_request_keeps_its_worker(ledger: Ledger, clock: Clock) -> None:
+    failed = _failed(ledger, worker_agent="coder", worker_run="run-1")
+    rid = failed.request_id
+    with pytest.raises(IllegalTransitionError):
+        ledger.transition(rid, expect=S.FAILED, to=S.LAUNCHED)
+    clock.advance(minutes=1)
+    resumed = ledger.resume(rid)
+    assert (resumed.state, resumed.reason) == (S.LAUNCHED, None)
+    assert resumed.state_since == clock.now
+    assert (resumed.worker_agent, resumed.worker_run) == ("coder", "run-1")
+    assert resumed.first_worker is None
+    with pytest.raises(StaleStateError, match="no longer failed"):
+        ledger.resume(rid)
+
+
+def test_a_replaced_request_is_not_resumed(ledger: Ledger) -> None:
+    failed = _failed(ledger)
+    ledger.reserve_redo(
+        failed,
+        destination=DEST,
+        visibility="private",
+        fingerprint="f" * 16,
+        change_id="change-1",
+    )
+    with pytest.raises(StaleStateError, match="replaced"):
+        ledger.resume(failed.request_id)
+    assert ledger.request(failed.request_id) == failed
+
+
+def test_asking_for_a_notification_does_not_claim_it(ledger: Ledger) -> None:
+    assert not ledger.has_notified("a")
+    assert ledger.claim_notification("a") and ledger.has_notified("a")
+    assert not ledger.claim_notification("a") and not ledger.has_notified("b")
 
 
 def test_the_happy_path(ledger: Ledger, clock: Clock) -> None:

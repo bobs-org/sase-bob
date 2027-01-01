@@ -76,7 +76,8 @@ is settled, and its bead links and quotes the logged run. It skips when that bob
 `test_takeover.py` needs only `BOB_E2E_BIN` too. A run fails and another agent takes its bead:
 the card goes to Running and then to Review, or to Failed again with a second alert. A dropped
 or logged card stays as it is, and a tick that stops after the card is finished by the next
-one. It skips when that bob has no `--resume`.
+one. A failed phase of an epic is retried, and the card goes back to Running, or first to
+Queued while the retry waits for a slot. It skips when that bob has no `--resume`.
 
 `test_agent_log.py` needs only `BOB_E2E_BIN` too. Here `bob agents drop --log` itself files
 each run. Bob stops after each of its two writes, and the owner after each step of its

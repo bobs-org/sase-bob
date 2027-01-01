@@ -935,3 +935,454 @@ def test_an_old_coderless_card_costs_one_look_at_its_bead(
     _return(h, req, name, arts)
     names, _clans, _swarms = agents_to_follow(h.ledger, h.beads)
     assert names == {bead_id, name}
+
+
+# --------------------------------------------------------------------------- #
+# An epic goes on after a failure
+# --------------------------------------------------------------------------- #
+
+#: Starts of runs, as SASE names them in New York time: noon, and ten minutes later.
+OLD, NEW = "20261215120000", "20261215121000"
+OLD_UTC, NEW_UTC = "2026-12-15T17:00:00+00:00", "2026-12-15T17:10:00+00:00"
+
+
+class _Epic:
+    """A launched plan request whose epic has two phases and a land agent."""
+
+    def __init__(self, h: Harness, request: Request | None = None) -> None:
+        self.h = h
+        found = request or h.to_launching(h.claim_plan(), acked=True)
+        assert found.bead_id is not None
+        self.request_id, self.bead_id = found.request_id, found.bead_id
+        if request is None:
+            h.beads.set_status(self.bead_id, "in_progress", assignee=self.bead_id)
+            h.host_completion.seed(self.bead_id, "settled", launched_at=OLD)
+        self.epic = _seed_plan_epic(h, found)
+        self.phases = [
+            _seed_plan_phase(h, found, self.epic, ident=ident) for ident in ("1", "2")
+        ]
+        self.one, self.two = (phase.id for phase in self.phases)
+        self.land = f"{self.epic.id}.land"
+        for name in (self.one, self.two, self.land):
+            self.waits(name)
+
+    def waits(self, name: str) -> None:
+        self.h.host_completion.seed(name, "unknown", waiting=True)
+
+    def runs(self, name: str, start: str | None = NEW, **fields: Any) -> None:
+        self.h.host_completion.seed(name, "running", launched_at=start, **fields)
+
+    def fails(
+        self, name: str, start: str | None = OLD, verdict: str = "failed"
+    ) -> None:
+        ended = self.h.clock.now.timestamp()
+        self.h.host_completion.seed(name, verdict, launched_at=start, ended_at=ended)
+
+    def failed(self, name: str | None = None, **fields: Any) -> Request:
+        """That agent (the first phase's by default) fails, and the card says so."""
+        self.fails(name or self.one, **fields)
+        self.tick()
+        assert self.request.state is S.FAILED and self.note[0] == "failed"
+        return self.request
+
+    def closes(self) -> None:
+        """Every phase is done, and the epic too."""
+        for bead in (*self.phases, self.epic):
+            bead.status, bead.resolution = "closed", "done"
+
+    def tick(self) -> tuple[str, str]:
+        self.h.clock.advance(minutes=1)
+        self.h.harvest()
+        assert self.h.ledger.active_trip() is None
+        return self.note
+
+    @property
+    def request(self) -> Request:
+        return self.h._req(self.request_id)
+
+    @property
+    def note(self) -> tuple[str, str]:
+        return self.h.vault.note(self.bead_id)
+
+    @property
+    def progress(self) -> object:
+        return self.h.vault.claims[self.bead_id].get("progress")
+
+    @property
+    def alerts(self) -> list[object]:
+        return _alerts(self.h, self.request)
+
+    def key(self, name: str, start: str = OLD_UTC) -> str:
+        return f"launch_failed:{self.request_id}:{name}:{start}"
+
+    def stays_failed(self, before: Request) -> None:
+        note = self.note
+        for _ in range(2):
+            self.tick()
+        assert self.request == before and self.note == note
+        assert self.h.vault.resumed == []
+
+
+@pytest.fixture
+def epic(h: Harness) -> _Epic:
+    return _Epic(h)
+
+
+@pytest.mark.parametrize("days", [0, 40])
+def test_a_retried_phase_brings_its_card_back(
+    h: Harness, epic: _Epic, days: int
+) -> None:
+    failed = epic.failed()
+    assert epic.note == ("failed", "phase failed")
+    assert "ended_at" in h.vault.facts(epic.bead_id)
+    assert epic.alerts == [epic.key(epic.one)]
+    h.clock.advance(days=days)
+    names, _clans, _swarms = agents_to_follow(h.ledger, h.beads)
+    assert {epic.one, epic.two, epic.land} <= names
+
+    epic.runs(epic.one, model="fable")
+    assert epic.tick() == ("running", "") and epic.progress == "Epic · 0/2"
+    again = epic.request
+    assert (again.state, again.reason) == (S.LAUNCHED, None)
+    for name in ("worker_agent", "worker_run", "first_worker", "lead_agent"):
+        assert getattr(again, name) == getattr(failed, name)
+    facts = h.vault.facts(epic.bead_id)
+    assert facts["model"] == "fable" and facts["launched_at"] == NEW_UTC
+    assert not {"ended_at", "host_outcome"} & set(facts)
+    for _ in range(3):
+        assert epic.tick() == ("running", "")
+    assert h.vault.resumed == [(epic.bead_id, epic.one)]
+
+    epic.closes()
+    h.beads.close_done(epic.bead_id, return_record=DONE_RETURN)
+    h.host_completion.seed(epic.land, "settled", launched_at=NEW)
+    assert epic.tick() == ("review", "")
+    assert epic.request.state is S.REVIEW and len(epic.alerts) == 1
+
+
+@pytest.mark.parametrize("who", ["phase", "land", "land after close"])
+@pytest.mark.parametrize("verdict", ["failed", "finalizer_failed"])
+def test_each_failed_run_of_an_epic_alerts_once(
+    epic: _Epic, who: str, verdict: str
+) -> None:
+    name = epic.one if who == "phase" else epic.land
+    if who == "land after close":
+        epic.closes()
+    epic.failed(name, verdict=verdict)
+    reason = epic.note[1]
+    want: list[object] = [epic.key(name)]
+    assert epic.alerts == want
+    epic.runs(name)
+    assert epic.tick() == ("running", "")
+    epic.fails(name, NEW, verdict)
+    for _ in range(3):
+        assert epic.tick() == ("failed", reason)
+    assert epic.alerts == [*want, epic.key(name, NEW_UTC)]
+    assert epic.h.vault.resumed == [(epic.bead_id, name)]
+
+
+def test_a_land_agent_that_ends_without_a_return_again_alerts_again(
+    h: Harness, epic: _Epic
+) -> None:
+    epic.closes()
+    for start in (OLD, NEW):
+        epic.runs(epic.land, start)
+        assert epic.tick() == ("running", "")
+        h.host_completion.seed(epic.land, "settled", launched_at=start)
+        for _ in range(2):
+            assert epic.tick() == ("failed", "ended without a return")
+    assert epic.alerts == [epic.key(epic.land), epic.key(epic.land, NEW_UTC)]
+
+
+def test_a_retry_that_fails_beside_an_older_failure_still_alerts(epic: _Epic) -> None:
+    epic.fails(epic.two)
+    epic.failed()
+    assert epic.alerts == [epic.key(epic.one)]
+    epic.runs(epic.two)
+    assert epic.tick() == ("running", "")
+    epic.fails(epic.two, NEW)
+    for _ in range(2):
+        assert epic.tick() == ("failed", "phase failed")
+    assert epic.alerts == [epic.key(epic.one), epic.key(epic.two, NEW_UTC)]
+
+
+@pytest.mark.parametrize("who", ["phase", "inactive phase", "land", "land after close"])
+def test_a_question_shows_one_tick_after_the_card_is_back(
+    h: Harness, epic: _Epic, who: str
+) -> None:
+    name = epic.land if who.startswith("land") else epic.two
+    epic.failed(epic.land if who == "land after close" else None)
+    if who == "inactive phase":
+        epic.phases[1].status = "open"
+    elif who == "land after close":
+        epic.closes()
+    h.host_completion.seed(name, "needs_you", launched_at=NEW)
+    assert epic.tick() == ("running", "")
+    assert epic.tick() == ("needs_you", "waiting")
+    assert h.vault.resumed == [(epic.bead_id, name)]
+
+
+@pytest.mark.parametrize(
+    ("case", "state", "progress"),
+    [
+        ("phase", "queued", "Epic · 0/2"),
+        ("failed phase closed", "queued", "Epic · 1/2"),
+        ("land", "queued", "Epic · 0/2"),
+        ("land after all phases", "running", "Epic · 2/2"),
+        ("land after close", "queued", "Epic · 2/2"),
+        ("finalizer", "queued", "Epic · 0/2"),
+    ],
+)
+def test_a_retry_that_waits_for_a_slot_is_queued(
+    h: Harness, epic: _Epic, case: str, state: str, progress: str
+) -> None:
+    h.block["dispatch"]["heartbeat_seconds"] = 3600
+    if case.startswith("land after"):
+        epic.closes()
+        if case == "land after all phases":
+            epic.epic.status, epic.epic.resolution = "open", ""
+    name = epic.land if case.startswith("land") else epic.one
+    epic.failed(name, verdict="finalizer_failed" if case == "finalizer" else "failed")
+    epic.waits(name)
+    if case == "failed phase closed":
+        epic.phases[0].status, epic.phases[0].resolution = "closed", "done"
+    assert epic.tick() == (state, "") and epic.progress == progress
+    assert epic.request.state is S.LAUNCHED
+    assert h.vault.resumed == [(epic.bead_id, epic.epic.id)]
+    facts = h.vault.facts(epic.bead_id)
+    assert facts["host"] == "athena" and not {"model", "ended_at"} & set(facts)
+    assert epic.request.note_facts == '{"host": "athena"}'
+
+    writes = len(h.vault.writes())
+    for _ in range(3):
+        assert epic.tick() == (state, "")
+    assert len(h.vault.writes()) == writes and len(epic.alerts) == 1
+    epic.runs(epic.two if case == "failed phase closed" else name)
+    assert epic.tick() == ("running", "") and len(h.vault.resumed) == 1
+
+
+@pytest.mark.parametrize("start", [OLD, "20261215115500"])
+@pytest.mark.parametrize("old_key", [False, True])
+def test_a_working_sibling_brings_the_card_back_without_a_second_alert(
+    h: Harness, epic: _Epic, start: str, old_key: bool
+) -> None:
+    epic.failed()
+    if old_key:
+        h.ledger._conn.execute(
+            "UPDATE notifications SET key = ?", (f"launch_failed:{epic.request_id}",)
+        )
+    epic.runs(epic.two, start)
+    assert epic.tick() == ("running", "")
+    assert h.vault.resumed == [(epic.bead_id, epic.two)]
+    epic.tick()
+    epic.waits(epic.two)
+    for _ in range(3):
+        assert epic.tick() == ("failed", "phase failed")
+    assert len(epic.alerts) == 1 and len(h.vault.resumed) == 1
+
+
+def test_a_sibling_counts_once_the_failed_run_had_its_alert(epic: _Epic) -> None:
+    """The failed agent waits for its retry, so nothing reads failed anymore."""
+    epic.failed()
+    epic.waits(epic.one)
+    epic.runs(epic.two, OLD)
+    assert epic.tick() == ("running", "")
+    assert epic.h.vault.resumed == [(epic.bead_id, epic.two)]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "same run",
+        "older run",
+        "no start",
+        "failed without a start",
+        "missing record",
+        "no lookup",
+        "wait beside a failure",
+        "inactive phase beside a failure",
+        "canceled epic",
+        "superseded epic",
+        "open bead",
+        "old bob",
+        "unreadable tree",
+        "plan mode off",
+    ],
+)
+def test_an_epic_without_proof_of_new_work_stays_failed(
+    h: Harness, epic: _Epic, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    before = epic.failed(start=None if case == "failed without a start" else OLD)
+    # Only what a case names keeps the card: otherwise this retry brings it back.
+    epic.runs(epic.one)
+    match case:
+        case "same run":
+            epic.runs(epic.one, OLD)
+        case "older run":
+            epic.runs(epic.one, "20261215115500")
+        case "no start":
+            epic.runs(epic.one, None)
+        case "missing record":
+            h.host_completion.seed(epic.one, "unknown")
+        case "no lookup":
+            h.host_completion.miss(epic.one)
+        case "wait beside a failure":
+            epic.fails(epic.one)
+        case "inactive phase beside a failure":
+            epic.fails(epic.one)
+            epic.phases[1].status = "open"
+            epic.runs(epic.two)
+        case "canceled epic" | "superseded epic":
+            epic.epic.status = "closed"
+            epic.epic.resolution = case.partition(" ")[0]
+        case "open bead":
+            h.beads.get(epic.bead_id).status = "open"
+        case "old bob":
+            h.vault.resumes = False
+        case "unreadable tree":
+
+            def unreadable(_project: str) -> Any:
+                raise SaseApiError("busy")
+
+            monkeypatch.setattr(h.beads, "issue_tree", unreadable)
+        case "plan mode off":
+            h.block["modes"] = {"plan": False}
+    epic.stays_failed(before)
+
+
+@pytest.mark.parametrize("verdict", ["failed", "finalizer_failed"])
+def test_waits_do_not_clear_a_parent_whose_launch_failed(
+    epic: _Epic, verdict: str
+) -> None:
+    epic.waits(epic.one)
+    before = epic.failed(epic.bead_id, verdict=verdict)
+    assert epic.alerts == [f"launch_failed:{epic.request_id}"]
+    epic.stays_failed(before)
+    # Work does, whoever failed.
+    epic.runs(epic.one)
+    assert epic.tick() == ("running", "")
+
+
+@pytest.mark.parametrize("how", ["dropped", "logged", "replaced"])
+def test_a_retried_phase_moves_no_settled_card(
+    h: Harness, epic: _Epic, how: str
+) -> None:
+    epic.failed()
+    epic.runs(epic.one)
+    match how:
+        case "dropped":
+            h.vault.set_note_state(epic.bead_id, "dropped")
+        case "logged":
+            h.vault.log_run(epic.bead_id)
+        case "replaced":
+            h.ledger.reserve_redo(
+                epic.request,
+                destination=epic.request.destination,
+                visibility=epic.request.visibility,
+                fingerprint=epic.request.fingerprint,
+                change_id="change-1",
+            )
+    epic.stays_failed(epic.request)
+
+
+def test_a_new_agent_on_the_bead_wins_over_its_epic(
+    h: Harness, epic: _Epic, tmp_path: Path
+) -> None:
+    epic.failed()
+    epic.runs(epic.one)
+    _start(h, tmp_path, epic.request, "coder-2")
+    assert epic.tick() == ("running", "")
+    assert h.vault.resumed == [(epic.bead_id, "coder-2")]
+    assert epic.request.worker_agent == "coder-2"
+
+
+def test_the_epic_of_an_agent_that_took_over_comes_back_too(
+    h: Harness, epic: _Epic, tmp_path: Path
+) -> None:
+    epic.failed()
+    arts = _start(h, tmp_path, epic.request, "coder-2")
+    epic.tick()
+    _end(h, "coder-2", arts)
+    epic.fails(epic.two)
+    assert epic.tick() == ("failed", "phase failed")
+    key = f"launch_failed:{epic.request_id}:{arts.name}:{epic.one}:{OLD_UTC}"
+    assert epic.alerts == [epic.key(epic.one), key]
+    epic.runs(epic.one)
+    for _ in range(2):
+        assert epic.tick() == ("running", "")
+    assert h.vault.resumed[1:] == [(epic.bead_id, epic.one)]
+    assert epic.request.worker_run == arts.name
+
+
+def test_an_unreadable_new_agent_is_waited_for(
+    h: Harness, epic: _Epic, tmp_path: Path
+) -> None:
+    before = epic.failed()
+    epic.runs(epic.one)
+    _start(h, tmp_path, epic.request, "coder-2")
+    h.agents.seed("coder-2", unavailable=True)
+    epic.stays_failed(before)
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+@pytest.mark.parametrize("step", ["annotate", "resume"])
+@pytest.mark.parametrize("ended", ["no", "failed", "gone"])
+def test_an_epic_resume_survives_a_stop_between_card_and_ledger(
+    h: Harness,
+    epic: _Epic,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+    ended: str,
+    waiting: bool,
+) -> None:
+    epic.failed()
+    if waiting:
+        epic.waits(epic.one)
+    else:
+        epic.runs(epic.one)
+    _crash(h, monkeypatch, step)
+    state = "queued" if waiting else "running"
+    assert epic.request.state is S.FAILED and epic.note == (state, "")
+    if ended == "failed":
+        epic.fails(epic.one, NEW)
+    elif ended == "gone":
+        h.host_completion.miss(epic.one)
+    assert epic.tick() == (state, "") and epic.request.state is S.LAUNCHED
+    epic.tick()
+    # Nobody is at work after a run that is gone, and the other phase waits.
+    want = {"no": state, "failed": "failed", "gone": "queued"}[ended]
+    assert epic.note[0] == want
+    assert len(h.vault.resumed) == 1
+    assert len(epic.alerts) == (2 if ended == "failed" else 1)
+
+
+def test_a_planning_swarm_follows_its_retried_phase(
+    h: Harness, swarm: _PlanningSwarm
+) -> None:
+    swarm.research(lead="settled")
+    swarm.planner("settled", launched_at=OLD)
+    h.beads.set_status(swarm.bead_id, "in_progress", assignee=swarm.owner)
+    epic = _Epic(h, h._req(swarm.request.request_id))
+    epic.failed()
+    epic.runs(epic.one)
+    for _ in range(2):
+        assert epic.tick() == ("running", "")
+    assert epic.progress == "Epic · 0/2"
+    assert h.vault.resumed == [(epic.bead_id, epic.one)]
+    assert epic.request.lead_agent == swarm.owner
+
+
+def test_research_without_a_planner_stays_failed(h: Harness) -> None:
+    request, clan, owner = _launch_research(h)
+    bead_id = str(request.bead_id)
+    h.beads.set_status(bead_id, "in_progress", assignee=owner)
+    failed = HostCompletionRecord("failed", launched_at=OLD)
+    h.host_completion.records[owner] = failed
+    h.research_clan.seed_clan(clan, lead_name=owner, lead=failed, researchers={})
+    h.harvest()
+    before = h._req(request.request_id)
+    assert before.state is S.FAILED
+    h.block["modes"] = {"plan": True, "research": True}
+    epic = _Epic(h, before)
+    epic.runs(epic.one)
+    epic.stays_failed(before)

@@ -10,7 +10,8 @@ import pytest
 
 from bob_sase.gateway import bob_supports_coderless_resume
 from bob_sase.ledger import Ledger, LedgerState
-from e2e.harness import SETTLE, CrashInjected, Suite
+from e2e.harness import PROJECT_KEY, SETTLE, CrashInjected, Suite
+from fakes.fake_beads import StoredBead
 from fakes.fake_host_completion import FakeHostCompletion
 from test_harvest import DONE_RETURN
 
@@ -18,6 +19,7 @@ pytestmark = pytest.mark.e2e
 
 S = LedgerState
 TASK = "- [ ] #task Water the ferns #agent ^water"
+PLAN_TASK = f"{TASK}\n  ```sase\n  #plan\n  ```"
 
 
 @pytest.fixture(autouse=True)
@@ -49,10 +51,10 @@ def _end(e2e: Suite, name: str, verdict: str) -> None:
     )
 
 
-def _running(e2e: Suite) -> str:
+def _running(e2e: Suite, task: str = TASK) -> str:
     """The first agent works on the task."""
     e2e.host_completion = FakeHostCompletion()
-    e2e.write_tasks(TASK)
+    e2e.write_tasks(task)
     e2e.tick()
     e2e.advance(SETTLE)
     e2e.tick()
@@ -203,3 +205,57 @@ def test_a_running_card_follows_the_agent_that_took_its_bead(e2e: Suite) -> None
     assert _state(e2e, bead_id) == "running"
     assert e2e.request().worker_agent == "coder-2"
     assert "resumed by" not in e2e.agent_note_text(bead_id)
+
+
+def _epic(e2e: Suite, bead_id: str) -> tuple[str, str, str]:
+    """The approved plan became an epic: the IDs of its two phases and land agent."""
+    epic = f"{bead_id}.1"
+    rows = [(epic, "plan", bead_id, "open")]
+    rows += [(f"{epic}.{n}", "phase", epic, "in_progress") for n in (1, 2)]
+    for ident, kind, parent, status in rows:
+        bead = StoredBead(
+            id=ident,
+            title="Water them in turns",
+            description="",
+            external_ref=f"e2e:{ident}",
+            fields={},
+            size="medium",
+            issue_type=kind,
+            parent_id=parent,
+            status=status,
+        )
+        e2e.beads.seed(PROJECT_KEY, bead)
+    return f"{epic}.1", f"{epic}.2", f"{epic}.land"
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_an_epic_card_goes_from_failed_to_running_when_its_phase_is_retried(
+    e2e: Suite, queued: bool
+) -> None:
+    e2e.modes = {"plan": True}
+    bead_id = _running(e2e, PLAN_TASK)
+    assert e2e.request().mode == "plan" and e2e.host_completion is not None
+    e2e.beads.set_status(bead_id, "in_progress", assignee=bead_id)
+    e2e.host_completion.seed(bead_id, "settled", launched_at="20261229100000")
+    phase, other, land = _epic(e2e, bead_id)
+    for name in (other, land):
+        e2e.host_completion.seed(name, "unknown", waiting=True)
+    e2e.host_completion.seed(phase, "failed", launched_at="20261229101000")
+    _tick(e2e)
+    assert _state(e2e, bead_id) == "failed"
+    assert "phase failed" in e2e.agent_note_text(bead_id)
+
+    if queued:
+        e2e.host_completion.seed(phase, "unknown", waiting=True)
+        _tick(e2e)
+        assert _state(e2e, bead_id) == "queued"
+    e2e.host_completion.seed(phase, "running", launched_at="20261229102000")
+    for _ in range(2):
+        _tick(e2e)
+        assert _state(e2e, bead_id) == "running"
+        assert e2e.request().state is S.LAUNCHED
+    by = f"{bead_id}.1" if queued else phase
+    text = e2e.agent_note_text(bead_id)
+    assert text.count("resumed by") == 1 and f"resumed by {by}" in text
+    assert "Epic · 0/2" in text
+    assert _alerts(e2e) == 1

@@ -247,6 +247,10 @@ CORRECTABLE_REASONS: Final = frozenset(
         "land agent failed",
     }
 )
+#: Failed reasons that always tell of an agent of a child epic.
+_EPIC_REASONS: Final = frozenset({"phase failed", "land agent failed"})
+#: The states of an open phase whose agent counts as at work.
+_ACTIVE_PHASES: Final = frozenset({"in_progress", "claimed", "ready"})
 #: Meta key for the last tick's counts-only summary (no schema bump).
 LAST_TICK_KEY: Final = "last_tick"
 #: The same for the last pass of the short lane.
@@ -386,8 +390,8 @@ class Harvest:
     _swarm_progress: dict[str, str] = field(default_factory=dict, init=False)
     #: The notes of the runs that a person had logged when this pass began.
     _logged: frozenset[str] = field(default=frozenset(), init=False)
-    #: The notes that said their run was at work then.
-    _at_work: frozenset[str] = field(default=frozenset(), init=False)
+    #: The notes that said their run was at work then, and in which state.
+    _at_work: dict[str, str] = field(default_factory=dict, init=False)
 
     @cached_property
     def _for_bead_support(self) -> ForBeadSupport:
@@ -429,7 +433,7 @@ class Harvest:
         with suppress(BobSaseError):
             notes = self._agent_notes()
             self._logged = _logged_stems(notes)
-            self._at_work = frozenset(note.stem for note in notes if note.is_active)
+            self._at_work = {note.stem: note.state for note in notes if note.is_active}
         self._notify_stale_refusals()
         self._recover_owned_grants()
         self._grant_decisions = self._evaluate_waiting_grants()
@@ -694,8 +698,13 @@ class Harvest:
                 swarm.unreadable or is_owned_by(swarm, bead.assignee)
             ):
                 # The owner still waits, so its own run says nothing about the retry.
-                return self._follow_retried_member(request, bead, swarm)
-        return self._follow_new_worker(request, bead)
+                # Or it failed in its own epic, which no member's name matches.
+                return self._follow_retried_member(
+                    request, bead, swarm
+                ) or self._follow_resumed_epic(request, bead)
+        return self._follow_new_worker(request, bead) or self._follow_resumed_epic(
+            request, bead
+        )
 
     def _follow_retried_member(
         self, request: Request, bead: BeadRecord, swarm: TaskSwarmRecord
@@ -714,7 +723,7 @@ class Harvest:
         interrupted = request.bead_id in self._at_work
         if not interrupted and (
             not goes_on(swarm)
-            or not _started_later(request, member)
+            or not _started_later(request, member.completion)
             or not self._can_resume(request)
         ):
             return False
@@ -735,9 +744,225 @@ class Harvest:
         )
         if not written or not self._fresh(request).has_note:
             return True
-        self.ledger.resume_swarm(request.request_id)
+        self.ledger.resume(request.request_id)
         self.counts["harvested"] += 1
         return True
+
+    def _follow_resumed_epic(self, request: Request, bead: BeadRecord | None) -> bool:
+        """Follow a child epic again that goes on after the card said Failed.
+
+        Only the bead of a phase is worked on again then, or the land agent's run is a
+        new one, so :meth:`_follow_new_worker` has nothing to see. The next tick maps
+        the epic as usual, and nothing may move the card here that it would undo.
+
+        As in :meth:`_follow_new_worker`, the card comes first. A stop behind it leaves
+        a card at work on a failed request. The next tick then finishes the job without
+        another proof, because the new run may have ended by that time.
+        """
+        if (
+            bead is None
+            or not bead.in_progress
+            or not may_resume(self.ledger, request)
+            or not self._plan_mapping_ready(request)
+        ):
+            return False
+        assert request.bead_id is not None
+        rows = self._issue_tree(request)
+        epic = None if rows is None else child_plan(rows, request.bead_id)
+        if rows is None or epic is None or not self._epic_decides(request, bead):
+            return False
+        progress, phases = _epic_progress(epic, rows)
+        nobody = HostCompletionRecord("unknown")
+        shown = self._at_work.get(request.bead_id)
+        if shown is not None:
+            state = QUEUED if shown == QUEUED else "running"
+            work = _EpicWork(state, nobody)
+        else:
+            runs = self._epic_runs(epic, phases)
+            by = self._proven_epic_run(request, runs, phases)
+            if by is not None and by.completion is not None:
+                work = _EpicWork("running", by.completion, by.name)
+            elif self._epic_only_waits(request, runs, phases):
+                land = runs[-1].completion
+                landing = (
+                    not _is_closed_row(epic)
+                    and _all_phases_done(progress, phases)
+                    and land is not None
+                    and land.waiting
+                )
+                state = "running" if landing else QUEUED
+                work = _EpicWork(state, nobody, str(epic["id"]))
+            else:
+                return False
+            if not self._can_resume(request):
+                return False
+            self._keep_old_alert(request, runs)
+        written = self._write_note(
+            request,
+            work.state,
+            None,
+            facts=_completion_facts(
+                work.completion,
+                None,
+                host=host_slug(),
+                now=iso(self.ledger.now()),
+                include_terminal=False,
+            ),
+            progress=progress,
+            resume=work.resumed_by,
+        )
+        if not written or not self._fresh(request).has_note:
+            return True
+        self.ledger.resume(request.request_id)
+        self.counts["harvested"] += 1
+        return True
+
+    def _epic_decides(self, request: Request, bead: BeadRecord) -> bool:
+        """Whether the next tick reads a launched request from its child epic."""
+        assert request.bead_id is not None
+        if request.mode == "research":
+            if not _is_planned_research(request, bead):
+                return False
+        elif request.mode != "plan":
+            return False
+        elif request.swarm is not None:
+            swarm = self._swarms().lookup(request.bead_id)
+            if (
+                swarm is not None
+                and not _has_left_swarm(request, swarm)
+                and swarm_stage(swarm, request.swarm.agents).kind != "owner"
+            ):
+                return False
+        if (
+            bead.assignee
+            and _is_held_by_another(request, bead)
+            and self.agents.lookup(bead.assignee.strip()).unavailable
+        ):
+            # It may be a new worker, and that one would win.
+            return False
+        if request.first_worker is None:
+            return True
+        worker = _worker_agent_for(request)
+        lookup = self.agents.lookup(worker)
+        if lookup.unavailable:
+            return False
+        return not (
+            agent_matches_generation(request, lookup.agent)
+            and _new_worker_decides(request, worker, self._host().lookup(worker), bead)
+        )
+
+    def _epic_runs(
+        self, epic: Mapping[str, Any], phases: Sequence[Mapping[str, Any]]
+    ) -> tuple[_EpicRun, ...]:
+        """The agents that say how an epic stands, the land agent last.
+
+        Once the epic is closed, only the land agent does. One that was canceled or
+        superseded has nobody left.
+        """
+        names: list[tuple[str, bool]] = []
+        if not _is_closed_row(epic):
+            names = [
+                (str(row["id"]), str(row["status"]).casefold() in _ACTIVE_PHASES)
+                for row in phases
+                if not _is_closed_row(row)
+            ]
+        elif str(epic.get("resolution") or "done").casefold() != "done":
+            return ()
+        names.append((_land_agent(epic), True))
+        return tuple(
+            _EpicRun(name, self._host().lookup(name), active=active)
+            for name, active in names
+        )
+
+    def _proven_epic_run(
+        self,
+        request: Request,
+        runs: Sequence[_EpicRun],
+        phases: Sequence[Mapping[str, Any]],
+    ) -> _EpicRun | None:
+        """The agent at work in the epic that is surely not the run that failed.
+
+        A newer start proves that. Without one, it has to be another agent than the one
+        that failed at the start the note tells of: that one still reads failed, or had
+        its alert.
+        """
+        failed_at = _failed_start(request)
+        if failed_at is None:
+            return None
+        working = [run for run in runs if run.works and run.started is not None]
+        for run in working:
+            if run.started is not None and run.started > failed_at:
+                return run
+        names = {str(row["id"]) for row in phases} | {run.name for run in runs}
+        failed = {
+            run.name for run in runs if run.failed and run.started == failed_at
+        } | self._alerted_at(request, names, failed_at)
+        if not failed:
+            return None
+        return next((run for run in working if run.name not in failed), None)
+
+    def _epic_only_waits(
+        self,
+        request: Request,
+        runs: Sequence[_EpicRun],
+        phases: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        """Whether the agent that failed is done or waits again, as all others are.
+
+        The same waits can stand beside a parent whose launch failed. They do not clear
+        that, so the failure has to be one of the epic's own.
+        """
+        if not any(run.waits for run in runs) or not all(
+            run.waits or run.settled for run in runs
+        ):
+            return False
+        if request.reason in _EPIC_REASONS:
+            return True
+        failed_at = _failed_start(request)
+        names = {str(row["id"]) for row in phases} | {run.name for run in runs}
+        return failed_at is not None and bool(
+            self._alerted_at(request, names, failed_at)
+        )
+
+    def _alerted_at(
+        self, request: Request, names: Iterable[str], started: datetime
+    ) -> set[str]:
+        """Which of the epic's agents had an alert for the run that began then."""
+        return {
+            name
+            for name in names
+            if self.ledger.has_notified(_failure_key(request, name, started))
+        }
+
+    def _keep_old_alert(self, request: Request, runs: Sequence[_EpicRun]) -> None:
+        """Count an alert from before the keys named an agent for the run it was about.
+
+        Otherwise the same failure would alert again, once the agent that the card
+        follows now has stopped.
+        """
+        failed_at = _failed_start(request)
+        about = [run for run in runs if run.failed and run.started == failed_at]
+        if (
+            failed_at is not None
+            and len(about) == 1
+            and self.ledger.has_notified(_failure_key(request))
+        ):
+            self.ledger.claim_notification(
+                _failure_key(request, about[0].name, failed_at),
+                request_id=request.request_id,
+            )
+
+    def _failure_to_report(
+        self, request: Request, runs: Sequence[_EpicRun]
+    ) -> _EpicRun | None:
+        """The failed run that the card tells of: the first one without an alert."""
+        failed = [run for run in runs if run.failed]
+        if request.state is not S.FAILED:
+            for run in failed:
+                key = _failure_key(request, run.name, run.started)
+                if not self.ledger.has_notified(key):
+                    return run
+        return next(iter(failed), None)
 
     def _follow_new_worker(self, request: Request, bead: BeadRecord | None) -> bool:
         """Say Running again on an ended card whose bead a new run works on now.
@@ -1897,11 +2122,7 @@ class Harvest:
             return False
         assert request.bead_id is not None
         swarm = self._swarms().lookup(request.bead_id)
-        if swarm is None or (
-            request.first_worker is not None
-            and not swarm.unreadable
-            and not is_owned_by(swarm, _worker_agent_for(request))
-        ):
+        if swarm is None or _has_left_swarm(request, swarm):
             return False
         if bead.is_closed and bead.resolution == CANCELED_RESOLUTION:
             # No member may be left behind a card that says Dropped.
@@ -2168,8 +2389,8 @@ class Harvest:
             return
 
         if epic_status == "closed" and epic_resolution == "done":
-            land_id = f"{child_epic['id']}.land"
-            land = self._host().lookup(land_id)
+            land_id = _land_agent(child_epic)
+            own_land = land = self._host().lookup(land_id)
             credited_land = self._credit_returner(
                 request,
                 worker_name=land_id,
@@ -2185,6 +2406,12 @@ class Harvest:
                 credited_land.bead,
             )
             assert bead is not None
+            land_run = _EpicRun(
+                land_id
+                if land is own_land
+                else _return_agent_name(bead, exclude=land_id) or land_id,
+                land,
+            )
             retained_closed = _decode_plan_questions(request.plan_question)
             retained_closed = (
                 {k: v for k, v in retained_closed.items() if k == land_id}
@@ -2276,6 +2503,7 @@ class Harvest:
                     lookup,
                     progress=progress,
                     plan_questions={},
+                    failed_run=land_run,
                 )
                 return
             if land.verdict == "failed":
@@ -2288,6 +2516,7 @@ class Harvest:
                     lookup,
                     progress=progress,
                     plan_questions={},
+                    failed_run=land_run,
                 )
                 return
             if land.verdict != "settled":
@@ -2316,6 +2545,7 @@ class Harvest:
                     land,
                     lookup,
                     progress=progress,
+                    failed_run=land_run,
                 )
                 return
             mapped = self._judge_answer(request, bead, map_enforced_note(land, bead))
@@ -2349,17 +2579,14 @@ class Harvest:
             return
 
         active_phases = [
-            row
-            for row in phase_rows
-            if str(row["status"]).casefold() != "closed"
-            and str(row["status"]).casefold() in {"in_progress", "claimed", "ready"}
+            row for row in phase_rows if str(row["status"]).casefold() in _ACTIVE_PHASES
         ]
         checks: list[HostCompletionRecord | None] = [
             self._host().lookup(str(row["id"])) for row in active_phases
         ]
-        land = self._host().lookup(f"{child_epic['id']}.land")
+        land_id = _land_agent(child_epic)
+        land = self._host().lookup(land_id)
         checks.append(land)
-        land_id = f"{child_epic['id']}.land"
         # Per-worker retained questions (v9): which selected child and which
         # phase or land worker actually asked. Keyed by child ID so a
         # replacement child never inherits its predecessor's pending ID and no
@@ -2559,9 +2786,7 @@ class Harvest:
             )
             return
 
-        all_phases_done = bool(phase_rows) and progress == (
-            f"Epic · {len(phase_rows)}/{len(phase_rows)}"
-        )
+        all_phases_done = _all_phases_done(progress, phase_rows)
         if all_phases_done and land is not None and land.waiting:
             # A lander can briefly be awaiting phase settlement after every
             # phase has closed. Keep the progress visible while that recorded
@@ -2578,25 +2803,16 @@ class Harvest:
             )
             return
 
-        failed = next(
-            (
-                item
-                for item in checks
-                if item is not None and item.verdict in {"failed", "finalizer_failed"}
-            ),
-            None,
+        check_ids = [*(str(row["id"]) for row in active_phases), land_id]
+        failed_run = self._failure_to_report(
+            request,
+            [_EpicRun(*each) for each in zip(check_ids, checks, strict=True)],
         )
-        if failed is not None:
-            failed_name = (
-                land_id
-                if failed is land
-                else next(
-                    (wid for wid, rec in record_by_id.items() if rec is failed), ""
-                )
-            )
+        failed = None if failed_run is None else failed_run.completion
+        if failed_run is not None and failed is not None:
             if self._apply_open_epic_returner(
                 request,
-                worker_name=failed_name,
+                worker_name=failed_run.name,
                 completion=failed,
                 lookup=lookup,
                 bead=bead,
@@ -2608,7 +2824,7 @@ class Harvest:
                 "finalizer failed"
                 if failed.verdict == "finalizer_failed"
                 else "land agent failed"
-                if failed is land
+                if failed_run.name == land_id
                 else "phase failed"
             )
             self._write_plan_note(
@@ -2620,6 +2836,7 @@ class Harvest:
                 lookup,
                 progress=progress,
                 plan_questions=dict(retained),
+                failed_run=failed_run,
             )
             return
 
@@ -2747,6 +2964,7 @@ class Harvest:
         refresh_observation: bool = True,
         plan_questions: Mapping[str, str] | None = None,
         failed_member: TaskSwarmMemberRecord | None = None,
+        failed_run: _EpicRun | None = None,
     ) -> None:
         if self._hold_failure_for_recovery(request, state, reason, completion):
             state = QUEUED
@@ -2811,6 +3029,14 @@ class Harvest:
                 except (LedgerError, StaleStateError):
                     self.counts["deferred"] += 1
                     return
+        if state == "failed" and failed_run is not None and failed_run.started is None:
+            # The facts then have the start of the parent or of an older run. Any run
+            # of the epic would look newer than that.
+            self.ledger.annotate(
+                request.request_id,
+                expect=request.state,
+                note_facts=_without_start(self._fresh(request).note_facts),
+            )
         target = _ledger_state(state)
         if (
             request.state in (S.LAUNCHED, S.REVOKED, S.LAUNCHING, S.FAILED)
@@ -2827,7 +3053,10 @@ class Harvest:
         self.counts["harvested"] += 1
         if state == "failed":
             self._notify_failed_card(
-                request, reason or "plan delivery failed", member=failed_member
+                request,
+                reason or "plan delivery failed",
+                member=failed_member,
+                run=failed_run,
             )
 
     def _map_planned_research(
@@ -3560,14 +3789,18 @@ class Harvest:
         reason: str,
         *,
         member: TaskSwarmMemberRecord | None = None,
+        run: _EpicRun | None = None,
     ) -> None:
         """Say once that a run failed, and once more for each run that took it over.
 
-        When a ``member`` of a task swarm failed, each of its runs counts.
+        When a ``member`` of a task swarm failed, each of its runs counts. So does each
+        ``run`` of an agent in a child epic.
         """
-        key = f"launch_failed:{request.request_id}"
-        if request.first_worker is not None:
-            key = f"{key}:{request.worker_run}"
+        key = (
+            _failure_key(request)
+            if run is None
+            else _failure_key(request, run.name, run.started)
+        )
         detail = f"Agent Card: {request.bead_id}"
         if member is not None:
             key = f"{key}:{member.agent_name}:{member.completion.launched_at}"
@@ -4358,6 +4591,18 @@ def _epic_progress(
     return f"Epic · {done}/{len(phases)}", phases
 
 
+def _all_phases_done(progress: str, phases: Sequence[Mapping[str, Any]]) -> bool:
+    return bool(phases) and progress == f"Epic · {len(phases)}/{len(phases)}"
+
+
+def _is_closed_row(row: Mapping[str, Any]) -> bool:
+    return str(row.get("status", "")).casefold() == "closed"
+
+
+def _land_agent(epic: Mapping[str, Any]) -> str:
+    return f"{epic['id']}.land"
+
+
 def _shows_epic(request: Request) -> bool:
     """Whether the note's progress is a child epic's, and not a task swarm's."""
     return (request.note_progress or "").startswith("Epic")
@@ -4710,13 +4955,45 @@ def _is_worked_on(request: Request, bead: BeadRecord | None) -> bool:
     )
 
 
-def _started_later(request: Request, member: TaskSwarmMemberRecord) -> bool:
-    """Whether ``member``'s run began after the failed one that the note tells of."""
-    failed = _rfc3339(json.loads(request.note_facts or "{}").get("launched_at"))
-    started = _rfc3339(member.completion.launched_at)
-    if failed is None or started is None:
-        return False
-    return datetime.fromisoformat(started) > datetime.fromisoformat(failed)
+def _has_left_swarm(request: Request, swarm: TaskSwarmRecord) -> bool:
+    """Whether an agent from outside the task swarm has the work of its owner."""
+    return (
+        request.first_worker is not None
+        and not swarm.unreadable
+        and not is_owned_by(swarm, _worker_agent_for(request))
+    )
+
+
+def _started_later(request: Request, completion: HostCompletionRecord) -> bool:
+    """Whether that run began after the failed one that the note tells of."""
+    failed, started = _failed_start(request), _instant(completion.launched_at)
+    return failed is not None and started is not None and started > failed
+
+
+def _failed_start(request: Request) -> datetime | None:
+    """When the failed run that the note tells of began."""
+    return _instant(json.loads(request.note_facts or "{}").get("launched_at"))
+
+
+def _without_start(note_facts: str | None) -> str | None:
+    facts = json.loads(note_facts or "{}")
+    facts.pop("launched_at", None)
+    return json.dumps(facts, sort_keys=True) if facts else None
+
+
+def _failure_key(
+    request: Request, name: str | None = None, started: datetime | None = None
+) -> str:
+    """What a failure alert is deduped by, for an epic's agent with its name and start.
+
+    :meth:`Harvest._notify_failed_card` adds its own part for a task swarm's member.
+    """
+    key = f"launch_failed:{request.request_id}"
+    if request.first_worker is not None:
+        key = f"{key}:{request.worker_run}"
+    if name is not None:
+        key = f"{key}:{name}:{'unknown' if started is None else started.isoformat()}"
+    return key
 
 
 def _new_worker_decides(
@@ -4806,6 +5083,57 @@ class _NewWorker:
     name: str
     run: str
     lookup: AgentLookup
+
+
+@dataclass(frozen=True)
+class _EpicRun:
+    """What the host says of a phase's agent or of the land agent of a child epic."""
+
+    name: str
+    completion: HostCompletionRecord | None
+    #: Whether its phase has begun. Only then does a running agent count.
+    active: bool = True
+
+    @property
+    def _verdict(self) -> str | None:
+        return None if self.completion is None else self.completion.verdict
+
+    @property
+    def started(self) -> datetime | None:
+        return (
+            None if self.completion is None else _instant(self.completion.launched_at)
+        )
+
+    @property
+    def works(self) -> bool:
+        return self._verdict == "needs_you" or (
+            self.active and self._verdict == "running"
+        )
+
+    @property
+    def waits(self) -> bool:
+        return (
+            self.completion is not None
+            and self._verdict == "unknown"
+            and self.completion.waiting
+        )
+
+    @property
+    def settled(self) -> bool:
+        return self._verdict == "settled"
+
+    @property
+    def failed(self) -> bool:
+        return self._verdict in {"failed", "finalizer_failed"}
+
+
+@dataclass(frozen=True)
+class _EpicWork:
+    """What a card says whose epic goes on, and for whom bob resumes it."""
+
+    state: str
+    completion: HostCompletionRecord
+    resumed_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -5125,6 +5453,17 @@ def _rfc3339(value: object) -> str | None:
     return None
 
 
+def _instant(value: object) -> datetime | None:
+    """That time in UTC, so that two of them compare and print alike."""
+    text = _rfc3339(value)
+    if text is None:
+        return None
+    try:
+        return datetime.fromisoformat(text).astimezone(UTC)
+    except ValueError:
+        return None
+
+
 def _end_facts(
     agent: NamedAgentRecord,
     end: object,
@@ -5261,10 +5600,8 @@ def child_plan_agents(
     if rows is None or epic is None:
         return set()
     _progress, phases = _epic_progress(epic, rows)
-    return {f"{epic['id']}.land"} | {
-        str(row["id"])
-        for row in phases
-        if str(row.get("status", "")).casefold() != "closed"
+    return {_land_agent(epic)} | {
+        str(row["id"]) for row in phases if not _is_closed_row(row)
     }
 
 

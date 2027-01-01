@@ -1974,8 +1974,9 @@ All of this has to hold:
 - That agent is running now.
 
 The last two kinds need a request with one worker, in direct or plan mode, and a bead
-without a child epic. A swarm and an epic keep their own rules. A duplicate bead or a private
-link [stops dispatch](#trips) instead of moving such a card.
+without a child epic. A swarm keeps [its own rules](#a-task-swarm-on-its-card), and so does
+[an epic](#an-epic-goes-on). A duplicate bead or a private link [stops dispatch](#trips)
+instead of moving such a card.
 
 How long ago the first run ended does not matter. For a Failed card older than 7 days, and
 for a Declined one, harvest first reads the bead, and it goes on only when somebody works on
@@ -2007,6 +2008,27 @@ From then on, the new run decides:
 - An agent that takes over a [planning swarm](#plan-requests) delivers its plan and does not wait for
   the research. One from outside a swarm that takes over a research report has to register the
   report itself.
+
+<a id="an-epic-goes-on"></a>**A failed epic goes on** when one of its phases, or its land
+agent, is started again. The task's own bead keeps its agent then, so a Failed card looks at the
+newest epic instead, however long ago it failed:
+
+| What harvest sees in the epic | Card |
+| ----------------------------- | ---- |
+| an agent works in a newer run than the one that failed | Running `Epic · 1/3` |
+| another agent of the epic works, and is surely not the one that failed | Running `Epic · 1/3` |
+| an agent asks | Running, and Needs you one tick later |
+| the retry waits for a free slot, and every other agent waits or is done | Queued |
+| anything else, such as a run without a start or an agent that SASE cannot find | Failed, as before |
+
+- **A new agent on the task's own bead** comes first, by the rules above.
+- **The same limits hold.** The card is the task's current one, the bead is `in_progress`, and
+  bob knows `--resume`. A canceled or superseded epic stays Failed.
+- **Waiting clears only a failure of the epic itself.** When the parent's launch failed, its
+  phases can wait just the same, and the card stays Failed until one works.
+- **The ledger keeps the worker.** The card's history says `resumed by` with the agent at work, or
+  with the epic while all wait.
+- **If the retry fails too**, the card is Failed again, with another alert.
 
 <a id="a-task-swarm-on-its-card"></a>**A task swarm** has one card for all its agents. SASE's
 `lookup_task_swarm` says who owns the [swarm](#task-swarms) and how each agent stands. Until
@@ -2110,7 +2132,8 @@ lists it. Dispatch-owned notes are skipped there: harvest already owns them.
 
 **Notifications.** One per failure, deduped in the ledger `notifications` table:
 `<bead> failed: <reason>`, with one detail line pointing to the bead's Agent Card, and one
-more for each run that [took the work over](#a-new-agent-takes-over) and failed too;
+more for each run that [took the work over](#a-new-agent-takes-over) and failed too. In an
+[epic](#an-epic-goes-on), each failed run of a phase or of the land agent counts once. Others:
 launch unproven, revoked, a refusal held more than a day, and `not_writer` while
 intake is enabled. A held strand-recovery failure and a late correction from Failed to
 Review, Review · thin, or Declined post nothing. Successes stay quiet.
@@ -2210,7 +2233,8 @@ after parent closure; ordinary direct delivery, disabled plan support, invalid t
 and older hosts keep their existing mapping.
 
 A canceled or superseded epic, failed phase or land agent, or a failed parent launch
-before any child execution takes over maps to Failed. An epic that was canceled along
+before any child execution takes over maps to Failed. When a failed phase or land agent is
+started again, [the card comes back](#an-epic-goes-on). An epic that was canceled along
 with its sponsoring bead or [task](#canceled-tasks) maps to Dropped instead. A prior
 parent failure does not override a live or completed child. A completed child still
 needs its land agent to settle, and Review requires the sponsoring `bob` bead closed
@@ -2511,7 +2535,7 @@ stateDiagram-v2
   failed --> review
   failed --> review_thin
   failed --> declined
-  failed --> launched: a new agent took over
+  failed --> launched: a new agent took over, or the work goes on
 ```
 
 _The main path of one request, from a tag's first sighting to its return. Every request
@@ -2535,7 +2559,7 @@ legal move._
 | `review`    | `accepted`, `dropped`                                                         |
 | `review_thin` | `accepted`, `dropped`                                                       |
 | `declined`  | `dropped`, and for a plan without a coder also `launched` (only through `take_over`), `review`, `review_thin` (only through `correct_coderless`) |
-| `failed`    | `review`, `review_thin`, `declined` (late return correction), `dropped`, `launched` (only through `take_over`) |
+| `failed`    | `review`, `review_thin`, `declined` (late return correction), `dropped`, `launched` (only through `take_over` or `resume`) |
 | terminal    | nothing: `dropped`, `accepted`                                               |
 
 The rules the moves enforce:
@@ -2548,8 +2572,9 @@ The rules the moves enforce:
   resumes it.
 - Entering `launching` counts a launch attempt. Leaving it for `gated`, `revoked`, or
   `failed` counts a failed launch.
-- Only `take_over` and, for a task swarm, `resume_swarm` move `failed` to `launched`, and
-  only for the current request of its task. `take_over` also moves `declined` there, once the
+- Only `take_over` and `resume` move `failed` to `launched`, and only for the current request
+  of its task. `resume` keeps the worker: it is for a task swarm's member or a child epic's
+  agent that goes on. `take_over` also moves `declined` there, once the
   card is at work again, and gives a `launched` request a new worker without changing its
   state. In the same transaction it replaces `worker_agent`, `worker_run` and a swarm's
   `lead_agent` (a research swarm's or a [task swarm's](#task-swarms)). It refuses the run that the request already had.

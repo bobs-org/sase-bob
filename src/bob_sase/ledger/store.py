@@ -1150,7 +1150,7 @@ class Ledger:
         ``expect`` is the state the caller saw. A ``launched`` request only changes
         hands. Only this leads from ``declined`` back to ``launched``, and only once the
         card is at work again, which bob refuses when an agent declined the task. Only
-        this and :meth:`resume_swarm` lead from ``failed`` there.
+        this and :meth:`resume` lead from ``failed`` there.
         """
         agent, run = worker_agent.strip(), worker_run.strip()
         if not agent or not run:
@@ -1217,16 +1217,15 @@ class Ledger:
             assert corrected is not None
             return corrected
 
-    def resume_swarm(self, request_id: str) -> Request:
-        """Call a failed task swarm launched again, with the owner it has.
+    def resume(self, request_id: str) -> Request:
+        """Call a failed request launched again, with the worker it has.
 
-        The caller has proved that the member whose failure ended the request has a
-        newer run. The bead never changed hands, so no worker does either.
+        The caller has proved that its work goes on below the bead: in a member of its
+        task swarm, or in its child epic. The bead never changed hands, so no worker
+        does either. :meth:`take_over` is for a bead that did.
         """
         with self._write() as conn:
-            req = self._current_in(request_id, S.FAILED)
-            if req.swarm is None:
-                raise IllegalTransitionError(f"request {request_id} has no task swarm")
+            self._current_in(request_id, S.FAILED)
             at = iso(self.now())
             self._update(
                 conn,
@@ -1618,6 +1617,11 @@ class Ledger:
                 (key, request_id, iso(self.now())),
             )
         return cursor.rowcount == 1
+
+    def has_notified(self, key: str) -> bool:
+        """Whether ``key`` was claimed, without claiming it."""
+        found = self._one("SELECT 1 FROM notifications WHERE key = ?", key)
+        return found is not None
 
     def active_trip(self) -> Trip | None:
         row = self._one(

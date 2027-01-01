@@ -351,15 +351,19 @@ def _notifications(suite: Any) -> list[dict[str, Any]]:
 
 
 def _assert_failure_notification(
-    suite: Any, request_id: str, *, reason: str
+    suite: Any, request_id: str, *, reason: str, run: str = ""
 ) -> list[dict[str, Any]]:
+    """Assert that one alert tells of the request's failure, whatever its key.
+
+    ``run`` is what the key adds for an agent of a child epic: its name and start.
+    """
     items = _notifications(suite)
-    key = f"launch_failed:{request_id}"
-    matching = [n for n in items if n.get("dedup_key") == key]
-    if len(matching) != 1:
+    base = f"launch_failed:{request_id}"
+    key = f"{base}:{run}" if run else base
+    matching = [n for n in items if str(n.get("dedup_key")).startswith(base)]
+    if [n.get("dedup_key") for n in matching] != [key]:
         raise AssertionError(
-            f"want one launch_failed notification for {request_id}, "
-            f"got {len(matching)} in {items}"
+            f"want one launch_failed notification {key}, got {matching} in {items}"
         )
     notes = matching[0].get("notes") or []
     if not any(reason in str(note) for note in notes):

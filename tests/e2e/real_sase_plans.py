@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 import yaml
 
@@ -169,12 +170,24 @@ def _sase_project_file(mixed: MixedSaseWorld) -> Path:
 
 
 def _failure_notification_count(
-    mixed: MixedSaseWorld, req_id: str, *, reason: str
+    mixed: MixedSaseWorld,
+    req_id: str,
+    *,
+    reason: str,
+    turn: Mapping[str, Any] | None = None,
 ) -> int:
-    """Assert one ``launch_failed`` notification carrying *reason* and count matches."""
-    items = _assert_failure_notification(mixed, req_id, reason=reason)
-    key = f"launch_failed:{req_id}"
-    return sum(1 for item in items if item.get("dedup_key") == key)
+    """Assert one ``launch_failed`` notification carrying *reason* and count them all.
+
+    ``turn`` is the failed turn of an epic's agent, which the alert's key names.
+    """
+    run = ""
+    if turn is not None:
+        local = datetime.strptime(turn["timestamp"], "%Y%m%d%H%M%S")
+        started = local.replace(tzinfo=ZoneInfo("America/New_York")).astimezone(UTC)
+        run = f"{turn['agent_name']}:{started.isoformat()}"
+    items = _assert_failure_notification(mixed, req_id, reason=reason, run=run)
+    prefix = f"launch_failed:{req_id}"
+    return sum(str(item.get("dedup_key")).startswith(prefix) for item in items)
 
 
 def _note_frontmatter(body: str) -> dict[str, Any]:
@@ -2317,7 +2330,7 @@ def run_withheld_parent_return_scenario(
     for phase_id in created["phase_ids"]:
         _close_bead(mixed, phase_id)
 
-    _materialize_turn(
+    land_settled = _materialize_turn(
         project_key=SASE_KEY,
         project_file=_sase_project_file(mixed),
         workspace_dir=mixed.sase_root,
@@ -2370,7 +2383,7 @@ def run_withheld_parent_return_scenario(
             f"expected Failed (ended without a return), got {failed_note!r}"
         )
     failure_notifications = _failure_notification_count(
-        mixed, req_id, reason="ended without a return"
+        mixed, req_id, reason="ended without a return", turn=land_settled
     )
     trips = _research_trips(mixed)
     if any(trips.values()):
@@ -2502,7 +2515,7 @@ def run_land_finalizer_failed_scenario(
     if failed_note["state"] != "failed" or failed_note["reason"] != "finalizer failed":
         raise AssertionError(f"expected Failed (finalizer failed), got {failed_note!r}")
     failure_notifications = _failure_notification_count(
-        mixed, req_id, reason="finalizer failed"
+        mixed, req_id, reason="finalizer failed", turn=land_failed
     )
     trips = _research_trips(mixed)
     if any(trips.values()):

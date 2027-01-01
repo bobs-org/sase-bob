@@ -90,7 +90,7 @@ REQUEST_FLOW: Final[Mapping[LedgerState, frozenset[LedgerState]]] = MappingProxy
         **{state: frozenset() for state in TERMINAL_STATES},
         # Card reactions: Accept moves a reviewed generation to accepted;
         # Drop moves a reviewed (or declined/failed) generation to dropped.
-        # `Ledger.take_over`, `resume_swarm` and `correct_coderless` make the other
+        # `Ledger.take_over`, `resume` and `correct_coderless` make the other
         # moves from declined and failed, each behind its own proof.
         S.REVIEW: frozenset({S.ACCEPTED, S.DROPPED}),
         S.REVIEW_THIN: frozenset({S.ACCEPTED, S.DROPPED}),
