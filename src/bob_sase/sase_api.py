@@ -2476,13 +2476,17 @@ def followers_of(
     """
     from sase.bead.changes.followers import bead_readers, first_try
     from sase.bead.changes.session import change_session_name
-    from sase.bead.followers import load_followers
+    from sase.bead.followers import bead_owner_name, load_followers
 
     roles = {name: record.role for name, record in bead_readers(issue.id).records}
     for saved in getattr(issue, "contributions", None) or ():
         roles.setdefault(change_session_name(saved.agent), "follower")
     # A follower that took the bead over, or whose retry did, is its owner now.
     owners = {first_try(name, roles) for name, role in roles.items() if role == "owner"}
+    # SASE also saves what the owner of a standing task's run did. Its own record can
+    # be on another machine, or gone.
+    if owner := bead_owner_name(issue):
+        owners.add(first_try(owner, roles))
     if all(first_try(name, roles) in owners for name in roles):
         return ()
     rows = load_followers(issue, None, beads_dir=beads_dir).followers

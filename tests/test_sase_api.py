@@ -1874,6 +1874,30 @@ def test_the_followers_of_a_bead_are_what_sase_shows(store: Path) -> None:
 
 @pytest.mark.contract
 @needs_contributions
+def test_a_saved_owner_is_nobody_that_follows_its_bead(store: Path) -> None:
+    from sase.bead.changes.session import change_session_id
+    from sase.bead.cli_common import bead_store_mutation
+    from sase.bead.model import BeadContribution, ContributionOutcome
+    from sase.core.bead_mutation_facade import record_contribution
+
+    own = _drafted(store, 3)
+    with bead_store_mutation(cwd=store, no_push=True) as mutation:
+        mutation.project.update(own, status="in_progress", assignee="lead")
+        record_contribution(
+            mutation.project.beads_dir,
+            own,
+            BeadContribution(
+                agent=change_session_id("lead"), outcome=ContributionOutcome.DONE
+            ),
+        )
+        mutation.commit("contribution")
+    with _opener_for(store) as (opener, _calls):
+        # Nothing on this machine says that it is the owner.
+        assert SaseBeads(open_store=opener).followers("gh_o__p", own) == ()
+
+
+@pytest.mark.contract
+@needs_contributions
 def test_followers_that_sase_cannot_list_are_an_error(
     store: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
