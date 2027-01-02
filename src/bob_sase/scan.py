@@ -351,6 +351,7 @@ def task_refusals(
         refusals.append(Refusal("wrong_machine", f"belongs to {name}{hint}"))
     elif (
         not ownership.known
+        and not ownership.auto  # Intake has bob pick one (bob_sase.intake).
         and request.configured_machines
         and (ownership.name or ownership.owner)
     ):

@@ -13,7 +13,7 @@ answer, pretty-printed, into ``tests/fixtures/bob/``. Clocks are pinned with
 ``BOB_NOW`` and ``TZ=UTC`` and the host with ``HOSTNAME=athena``, so two runs
 against the same bob produce identical files.
 
-The dispatch verbs (``anchor``, ``refuse``, ``bind`` in claim mode, and
+The dispatch verbs (``anchor``, ``place``, ``refuse``, ``bind`` in claim mode, and
 ``update --origin dispatch``) need bob's ``agents.writer`` pin: the recorder's
 Bob config names ``athena``, and ``error_not_writer`` runs as ``apollo``.
 
@@ -33,6 +33,8 @@ The ``instructions_*`` files come from a fifth, whose area and project notes set
 The ``waits_*`` files and ``error_wait_labels_invalid`` come from a sixth, whose Bob
 config sets ``relations.agent_wait_labels``. Only there does bob answer at
 ``schema_version: 4``.
+The ``agents_place*`` files come from a seventh, whose task says ``sase @auto``, and need
+a bob with ``agents place``.
 The v1 request files pin the pre-v2
 wire and stay byte-identical as explicit rejection coverage; this sase-bob
 reads only schemas 3 and 4 for successes.
@@ -294,6 +296,25 @@ relations:
 WAITS_FIXTURES = frozenset(
     {"waits_requests", "waits_request_task", "error_wait_labels_invalid"}
 )
+#: The place vault: one task whose machine nobody has picked.
+PLACE_NOTE = """---
+type: "[[project]]"
+---
+
+## Tasks
+
+- [ ] #task Fix the gate #agent ^fix-gate
+  ```sase @auto
+  #plan
+  ```
+"""
+PLACE_CONFIG = """agents:
+  writer: athena
+  machines:
+    - {name: athena, label: home, color: blue}
+    - {name: apollo, label: rendezvous, color: orange}
+"""
+PLACE_FIXTURES = frozenset({"agents_place_request", "agents_place"})
 
 #: Fixtures recorded from the ``schema_version: 2`` vault (see ``record_v2``).
 V2_FIXTURES = frozenset({"agents_requests_v2"})
@@ -485,6 +506,15 @@ class Recorder:
         config = WAITS_CONFIG.format(labels="starts after, 7")
         (self.root / "bob-config.yml").write_text(config)
         self.run("error_wait_labels_invalid", t0, ["requests"])
+
+    def record_place(self) -> None:
+        """A task whose machine nobody has picked, and the pick."""
+        t0 = "2027-01-02 09:00"
+        read = ["requests", "-t", "bob:fix-gate"]
+        found = self.run("agents_place_request", t0, read)["request"]
+        assert isinstance(found, dict)
+        place = ["place", "-t", found["locator"], "-e", found["intent_digest"]]
+        self.run("agents_place", t0, [*place, "-o", "dispatch"])
 
     def record(self) -> None:
         t0 = "2026-12-14 18:33"
@@ -680,7 +710,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     exits: dict[str, int] = {}
     apart = V2_FIXTURES | QUESTION_FIXTURES | MAIL_FIXTURES | INSTRUCTIONS_FIXTURES
-    apart |= WAITS_FIXTURES
+    apart |= WAITS_FIXTURES | PLACE_FIXTURES
     if only is None or only - apart:
         with tempfile.TemporaryDirectory(prefix="sase-bob-fixture-vault-") as tmp:
             recorder = Recorder(bob, Path(tmp), args.out, only=only)
@@ -716,6 +746,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             recorder = Recorder(bob, Path(tmp), args.out, only=only)
             recorder.setup(WAITS_NOTE, WAITS_CONFIG.format(labels="starts after"))
             recorder.record_waits()
+            exits.update(recorder.exits)
+    if only is None or only & PLACE_FIXTURES:
+        with tempfile.TemporaryDirectory(prefix="sase-bob-fixture-vault-p-") as tmp:
+            recorder = Recorder(bob, Path(tmp), args.out, only=only)
+            recorder.setup(PLACE_NOTE, PLACE_CONFIG)
+            recorder.record_place()
             exits.update(recorder.exits)
     if only is not None and only - set(exits):
         sys.exit(f"unknown fixture names: {sorted(only - set(exits))}")

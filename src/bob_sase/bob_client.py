@@ -44,6 +44,7 @@ from bob_sase.models import (
     BindResult,
     MachinesRecord,
     MailEntry,
+    PlaceResult,
     RefuseResult,
     RelinkResult,
     RequestAttachment,
@@ -122,6 +123,7 @@ DISPATCH_CONTRACTS: Final[Mapping[str, Contract]] = {
     contract.verb: contract
     for contract in (
         Contract("agents anchor", (1,), writes=True),
+        Contract("agents place", (1,), writes=True),
         Contract("agents refuse", (1,), writes=True),
     )
 }
@@ -701,6 +703,18 @@ class BobClient:
         args += ["--origin", DISPATCH_ORIGIN]
         data, version = self._run_json("agents anchor", args)
         return AnchorResult.from_json(data, version)
+
+    def place(self, *, task: str, intent_digest: str) -> PlaceResult:
+        """``bob agents place``: pick the machine of a task that says ``sase @auto``.
+
+        bob checks under its lock that nothing holds the task, and writes or queues the
+        name. That changes the task's ``intent_digest``. Only the default machine may
+        ask.
+        """
+        args = ["--task", task, "--expect", intent_digest]
+        args += ["--origin", DISPATCH_ORIGIN]
+        data, version = self._run_json("agents place", args)
+        return PlaceResult.from_json(data, version)
 
     def dispatch_update(
         self,

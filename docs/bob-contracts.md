@@ -39,6 +39,7 @@ answer. bob-cli documents the full contracts in its `docs/reference/json-outputs
 | `bob agents bind`      | 1       | yes    | top level + `agent_note`               | `BindResult`     |
 | `bob agents update`    | 1       | yes    | top level + `agent_note`               | `UpdateResult`   |
 | `bob agents anchor`    | 1       | yes    | top level                              | `AnchorResult`   |
+| `bob agents place`     | 1       | yes    | top level                              | `PlaceResult`    |
 | `bob agents refuse`    | 1       | yes    | top level                              | `RefuseResult`   |
 | `bob questions answer` | 1       | yes    | top level + `question`                 | `AnswerResult`   |
 
@@ -101,12 +102,12 @@ real source sase, asserts Bob's exact payloads and digests and fail-closed refus
 and matches each private recipe to its exact v2 `sase_block.text` leaf, the only
 place a strict privacy scan allows its marker.
 
-`anchor`, `refuse`, and `bind` in [claim mode](#claims) are the dispatch writes.
+`anchor`, `place`, `refuse`, and `bind` in [claim mode](#claims) are the dispatch writes.
 sase-bob always passes `--origin dispatch`, so bob checks this host first. It refuses
 with `not_writer` (exit 2) when the host is not in `agents.machines` or the default
 machine (`agents.writer`) is unset, and with `wrong_machine` when another machine owns
 the task. With no `agents.machines`, `agents.writer` is the only machine.
-`anchor` and `refuse` live in `bob_client.DISPATCH_CONTRACTS`, apart from `CONTRACTS`,
+`anchor`, `place`, and `refuse` live in `bob_client.DISPATCH_CONTRACTS`, apart from `CONTRACTS`,
 so `status` and `doctor` keep judging a bob by the verbs every host needs. A claim is a
 `bind`, so it shares that verb's contract.
 
@@ -120,7 +121,7 @@ answer's write works on any machine, because bob ties no answer to a
 writer; its contract is in `bob_client.QUESTION_CONTRACTS`, apart from the others for the
 same reason. The dispatch tick's intake
 ([dispatch.md](dispatch.md#intake)) calls `requests` (and `requests --task` to tell a
-restored line from a twin), `anchor`, and `refuse`; the tick calls `list` for the
+restored line from a twin), `anchor`, `place`, and `refuse`; the tick calls `list` for the
 review count in its source report. Its
 draft and claim stages ([dispatch.md](dispatch.md#draft-and-claim)) call
 `requests --task` (to re-check the anchored line before each write) and `bind` in claim
@@ -218,14 +219,34 @@ dispatch mode.
       ID, and agent links, so anchoring, binding, and refusal rows never change it;
   - `machine`: `{name, source: "block"|"default", known, owner, owned}` — the owning
     machine for this request. `source` is `block` when the recipe named a machine,
-    else `default`. `owned` is true when `owner` is this host.
+    else `default`. `owned` is true when `owner` is this host. A block that says
+    `sase @auto` adds `auto: true`, with `name: "auto"`, `known: false`, and the default
+    machine as `owner`. Its machine is [yet to be picked](#machine-picks). Without the key,
+    `auto` is false.
 
 The envelope also carries `machines`: `{current_host, default, configured: [names]}`.
 `current_host` is the machine's [name](dispatch.md#the-tick), or its hostname when bob
 does not know the computer.
 Intake, draft, claim, and the launch gate skip or drop a request this host does not
 own. Scan refuses `wrong_machine` (owned elsewhere) and `unknown_sase_machine`
-(named but not in `configured`).
+(named but not in `configured`, and not `auto`).
+
+### Machine picks
+
+[Intake](dispatch.md#picking-the-machine) calls
+`bob agents place --task L --expect D --origin dispatch` for a settled `sase @auto` task
+that nothing holds. `D` is the record's `intent_digest`. `PlaceResult` reads:
+
+| Field | Meaning |
+| --- | --- |
+| `changed` | the block got its machine now; false when it named one already |
+| `queued` | the name waits in bob's note queue; bob's reads have it at once |
+| `locator`, `machine` | the task, and the machine its block names now |
+| `intent_digest` | the digest with that name, which the next `requests` reports |
+
+bob also sends `machine_pick`, with the reason of the pick. sase-bob leaves it in `raw`. Of the
+refusals, `capacity_pacing_excluded`, `wrong_machine`, and `not_writer` have a meaning of
+their own. A bob without `place` never sends `auto: true`.
 
 ### Task mirrors
 

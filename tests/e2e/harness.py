@@ -255,6 +255,7 @@ class Suite:
         writer: str,
         machines: Sequence[str] = (),
         hosts: Mapping[str, Sequence[str]] | None = None,
+        manual: Sequence[str] = (),
     ) -> None:
         text = f"agents:\n  writer: {writer}\n"
         if self.run_log:
@@ -272,6 +273,8 @@ class Suite:
                 text += f"      key: {key}\n"
             if hosts and name in hosts:
                 text += f"      hosts: [{', '.join(hosts[name])}]\n"
+            if name in manual:
+                text += "      capacity_pacing: false\n"
         (self.root / "bob-config.yml").write_text(text + self.bob_config)
 
     def _apply_env(self) -> None:
@@ -309,13 +312,17 @@ class Suite:
         self._write_config(writer)
 
     def set_machines(
-        self, *machines: str, hosts: Mapping[str, Sequence[str]] | None = None
+        self,
+        *machines: str,
+        hosts: Mapping[str, Sequence[str]] | None = None,
+        manual: Sequence[str] = (),
     ) -> None:
         """Let each of ``machines`` dispatch its own tasks; the first is default.
 
-        ``hosts`` has the hostnames that a machine goes by besides its name.
+        ``hosts`` has the hostnames that a machine goes by besides its name. Bob picks
+        none of those in ``manual``.
         """
-        self._write_config(machines[0], machines, hosts)
+        self._write_config(machines[0], machines, hosts, manual)
 
     def set_fault(self, name: str, value: str | None) -> None:
         if value is None:

@@ -1,0 +1,81 @@
+{
+  "agent_wait_labels": [],
+  "machines": {
+    "configured": [
+      "athena",
+      "apollo"
+    ],
+    "current_host": "athena",
+    "default": "athena"
+  },
+  "ok": true,
+  "request": {
+    "agent_links": [],
+    "block_id": "fix-gate",
+    "blocked_reason": null,
+    "digest": "eef616ce144b",
+    "eligible": true,
+    "flags": {
+      "gmail": false,
+      "prj_line": false,
+      "recurring": false
+    },
+    "intent_digest": "e361dd7435e1",
+    "lane": "ready",
+    "line": 7,
+    "locator": "bob.md#^fix-gate",
+    "logged_runs": [],
+    "machine": {
+      "auto": true,
+      "known": false,
+      "name": "auto",
+      "owned": true,
+      "owner": "athena",
+      "source": "block"
+    },
+    "mode": "agent",
+    "note_revision": "d4477f774b3ae051",
+    "occurrence": 0,
+    "parent_chain": [
+      {
+        "kind": "project",
+        "path": "bob.md",
+        "project_name_aliases": [],
+        "sase_project": null,
+        "stem": "bob"
+      }
+    ],
+    "question": null,
+    "residence": "bob.md",
+    "sase_block": {
+      "diagnostics": [],
+      "line": 8,
+      "revision": "sha256:82b34eb58db23a46666dd6e99c6cffd9560682427413530f6af4bf0289a98cd8",
+      "state": "present",
+      "text": "#plan"
+    },
+    "snapshot": {
+      "attachments": [],
+      "images": [],
+      "metadata": {
+        "tags": []
+      },
+      "notes": [],
+      "relations": [],
+      "reqs": [],
+      "rows": [],
+      "title": "Fix the gate",
+      "title_parts": [
+        {
+          "t": "text",
+          "text": "Fix the gate"
+        }
+      ]
+    },
+    "status_symbol": " ",
+    "todo_count": 0,
+    "todos": []
+  },
+  "schema_version": 3,
+  "warnings": []
+}

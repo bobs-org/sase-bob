@@ -1022,6 +1022,30 @@ def test_a_host_that_is_not_the_writer_is_refused(fake_bob: FakeBob) -> None:
     assert "agents.writer" in excinfo.value.message
 
 
+def test_place_asks_for_a_machine(fake_bob: FakeBob) -> None:
+    fake_bob.respond(["agents", "requests"], fixture="agents_place_request.json")
+    fake_bob.respond(["agents", "place"], fixture="agents_place.json")
+    found = _client().request_for_task("bob:fix-gate")
+    assert found.machine.auto and found.machine.owned
+    assert found.intent_digest is not None
+    result = _client().place(task=found.locator, intent_digest=found.intent_digest)
+    assert (result.changed, result.queued) == (True, False)
+    assert (result.locator, result.machine) == ("bob.md#^fix-gate", "athena")
+    assert result.intent_digest != found.intent_digest
+    assert fake_bob.argvs()[-1] == [
+        "agents",
+        "place",
+        "--task",
+        "bob.md#^fix-gate",
+        "--expect",
+        found.intent_digest,
+        "--origin",
+        "dispatch",
+        "-f",
+        "json",
+    ]
+
+
 def test_refuse_writes_one_row(fake_bob: FakeBob) -> None:
     fake_bob.respond(["agents", "refuse"], fixture="agents_refuse.json")
     result = _client().refuse(
@@ -1086,9 +1110,10 @@ def test_refuse_rejects_an_unknown_action() -> None:
 def test_dispatch_verbs_stay_out_of_the_status_verb_list() -> None:
     from bob_sase.bob_client import DISPATCH_CONTRACTS
 
-    assert set(DISPATCH_CONTRACTS) == {"agents anchor", "agents refuse"}
+    verbs = {"agents anchor", "agents place", "agents refuse"}
+    assert set(DISPATCH_CONTRACTS) == verbs
     assert all(contract.writes for contract in DISPATCH_CONTRACTS.values())
-    assert "anchor" not in AGENTS_VERBS and "refuse" not in AGENTS_VERBS
+    assert verbs.isdisjoint(f"agents {verb}" for verb in AGENTS_VERBS)
 
 
 # --------------------------------------------------------------------------- #

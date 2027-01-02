@@ -857,6 +857,25 @@ def test_dispatch_status_counts_the_tags_that_wait(
     }
 
 
+@pytest.mark.parametrize("picking", [0, 2])
+def test_dispatch_status_counts_the_tags_without_a_machine(picking: int) -> None:
+    status = DispatchStatus(
+        intake="on",
+        trip_reason=None,
+        trip_at=None,
+        budget_day="2026-12-21",
+        budget_used=0,
+        counts={},
+        last_tick=None,
+        picking=picking,
+    )
+    out = io.StringIO()
+    _print_dispatch_status(status, out)
+    line = "  picks   2 · Bob will pick a machine\n"
+    assert (line in out.getvalue()) is bool(picking)
+    assert status.to_json()["picking"] == picking
+
+
 def test_dispatch_status_names_the_runs_that_have_to_stop() -> None:
     status = DispatchStatus(
         intake="on",

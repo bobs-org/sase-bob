@@ -70,6 +70,8 @@ whenever bob-cli changes a `bob agents` contract, then reconcile
 | `instructions_request_unreadable.json` | the same once the area's item is `- Run #plan first` | 0 |
 | `waits_requests.json`        | `requests` with `relations.agent_wait_labels: [starts after]` (schema 4) | 0 |
 | `waits_request_task.json`    | `requests -t bob:docs` there (schema 4)      | 0    |
+| `agents_place_request.json`  | `requests -t bob:fix-gate`, whose block says `sase @auto` | 0 |
+| `agents_place.json`          | `place -t bob.md#^fix-gate -o dispatch` of it | 0   |
 | `error_wait_labels_invalid.json` | `requests` with the list `[starts after, 7]` | 2 |
 
 The `waits_*` files and `error_wait_labels_invalid.json` were recorded from a debug build

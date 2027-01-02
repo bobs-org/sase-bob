@@ -29,6 +29,7 @@ from bob_sase.intake import (
     run_intake,
 )
 from bob_sase.ledger import Ledger, LedgerState, ObservedLine, new_york_day
+from bob_sase.ledger.rows import PICKS
 from bob_sase.models import AgentRequest
 from bob_sase.sase_client import SaseProject
 from bob_sase.scan import Destination, Refusal
@@ -540,6 +541,134 @@ def test_a_note_that_changes_while_a_waiting_tag_is_anchored_settles_again(
     assert w.tick().as_counts()["waiting"] == 0
     assert [obs.state for obs in w.obs()] == [S.OBSERVED]
     assert w.settle().as_counts()["waiting"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# A machine that bob picks once nothing holds the task
+# --------------------------------------------------------------------------- #
+
+EXCLUDED_ROW = (
+    "⚠️ AGENT: every machine has capacity_pacing off, so bob can pick none · turn it "
+    "on for one in agents.machines, or name a machine in the sase block"
+)
+
+
+@pytest.fixture
+def p(w: Harness) -> Harness:
+    w.vault.machines = ("athena", "apollo")
+    return w
+
+
+def test_a_released_task_gets_its_machine_first_and_then_starts_once(
+    p: Harness,
+) -> None:
+    (task,) = p.vault.add(
+        "bob.md", tagged("Ship it", machine="auto", waits_for=[RUNNING])
+    )
+    assert p.settle().as_counts()["waiting"] == 1
+    for verdict in (waits_on("needs_you", "agent_partial"), RUNNING):
+        task.waits_for = [verdict]
+        p.tick()
+    assert calls_of(p.vault, "place") == [] and task.machine == "auto"
+
+    task.waits_for = [LANDED]
+    released = p.clock.now + timedelta(seconds=60)
+    counts = p.tick().as_counts()
+    assert (counts["picked"], counts["reserved"], counts["waiting"]) == (1, 0, 0)
+    assert task.machine == "athena" and p.ledger.requests() == ()
+    for _ in range(4):
+        p.tick()
+    (request,) = p.ledger.requests()
+    assert request.state is S.RESERVED
+    # Picking and settling are part of how long the start took.
+    assert request.tag_arrived_at == released
+    assert len(calls_of(p.vault, "place")) == 1
+
+
+def test_a_task_that_never_waited_gets_a_block_id_and_then_its_machine(
+    p: Harness,
+) -> None:
+    (task,) = p.vault.add("bob.md", tagged("Ship it", machine="auto"))
+    assert p.settle().as_counts()["picked"] == 1
+    assert (task.block_id, task.machine) == ("ship-it", "athena")
+    ((_, locator, _),) = calls_of(p.vault, "place")
+    assert locator == "bob.md#^ship-it"
+    assert p.settle().as_counts()["reserved"] == 1
+
+
+def test_a_picked_machine_other_than_this_one_takes_the_task(p: Harness) -> None:
+    p.vault.pick = "apollo"
+    (task,) = p.vault.add("bob.md", tagged("Ship it", machine="auto"))
+    assert p.settle().as_counts()["picked"] == 1
+    assert task.machine == "apollo" and calls_of(p.vault, "refuse") == []
+    counts = p.tick().as_counts()
+    assert (counts["foreign"], counts["forgotten"]) == (1, 1)
+    assert p.obs() == [] and p.ledger.requests() == ()
+
+
+def test_with_every_machine_excluded_one_row_stays_as_it_is(p: Harness) -> None:
+    p.vault.pick = None
+    (task,) = p.vault.add("bob.md", tagged("Ship it", machine="auto"))
+    assert p.settle().as_counts()["rows_written"] == 1
+    assert task.row == EXCLUDED_ROW
+    rows = calls_of(p.vault, "refuse")
+    for failure in (None, "lock_busy", None):
+        if failure:
+            p.vault.fail_next["place"] = failure
+        counts = p.tick().as_counts()
+        assert (counts["rows_written"], counts["rows_cleared"]) == (0, 0)
+        assert [obs.state for obs in p.obs()] == [S.REFUSED]
+    assert calls_of(p.vault, "refuse") == rows and task.row == EXCLUDED_ROW
+
+    p.vault.pick = "athena"
+    assert p.tick().as_counts()["picked"] == 1
+    counts = p.settle().as_counts()
+    assert (counts["rows_cleared"], counts["reserved"]) == (1, 1)
+    assert task.row is None
+
+
+@pytest.mark.parametrize(
+    "code", ["note_queue_cannot_place", "task_held", "digest_mismatch", "lock_busy"]
+)
+def test_a_pick_that_fails_waits_for_the_next_tick(p: Harness, code: str) -> None:
+    never = waits_on("refused", "loop")
+    (task,) = p.vault.add("bob.md", tagged("Ship", machine="auto", waits_for=[never]))
+    p.settle()
+    assert task.row is not None
+    task.waits_for = [waits_on("finished", "landed")]
+    for cleared in (1, 0):
+        p.vault.fail_next["place"] = code
+        counts = p.tick().as_counts()
+        assert (counts["deferred"], counts["picked"]) == (1, 0)
+        # The old row is wrong by now. It goes once, and nothing takes its place.
+        assert (counts["rows_cleared"], task.row) == (cleared, None)
+        (obs,) = p.obs()
+        assert (obs.state, obs.reason, obs.wait_state) == (S.ANCHORED, PICKS, None)
+    assert p.ledger.requests() == () and task.machine == "auto"
+    assert p.tick().as_counts()["picked"] == 1
+
+
+def test_a_task_that_waits_again_before_its_pick_only_waits(p: Harness) -> None:
+    (task,) = p.vault.add(
+        "bob.md", tagged("Ship it", machine="auto", waits_for=[LANDED])
+    )
+    p.vault.fail_next["place"] = "lock_busy"
+    p.settle()
+    task.waits_for = [RUNNING]
+    assert p.tick().as_counts()["waiting"] == 1
+    assert [obs.reason for obs in p.obs()] == ["waits:waiting"]
+
+
+def test_a_pick_that_this_machine_may_not_make(p: Harness) -> None:
+    p.vault.add("bob.md", tagged("Ship it", machine="auto"))
+    p.vault.fail_next["place"] = "wrong_machine"
+    counts = p.settle().as_counts()
+    assert (counts["foreign"], counts["forgotten"]) == (1, 1)
+    assert p.obs() == [] and calls_of(p.vault, "refuse") == []
+    p.vault.fail_next["place"] = "not_writer"
+    p.tick()
+    with pytest.raises(NotWriterError):
+        p.tick()
 
 
 # --------------------------------------------------------------------------- #

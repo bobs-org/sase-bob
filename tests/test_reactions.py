@@ -1069,11 +1069,12 @@ def test_redo_holds_when_core_admission_is_paused(h: Harness) -> None:
     assert h.react().get("redo_claimed") == 1
 
 
-def test_a_redo_on_a_moved_task_starts_nothing(h: Harness) -> None:
+@pytest.mark.parametrize("machine", ["apollo", "auto"])
+def test_a_redo_on_a_moved_task_starts_nothing(h: Harness, machine: str) -> None:
     h.vault.machines = ("athena", "apollo")
     prior = _prepare_redo(h)
     _path, task = h.vault.resolve(prior.anchor)
-    task.machine = "apollo"
+    task.machine = machine
     beads = len(h.beads.all())
 
     assert h.react() == {"held": 1}

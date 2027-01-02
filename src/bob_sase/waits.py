@@ -47,6 +47,10 @@ _ROWS: Final[Mapping[str, str]] = {
 _OTHER_ROW: Final = "a task it {label} can never land · fix or remove that link"
 
 
+#: What to say instead of a machine's name while a block says ``sase @auto``.
+MACHINE_TO_PICK: Final = "Bob will pick a machine"
+
+
 def unfinished(waits: Sequence[TaskWait]) -> tuple[TaskWait, ...]:
     """What still holds the task, most urgent first. Equals keep their links' order."""
     held = (wait for wait in waits if wait.state != "finished")
@@ -75,6 +79,7 @@ def early_start_note(count: int) -> str:
 
 
 __all__ = [
+    "MACHINE_TO_PICK",
     "URGENCY",
     "early_start_note",
     "refused_row",

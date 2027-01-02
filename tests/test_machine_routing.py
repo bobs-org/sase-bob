@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from bob_sase.block_reservation import line_moved_on
 from bob_sase.config import parse_config
 from bob_sase.draft import run_claim, run_draft
 from bob_sase.errors import BobCommandError
@@ -20,7 +21,7 @@ from bob_sase.models import is_moved_reason, machine_suffix, moved_reason, owner
 from bob_sase.sase_api import FakeAdmission
 from bob_sase.sase_block import decide_sase_block
 from bob_sase.sase_client import SaseProject
-from bob_sase.scan import classify
+from bob_sase.scan import ScanItem, classify
 from bob_sase.tick import run_tick
 from bob_sase.visibility import StoreVisibility
 from fakes.fake_agents import FakeAgents, FakeNotifier
@@ -49,9 +50,12 @@ class Directory:
         return PRIVATE
 
 
-def _config(**dispatch: Any) -> Any:
+def _config(*, live: bool = False, **dispatch: Any) -> Any:
     return parse_config(
-        {"dispatch": {"enabled": True, "settle_seconds": 0, **dispatch}},
+        {
+            "dispatch": {"enabled": True, "settle_seconds": 0, **dispatch},
+            "live_updates": {"enabled": live},
+        },
         source="test",
     )
 
@@ -372,6 +376,7 @@ class Harness:
     def __init__(self, path: Path) -> None:
         self.vault, self.other = _pair()
         self.beads = FakeBeads()
+        self.live = False
         self.ledger = Ledger.connect(path, clock=lambda: NOON, synchronous="OFF")
         self.intake()  # the baseline
 
@@ -380,7 +385,7 @@ class Harness:
             "ledger": self.ledger,
             "bob": self.vault,
             "directory": Directory(),
-            "config": _config(),
+            "config": _config(live=self.live),
         }
 
     def intake(self) -> Counter[str]:
@@ -637,6 +642,46 @@ def test_scan_refuses_wrong_and_unknown_machines() -> None:
     assert "mars" in mystery.refusals[0].message
     assert "athena" in mystery.refusals[0].message
     assert "apollo" in mystery.refusals[0].message
+
+
+def test_scan_launches_a_task_whose_machine_is_yet_to_be_picked() -> None:
+    athena, apollo = _pair()
+    athena.add("bob.md", tagged("Later", machine="auto"))
+
+    def seen(vault: FakeVault) -> ScanItem:
+        (line,) = vault.requests().requests
+        assert machine_suffix(line) == ""
+        return classify(
+            line,
+            projects=Directory().projects(),
+            config=parse_config({}, source="test"),
+            visibility=Directory().visibility,
+        )
+
+    item = seen(athena)
+    assert item.launchable and item.to_json()["machine"]["auto"] is True
+    assert [refusal.message for refusal in seen(apollo).refusals] == [
+        "belongs to athena"
+    ]
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_a_request_whose_task_says_auto_again_starts_over(
+    h: Harness, live: bool
+) -> None:
+    (task,) = h.reserve("Water")
+    h.live = live
+    (request,) = h.ledger.requests()
+    task.machine = "auto"
+    line = h.vault.request_for_task(request.anchor)
+    assert line_moved_on(request, line, live=live)
+    assert h.draft()["withdrawn"] == 1
+    assert h.beads.all() == []
+    assert h.intake()["picked"] + h.intake()["picked"] == 1
+    assert task.machine == "athena"
+    h.intake()
+    h.intake()
+    assert [run.state for run in h.ledger.requests()] == [S.DROPPED, S.RESERVED]
 
 
 def test_sase_block_dispatch_and_old_client_payloads() -> None:

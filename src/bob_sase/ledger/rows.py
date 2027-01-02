@@ -183,6 +183,9 @@ WAITS: Final = "waits:"
 #: How it starts while a logged run of the same task may still have agents at work. The
 #: run's agent and its machine follow, with a tab between them.
 STOPS: Final = "stops:"
+#: The reason of an anchored tag that nothing holds, while bob has to pick its machine.
+#: Not a wait: the time it takes counts as part of the start.
+PICKS: Final = "picks"
 #: What :attr:`Observation.wait_state` says then.
 STOPPING: Final = "stopping"
 

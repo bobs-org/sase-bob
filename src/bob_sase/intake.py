@@ -23,12 +23,15 @@ every tagged task bob reports through:
 5. **anchor**: ``bob agents anchor`` gives the line a block ID, guarded by
    its intent digest, note revision, and occurrence (twin-safe). A refusal
    row needs that stable locator too, so a refused line is anchored first.
-6. **refuse**, **wait** or **reserve**: a refused line gets one self-clearing
+6. **refuse**, **wait**, **pick** or **reserve**: a refused line gets one self-clearing
    ``⚠️ AGENT: <reason> · <fix>`` row (rewritten only when the reason
    changes, cleared once the cause or the tag is gone). A line that qualifies but
    whose task has to wait for another one (:mod:`bob_sase.waits`) keeps its tag, and
-   nothing more happens to it until bob says that the other task has landed. Any
-   other line is reserved, which draws its request ID and counts it for the day.
+   nothing more happens to it until bob says that the other task has landed. One that
+   nothing holds and that says ``sase @auto`` gets its machine from ``bob agents
+   place``. The name is an edit, so the line settles again, and the machine it names
+   takes it. Any other line is reserved, which draws its request ID and counts it for
+   the day.
 
 A live generation owns its anchor for as long as its task is there. When bob finds that
 task at another address, its requests follow it and the tag is a new task's
@@ -77,7 +80,7 @@ from bob_sase.ledger import (
     TaskSwarm,
     request_fingerprint,
 )
-from bob_sase.ledger.rows import CHANGED, STOPS, WAITS, iso, when
+from bob_sase.ledger.rows import CHANGED, PICKS, STOPS, WAITS, iso, when
 from bob_sase.ledger.states import HOLDABLE
 from bob_sase.models import (
     CLOSED_LANES,
@@ -85,6 +88,7 @@ from bob_sase.models import (
     AgentNote,
     AgentRequest,
     AnchorResult,
+    PlaceResult,
     RefuseResult,
     RequestsReport,
     VaultSync,
@@ -118,6 +122,9 @@ S = LedgerState
 DIRECT_MODE: Final = "direct"
 #: The bead ``size`` for a ``#agent`` request (``large`` for plan, else medium).
 DIRECT_SIZE: Final = "medium"
+#: bob's refusal to pick a machine while its configuration leaves none to pick from.
+#: Only a person can change that, so the task says so.
+MACHINES_EXCLUDED: Final = "capacity_pacing_excluded"
 #: Meta key: when intake last read the vault, and for how long that tells when a tag it
 #: did not see can have come. While intake was off, nobody waited for one.
 READ_AT_KEY: Final = "intake_read_at"
@@ -218,6 +225,10 @@ _ROW_COPY: Final[Mapping[str, tuple[str, str]]] = {
         "its sase block +project override is not an enabled SASE project",
         "fix the +project override, or remove the sase block",
     ),
+    MACHINES_EXCLUDED: (
+        "every machine has capacity_pacing off, so bob can pick none",
+        "turn it on for one in agents.machines, or name a machine in the sase block",
+    ),
     "ambiguous_route": (
         "its route matches more than one enabled SASE project",
         "pick one with sase_project: or bob_sase.routes",
@@ -298,6 +309,8 @@ class IntakeBob(Protocol):
         self, *, task: str, intent_digest: str, note_revision: str, occurrence: int
     ) -> AnchorResult: ...
 
+    def place(self, *, task: str, intent_digest: str) -> PlaceResult: ...
+
     def refuse(
         self,
         *,
@@ -346,6 +359,7 @@ COUNT_KEYS: Final = (
     "rows_written",
     "rows_cleared",
     "waiting",
+    "picked",
     "reserved",
     "joined",
     "held",
@@ -642,9 +656,50 @@ class Intake:
                     obs, replace(line, locator=obs.locator, block_id=obs.block_id)
                 )
                 return
+        if line.machine.auto:
+            self._pick_machine(obs, line)
+            return
         ready = self._make_ready(obs, line)
         if ready is not None:
             self._reserve(ready, line, decision)
+
+    def _pick_machine(self, obs: Observation, line: AgentRequest) -> None:
+        """Have bob name the machine of a line that nothing holds any more.
+
+        The name changes the line's intent, so it settles again before it is reserved,
+        which also clears an old refusal row. Without a name that row goes here, but not
+        before bob has answered: the answer can be that row, which then has to stay.
+        """
+        assert line.intent_digest is not None
+        if obs.state is S.SETTLED:
+            anchored = self._anchor(obs, line)
+            if anchored is None:
+                return
+            obs = anchored
+        excluded = Refusal(MACHINES_EXCLUDED, "bob can pick no machine")
+        try:
+            placed = self.bob.place(task=obs.locator, intent_digest=line.intent_digest)
+        except BobCommandError as exc:
+            if exc.error_code == MACHINES_EXCLUDED:
+                self._write_row(obs, line, excluded)
+                return
+            if (
+                exc.error_code not in ("not_writer", "wrong_machine")
+                and obs.reason != PICKS
+                # One bad moment does not take back what the row says.
+                and obs.reason != row_text(*refusal_row(excluded, line))
+            ):
+                self._clear_row(obs.locator)
+                self._mark_picking(obs)
+            raise
+        if placed.changed:
+            self._counts["picked"] += 1
+        self._mark_picking(obs)
+
+    def _mark_picking(self, obs: Observation) -> None:
+        self.ledger.transition_observation(
+            obs.id, expect=obs.state, to=S.ANCHORED, reason=PICKS
+        )
 
     def _wait(self, obs: Observation, line: AgentRequest, reason: str) -> None:
         """Leave the tag where it is. bob is asked for nothing after the first time."""
@@ -1136,6 +1191,7 @@ __all__ = [
     "COUNT_KEYS",
     "DIRECT_MODE",
     "DIRECT_SIZE",
+    "MACHINES_EXCLUDED",
     "READ_AT_KEY",
     "Directory",
     "Intake",

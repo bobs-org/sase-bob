@@ -1,0 +1,18 @@
+{
+  "changed": true,
+  "digest": "d5d55b60b52b",
+  "intent_digest": "790459a36604",
+  "line": 7,
+  "locator": "bob.md#^fix-gate",
+  "machine": "athena",
+  "machine_pick": {
+    "hue": "blue",
+    "reason": "pacing_off",
+    "source": "auto",
+    "summary": "auto · capacity pacing is off"
+  },
+  "ok": true,
+  "path": "bob.md",
+  "queued": false,
+  "schema_version": 1
+}

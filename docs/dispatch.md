@@ -622,7 +622,7 @@ next stage still runs. The tick prints one summary line and writes the job resul
 both **counts and times only**:
 
 ```text
-dispatch_tick: outcome=ok intake=on tagged=3 foreign=0 baselined=0 settled=1 anchored=1 rows_written=0 rows_cleared=0 waiting=0 reserved=1 joined=0 held=0 raced=0 deferred=0 forgotten=0 dropped=0 withdrawn=0 drafted=1 adopted=0 claimed=1 reclaimed=0 unpublished=0 gated=1 restaged=0 launched=0 unacked=0 revoked=0 notes=1 stores_opened=2 stores_failed=0 index_reads=1 report_ms=210 cancels_ms=95 updates_ms=60 intake_ms=640 draft_ms=3100 claim_ms=420 gates_ms=380 reactions_ms=90 harvest_ms=2700 errors=0
+dispatch_tick: outcome=ok intake=on tagged=3 foreign=0 baselined=0 settled=1 anchored=1 rows_written=0 rows_cleared=0 waiting=0 picked=0 reserved=1 joined=0 held=0 raced=0 deferred=0 forgotten=0 dropped=0 withdrawn=0 drafted=1 adopted=0 claimed=1 reclaimed=0 unpublished=0 gated=1 restaged=0 launched=0 unacked=0 revoked=0 notes=1 stores_opened=2 stores_failed=0 index_reads=1 report_ms=210 cancels_ms=95 updates_ms=60 intake_ms=640 draft_ms=3100 claim_ms=420 gates_ms=380 reactions_ms=90 harvest_ms=2700 errors=0
 ```
 
 `stores_opened` counts every opening of a bead store, for reads and for writes.
@@ -1179,13 +1179,15 @@ bob on the machine that owns the task.
    (`digest_mismatch`): the line drops back to observed and settles again. A refused
    line is anchored too, because its refusal row must be clearable after the tag is
    removed, and an id-less locator stops resolving once the line changes.
-6. **Refuse, wait, or reserve.**
+6. **Refuse, wait, pick, or reserve.**
    - A refused line gets one row, `⚠️ AGENT: <reason> · <fix>`, through
      `bob agents refuse`. The row is rewritten only when the reason changes, and
      cleared (`--clear`) once the cause is gone or the tag is removed. A row edit never
      looks like new intent, because settling reads `intent_digest`.
    - A line that qualifies but has to [wait for another task](#waiting-for-another-task)
      keeps its tag.
+   - A line that nothing holds and that says `sase @auto`
+     [gets its machine first](#picking-the-machine), and settles again.
    - Any other line is reserved: one ledger transaction draws the request ID,
      records the generation, destination, visibility and fingerprint, and adds one to
      the New York day's request count.
@@ -1203,6 +1205,7 @@ Refusal rows read, for example:
 | a conflicting bead | `⚠️ AGENT: ID collision · check the conflicting bead` |
 | a `#for` that no run may start on | [see above](#working-on-an-existing-bead) |
 | a link that can never be satisfied | [see below](#waiting-for-another-task) |
+| `sase @auto` while every machine is excluded | [see below](#picking-the-machine) |
 
 A Done or Cancelled task keeps its row: bob never edits a closed task.
 
@@ -1263,7 +1266,8 @@ finishes does not count yet, and neither does a partial, failed, or declined run
   link. A line with a live generation joins it. After withdrawal, the
   replacement checks every wait again.
 - **Release.** Once every wait is finished, B is reserved like any other line. An edit to B
-  during the wait settles first.
+  during the wait settles first. If B says `sase @auto`, bob
+  [picks its machine](#picking-the-machine) before that.
 - **Refuse.** Some links can never be satisfied. B then gets a refusal row, which names no
   task and uses the link's own label:
 
@@ -1300,6 +1304,40 @@ a sync brought that change and A has an agent's tag or link. Otherwise the next 
 `relations.agent_wait_labels`. The other way round, all of them launch. A list that bob
 cannot read stops every dispatch until it is fixed (`agent_wait_labels_invalid`), because a
 skipped entry would start an agent early.
+
+### Picking the machine
+
+A task that cannot start when it is saved can say `sase @auto`. Such a task belongs to the
+default machine (`agents.writer`), and only that one picks. Once nothing holds the task and
+it has a block ID, intake calls
+[`bob agents place`](https://github.com/bobs-org/bob-cli/blob/master/docs/agents.md#place)
+and does nothing more with it in that tick. bob checks again that nothing holds the task,
+picks by room, and writes the name in place of `auto`.
+
+The name is an edit, so the tag settles again. Then the machine it names reserves the task
+and launches it like any other. Where a server queues its changes, both servers read the
+name from the queue, so the agent starts while the computer that writes the notes is asleep.
+
+A task that says `@auto` is never reserved, drafted, or launched. If you write `@auto` into a
+task that is already reserved, an [unused request](#how-dispatch-checks-an-unclaimed-task)
+starts over, and a claimed one is held as `task changed`. bob picks only for a tagged task,
+so a redo waits until you name a machine.
+
+| bob's answer | What intake does |
+| --- | --- |
+| a name | Counts the line as `picked`. |
+| `capacity_pacing_excluded` | Writes the row below. It stays as it is until bob can pick. |
+| `wrong_machine` | Forgets the line, as for every other write. |
+| `not_writer` | Stops intake for the tick. |
+| anything else, such as `task_held`, `digest_mismatch`, `lock_busy`, or `note_queue_cannot_place` | Clears an older row once, and asks again on the next tick. |
+
+```text
+⚠️ AGENT: every machine has capacity_pacing off, so bob can pick none · turn it on for one in agents.machines, or name a machine in the sase block
+```
+
+Until the line settles again, its observation is `anchored` with the reason `picks`.
+`sase bob dispatch status` counts these lines. The scan and the preview say
+`Bob will pick a machine` where they would name one, for a task that still waits, too.
 
 ## Draft and claim
 
@@ -2542,7 +2580,7 @@ refuses to open rather than be written by code that does not know its shape.
 
 | Table           | One row per                                   | Holds                                                                                 |
 | --------------- | --------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state, and its reason (a refusal, the last warning written for a reservation, or a code such as `waits:waiting`); since v18 when the tag came to this machine |
+| `observations`  | tagged task line intake is working on         | locator, occurrence, `intent_digest`, sightings, first and last seen, intake state, and its reason (a refusal, the last warning written for a reservation, or a code such as `waits:waiting` or `picks`); since v18 when the tag came to this machine |
 | `baseline`      | tag present when dispatch was first enabled   | locator, occurrence, `intent_digest`                                                  |
 | `requests`      | request generation                            | request ID, generation, anchor, block ID, `digest12`, destination and visibility at reserve, fingerprint, state, bead ID, gate request ID, launch attempts, failures, `held_since`, reason, timestamps; since v2 the [follow-through facts](#follow-through-facts); since v3 `enforced` (stamped at draft); since v4 `grant_state` and `granted_at`; since v5 `redo_change_id` (the change request that minted the generation, NULL for intake); since v10 recipe facts; since v11 `mirror_digest`; since v12 `gate_only`; since v13 `links_recorded` (the draft recorded its linked tasks) and `links_checked_at`; since v14 `cancel_seen_at`; since v17 `note_observed_at` and `note_facts`, what the agent note last got from harvest (times, host, model, and counts); since v18 `tag_arrived_at` and `admitted_at` ([start times](#start-times)). Since v19, `withdrawn` records a verified pre-claim drop. Since v20, `first_worker` keeps who had the request before [a new agent took over](#a-new-agent-takes-over) |
 | `linked_targets` | linked task a request's bead has (since v13) | its locator or report digest, the bead it is linked to, the name of the file that copies it, when it was recorded; [the late check](#late-links) adds only what is missing here |

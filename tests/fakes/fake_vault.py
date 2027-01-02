@@ -2,7 +2,7 @@
 
 :class:`FakeVault` keeps task lines per note and answers the ``bob agents``
 verbs the dispatch tick calls (``requests``, ``requests --task``, ``list``,
-``anchor``, ``refuse``, ``bind`` in claim mode, and ``update --origin
+``anchor``, ``place``, ``refuse``, ``bind`` in claim mode, and ``update --origin
 dispatch``) with the same identity rules bob-cli documents:
 
 - ``intent_digest`` reads the task's own text, tag, lane, and Work Log, so a
@@ -49,6 +49,7 @@ from bob_sase.models import (
     ImagePosition,
     MachineOwnership,
     MachinesRecord,
+    PlaceResult,
     RefuseResult,
     RelinkResult,
     RequestAttachment,
@@ -59,7 +60,7 @@ from bob_sase.models import (
     VaultSync,
 )
 
-WRITE_VERBS = frozenset({"anchor", "refuse", "claim", "update", "relink"})
+WRITE_VERBS = frozenset({"anchor", "place", "refuse", "claim", "update", "relink"})
 #: The agents folder and year every fake agent link lives under.
 AGENTS_DIR = "agents/2026"
 #: What a note says about the changes to its task while there are none.
@@ -107,7 +108,8 @@ class Task:
     #: Raw ``sase_block`` wire dict (``state``/``text``/``revision``/...).
     #: ``None`` records an absent block; the wire always includes the field.
     sase_block: dict[str, Any] | None = None
-    #: Named machine from the block (``None`` uses the vault's default).
+    #: Named machine from the block (``None`` uses the vault's default). ``auto`` is a
+    #: machine that ``place`` has yet to pick.
     machine: str | None = None
     #: Raw ``todo_count``. ``None`` omits it, as a bob older than the field does.
     todo_count: Any = None
@@ -130,6 +132,8 @@ class Task:
         edits = f"|{self.edits}" if self.edits else ""
         for wait in self.waits_for:
             edits += f"|{wait['label']} {wait['locator'] or wait['title']}"
+        if self.machine == "auto":
+            edits += "|@auto"
         return f"{self.title}|{self.mode}|{self.lane}|{self.pickups}{edits}"
 
     @property
@@ -262,6 +266,8 @@ class FakeVault:
         self.agent_states: list[str] = []
         self.calls: list[tuple[str, ...]] = []
         self.fail_next: dict[str, str] = {}
+        #: The machine that ``place`` picks. ``None``: every one of them is excluded.
+        self.pick: str | None = "athena"
         self.project = project
         self.image_bytes = _IMAGE_BYTES
         #: Per-index payloads so two-image tests can use distinct bytes.
@@ -492,6 +498,7 @@ class FakeVault:
             known=known,
             owner=owner,
             owned=owned,
+            auto=named == "auto",
         )
 
     # ------------------------------------------------------------------ #
@@ -978,6 +985,32 @@ class FakeVault:
             "note_revision": self.revision(path),
         }
         return AnchorResult.from_json(data, 1)
+
+    def place(self, *, task: str, intent_digest: str) -> PlaceResult:
+        self.calls.append(("place", task, intent_digest))
+        self._writer("place")
+        self._injected("place")
+        path, found = self.resolve(task)
+        self._writer("place", found)
+        changed = found.machine == "auto"
+        if changed:
+            if _hex(found.intent, 12) != intent_digest:
+                raise self._error("place", "digest_mismatch", "changed", exit=3)
+            held = any(wait["state"] != "finished" for wait in found.waits_for)
+            if held or found.lane == "blocked" or found.mode is None:
+                raise self._error("place", "task_held", "held")
+            if self.pick is None:
+                raise self._error("place", "capacity_pacing_excluded", "excluded")
+            found.machine = self.pick
+        assert found.machine is not None
+        data = {
+            "changed": changed,
+            "queued": False,
+            "locator": self.locator(path, found),
+            "machine": found.machine,
+            "intent_digest": _hex(found.intent, 12),
+        }
+        return PlaceResult.from_json(data, 1)
 
     def refuse(
         self,

@@ -145,7 +145,7 @@ from bob_sase.ledger import (
     new_york_day,
     open_ledger,
 )
-from bob_sase.ledger.rows import NEW_YORK, iso, merged_facts
+from bob_sase.ledger.rows import NEW_YORK, PICKS, iso, merged_facts
 from bob_sase.live_updates import LiveStatus, load_live_status
 from bob_sase.models import (
     AgentList,
@@ -5835,6 +5835,8 @@ class DispatchStatus:
     waits: Mapping[str, int] = field(default_factory=dict)
     #: The agents and machines of those logged runs.
     stopping: tuple[tuple[str, str | None], ...] = ()
+    #: The tags that nothing holds any more, and that have no machine yet.
+    picking: int = 0
     #: The logged runs that cannot be settled, because nobody finds their beads. Only
     #: the doctor names them.
     lost_runs: tuple[str, ...] = ()
@@ -5874,6 +5876,7 @@ class DispatchStatus:
                     for agent, machine in self.stopping
                 ],
             },
+            "picking": self.picking,
             "lost_runs": len(self.lost_runs),
         }
 
@@ -5921,6 +5924,7 @@ def dispatch_status(
                 obs.wait_state for obs in anchored if obs.wait_state is not None
             ),
             stopping=tuple(run for obs in anchored if (run := obs.stopping_run)),
+            picking=sum(obs.reason == PICKS for obs in anchored),
             lost_runs=load_lost_runs(ledger),
             slow_stops=slow_stops(ledger),
             rest=load_rest(ledger),

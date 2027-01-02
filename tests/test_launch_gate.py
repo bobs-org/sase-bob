@@ -752,6 +752,8 @@ def _drift(h: Harness, kind: str) -> None:
         h.vault.writer_ok = False
     elif kind == "bead_closed":
         h.beads.get("bob-cli-1").status = "closed"
+    elif kind == "auto":
+        h.vault.task("bob.md").machine = "auto"
     elif kind == "bead_running":
         h.beads.get("bob-cli-1").status = "in_progress"
     elif kind == "bead_fields":
@@ -768,6 +770,7 @@ def _drift(h: Harness, kind: str) -> None:
         ("closed", TASK_CLOSED),
         ("unlinked", CHANGED),
         ("vanished", CHANGED),
+        ("auto", CHANGED),
         ("rerouted", "destination changed"),
         ("not_dispatchable", "store visibility unknown"),
         ("went_public", "public output off"),

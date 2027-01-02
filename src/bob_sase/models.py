@@ -1077,6 +1077,9 @@ class MachineOwnership:
     known: bool
     owner: str | None
     owned: bool
+    #: The block says ``sase @auto``: nobody has picked its machine yet. ``known`` is
+    #: false then, and the default machine is the owner.
+    auto: bool = False
 
     @classmethod
     def implicit(cls) -> MachineOwnership:
@@ -1098,16 +1101,19 @@ class MachineOwnership:
             known=_req_bool(data, "known", context),
             owner=_opt_str(data, "owner", context),
             owned=_req_bool(data, "owned", context),
+            auto=_opt_bool(data, "auto", context, False),
         )
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        """As bob sends it, which leaves ``auto`` out unless it is true."""
+        found = {
             "name": self.name,
             "source": self.source,
             "known": self.known,
             "owner": self.owner,
             "owned": self.owned,
         }
+        return found | {"auto": True} if self.auto else found
 
 
 @dataclass(frozen=True)
@@ -1159,7 +1165,7 @@ def is_moved_reason(reason: str | None) -> bool:
 
 def machine_suffix(request: AgentRequest) -> str:
     """`` on <machine>`` when the envelope lists configured machines."""
-    if not request.configured_machines:
+    if not request.configured_machines or request.machine.auto:
         return ""
     name = request.machine.name or request.machine.owner
     if not name:
@@ -2011,7 +2017,7 @@ class BindResult:
 
 
 # --------------------------------------------------------------------------- #
-# bob agents anchor / refuse (dispatch writes, for the task's own machine)
+# bob agents anchor / place / refuse (dispatch writes, for the task's own machine)
 # --------------------------------------------------------------------------- #
 
 
@@ -2042,6 +2048,35 @@ class AnchorResult:
             digest=_opt_str(data, "digest", ""),
             intent_digest=_opt_str(data, "intent_digest", ""),
             note_revision=_opt_str(data, "note_revision", ""),
+            raw=data,
+        )
+
+
+@dataclass(frozen=True)
+class PlaceResult:
+    """``bob agents place -f json``: the machine that a ``sase @auto`` task got.
+
+    ``changed`` is false when the block named one already. ``queued`` says that the name
+    is not in the note yet; bob's other answers have it at once.
+    """
+
+    schema_version: int
+    changed: bool
+    queued: bool
+    locator: str
+    machine: str
+    intent_digest: str | None
+    raw: Json = field(default_factory=dict, repr=False, compare=False)
+
+    @classmethod
+    def from_json(cls, data: Json, schema_version: int) -> PlaceResult:
+        return cls(
+            schema_version=schema_version,
+            changed=_opt_bool(data, "changed", "", False),
+            queued=_opt_bool(data, "queued", "", False),
+            locator=_req_str(data, "locator", ""),
+            machine=_req_str(data, "machine", ""),
+            intent_digest=_opt_str(data, "intent_digest", ""),
             raw=data,
         )
 
@@ -2177,6 +2212,7 @@ __all__ = [
     "MachinesRecord",
     "MailEntry",
     "ParentChainEntry",
+    "PlaceResult",
     "QuestionFacts",
     "RefuseResult",
     "RelationTarget",

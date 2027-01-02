@@ -85,6 +85,13 @@ settling, and a repeat has to finish the job with one log entry and one next run
 cases edit the recipe while its run is at work, let the machine of the old run sleep for an
 hour, and move the logged task to another note before it runs again.
 
+`test_machine_picks.py` needs only `BOB_E2E_BIN` too. A task that says `sase @auto` waits for
+another one, gets its machine once that one has landed, and starts once. Other cases check
+a partial result, an open TODO, and the row while every machine is excluded. In the last
+ones, servers queue their changes: one picks, the other starts the task from the queue, and
+the laptop that slept through it writes both changes into the note, through real vault
+syncs of three clones. It skips when that bob has no `agents place`.
+
 `test_real_sase_agent_log.py` has the same loop with source SASE, real bead stores, and
 SASE's own stop pass: research, a build and a review on one task, a failed run with an agent
 that still works, and a task that goes from a private project to a public one and back. It

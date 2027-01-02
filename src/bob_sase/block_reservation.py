@@ -178,7 +178,8 @@ def reservation_drift(request: Request, item: ScanItem) -> str | None:
 
     ``None`` means the live task still qualifies for exactly the reserved
     recipe, destination, and exposure. A changed recipe (edited, removed, or
-    added block, or any derived fact) is ``task changed``; a route or exposure
+    added block, any derived fact, or a block that says ``@auto`` again) is
+    ``task changed``; a route or exposure
     change keeps its specific reason. The same block can start other agents once a
     macro that it calls changed, which is ``the swarm changed``.
 
@@ -187,7 +188,7 @@ def reservation_drift(request: Request, item: ScanItem) -> str | None:
     """
     if recipe_required(request):
         return recipe_recovery_reason(request)
-    if not live_block_matches(request, item.request):
+    if not live_block_matches(request, item.request) or item.request.machine.auto:
         return CHANGED
     if item.route is not None and item.route.project.key != request.destination.key:
         return DESTINATION_CHANGED
@@ -236,12 +237,17 @@ def read_anchor(bob: IntakeBob, request: Request) -> AgentRequest | None:
 
 
 def line_moved_on(request: Request, line: AgentRequest | None, *, live: bool) -> bool:
-    """Only authored intent matters here. A warning also changes the full digest."""
+    """Only authored intent matters here. A warning also changes the full digest.
+
+    A task that says ``sase @auto`` by now has no machine to run on, with live updates
+    or without.
+    """
     return (
         line is None
         or line.lane in CLOSED_LANES
         or line.mode != request_tag_mode(request.mode)
         or not live_block_matches(request, line)
+        or line.machine.auto
         or (
             (not live or request.state in (S.HELD, S.REVOKED))
             and line.intent_digest != request.intent_digest

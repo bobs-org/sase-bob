@@ -1195,6 +1195,26 @@ def test_arming_never_opens_for_an_unknown_machine(
     assert _refusals(report, "arming") == dict.fromkeys(MODES, code)
 
 
+@pytest.mark.parametrize("host", ["athena", "apollo"])
+def test_a_machine_to_pick_is_said_in_words_and_may_be_armed(
+    use_config, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    from bob_sase.models import MachineOwnership
+
+    auto = MachineOwnership("auto", "block", False, "athena", host == "athena", True)
+    report = _block_preview(
+        use_config,
+        monkeypatch,
+        PLANNING_SWARM,
+        _swarm_analyzer(),
+        changes={"machine": auto, "configured_machines": MACHINES},
+    )
+    assert _refusals(report, "arming") == dict.fromkeys(MODES, None)
+    assert report["machine"]["auto"] is True
+    text = _preview_text(report)
+    assert "  Bob will pick a machine\n" in text and "machine auto" not in text
+
+
 @pytest.mark.parametrize("configured", [(), ("athena",)])
 def test_arming_needs_an_owner_bob_has_configured(
     use_config, monkeypatch: pytest.MonkeyPatch, configured: tuple[str, ...]

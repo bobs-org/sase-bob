@@ -518,6 +518,10 @@ changes that runs returned without, and `blocked` maps each reason code to its b
   waits   3 · 1 needs you · waiting for bob-cli-k3 to stop on apollo · `sase bob scan --dry-run` lists them
 ```
 
+`picking` counts the tags that nothing holds and whose
+[machine has yet to be picked](dispatch.md#picking-the-machine). In text that is
+`  picks   1 · Bob will pick a machine`, only when there are any.
+
 `start_times` has the [start times](dispatch.md#start-times): `days`, `starts`,
 `median_seconds`, `slowest_tenth_seconds`, the median of each step in `step_seconds` (`taken`,
 `granted`, `admitted`), and the `slowest_step` of the starts that took too long. `last_lane`
@@ -564,6 +568,10 @@ A task that only [waits for another one](dispatch.md#waiting-for-another-task) i
 refused, and would not launch yet. Its last column lists what it still waits for, most urgent first, with
 bob's state and reason: `⧗ after “Fix the parser” (needs you: agent_failed), “Mix the soil”
 (waiting: agent_active)`. The last line then has `· 1 waiting`, too.
+
+The `MACHINE` column says `Bob will pick a machine` for a task whose block says `sase @auto`.
+That is no refusal: dispatch [has one picked](dispatch.md#picking-the-machine) once nothing
+holds the task.
 
 ### Route
 
@@ -675,7 +683,8 @@ swarm with more than `swarms.ask_over` agents reads `✓ would launch · asks fi
 `note`, `value`, or `null`), `store` (`repo`, `visibility`: `public | private | unknown`,
 `source`: `metadata | cache | gh | none`, `detail`, or `null`),
 `sase_block_digest` (or `null`), `requires_cmdsub_gate`, `output_stores[]`,
-`machine` (`name`, `source`, `known`, `owner`, `owned`),
+`machine` (`name`, `source`, `known`, `owner`, `owned`, and `auto: true` only for
+`sase @auto`),
 `launchable`, `waiting`, `waits_for[]` ([as bob sends it](bob-contracts.md#waits), finished
 ones included), `stopping[]` (the `agent` and `machine` of each
 [logged run](dispatch.md#the-next-run-on-a-task) the tag waits for), `refusal` (the first, or `null`), and `refusals[]` (`code`, `message`).
@@ -716,8 +725,8 @@ a draft says `no bead was recorded`. This leaves `allowed` unchanged.
 `allowed` answers for the host that runs the command, so every mode refuses with
 `wrong_machine` when another machine owns the task. Each mode also has `arming`
 (`allowed`, `refusal`), which answers whether a person may add `#agent` here and leave
-the launch to the owner. It drops `wrong_machine` when `machine.known` is true and the
-owner is one of Bob's configured machines, and keeps every other refusal. So a blocked
+the launch to the owner. It drops `wrong_machine` when `machine.known` or `machine.auto` is
+true and the owner is one of Bob's configured machines, and keeps every other refusal. So a blocked
 task or a public store hidden behind `wrong_machine` is named there. An unknown machine
 stays refused. On the owner both answers match.
 
@@ -785,6 +794,9 @@ tasks, the only text of a task that preview shows. In text it is one line, as in
 and only while something is unfinished. A task that waits is still `allowed`: its tag is
 welcome, and its agent starts later. A link that can never be satisfied refuses every mode,
 and `arming` with it.
+
+`machine` is the one that runs the task, as in the scan. In text it is a line such as
+`machine apollo`, or `Bob will pick a machine` for `sase @auto`.
 
 `stopping[]` names the [logged runs](dispatch.md#the-next-run-on-a-task) that have to stop
 first, each with its `agent` and `machine`. In text each one adds `waiting for bob-cli-k3 to

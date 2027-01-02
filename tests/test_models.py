@@ -671,6 +671,7 @@ def test_an_empty_fence_that_names_no_machine_fails_closed() -> None:
         ("source", "guess", r"machine\.source: expected one of .* got 'guess'"),
         ("known", "yes", r"machine\.known: expected true or false, got 'yes'"),
         ("owned", None, r"machine\.owned: expected true or false, got None"),
+        ("auto", "yes", r"machine\.auto: expected true or false, got 'yes'"),
     ],
 )
 def test_a_malformed_machine_never_falls_back_to_owned(
@@ -679,6 +680,20 @@ def test_a_malformed_machine_never_falls_back_to_owned(
     data = {**_request(), "machine": {**_machine("block"), key: value}}
     with pytest.raises(BobContractError, match=message):
         AgentRequest.from_json(data, schema_version=3)
+
+
+def test_a_machine_that_bob_has_yet_to_pick_is_auto() -> None:
+    wire = _machine("block") | {"name": "auto", "known": False, "auto": True}
+    data = {**_request(), "machine": wire, "sase_block": _present("")}
+    request = AgentRequest.from_json(data, schema_version=3)
+    assert request.machine.auto and not request.machine.known
+    assert request.machine.to_json() == wire
+    # A fence that holds nothing but the word is no recipe.
+    assert request.sase_block.is_absent
+    named = AgentRequest.from_json(
+        {**data, "machine": _machine("block")}, schema_version=3
+    )
+    assert named.machine.auto is False and "auto" not in named.machine.to_json()
 
 
 def test_a_v2_request_requires_its_sase_block() -> None:

@@ -571,6 +571,9 @@ class Reactor:
                 return line, None, CHANGED
             if not owner_of(line).owned:
                 return line, None, moved_reason(owner_of(line))
+            if line.machine.auto:
+                # bob picks one for a tagged task only, so a person has to name it.
+                return line, None, CHANGED
             projects = list(self.directory.projects())
             item = classify(
                 line,

@@ -82,6 +82,7 @@ from bob_sase.visibility import (
     dispatch_mode,
 )
 from bob_sase.waits import (
+    MACHINE_TO_PICK,
     early_start_note,
     stopping_line,
     stopping_text,
@@ -834,6 +835,8 @@ def _mode_cell(item: ScanItem) -> str:
 
 
 def _machine_cell(item: ScanItem) -> str:
+    if item.request.machine.auto:
+        return MACHINE_TO_PICK
     name = item.request.machine.name or item.request.machine.owner
     return name or "—"
 
@@ -937,7 +940,8 @@ def _arming_refusals(
     It comes first in ``refusals``, so whatever it hid is the reason here.
     """
     machine = owner_of(request)
-    if not machine.known or machine.owner not in request.configured_machines:
+    named = machine.known or machine.auto
+    if not named or machine.owner not in request.configured_machines:
         return list(refusals)
     return [refusal for refusal in refusals if refusal.code != "wrong_machine"]
 
@@ -1325,7 +1329,9 @@ def _print_preview(report: Mapping[str, Any], held: Sequence[str], out: TextIO) 
     if isinstance(route, Mapping):
         out.write(f"  via {route['via']} from {route['note']}\n")
     machine = report.get("machine")
-    if isinstance(machine, Mapping) and machine.get("name"):
+    if isinstance(machine, Mapping) and machine.get("auto"):
+        out.write(f"  {MACHINE_TO_PICK}\n")
+    elif isinstance(machine, Mapping) and machine.get("name"):
         out.write(f"  machine {machine['name']}\n")
     current = report.get("request")
     if isinstance(current, Mapping) and current.get("state") == "held":
@@ -2213,6 +2219,8 @@ def _print_dispatch_status(status: DispatchStatus, out: TextIO) -> None:
     out.write(f"  counts  {counts}\n")
     if status.waits:
         out.write(f"  waits   {_waits_line(status)}\n")
+    if status.picking:
+        out.write(f"  picks   {status.picking} · {MACHINE_TO_PICK}\n")
     out.write(f"  starts  {_start_times_line(status.start_times)}\n")
     out.write(f"  last    {_last_run_line(status.last_tick)}\n")
     if status.rest:
