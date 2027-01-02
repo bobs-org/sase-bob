@@ -72,6 +72,7 @@ from bob_sase.sase_api import (
     CanceledWork,
     RunReads,
     SaseApiError,
+    bead_attach_available,
 )
 
 S = LedgerState
@@ -96,6 +97,12 @@ STAGE_SECONDS: Final = 60.0
 SLOW_STOP: Final = timedelta(minutes=15)
 #: Ledger ``meta``: when each request that reads :data:`CANCELING` was first seen so.
 STOPS_KEY: Final = "canceling_since"
+#: Ledger ``meta``: the launched runs that work on no other bead, as the last full scan
+#: read them (:func:`load_unlinked`).
+UNLINKED_KEY: Final = "unlinked_runs"
+
+#: One run: its request, its project, and its own bead.
+RunKey = tuple[str, str, str]
 
 CANCEL_COUNT_KEYS: Final = ("cancel_seen", "canceling", "canceled")
 
@@ -197,15 +204,25 @@ class CancelDesk:
     counts: Counter[str] = field(default_factory=Counter)
     #: What the run has read, which also says whether the next tick may rest.
     reads: RunReads | None = None
+    #: Whether to take the last full scan's word for runs without a link. Only the short
+    #: lane does, because reading their beads can open every project's store.
+    trust_unlinked: bool = False
     #: Whether the update stage needs to know about the last sync, too.
     ask_sync: Callable[[], bool] = lambda: False
     #: What :meth:`run` read, for the stages after this one.
     tasks: TaskReads = field(init=False)
     #: When this tick's stage begins no other request.
     ends_at: float = field(default=0.0, init=False)
+    #: The runs known to work on no other bead: from the last full scan, or this one's.
+    _unlinked: set[RunKey] = field(default_factory=set, init=False)
 
     def __post_init__(self) -> None:
         self.tasks = TaskReads(self.bob, self.reads)
+
+    @cached_property
+    def _sees_links(self) -> bool:
+        """Whether this sase knows ``works_on``, so that its absence says something."""
+        return bead_attach_available()
 
     @cached_property
     def for_bead_support(self) -> ForBeadSupport:
@@ -300,10 +317,15 @@ class CancelDesk:
             self.counts["deferred"] += 1
             # SASE can still stop a run even if Bob cannot list the notes.
             tasks_available = False
+        before = load_unlinked(self.ledger)
+        self._unlinked = set(before) if self.trust_unlinked else set()
         # Cancels under way come last: a slow one never keeps a new one waiting.
-        for request in sorted(requests, key=self.finishing):
+        waiting = sorted(requests, key=self.finishing)
+        for number, request in enumerate(waiting):
             if self.monotonic() >= self.ends_at:
                 self.keep_awake("out_of_time")
+                # A link never changes, so what was known of the rest still holds.
+                self._unlinked |= before & {_run_key(row) for row in waiting[number:]}
                 break
             try:
                 self._one(request, tasks_available=tasks_available)
@@ -311,10 +333,13 @@ class CancelDesk:
                 raise
             except (BobSaseError, LedgerError):
                 self.counts["deferred"] += 1
+        if not self.trust_unlinked and self._unlinked != before:
+            runs = json.dumps(sorted(self._unlinked))
+            self.ledger.set_meta(UNLINKED_KEY, runs)
         return dict(self.counts)
 
     def _one(self, request: Request, *, tasks_available: bool) -> None:
-        named = self._named_cancel(request)
+        named = None if self._works_on_nothing(request) else self._named_cancel(request)
         if named is not None:
             # SASE's close is already settled. Persist the stop before doing
             # anything that might fail, just as for a confirmed task cancel.
@@ -352,6 +377,20 @@ class CancelDesk:
             return
         self.withdraw_grant(request)
 
+    def _works_on_nothing(self, request: Request) -> bool:
+        """Whether the last full scan already settled :meth:`_named_cancel` for it.
+
+        Only for a launched run that nobody is stopping. A stop under way needs the
+        bead again, for the reason that it began with.
+        """
+        return (
+            self.trust_unlinked
+            and request.state is S.LAUNCHED
+            and request.cancel_seen_at is None
+            and request.bead_settled != CANCELING
+            and _run_key(request) in self._unlinked
+        )
+
     def _named_cancel(self, request: Request) -> str | None:
         """A person's stop order on the bead this run works on, including keep."""
         if self.beads is None or request.bead_id is None:
@@ -360,9 +399,13 @@ class CancelDesk:
         run = self.beads.bead(project, request.bead_id)
         if (
             run is None
-            or run.works_on is None
+            or run.id != request.bead_id
             or run.external_ref != request.external_ref
         ):
+            return None
+        if run.works_on is None:
+            if request.state is S.LAUNCHED and self._sees_links:
+                self._unlinked.add(_run_key(request))
             return None
         target = run.works_on.bead_id
         reason = f"{target} was canceled"
@@ -538,6 +581,26 @@ class CancelDesk:
         return self.ledger.annotate(request.request_id, expect=request.state, **values)
 
 
+def _run_key(request: Request) -> RunKey:
+    return request.request_id, request.destination.key, request.bead_id or ""
+
+
+def load_unlinked(ledger: Ledger) -> frozenset[RunKey]:
+    """The launched runs whose beads named no other one at the last full scan.
+
+    A run gets that link when it is created or never, so the answer does not age. It is
+    no decision about a cancel. Whatever cannot be read here is looked up as usual.
+    """
+    try:
+        rows = json.loads(ledger.get_meta(UNLINKED_KEY) or "[]")
+        found = [(request_id, project, run) for request_id, project, run in rows]
+    except (ValueError, TypeError):
+        return frozenset()
+    if not all(isinstance(part, str) for row in found for part in row):
+        return frozenset()
+    return frozenset(found)
+
+
 @dataclass(frozen=True)
 class Stop:
     """A canceled or logged run that something still keeps from ending."""
@@ -605,10 +668,12 @@ __all__ = [
     "STOPS_KEY",
     "STOP_SECONDS",
     "TASK_CANCELED",
+    "UNLINKED_KEY",
     "CancelBob",
     "CancelDesk",
     "Stop",
     "TaskReads",
+    "load_unlinked",
     "record_stops",
     "slow_stops",
 ]

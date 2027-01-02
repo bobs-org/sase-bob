@@ -22,7 +22,9 @@ from bob_sase.cancel import (
     SETTLE,
     STAGE_SECONDS,
     TASK_CANCELED,
+    UNLINKED_KEY,
     CancelDesk,
+    load_unlinked,
 )
 from bob_sase.launch_gate import TASK_CLOSED, GateOutcome
 from bob_sase.ledger import Ledger, LedgerState, Request
@@ -32,11 +34,15 @@ from bob_sase.sase_api import (
     WorksOn,
 )
 from bob_sase.tick import (
+    CANCELS,
     CLAIM,
     DRAFT,
     GATES,
     HARVEST,
+    Clients,
     Stage,
+    TickResult,
+    run_pass,
 )
 from fakes.fake_beads import StoredBead
 from fakes.fake_cancels import Crash
@@ -1244,3 +1250,172 @@ def test_an_interrupted_draft_is_recovered_with_intake_off_then_reopens(
     for _ in range(3):
         world.tick()
     assert world.requests[1].state is S.GATED and world.task.row is None
+
+
+# --------------------------------------------------------------------------- #
+# What the short lane takes from the last full scan
+# --------------------------------------------------------------------------- #
+
+
+def _lane(world: World, **options: Any) -> TickResult:
+    """The cancels stage as the lane runs it, 20 seconds and a sync later."""
+    world.now += timedelta(seconds=20)
+    world.vault.synced_at = world.now - timedelta(seconds=5)
+    world.beads.ops.clear()
+    clients = Clients(
+        bob=world.vault,
+        directory=world.directory,
+        beads=world.beads,
+        gates=world.gates,
+        launcher=world.launcher,
+        agents=world.agents,
+        notifier=world.notifier,
+        admission=world.admission,
+        cancels=world.sase,
+    )
+    options = {"trust_unlinked": True} | options
+    result = run_pass(
+        world.config, clients, stages=(CANCELS,), clock=world.clock, **options
+    )
+    assert result.errors == ()
+    return result
+
+
+def _reads(world: World) -> int:
+    return sum(op[0] == "bead" for op in world.beads.ops)
+
+
+def _meta(world: World, value: str | None = None) -> str | None:
+    """What the ledger keeps about runs without a link, after setting it."""
+    ledger = world.ledger()
+    try:
+        if value is not None:
+            ledger.set_meta(UNLINKED_KEY, value)
+        return ledger.get_meta(UNLINKED_KEY)
+    finally:
+        ledger.close()
+
+
+def _known(world: World) -> set[tuple[str, str, str]]:
+    ledger = world.ledger()
+    try:
+        return set(load_unlinked(ledger))
+    finally:
+        ledger.close()
+
+
+def test_the_lane_reads_no_bead_of_a_run_known_to_have_no_link(world: World) -> None:
+    request = world.running()
+    world.tick()
+    assert _known(world) == {(request.request_id, BOB_CLI, BEAD)}
+    _lane(world)
+    assert _reads(world) == 0
+    _lane(world, trust_unlinked=False)  # as in the tick
+    assert _reads(world) == 1
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "{", "null", "7", '{"a": 1}', "[1]", '[["a", "b"]]', '[["a", 1, "c"]]', "[]"],
+)
+def test_the_lane_looks_when_it_cannot_tell(world: World, value: str) -> None:
+    world.running()
+    world.tick()
+    _meta(world, value)
+    assert _known(world) == set()
+    _lane(world)
+    assert _reads(world) == 1
+    # Only a full scan says so again.
+    assert _meta(world) == value
+    world.tick()
+    assert len(_known(world)) == 1
+
+
+def test_another_generation_is_looked_up(world: World) -> None:
+    request = world.running()
+    world.tick()
+    _meta(world, f'[["an-older-request", "{BOB_CLI}", "{BEAD}"]]')
+    _lane(world)
+    assert _reads(world) == 1
+    world.tick()
+    assert _known(world) == {(request.request_id, BOB_CLI, BEAD)}
+
+
+def test_an_older_sase_or_another_run_proves_no_missing_link(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.running()
+    world.bead.external_ref = "bob:req:another"
+    world.tick(stages=(CANCELS,))
+    assert _known(world) == set()
+    world.bead.external_ref = world.request.external_ref
+    monkeypatch.setattr("bob_sase.cancel.bead_attach_available", lambda: False)
+    world.tick(stages=(CANCELS,))
+    assert _known(world) == set()
+
+
+def test_a_scan_that_runs_out_of_time_keeps_what_was_known(
+    world: World, desk: CancelDesk
+) -> None:
+    world.running()
+    world.tick()
+    known = _known(world)
+    desk.beads = world.beads
+    times = iter((0.0, STAGE_SECONDS))
+    desk.monotonic = lambda: next(times)
+    desk.run()
+    assert known and _known(world) == known
+
+
+def test_the_lane_stops_a_linked_run_that_is_canceled_between_two_ticks(
+    world: World,
+) -> None:
+    """Its first pass marks the stop, and the second keeps the reason for it."""
+    world.running()
+    _link(world)
+    world.tick()
+    assert _known(world) == set()
+    world.sase.close(BOB_CLI, TARGET)
+    world.sase.rounds[BEAD] = 2
+    _lane(world)
+    assert world.request.bead_settled == CANCELING
+    _lane(world)
+    reason = f"{TARGET} was canceled"
+    world.assert_dropped(reason)
+    assert world.sase.cancels == [(BEAD, reason)] * 2
+
+
+def test_a_stop_under_way_is_looked_up_even_if_the_run_was_known(world: World) -> None:
+    world.running()
+    world.tick()
+    ledger = world.ledger()
+    ledger.annotate(
+        world.request.request_id,
+        expect=S.LAUNCHED,
+        cancel_seen_at=world.now,
+        bead_settled=CANCELING,
+    )
+    ledger.close()
+    world.sase.rounds[BEAD] = 2
+    _lane(world)
+    assert _reads(world) >= 1
+
+
+def test_the_lane_withdraws_a_gate_whose_target_is_canceled(world: World) -> None:
+    world.gated()
+    _link(world)
+    world.tick(stages=(CANCELS,))
+    world.sase.close(BOB_CLI, TARGET)
+    _lane(world)
+    world.assert_dropped(f"{TARGET} was canceled")
+
+
+def test_the_lane_still_settles_a_canceled_task(world: World) -> None:
+    world.running()
+    world.tick()
+    world.cancel_task()
+    assert _lane(world).counts["cancel_seen"] == 1
+    assert _reads(world) == 0
+    world.now += SETTLE
+    assert _lane(world).counts["canceled"] == 1
+    world.assert_dropped()

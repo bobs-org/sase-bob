@@ -18,6 +18,7 @@ from bob_sase import dispatch_tick, tick
 from bob_sase.config import parse_config
 from bob_sase.errors import BobContractError
 from bob_sase.intake import SaseDirectory
+from bob_sase.lane import LaneResult
 from bob_sase.ledger import (
     Ledger,
     LedgerSchemaError,
@@ -37,6 +38,7 @@ from bob_sase.tick import (
     ROUTINE_NAME,
     TICK_COUNT_KEYS,
     TICK_RUN,
+    TICK_SECONDS,
     UPDATES,
     Stage,
     TickContext,
@@ -556,3 +558,127 @@ def test_full_tick_ignores_interrupted_attaches(authority: str) -> None:
     assert not beads.calls and not beads.ops
     assert not gates.creates and not launcher.submits and not admission.grants
     assert vault.writes() == []
+
+
+# --------------------------------------------------------------------------- #
+# The time limit
+# --------------------------------------------------------------------------- #
+
+
+def _job_timeout() -> int:
+    text = (ROOT / "src" / "bob_sase" / "default_config.yml").read_text()
+    timeout = yaml.safe_load(text)["axe"]["routines"][ROUTINE_NAME]["job_timeout"]
+    assert timeout.endswith("m")
+    return int(timeout[:-1]) * 60
+
+
+def test_a_tick_stops_before_it_says_where_it_is_and_that_before_the_kill() -> None:
+    assert TICK_SECONDS < dispatch_tick.STACK_SECONDS < _job_timeout()
+
+
+def test_no_stage_begins_after_the_time_is_up() -> None:
+    now = [0.0]
+    ran: list[str] = []
+
+    def stage(name: str, seconds: float) -> Stage:
+        def run(ctx: TickContext) -> Mapping[str, int]:
+            ran.append(name)
+            now[0] += seconds
+            return {}
+
+        return Stage(name, run, intake=False)
+
+    stages = (stage("a", TICK_SECONDS - 1), stage("b", 1), stage("c", 0), stage("d", 0))
+    result = _tick(FakeVault(), _config(), stages=stages, monotonic=lambda: now[0])
+    assert ran == ["a", "b"] and result.stages == ("a", "b")
+    assert result.counts["deferred"] == 1 and result.errors == ()
+
+
+def test_the_wait_for_the_ledger_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [0.0]
+    real = tick.open_ledger
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        now[0] += TICK_SECONDS
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(tick, "open_ledger", slow)
+    result = _tick(FakeVault(), _config(), monotonic=lambda: now[0])
+    assert result.stages == () and result.counts["deferred"] == 1
+
+
+class Timer:
+    """Stands in for :mod:`faulthandler`."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+        self.error: Exception | None = None
+        monkeypatch.setattr(dispatch_tick, "faulthandler", self)
+
+    def dump_traceback_later(self, seconds: float, *, file: Any) -> None:
+        if self.error is not None:
+            raise self.error
+        self.calls.append(("arm", seconds, file))
+
+    def cancel_dump_traceback_later(self) -> None:
+        self.calls.append(("cancel",))
+
+
+@pytest.fixture
+def timer(monkeypatch: pytest.MonkeyPatch, use_config: Any) -> Timer:
+    use_config(None)
+    done = TickResult(outcome="no_op", reason="quiet")
+    monkeypatch.setattr(tick, "run_tick", lambda config: done)
+    return Timer(monkeypatch)
+
+
+def _job(tmp_path: Path, run: Any = dispatch_tick.main, **context: bool) -> int:
+    return int(run(["--context", str(_context(tmp_path, **context))]))
+
+
+@pytest.mark.contract
+def test_a_slow_tick_says_where_it_is(tmp_path: Path, timer: Timer) -> None:
+    assert _job(tmp_path) == 0
+    armed = ("arm", dispatch_tick.STACK_SECONDS, sys.__stderr__)
+    assert timer.calls == [armed, ("cancel",)]
+
+
+@pytest.mark.contract
+def test_a_tick_that_raises_leaves_no_timer(
+    tmp_path: Path, timer: Timer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(config: Any) -> TickResult:
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(tick, "run_tick", broken)
+    with pytest.raises(RuntimeError):
+        _job(tmp_path)
+    assert [call[0] for call in timer.calls] == ["arm", "cancel"]
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("error", [OSError, ValueError, AttributeError, RuntimeError])
+def test_a_tick_without_a_usable_stderr_just_runs(
+    tmp_path: Path, timer: Timer, error: type[Exception]
+) -> None:
+    timer.error = error("no stderr")
+    assert _job(tmp_path) == 0 and timer.calls == []
+
+
+@pytest.mark.contract
+def test_no_stderr_at_all_arms_nothing(
+    tmp_path: Path, timer: Timer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "__stderr__", None)
+    assert _job(tmp_path) == 0 and timer.calls == []
+
+
+@pytest.mark.contract
+def test_a_dry_run_and_the_lane_arm_nothing(
+    tmp_path: Path, timer: Timer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    done = LaneResult(outcome="no_op", reason="quiet")
+    monkeypatch.setattr("bob_sase.lane.run_lane", lambda config: done)
+    assert _job(tmp_path, dry_run=True) == 0
+    assert _job(tmp_path, dispatch_tick.lane_main) == 0
+    assert timer.calls == []

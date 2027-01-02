@@ -35,6 +35,11 @@ machine, or the default is unset) makes the tick's outcome ``refused`` and
 posts nothing: harvest owns notifications. A ``wrong_machine`` refusal (another
 machine owns the task) only skips or drops that request. The result is counts
 and milliseconds only, never vault text.
+
+A tick has :data:`TICK_SECONDS`. After that it begins no other stage, and harvest no
+other request: the next tick runs in full, and its harvest goes on with the first one
+that this one did not reach. A step under way is never cut off, so a slow one can still
+run into the job's ``job_timeout``.
 """
 
 from __future__ import annotations
@@ -67,6 +72,7 @@ from bob_sase.intake import (
     SaseDirectory,
     run_intake,
 )
+from bob_sase.late_links import Deadline
 from bob_sase.launch_gate import GATE_COUNT_KEYS, GateBob, run_gates
 from bob_sase.ledger import (
     Clock,
@@ -117,6 +123,9 @@ JOB_NAME: Final = "dispatch_tick"
 TICK_RUN: Final = "tick"
 #: How long a tick waits for the ledger. A lane pass or a gate answer takes seconds.
 LOCK_WAIT_SECONDS: Final = 30.0
+#: How long a tick may take before it leaves the rest to the next one. A step that has
+#: begun is never cut off, so this is well below ``job_timeout``, which kills the job.
+TICK_SECONDS: Final = 140.0
 
 Outcome = Literal["ok", "no_op", "busy", "refused", "failed"]
 IntakeMode = Literal["on", "off", "tripped"]
@@ -210,6 +219,8 @@ class TickContext:
     updates: ReachDesk | None = None
     report_failed: bool = False
     reads: RunReads = field(default_factory=RunReads)
+    #: When the run has to be done. The short lane keeps its own time.
+    deadline: Deadline | None = None
     #: Bob's agent notes as the admission report read them, at the start of the tick.
     notes: Sequence[AgentNote] = ()
 
@@ -342,6 +353,7 @@ def _harvest_stage(ctx: TickContext) -> Mapping[str, int]:
         image_uploader=ctx.image_uploader,
         cancels=ctx.cancels,
         reads=ctx.reads,
+        deadline=ctx.deadline,
     )
 
 
@@ -463,11 +475,14 @@ def run_tick(
     image_uploader: object | None = None,
     cancels: BeadCancels | None = None,
     stages: Sequence[Stage] | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> TickResult:
     """Run one tick, or report ``busy`` while another one runs.
 
-    Only a tick with its normal stages may rest.
+    Only a tick with its normal stages may rest. ``monotonic`` measures
+    :data:`TICK_SECONDS`, in which the wait for the ledger counts, too.
     """
+    deadline = Deadline(TICK_SECONDS, monotonic)
     clients = Clients(
         bob=bob,
         directory=directory,
@@ -495,6 +510,7 @@ def run_tick(
                 clock=clock,
                 wait_seconds=LOCK_WAIT_SECONDS,
                 may_rest=stages is None,
+                deadline=deadline,
             )
     except LedgerBusyError:
         return TickResult(outcome="busy", reason="busy")
@@ -510,11 +526,15 @@ def run_pass(
     wait_seconds: float = 0.0,
     record_as: str = LAST_TICK_KEY,
     may_rest: bool = False,
+    deadline: Deadline | None = None,
+    trust_unlinked: bool = False,
 ) -> TickResult:
     """Run ``stages`` once on the ledger, whose lock it takes within ``wait_seconds``.
 
     The result is also stored in the ledger's ``meta`` under ``record_as``. With
     ``may_rest``, the pass can end before the stages, and then that stays as it is.
+    No stage begins after the ``deadline``. ``trust_unlinked`` is for the cancels stage
+    (:attr:`~bob_sase.cancel.CancelDesk.trust_unlinked`).
     """
     bob = clients.bob or BobClient(config.bob_bin, env=env)
     admission = clients.admission or SaseAdmission()
@@ -551,8 +571,10 @@ def run_pass(
                     beads=beads,
                     admission=admission,
                     reads=reads,
+                    trust_unlinked=trust_unlinked,
                 ),
                 reads=reads,
+                deadline=deadline,
             )
             assert ctx.cancels is not None
             ctx.updates = ReachDesk(
@@ -722,6 +744,10 @@ def _run_stages(
     for stage in stages:
         if stage.intake and (intake != "on" or refused):
             continue
+        if ctx.deadline is not None and ctx.deadline.spent:
+            counts["deferred"] += 1
+            ctx.reads.keep_awake("out_of_time")
+            break
         ran.append(stage.name)
         try:
             with timed(stage.name):
@@ -803,6 +829,7 @@ __all__ = [
     "ROUTINE_NAME",
     "TICK_COUNT_KEYS",
     "TICK_RUN",
+    "TICK_SECONDS",
     "UPDATES",
     "Clients",
     "Stage",

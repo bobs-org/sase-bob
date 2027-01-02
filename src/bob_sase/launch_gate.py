@@ -1573,11 +1573,22 @@ def lookup_owned_grant(
 def persist_owned_grant(
     ledger: Ledger, request: Request, payload: Mapping[str, Any]
 ) -> Request:
-    """Write the journal grant state and timestamp onto the matching local row."""
+    """Write the journal grant state and timestamp onto the matching local row.
+
+    A row that has both already stays untouched. Every tick and every lane pass comes
+    by here, and a write would tell harvest that the request changed.
+    """
     annotations: dict[str, object] = {"grant_state": str(payload["state"])}
     granted_at = payload.get("granted_at")
     if granted_at is not None:
         annotations["granted_at"] = _granted_at(granted_at)
+    current = ledger.request(request.request_id)
+    if (
+        current is not None
+        and current.state is request.state
+        and all(getattr(current, key) == value for key, value in annotations.items())
+    ):
+        return current
     return ledger.annotate(request.request_id, expect=request.state, **annotations)
 
 

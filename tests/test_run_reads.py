@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -13,7 +14,8 @@ import pytest
 
 from bob_sase import sase_api
 from bob_sase.harvest import UNPROVEN, agents_to_follow
-from bob_sase.ledger import LedgerState, LiveText, Request, ledger_path
+from bob_sase.lane import LANE_STAGES
+from bob_sase.ledger import Ledger, LedgerState, LiveText, Request, ledger_path
 from bob_sase.models import AgentNote
 from bob_sase.sase_api import (
     INDEX_READS,
@@ -33,7 +35,17 @@ from bob_sase.sase_api import (
     SaseResearchClan,
     SaseTaskSwarms,
 )
-from bob_sase.tick import GATES, REACTIONS, Stage, TickContext, TickResult, run_tick
+from bob_sase.tick import (
+    CANCELS,
+    GATES,
+    REACTIONS,
+    Clients,
+    Stage,
+    TickContext,
+    TickResult,
+    run_pass,
+    run_tick,
+)
 from fakes.fake_beads import StoredBead
 from fakes.fake_vault import present_block, tagged
 from test_harvest import Clock, Harness, _meta, _seed_plan_epic, _seed_plan_phase
@@ -949,3 +961,154 @@ def test_a_sase_that_cannot_look_a_swarm_up_is_not_asked(
     assert SaseTaskSwarms().for_run(reads).lookup("b-1") is None
     SaseAgents().for_run(reads).lookup("b-1.land")
     assert sase.index_reads == [(["b-1.land"], [])] and sase.swarm_reads == [[]]
+
+
+# --------------------------------------------------------------------------- #
+# A lane beside the tick
+# --------------------------------------------------------------------------- #
+
+
+def _lane_pass(
+    sase: Sase, *, stages: tuple[Stage, ...] = LANE_STAGES, beads: Any = None
+) -> TickResult:
+    """One pass of the short lane, whose reads the tick's counts leave out."""
+    h = sase.h
+    clients = Clients(
+        bob=h.vault,
+        directory=h.directory,
+        beads=h.beads if beads is None else beads,
+        gates=h.gates,
+        launcher=h.launcher,
+        agents=h.agents,
+        notifier=h.notifier,
+        host_completion=h.host_completion,
+        admission=h.admission,
+    )
+    return run_pass(
+        h.config,
+        clients,
+        stages=stages,
+        clock=h.clock,
+        wait_seconds=5,
+        record_as="last_lane",
+        trust_unlinked=True,
+    )
+
+
+def _in_first_loan(
+    monkeypatch: pytest.MonkeyPatch, act: Callable[[], object]
+) -> list[object]:
+    """Run ``act`` once harvest has read the index and before it has the lock back."""
+    lend = Ledger.lent
+    did: list[object] = []
+
+    @contextmanager
+    def lent(ledger: Ledger, wait_seconds: Any) -> Iterator[set[str]]:
+        with lend(ledger, wait_seconds) as changed:
+            yield changed
+            if not did:
+                did.append(None)
+                did[0] = act()
+
+    monkeypatch.setattr(Ledger, "lent", lent)
+    return did
+
+
+def test_a_lane_that_changes_nothing_costs_the_tick_no_other_read(
+    sase: Sase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its pass sees to the grants of all five, and none of them is news."""
+    monkeypatch.setattr(sase_api, "bead_cancel_available", lambda: True)
+    h = sase.h
+    requests = _five_live(sase, tmp_path)
+    for request in requests:
+        row = h.admission.grant(
+            project=request.destination.key,
+            bead_id=str(request.bead_id),
+            request_id=request.request_id,
+            generation=request.generation,
+        )
+        h.ledger.annotate(
+            request.request_id,
+            expect=S.LAUNCHED,
+            grant_state=row["state"],
+            granted_at=datetime.fromtimestamp(row["granted_at"], tz=UTC),
+        )
+    reads_before: list[int] = []
+
+    def lane() -> TickResult:
+        reads_before.append(len(sase.index_reads))
+        h.clock.advance(seconds=20)
+        return _lane_pass(sase)
+
+    did = _in_first_loan(monkeypatch, lane)
+    result = sase.tick()
+    (passed,) = did
+    assert isinstance(passed, TickResult) and passed.errors == ()
+    assert "gates" in passed.stages and reads_before == [1]
+    assert result.outcome == "ok" and result.errors == ()
+    assert result.reads == {STORES_OPENED: 2, STORES_FAILED: 0, INDEX_READS: 1}
+    assert sorted(sase.opened) == [BOB_CLI, SASE]
+    for request in requests:
+        assert h.vault.note(str(request.bead_id))[0] == "running"
+        assert h.vault.facts(str(request.bead_id))["model"] == "opus"
+
+
+def test_what_the_lane_did_change_is_read_again_in_one_go(
+    sase: Sase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests = _five_live(sase, tmp_path)
+
+    def touch() -> None:
+        for request in requests:
+            sase.h.ledger.annotate(
+                request.request_id, expect=S.LAUNCHED, launch_proc_id="proc-2"
+            )
+
+    _in_first_loan(monkeypatch, touch)
+    result = sase.tick()
+    assert result.errors == () and result.reads[INDEX_READS] == 2
+    assert {str(request.bead_id) for request in requests} <= set(sase.index_reads[1][0])
+
+
+def test_forgotten_agents_and_swarms_share_the_next_read(sase: Sase) -> None:
+    reads = RunReads()
+    sase.swarms["b-1"] = _status("b-1", opus="running")
+    names = ("one", "two", "three")
+    reads.read_together(lambda: (names, (), ("b-1", "b-2")))
+    agents, swarms = SaseAgents().for_run(reads), SaseTaskSwarms().for_run(reads)
+    assert agents.lookup("one").agent is None and swarms.lookup("b-2") is None
+    assert reads.counts[INDEX_READS] == 1
+
+    for name in ("one", "two", "never read"):
+        reads.forget_agent(name)
+    reads.forget_swarm("b-2")  # known to be missing, which can change, too
+    for name in ("one", "two"):
+        sase.h.agents.seed(name, is_live=True)
+    sase.swarms["b-2"] = _status("b-2", opus="running")
+    assert agents.lookup("two").agent is not None
+    assert agents.lookup("one").agent is not None
+    assert swarms.lookup("b-2") is not None
+    assert reads.counts[INDEX_READS] == 2
+    assert sase.index_reads[1] == (["one", "two"], [])
+    assert sase.swarm_reads[1] == ["b-2"]
+
+    # A last look before a decision is never the copy from that batch.
+    del sase.h.agents.by_name["one"]
+    reads.forget_agent("one")
+    assert agents.lookup("one").agent is None
+    assert reads.counts[INDEX_READS] == 3
+    assert sase.index_reads[2] == (["one"], [])
+
+
+def test_the_lane_opens_no_store_for_runs_that_work_on_no_other_bead(
+    sase: Sase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sase_api, "bead_cancel_available", lambda: True)
+    _five_live(sase, tmp_path)
+    beads = SaseBeads(open_store=sase.open_store)
+    cold = _lane_pass(sase, stages=(CANCELS,), beads=beads)
+    assert cold.reads[STORES_OPENED] == 2 and cold.errors == ()
+    sase.tick()
+    warm = _lane_pass(sase, stages=(CANCELS,), beads=beads)
+    assert warm.reads[STORES_OPENED] == 0 and warm.errors == ()

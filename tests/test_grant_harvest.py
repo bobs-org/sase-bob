@@ -32,9 +32,16 @@ from bob_sase.launch_gate import (
     LaunchDesk,
     desired_note,
     gate_command,
+    persist_owned_grant,
     run_gates,
 )
-from bob_sase.ledger import Ledger, LedgerState, Request, ledger_path
+from bob_sase.ledger import (
+    Ledger,
+    LedgerState,
+    Request,
+    StaleStateError,
+    ledger_path,
+)
 from bob_sase.sase_api import (
     ADMISSION_VIA,
     FakeAdmission,
@@ -2735,3 +2742,66 @@ def test_a_note_another_machine_claimed_is_skipped_and_the_tick_goes_on(
     assert h.beads.get("bob-cli-1").status == "closed"
     assert h.beads.get("bob-cli-2").status == "closed"
     assert h.launcher.submits == []
+
+
+# --------------------------------------------------------------------------- #
+# A grant that did not change is not written again
+# --------------------------------------------------------------------------- #
+
+
+def _journal_row(h: Harness) -> dict[str, Any]:
+    (row,) = h.admission.grants.values()
+    return row
+
+
+def test_a_second_pass_over_the_same_journal_writes_no_request(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    assert h.gates_stage()["granted"] == 1
+    before = h.request()
+    assert before.granted_at is not None
+    h.gates_stage()
+    assert h.request() == before  # not even ``updated_at``
+    desk = h.desk()
+    desk._recover_grant_backed()
+    assert h.request() == before
+
+
+@pytest.mark.parametrize("stage", ["gates_stage", "harvest"])
+def test_a_grant_that_changed_in_the_journal_is_written(h: Harness, stage: str) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    before = h.request()
+    assert before.granted_at is not None
+    _journal_row(h)["granted_at"] += 5
+    getattr(h, stage)()
+    after = h.request()
+    assert after.grant_state == before.grant_state
+    assert after.granted_at == before.granted_at + timedelta(seconds=5)
+
+
+@pytest.mark.parametrize("payload", [{}, {"granted_at": None}])
+def test_a_grant_without_a_time_keeps_the_known_one(
+    h: Harness, payload: dict[str, Any]
+) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    before = h.request()
+    h.clock.advance(seconds=60)
+    same = persist_owned_grant(h.ledger, before, {"state": "granted", **payload})
+    assert same == before == h.request()
+    moved = persist_owned_grant(h.ledger, before, {"state": "admitted", **payload})
+    assert (moved.grant_state, moved.granted_at) == ("admitted", before.granted_at)
+    assert moved.updated_at == h.clock.now
+
+
+def test_a_request_that_moved_on_still_refuses_the_same_grant(h: Harness) -> None:
+    h.claim("Water")
+    h.approve()
+    h.gates_stage()
+    before = h.request()
+    h.ledger.transition(before.request_id, expect=S.CLAIMED, to=S.HELD, reason="paused")
+    with pytest.raises(StaleStateError):
+        persist_owned_grant(h.ledger, before, _journal_row(h))

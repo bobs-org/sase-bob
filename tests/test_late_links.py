@@ -22,6 +22,7 @@ from bob_sase.late_links import (
     CHECK_SECONDS,
     LATE_CHECK_KEY,
     WATCH_AFTER_END,
+    Deadline,
     LateCheck,
     archived_address,
     load_late_check,
@@ -750,6 +751,76 @@ def test_bob_being_away_does_not_use_up_the_hour(
     assert world.check(after=timedelta(minutes=1)) == LINK
 
 
+def _check(world: LateWorld, seconds: float, **options: Any) -> dict[str, int]:
+    """One check in a tick that has ``seconds`` left."""
+    found = run_late_check(
+        **world._stage(beads=world.beads),
+        image_uploader=world.uploads,
+        clock=lambda: world.seconds,
+        within=Deadline(seconds, lambda: world.seconds),
+        **options,
+    )
+    return {key: count for key, count in found.items() if count}
+
+
+def test_the_tick_cuts_the_check_short_however_long_the_list_took(
+    world: LateWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Crowd(world, monkeypatch).link_each()
+    kept = world.vault.list_agents
+
+    def slow() -> Any:
+        world.seconds += CHECK_SECONDS + 5
+        return kept()
+
+    monkeypatch.setattr(world.vault, "list_agents", slow)
+    world.now += CHECK_EVERY
+    assert _check(world, CHECK_SECONDS + 1) == {}
+    check = load_late_check(world.ledger)
+    assert check is not None and check.finished_at is None and check.watched == 0
+    assert all(row.links_checked_at is None for row in world.ledger.requests())
+    assert _check(world, 1000) == {"late_links": 3}
+
+
+def test_a_wait_for_the_lock_that_takes_all_the_time_marks_no_bead(
+    world: LateWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Crowd(world, monkeypatch).link_each()
+    turns: list[int] = []
+
+    @contextmanager
+    def others() -> Iterator[None]:
+        turns.append(len(turns))
+        yield
+        if len(turns) == 2:
+            world.seconds += CHECK_SECONDS
+
+    world.now += CHECK_EVERY
+    assert _check(world, 1000, others_may_write=others) == LINK
+    checked = [row.links_checked_at for row in world.ledger.requests()]
+    assert [at is not None for at in checked] == [True, False, False]
+    check = load_late_check(world.ledger)
+    assert check is not None and check.finished_at is None
+    assert _check(world, 1000) == {"late_links": 2}
+    done = load_late_check(world.ledger)
+    assert done is not None and done.finished_at is not None and done.watched == 3
+
+
+def test_harvest_starts_the_check_only_with_room_for_it(world: LateWorld) -> None:
+    world.dispatch()
+    _links(world, world.peer(bead="sase-9"))
+    world.now += CHECK_EVERY
+    assert _harvest(world, CHECK_SECONDS - 1)["deferred"] == 1
+    assert load_late_check(world.ledger) is None and world.linked() == []
+    begun = LateCheck(world.now, watched=1)
+    world.ledger.set_meta(LATE_CHECK_KEY, json.dumps(begun.to_json()))
+    assert _harvest(world, CHECK_SECONDS - 1)["deferred"] == 1
+    assert load_late_check(world.ledger) == begun
+    assert _harvest(world, CHECK_SECONDS + 60)["late_links"] == 1
+    # Now nothing is due, so nothing is put off.
+    assert _harvest(world, CHECK_SECONDS - 1).get("deferred", 0) == 0
+
+
 def _away(*_args: Any) -> Any:
     raise BobCommandError("bob timed out", argv=("agents",), returncode=None)
 
@@ -773,7 +844,9 @@ def test_one_unreadable_task_leaves_the_others_alone(
 # --------------------------------------------------------------------------- #
 
 
-def _harvest(world: LateWorld) -> dict[str, int]:
+def _harvest(world: LateWorld, seconds: float | None = None) -> dict[str, int]:
+    """One harvest, in a tick that has ``seconds`` left."""
+    deadline = None if seconds is None else Deadline(seconds, lambda: world.seconds)
     return dict(
         run_harvest(
             **world._stage(beads=world.beads),
@@ -781,6 +854,7 @@ def _harvest(world: LateWorld) -> dict[str, int]:
             agents=FakeAgents(),
             notifier=FakeNotifier(),
             image_uploader=world.uploads,
+            deadline=deadline,
         )
     )
 

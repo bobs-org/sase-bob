@@ -203,6 +203,22 @@ def test_the_lane_never_harvests(world: LaneWorld) -> None:
     assert "harvest" not in result.stages
 
 
+def test_every_pass_takes_the_last_scans_word_for_runs_without_a_link(
+    world: LaneWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    told: list[Any] = []
+
+    def run_pass(*args: Any, **options: Any) -> TickResult:
+        told.append((options["trust_unlinked"], options.get("deadline")))
+        return real(*args, **options)
+
+    real = lane.run_pass
+    monkeypatch.setattr(lane, "run_pass", run_pass)
+    world.tag()
+    world.lane()
+    assert told == [(True, None)] * 2
+
+
 def test_every_pass_reports_that_this_machine_takes_launches(world: LaneWorld) -> None:
     """Without that report, SASE holds a grant as ``source unknown``."""
     world.admission.calls.clear()

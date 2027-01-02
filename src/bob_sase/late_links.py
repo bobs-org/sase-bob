@@ -145,6 +145,19 @@ def load_late_check(ledger: Ledger) -> LateCheck | None:
         return None
 
 
+def due_check(ledger: Ledger, config: BobSaseConfig) -> LateCheck | None:
+    """The pass to start or to go on with now, or ``None`` when none is due."""
+    if not config.linked_tasks.enabled:
+        return None
+    now = ledger.now()
+    check = load_late_check(ledger)
+    if check is None or (
+        check.finished_at is not None and now - check.started_at >= CHECK_EVERY
+    ):
+        return LateCheck(now)
+    return check if check.finished_at is None else None
+
+
 def run_late_check(
     *,
     ledger: Ledger,
@@ -155,27 +168,23 @@ def run_late_check(
     image_uploader: object | None = None,
     clock: Callable[[], float] = time.monotonic,
     others_may_write: Callable[[], AbstractContextManager[None]] = nullcontext,
+    within: TimeBudget | None = None,
 ) -> dict[str, int]:
     """Start the hourly pass when it is due, or go on with one that ran out of time.
 
     ``others_may_write`` lends out the ledger lock. It is entered before each bead.
+    ``within`` is the time that the whole tick has left.
     """
-    if not config.linked_tasks.enabled:
-        return {}
-    now = ledger.now()
-    check = load_late_check(ledger)
-    if check is None or (
-        check.finished_at is not None and now - check.started_at >= CHECK_EVERY
-    ):
-        check = LateCheck(now)
-    elif check.finished_at is not None:
+    check = due_check(ledger, config)
+    if check is None:
         return {}
     try:
         notes = {note.stem: note for note in bob.list_agents().agents}
     except BobSaseError:
         # Without the agent notes nothing can be checked. The next tick asks again.
         return {"deferred": 1}
-    deadline = Deadline(CHECK_SECONDS, clock)
+    seconds = CHECK_SECONDS if within is None else min(CHECK_SECONDS, within.remaining)
+    deadline = Deadline(seconds, clock)
     done = _Pass(
         ledger=ledger,
         bob=bob,
@@ -232,6 +241,9 @@ class _Pass:
                 break
             with self.others_may_write():
                 pass
+            if self.deadline.spent:  # the wait for the lock took it all
+                finished = False
+                break
             now = self.ledger.request(request.request_id)
             if now is None or _is_over(now):
                 continue
@@ -607,9 +619,11 @@ __all__ = [
     "LATE_CHECK_KEY",
     "LATE_COUNT_KEYS",
     "WATCH_AFTER_END",
+    "Deadline",
     "LateBob",
     "LateCheck",
     "archived_address",
+    "due_check",
     "load_late_check",
     "run_late_check",
 ]

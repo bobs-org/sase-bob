@@ -594,7 +594,8 @@ one tick share what they read:
   store itself, and the next read of that project opens it again, so a later stage sees
   what an earlier one wrote.
 - One read of the agent index covers every live agent, including the open phases and the
-  land agents of plans. A SASE without `sase.agent.host_completion.observe` is still asked
+  land agents of plans. Agents that have to be read again, because
+  [somebody changed their requests](#sharing-the-lock), share the next read. A SASE without `sase.agent.host_completion.observe` is still asked
   for one agent at a time.
 - A decision that is hard to undo reads again first: a launch, the closing of a dropped
   card's bead, and an alert that a launch is unproven.
@@ -602,6 +603,19 @@ one tick share what they read:
   and the other projects carry on.
 
 The next full tick starts over and trusts nothing from this one.
+
+<a id="time-limit"></a>**The time limit.** A tick has 140 seconds, and the wait for the ledger's
+lock counts. After that it begins no other stage, and harvest begins no other request, no other
+card of [late contributions](#what-harvest-writes), and no look at manually bound agents. What
+was left counts as one `deferred`, and the next tick runs in full instead of
+[resting](#resting). Its harvest goes on with the first request that this one did not reach. It
+works to the end of that round before it starts again at the head, so new requests never keep
+the old ones waiting. A trip is still reported.
+
+This is a limit between steps. A step under way is never cut off, so a slow one can still run
+into `job_timeout`, and axe then kills the job. So a tick that is still at work after 165
+seconds prints the stack of every thread to stderr, which axe keeps in the run log and copies
+into the error digest. It shows functions and line numbers, never a value or vault text.
 
 A stage that fails is reported by its name and error class, never its message, and the
 next stage still runs. The tick prints one summary line and writes the job result,
@@ -723,6 +737,13 @@ One run of the lane:
    lane running.
 3. **Stops** when nothing is left that can be decided in time, and after 45 seconds in any
    case. The tick does the rest.
+
+The `cancels` stage of a pass skips one check that can open every project's bead store: whether
+a person canceled the [existing bead](#working-on-an-existing-bead) that a run works on. It does
+so only for a launched run that had no such bead at the last full tick, which never changes
+after a run is created. Ledger `meta` keeps those runs as `unlinked_runs`. A run with a link, one
+that the last tick did not see, one that has yet to launch, and a stop under way are all checked
+as in the tick. So is the task of every run.
 
 The lane and the tick can run side by side. Whoever has the ledger's lock takes a tag, and the
 other one finds it taken. A second lane exits as `busy`. A tag that never left this machine,
@@ -1900,6 +1921,9 @@ Only the note is quieter. While an agent is at work, each tick still looks up ev
 writes a finished, failed or waiting one at once, and moves `updated_at` in the ledger. With
 nobody at work and nothing else to do, the machine [rests](#resting).
 
+A tick that runs into its [time limit](#time-limit) leaves the cards it did not reach as they
+are. The next tick begins with those, so a heartbeat that was due is a tick or two late.
+
 Obsidian shows a running agent as Checking when its `observed_at` is more than 25 minutes
 old. Keep the setting under 1200, so that one missed write does not reach that. A device
 whose Bob plugins predate the 25-minute rule says Checking after 3 minutes, so run
@@ -2198,7 +2222,8 @@ on whether the agent is running.
 
 - **When.** A pass starts at most once an hour, whether intake is on, off, or tripped. It ends
   a [rest](#resting) when it is due. A tick spends about 30 seconds on it and leaves what is
-  left to the next one. It holds the ledger's lock for
+  left to the next one. With less than that left of its [own time](#time-limit), a tick leaves
+  all of it. It holds the ledger's lock for
   [one bead at a time](#sharing-the-lock). Uploading copies has 30 seconds of its own.
 - **Which beads.** Every claimed request in this machine's ledger, until 3 days after its run
   ended. The agent note's `ended_at` says when that was, and its `task` says where the task
@@ -2501,9 +2526,11 @@ an edit, or a gate answer then waits for one agent at most. When harvest has the
 
 - it reads each request again before it decides anything about it;
 - it forgets what it had read about the beads and the agents of the requests that someone
-  else made or changed;
-- if the lock does not come back within 60 seconds, it stops there without another write, and
-  the next tick goes on. That counts as `deferred`.
+  else made or changed, and reads all of those agents again together. A request of which only
+  `updated_at` moved was merely seen, so it costs no new read;
+- if the lock does not come back within 60 seconds, or within what is left of the tick's
+  [time](#time-limit) but at least one second, it stops there without another write. The next
+  tick goes on with the same request. That counts as `deferred`.
 
 `flock` keeps no queue, and a harvest that took the lock right back would win every time. So
 whoever waits for the lock first takes `dispatch-turn.lock`, and holds it until the lock is

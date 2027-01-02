@@ -200,6 +200,7 @@ class _Lane:
             clock=self.clock,
             wait_seconds=max(self._seconds_left(), LOOK_SECONDS),
             record_as=LAST_LANE_KEY,
+            trust_unlinked=True,
         )
 
     def _seconds_left(self) -> float:

@@ -938,3 +938,16 @@ def test_a_block_is_no_reason_to_stay_awake(world: RestWorld) -> None:
     """A task without a tag is nobody's work, whatever else it holds."""
     world.vault.add("bob.md", tagged("Plan", mode=None, sase_block=present_block("x")))
     world.idle()
+
+
+def test_a_tick_that_ran_out_of_time_leaves_no_mark(
+    world: RestWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.idle()
+    world.vault.add("bob.md", tagged("Another idea", mode=None))  # ends the rest
+    with monkeypatch.context() as patch:
+        patch.setattr("bob_sase.tick.TICK_SECONDS", 0.0)
+        result = world.tick()
+    assert result.stages == () and result.counts["deferred"] == 1
+    assert world.mark is None
+    assert is_full(world.tick())

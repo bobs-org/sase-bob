@@ -2767,6 +2767,9 @@ class RunReads:
         self._agents: dict[str, SeenAgent] = {}
         self._clans: dict[str, ResearchClanRecord | None] = {}
         self._swarms: dict[str, TaskSwarmRecord | None] = {}
+        #: Agents and swarms that were read once and have to be read again.
+        self._stale_agents: set[str] = set()
+        self._stale_swarms: set[str] = set()
         self._to_read: AgentsToRead | None = None
         self._notes_to_read: NotesToRead | None = None
         self._note_reads: dict[str, dict[str, NoteRead]] = {}
@@ -2882,12 +2885,23 @@ class RunReads:
         return self._note_reads.get(project, {})
 
     def forget_agent(self, name: str) -> None:
-        """Look ``name`` up again the next time."""
-        self._agents.pop(name.strip(), None)
+        """Look ``name`` up again the next time.
+
+        The next read of the index takes along everything forgotten so far, because it
+        costs the same for one agent as for all of them. So what ``name`` says then can
+        be as old as that read: forget it right before a decision that is hard to undo.
+        """
+        name = name.strip()
+        if name in self._agents:
+            del self._agents[name]
+            self._stale_agents.add(name)
 
     def forget_swarm(self, bead_id: str) -> None:
-        """Look the swarm of ``bead_id`` up again the next time."""
-        self._swarms.pop(bead_id.strip(), None)
+        """Look the swarm of ``bead_id`` up again, as :meth:`forget_agent` does."""
+        bead_id = bead_id.strip()
+        if bead_id in self._swarms:  # also one that did not exist
+            del self._swarms[bead_id]
+            self._stale_swarms.add(bead_id)
 
     def read_together(self, to_read: AgentsToRead) -> None:
         """Set the agents that the first lookup of the run reads along with its own.
@@ -2941,6 +2955,10 @@ class RunReads:
         if to_read is not None:
             with suppress(Exception):  # only a saving: this name is still read
                 more_names, more_clans, more_swarms = to_read()
+        more_names = (*more_names, *self._stale_agents)
+        more_swarms = (*more_swarms, *self._stale_swarms)
+        self._stale_agents.clear()
+        self._stale_swarms.clear()
         wanted = {name.strip() for name in (*names, *more_names)} - set(self._agents)
         research = {clan.strip() for clan in (*clans, *more_clans)} - set(self._clans)
         beads = {bead.strip() for bead in (*swarms, *more_swarms)} - set(self._swarms)

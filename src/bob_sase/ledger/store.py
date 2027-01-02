@@ -11,6 +11,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager, suppress
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -265,12 +266,16 @@ class Ledger:
         return aware(self._clock())
 
     @contextmanager
-    def lent(self, wait_seconds: float) -> Iterator[set[str]]:
+    def lent(self, wait_seconds: float | Callable[[], float]) -> Iterator[set[str]]:
         """Let other processes write while the body runs, then take the lock back.
 
         The set is filled at the end with the IDs of the requests that they made or
         changed. What this run knows about those, or has read about their beads, is out
-        of date: the bead of a new request is not even there yet. Raises
+        of date: the bead of a new request is not even there yet. A request of which
+        only ``updated_at`` moved did not change: that is a mere sighting.
+
+        ``wait_seconds`` is how long to wait for the lock, or a function that says so
+        once the body is done. Raises
         :class:`LedgerBusyError` when the lock does not come back in time, and from then
         on this ledger refuses to write. A ledger that was opened without the lock has
         nothing to lend.
@@ -284,9 +289,13 @@ class Ledger:
         try:
             yield changed
         finally:
-            self._lock.take(wait_seconds)
+            self._lock.take(wait_seconds() if callable(wait_seconds) else wait_seconds)
         for request in self.requests():
-            if before.get(request.request_id) != request:
+            known = before.get(request.request_id)
+            if (
+                known is None
+                or replace(known, updated_at=request.updated_at) != request
+            ):
                 changed.add(request.request_id)
 
     @contextmanager

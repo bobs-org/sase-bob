@@ -99,8 +99,11 @@ from bob_sase.gateway import (
 )
 from bob_sase.intake import Directory, NotWriterError
 from bob_sase.late_links import (
+    CHECK_SECONDS,
     LATE_COUNT_KEYS,
+    Deadline,
     LateCheck,
+    due_check,
     load_late_check,
     run_late_check,
 )
@@ -294,6 +297,10 @@ TRIP_PRIVACY: Final = "privacy incident"
 #: How long harvest waits for the ledger lock after it lent it out. A lane pass or the
 #: answer to a gate takes some seconds.
 LOCK_BACK_SECONDS: Final = 60.0
+#: The shortest such wait, for a tick whose time is up.
+LOCK_BACK_FLOOR_SECONDS: Final = 1.0
+#: Meta key for where the next tick goes on, after one that ran out of time.
+TURN_KEY: Final = "harvest_turn"
 
 
 class HarvestBob(GateBob, Protocol):
@@ -381,8 +388,11 @@ class Harvest:
     image_uploader: object | None = None
     cancels: CancelDesk | None = None
     reads: RunReads | None = None
+    #: When the whole tick has to be done. Without one, a pass takes what it needs.
+    deadline: Deadline | None = None
     counts: Counter[str] = field(default_factory=Counter)
     _tripped: bool = False
+    _out_of_time: bool = field(default=False, init=False)
     _grant_decisions: dict[tuple[str, str], dict[str, object]] | None = None
     _enrichment_budget: EnrichmentBudget | None = field(default=None, repr=False)
     _linked_runs: dict[str, BeadRecord] = field(default_factory=dict, init=False)
@@ -427,21 +437,71 @@ class Harvest:
         return dict(self.counts)
 
     def _run(self) -> None:
+        steps = (
+            self._read_ahead,
+            self._read_notes,
+            self._notify_stale_refusals,
+            self._recover_owned_grants,
+            self._decide_grants,
+            self._harvest_requests,
+            self._share_late_contributions,
+            self._refresh_bound_agents,
+        )
+        for step in steps:
+            if self._time_is_up():
+                break
+            step()
+        self._notify_trip()
+        self._check_late_links()
+
+    def _time_is_up(self) -> bool:
+        """Whether the tick has no time left for the next step.
+
+        Ask only with work left: the first yes counts as one deferral, and the next tick
+        runs in full.
+        """
+        if self.deadline is None or not self.deadline.spent:
+            return False
+        self._defer_the_rest()
+        return True
+
+    def _defer_the_rest(self) -> None:
+        if not self._out_of_time:
+            self._out_of_time = True
+            self.counts["deferred"] += 1
+            self._keep_awake("out_of_time")
+
+    def _read_ahead(self) -> None:
         with self._others_may_write():
             if self.reads is not None:
                 self.reads.read_ahead()
+
+    def _read_notes(self) -> None:
         with suppress(BobSaseError):
             notes = self._agent_notes()
             self._logged = _logged_stems(notes)
             self._at_work = {note.stem: note.state for note in notes if note.is_active}
-        self._notify_stale_refusals()
-        self._recover_owned_grants()
+
+    def _decide_grants(self) -> None:
         self._grant_decisions = self._evaluate_waiting_grants()
-        for request in self.ledger.requests():
+
+    def _harvest_requests(self) -> None:
+        """Every request that is due, one at a time.
+
+        A tick that runs out of time leaves its place in the ledger. It does so before
+        it lends out the lock, because it may not get that back.
+        """
+        for request, last in self._in_turn():
+            if self._time_is_up():
+                self._save_turn(request, last)
+                return
             if not self._is_followed(request):
                 continue
+            self._save_turn(request, last)
             with self._others_may_write():
                 pass
+            if self._time_is_up():
+                return
             request = self._fresh(request)
             if not self._is_followed(request):
                 continue
@@ -452,12 +512,49 @@ class Harvest:
                 raise
             except (BobSaseError, SaseApiError, LedgerError):
                 self.counts["deferred"] += 1
-        self._share_late_contributions()
-        with self._others_may_write():
-            # This writes agent notes that no request in the ledger tracks.
-            self._refresh_binds()
-        self._notify_trip()
-        self._check_late_links()
+        if self.deadline is not None:
+            self.ledger.clear_meta(TURN_KEY)
+
+    def _in_turn(self) -> Iterator[tuple[Request, str]]:
+        """Each request once, and the ID that ends the round it belongs to.
+
+        It begins where the last tick ran out of time. New requests come last in the
+        ledger, so a round ends at the request that was the last one when it began, and
+        the next one starts at the head. Otherwise a stream of new ones could keep the
+        head waiting forever.
+        """
+        requests = self.ledger.requests()
+        if not requests:
+            return
+        ids = [request.request_id for request in requests]
+        first, last = 0, len(ids) - 1
+        if self.deadline is not None:
+            first, last = self._saved_turn(ids) or (first, last)
+        for request in requests[first : last + 1]:
+            yield request, ids[last]
+        if (first, last) == (0, len(ids) - 1):
+            return
+        had = set(ids[first : last + 1])
+        requests = self.ledger.requests()
+        for request in requests:
+            if request.request_id not in had:
+                yield request, requests[-1].request_id
+
+    def _saved_turn(self, ids: Sequence[str]) -> tuple[int, int] | None:
+        """Where the round goes on and where it ends, as places in ``ids``."""
+        try:
+            turn = json.loads(self.ledger.get_meta(TURN_KEY) or "null")
+            first, last = ids.index(turn["next"]), ids.index(turn["last"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return (first, last) if first <= last else None
+
+    def _save_turn(self, request: Request, last: str) -> None:
+        if self.deadline is None:
+            return
+        turn = json.dumps({"next": request.request_id, "last": last})
+        if turn != self.ledger.get_meta(TURN_KEY):
+            self.ledger.set_meta(TURN_KEY, turn)
 
     def _agent_notes(self) -> tuple[AgentNote, ...]:
         """Bob's agent notes. Without all of them, the next tick may not rest."""
@@ -481,7 +578,7 @@ class Harvest:
         Another process may make, launch, claim or cancel a request meanwhile. This run
         then reads that project's beads and that request's agent again.
         """
-        with self.ledger.lent(LOCK_BACK_SECONDS) as changed:
+        with self.ledger.lent(self._lock_back_seconds) as changed:
             yield
         if self.reads is None:
             return
@@ -495,6 +592,13 @@ class Harvest:
                     self.reads.forget_agent(request.lead_agent)
                 if request.swarm is not None and request.bead_id is not None:
                     self.reads.forget_swarm(request.bead_id)
+
+    def _lock_back_seconds(self) -> float:
+        """How long to wait for the lock, asked when the body of a loan is done."""
+        if self.deadline is None:
+            return LOCK_BACK_SECONDS
+        left = max(LOCK_BACK_FLOOR_SECONDS, self.deadline.remaining)
+        return min(LOCK_BACK_SECONDS, left)
 
     def _harvest_one(self, request: Request) -> None:
         correcting_failed = request.state is S.FAILED
@@ -4266,8 +4370,12 @@ class Harvest:
         for request in self.ledger.requests():
             if not self._waits_for_contributions(request):
                 continue
+            if self._time_is_up():
+                return
             with self._others_may_write():
                 pass
+            if self._time_is_up():
+                return
             request = self._fresh(request)
             if not self._waits_for_contributions(request):
                 continue
@@ -4394,6 +4502,11 @@ class Harvest:
         self.counts["deferred"] += 1
         return False
 
+    def _refresh_bound_agents(self) -> None:
+        with self._others_may_write():
+            # This writes agent notes that no request in the ledger tracks.
+            self._refresh_binds()
+
     def _refresh_binds(self) -> None:
         try:
             notes = self._agent_notes()
@@ -4417,6 +4530,10 @@ class Harvest:
         """Pick up links added after dispatch. No trouble here reaches the tick."""
         if self.directory is None:
             return
+        if self.deadline is not None and self.deadline.remaining < CHECK_SECONDS:
+            if due_check(self.ledger, self.config) is not None:
+                self._defer_the_rest()
+            return
         try:
             found = run_late_check(
                 ledger=self.ledger,
@@ -4426,12 +4543,15 @@ class Harvest:
                 beads=self.beads,
                 image_uploader=self.image_uploader,
                 others_may_write=self._others_may_write,
+                within=self.deadline,
             )
         except LedgerBusyError:
             raise
         except Exception:
             found = {"late_failed": 1}
         self.counts.update(found)
+        if due_check(self.ledger, self.config) is not None:
+            self._time_is_up()  # counts it, if that is why the pass is not done
 
     def _notify_stale_refusals(self) -> None:
         cutoff = self.ledger.now() - REFUSAL_HOLD
@@ -5635,13 +5755,15 @@ def run_harvest(
     image_uploader: object | None = None,
     cancels: CancelDesk | None = None,
     reads: RunReads | None = None,
+    deadline: Deadline | None = None,
 ) -> Mapping[str, int]:
     """One harvest pass; raises :class:`NotWriterError` on bob's writer pin.
 
     ``sase`` is the host resolver for evidence links; without one (tests),
     evidence writes stay today's plain strings. ``image_uploader`` replaces the bead's
     own attachment store. ``reads`` is what the run has read so far, when its clients
-    share one.
+    share one. ``deadline`` is when the tick has to be done: what is left then waits for
+    the next one.
     """
     return Harvest(
         ledger=ledger,
@@ -5665,6 +5787,7 @@ def run_harvest(
         image_uploader=image_uploader,
         cancels=cancels,
         reads=reads,
+        deadline=deadline,
     ).run()
 
 

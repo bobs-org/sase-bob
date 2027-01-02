@@ -2165,6 +2165,33 @@ def test_a_ledger_whose_lock_does_not_come_back_writes_nothing(clock: Clock) -> 
         assert ledger.get_meta("k") is None
 
 
+def test_a_mere_sighting_by_another_writer_is_no_change(clock: Clock) -> None:
+    with open_ledger(clock=clock) as ledger:
+        seen, noted = _reserved(ledger), _reserved(ledger, "other")
+        for request in (seen, noted):
+            ledger.annotate(request.request_id, expect=S.RESERVED, note_reason="a")
+        with ledger.lent(5) as changed, open_ledger(clock=clock) as other:
+            clock.advance(seconds=60)
+            other.annotate(seen.request_id, expect=S.RESERVED, note_reason="a")
+            other.annotate(noted.request_id, expect=S.RESERVED, note_reason="b")
+        assert changed == {noted.request_id}
+        again = ledger.request(seen.request_id)
+        assert again is not None and again.updated_at == clock()
+
+
+def test_the_wait_for_the_lock_is_asked_for_when_the_body_is_done(clock: Clock) -> None:
+    asked: list[str] = []
+
+    def wait() -> float:
+        asked.append("wait")
+        return 5.0
+
+    with open_ledger(clock=clock) as ledger:
+        with ledger.lent(wait):
+            asked.append("body")
+        assert asked == ["body", "wait"]
+
+
 def test_a_ledger_without_a_lock_lends_nothing(ledger: Ledger) -> None:
     with ledger.lent(0) as changed:
         ledger.set_meta("k", "v")

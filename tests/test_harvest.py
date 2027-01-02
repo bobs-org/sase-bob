@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -29,11 +30,13 @@ from bob_sase.errors import BobCommandError
 from bob_sase.gateway import GatewaySupport
 from bob_sase.harvest import (
     LAST_TICK_KEY,
+    LOCK_BACK_SECONDS,
     PAUSED,
     TRIP_DUPLICATE,
     TRIP_FALSE_REVIEW,
     TRIP_PRIVACY,
     TRIP_SETTLEMENT,
+    TURN_KEY,
     UNPROVEN,
     WAITING_REASON,
     Harvest,
@@ -50,10 +53,13 @@ from bob_sase.harvest import (
     run_harvest,
 )
 from bob_sase.intake import NotWriterError, run_intake
+from bob_sase.late_links import Deadline
 from bob_sase.launch_gate import GateMember, gate_spec
 from bob_sase.ledger import (
     IllegalTransitionError,
     Ledger,
+    LedgerBusyError,
+    LedgerError,
     LedgerState,
     Request,
     ledger_path,
@@ -67,6 +73,7 @@ from bob_sase.sase_api import (
     HostCompletionRecord,
     NamedAgentRecord,
     ResearchReportFacts,
+    RunReads,
     SaseApiError,
 )
 from bob_sase.sase_client import SaseProject
@@ -242,7 +249,9 @@ class Harness:
             self.ledger.transition(rid, expect=S.LAUNCHING, to=S.LAUNCHED)
         return self._req(rid)
 
-    def harvest(self) -> Counter[str]:
+    def harvest(
+        self, deadline: Deadline | None = None, reads: RunReads | None = None
+    ) -> Counter[str]:
         return Counter(
             run_harvest(
                 ledger=self.ledger,
@@ -262,6 +271,8 @@ class Harness:
                 admission=self.admission,
                 directory=self.directory,
                 launcher=self.launcher,
+                deadline=deadline,
+                reads=reads,
             )
         )
 
@@ -5079,3 +5090,212 @@ def test_open_epic_failed_planner_before_phases_credits_returning_agent(
     h.harvest()
     assert h.request(request.bead_id).state is S.REVIEW
     assert h.vault.note(request.bead_id) == ("review", "")
+
+
+# --------------------------------------------------------------------------- #
+# A tick that runs out of time
+# --------------------------------------------------------------------------- #
+
+
+class Turns:
+    """Harvests with little time, over requests that take one second each."""
+
+    def __init__(self, h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.h = h
+        self.seconds = 0.0
+        self.tried: list[str] = []
+        self.failing: set[str] = set()
+        self.reads = RunReads()
+        self.counts: Counter[str] = Counter()
+        #: Seconds that each loan of the lock takes, in order, and what it then waited.
+        self.loans: list[float] = []
+        self.waits: list[float] = []
+        #: The loan after which the lock does not come back.
+        self.lost: int | None = None
+
+        def one(_harvest: Harvest, request: Request) -> None:
+            self.tried.append(str(request.bead_id))
+            self.seconds += 1
+            if request.bead_id in self.failing:
+                raise LedgerError("injected")
+
+        @contextmanager
+        def lent(_ledger: Ledger, wait_seconds: Any) -> Iterator[set[str]]:
+            yield set()
+            self.seconds += self.loans.pop(0) if self.loans else 0
+            self.waits.append(wait_seconds())
+            if len(self.waits) == self.lost:
+                raise LedgerBusyError("another process holds the lock")
+
+        monkeypatch.setattr(Harvest, "_harvest_one", one)
+        monkeypatch.setattr(Ledger, "lent", lent)
+        h.block["linked_tasks"] = {"enabled": False}
+
+    def tick(self, seconds: float = 1) -> list[str]:
+        """The beads that one harvest of so many seconds tried."""
+        self.tried, self.waits, self.reads = [], [], RunReads()
+        deadline = Deadline(seconds, lambda: self.seconds)
+        self.counts = self.h.harvest(deadline, self.reads)
+        return self.tried
+
+    def add(self, title: str) -> str:
+        """A new request, after all the others."""
+        known = {request.bead_id for request in self.h.ledger.requests()}
+        self.h.vault.add("bob.md", tagged(title))
+        self.h.intake()
+        self.h.intake()
+        self.h.draft_and_claim()
+        (bead,) = {row.bead_id for row in self.h.ledger.requests()} - known
+        return str(bead)
+
+    @property
+    def turn(self) -> tuple[str, str] | None:
+        """The beads the next tick begins with and the round ends with."""
+        raw = self.h.ledger.get_meta(TURN_KEY)
+        if raw is None:
+            return None
+        turn = json.loads(raw)
+        first, last = (self.h._req(turn[key]).bead_id for key in ("next", "last"))
+        return str(first), str(last)
+
+
+@pytest.fixture
+def turns(h: Harness, monkeypatch: pytest.MonkeyPatch) -> Turns:
+    h.claim("One", "Two", "Three")
+    return Turns(h, monkeypatch)
+
+
+def _beads(h: Harness) -> list[str]:
+    return [str(request.bead_id) for request in h.ledger.requests()]
+
+
+def test_each_tick_goes_on_where_the_last_one_stopped(h: Harness, turns: Turns) -> None:
+    one, two, three = _beads(h)
+    assert turns.tick() == [one] and turns.turn == (two, three)
+    assert turns.counts["deferred"] == 1
+    assert turns.reads.restless == {"out_of_time"}
+    assert turns.tick() == [two] and turns.turn == (three, three)
+    new = turns.add("Four")
+    # The round ends where it did when it began. The new one waits for the next.
+    assert turns.tick() == [three] and turns.turn == (one, new)
+    assert [turns.tick() for _ in range(5)] == [[one], [two], [three], [new], [one]]
+
+
+def test_new_requests_never_keep_the_first_ones_waiting(
+    h: Harness, turns: Turns
+) -> None:
+    first = _beads(h)[0]
+    tried: list[str] = []
+    for number in range(12):
+        turns.add(f"More {number}")
+        tried += turns.tick()
+    assert tried.count(first) >= 2
+
+
+def test_a_tick_with_time_tries_each_once_and_forgets_its_place(
+    h: Harness, turns: Turns
+) -> None:
+    one, two, three = _beads(h)
+    turns.tick()
+    assert turns.tick(60) == [two, three, one]
+    assert turns.turn is None and turns.counts["deferred"] == 0
+    assert turns.reads.restless == frozenset()
+    assert turns.tick(60) == [one, two, three]
+
+
+def test_a_place_whose_request_is_done_still_counts(h: Harness, turns: Turns) -> None:
+    one, two, three = _beads(h)
+    turns.tick()
+    request = h.request(two)
+    h.ledger.transition(request.request_id, expect=S.CLAIMED, to=S.DROPPED)
+    assert turns.tick() == [three]
+    assert turns.tick() == [one]
+
+
+@pytest.mark.parametrize("raw", ["{", "[]", "null", '{"next": "x"}', "backwards"])
+def test_a_place_that_cannot_be_read_means_the_usual_order(
+    h: Harness, turns: Turns, raw: str
+) -> None:
+    requests = h.ledger.requests()
+    if raw == "backwards":
+        ends = {"next": requests[2].request_id, "last": requests[0].request_id}
+        raw = json.dumps(ends)
+    h.ledger.set_meta(TURN_KEY, raw)
+    assert turns.tick(60) == _beads(h)
+    assert turns.turn is None
+
+
+def test_a_request_that_fails_waits_for_the_next_round(
+    h: Harness, turns: Turns
+) -> None:
+    one, two, three = _beads(h)
+    turns.failing = {two}
+    assert [turns.tick() for _ in range(5)] == [[one], [two], [three], [one], [two]]
+
+
+def test_a_lost_lock_leaves_the_same_request_first(h: Harness, turns: Turns) -> None:
+    one, two, three = _beads(h)
+    turns.lost = 3  # the first loan is for reading ahead
+    assert turns.tick(60) == [one] and turns.turn == (two, three)
+    assert turns.counts["deferred"] == 1
+    turns.lost = None
+    assert turns.tick(60) == [two, three, one]
+
+
+def test_no_request_begins_after_the_time_is_up(h: Harness, turns: Turns) -> None:
+    one, _two, three = _beads(h)
+    assert turns.tick(0) == [] and turns.waits == []
+    assert turns.counts["deferred"] == 1 and turns.turn is None
+    # Reading ahead took all of it.
+    turns.loans = [5]
+    assert turns.tick(5) == [] and turns.waits == [1.0]
+    # So did the wait for the lock, just before the first request.
+    turns.loans = [1, 9]
+    assert turns.tick(10) == [] and turns.waits == [9.0, 1.0]
+    assert turns.counts["deferred"] == 1 and turns.turn == (one, three)
+    assert turns.tick() == [one]
+
+
+def test_the_wait_for_the_lock_is_never_longer_than_it_was(
+    h: Harness, turns: Turns
+) -> None:
+    turns.tick(1000)
+    assert set(turns.waits) == {LOCK_BACK_SECONDS}
+
+
+def test_a_trip_is_reported_even_without_time(h: Harness, turns: Turns) -> None:
+    h.ledger.trip("stop")
+    turns.tick(0)
+    assert [post["title"] for post in h.notifier.posts] == ["Dispatch tripped"]
+
+
+def test_late_contributions_stop_when_the_time_is_up(
+    h: Harness, turns: Turns, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared: list[str] = []
+
+    def share(_harvest: Harvest, request: Request) -> None:
+        shared.append(str(request.bead_id))
+        turns.seconds += 1
+
+    monkeypatch.setattr(Harvest, "_shares_contributions", True)
+    monkeypatch.setattr(Harvest, "_waits_for_contributions", lambda *_: True)
+    monkeypatch.setattr(Harvest, "_share_late", share)
+    bound: list[str] = []
+    monkeypatch.setattr(Harvest, "_refresh_binds", lambda _self: bound.append("bound"))
+    assert len(turns.tick(4)) == 3
+    assert shared == _beads(h)[:1] and bound == []
+    assert turns.counts["deferred"] == 1 and turns.turn is None
+    shared.clear()
+    turns.loans = [0, 0, 0, 0, 0, 5]  # the lock came back too late for the second
+    turns.tick(9)
+    assert shared == _beads(h)[:1] and bound == []
+    turns.tick(60)
+    assert bound == ["bound"]
+
+
+def test_a_pass_without_a_time_limit_keeps_no_place(h: Harness) -> None:
+    h.claim("One")
+    h.ledger.set_meta(TURN_KEY, "left alone")
+    h.harvest()
+    assert h.ledger.get_meta(TURN_KEY) == "left alone"
